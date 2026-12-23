@@ -9,19 +9,23 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.motion.SettlementConfig
 import dev.rotateyes.sensor.GravityMonitor
+import dev.rotateyes.sensor.HingeAngleMonitor
 import dev.rotateyes.sensor.ScreenStateMonitor
 import dev.rotateyes.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +35,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Foreground camera service that stays idle on low-power 3D posture sensors (0 camera usage, no green dot)
@@ -48,14 +53,26 @@ class SmartRotateService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var gravityMonitor: GravityMonitor? = null
+    private var hingeAngleMonitor: HingeAngleMonitor? = null
     private var screenStateMonitor: ScreenStateMonitor? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
     private var startedForeground = false
+    private var lastFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+    private var lastNaturalWidthPx: Int = 0
+    private var lastNaturalHeightPx: Int = 0
+    private var lastFoldTriggerAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
         container = (application as RotateyesApplication).container
         ensureNotificationChannels()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (startedForeground) {
+            checkForFoldTransition(forcedByHinge = false)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -138,7 +155,10 @@ class SmartRotateService : Service() {
 
         val initialGeometry = container.currentDisplayGeometry()
         val initialOrientation = initialGeometry.currentOrientation
-        var lastFoldProfile = initialGeometry.foldProfile
+        lastFoldProfile = initialGeometry.foldProfile
+        lastNaturalWidthPx = initialGeometry.naturalWidthPx
+        lastNaturalHeightPx = initialGeometry.naturalHeightPx
+        lastFoldTriggerAtMs = 0L
         container.cameraAvailabilityTracker.settingsProvider = { container.settings.value }
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = { busy ->
             container.stateMachine.onExternalCameraBusyChanged(
@@ -178,6 +198,30 @@ class SmartRotateService : Service() {
         container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
         gMon.start()
 
+        // Hardware on-change hinge sensor (API 30+ TYPE_HINGE_ANGLE, 0 polling): guarantees fold/unfold
+        // recalibration even if user's wrist posture doesn't rotate or DisplayListener lags behind.
+        val hMon = HingeAngleMonitor(
+            context = this,
+            onFoldPostureChanged = { _, _ ->
+                checkForFoldTransition(forcedByHinge = true)
+            }
+        )
+        hingeAngleMonitor = hMon
+        hMon.start()
+
+        // Run ONE quick startup calibration probe so lying sideways immediately locks the verified
+        // orientation (preventing first App launch from flashing to Landscape via ACCELEROMETER_ROTATION=1).
+        serviceScope.launch {
+            kotlinx.coroutines.delay(STARTUP_CALIBRATION_DELAY_MS)
+            if (!startedForeground) return@launch
+            if (container.stateMachine.activeForegroundOverride.value.suspendsFaceProbes()) return@launch
+            container.stateMachine.triggerManualProbe(
+                reason = TriggerReason.SERVICE_STARTED,
+                proposedGravity = gravityMonitor?.latestProposedOrientation,
+                bypassCooldown = true
+            )
+        }
+
         val sMon = ScreenStateMonitor(
             context = this,
             onScreenOff = {
@@ -194,20 +238,16 @@ class SmartRotateService : Service() {
 
         val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
         val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = Unit
-            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayAdded(displayId: Int) {
+                checkForFoldTransition(forcedByHinge = false)
+            }
+            override fun onDisplayRemoved(displayId: Int) {
+                checkForFoldTransition(forcedByHinge = false)
+            }
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                    val liveGeo = container.currentDisplayGeometry()
-                    if (liveGeo.foldProfile != lastFoldProfile) {
-                        lastFoldProfile = liveGeo.foldProfile
-                        container.onFoldProfileChanged(liveGeo.foldProfile)
-                        container.stateMachine.onFoldProfileChanged(
-                            newProfile = liveGeo.foldProfile,
-                            liveOrientation = liveGeo.currentOrientation,
-                            proposedGravity = gravityMonitor?.latestProposedOrientation
-                        )
-                    } else {
+                    val triggeredFold = checkForFoldTransition(forcedByHinge = false)
+                    if (!triggeredFold) {
                         container.stateMachine.onDisplayChangeHint()
                     }
                 }
@@ -271,6 +311,39 @@ class SmartRotateService : Service() {
         requestTileRefresh()
     }
 
+    private fun checkForFoldTransition(forcedByHinge: Boolean): Boolean {
+        if (!startedForeground) return false
+        val liveGeo = container.currentDisplayGeometry()
+        val profileChanged = liveGeo.foldProfile != lastFoldProfile
+        val naturalPanelSwapped = lastNaturalWidthPx > 0 && lastNaturalHeightPx > 0 && (
+            abs(liveGeo.naturalWidthPx - lastNaturalWidthPx) > PANEL_SWAP_DELTA_PX ||
+                abs(liveGeo.naturalHeightPx - lastNaturalHeightPx) > PANEL_SWAP_DELTA_PX
+            )
+        if (!forcedByHinge && !profileChanged && !naturalPanelSwapped) {
+            return false
+        }
+
+        val nowMs = SystemClock.elapsedRealtime()
+        lastFoldProfile = liveGeo.foldProfile
+        lastNaturalWidthPx = liveGeo.naturalWidthPx
+        lastNaturalHeightPx = liveGeo.naturalHeightPx
+
+        // Deduplicate rapid multi-signal bursts (Hinge sensor + DisplayListener + onConfigurationChanged
+        // often fire within ~50-200ms of the same physical fold/unfold action).
+        if (lastFoldTriggerAtMs != 0L && (nowMs - lastFoldTriggerAtMs) < FOLD_TRIGGER_DEDUP_MS && !profileChanged) {
+            return true
+        }
+        lastFoldTriggerAtMs = nowMs
+
+        container.onFoldProfileChanged(liveGeo.foldProfile)
+        container.stateMachine.onFoldProfileChanged(
+            newProfile = liveGeo.foldProfile,
+            liveOrientation = liveGeo.currentOrientation,
+            proposedGravity = gravityMonitor?.latestProposedOrientation
+        )
+        return true
+    }
+
     private fun shutdownService() {
         cleanupMonitors()
         container.releaseRotationController()
@@ -291,6 +364,8 @@ class SmartRotateService : Service() {
         displayListener = null
         gravityMonitor?.stop()
         gravityMonitor = null
+        hingeAngleMonitor?.stop()
+        hingeAngleMonitor = null
         screenStateMonitor?.stop()
         screenStateMonitor = null
         container.cameraAvailabilityTracker.stop()
@@ -465,6 +540,9 @@ class SmartRotateService : Service() {
         private const val CHANNEL_ALERT = "rotateyes_alert"
         private const val NOTIF_ID_SERVICE = 1001
         private const val NOTIF_ID_RECOVERY = 1002
+        private const val STARTUP_CALIBRATION_DELAY_MS = 180L
+        private const val PANEL_SWAP_DELTA_PX = 150
+        private const val FOLD_TRIGGER_DEDUP_MS = 450L
 
         fun startFromForeground(context: Context) {
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)

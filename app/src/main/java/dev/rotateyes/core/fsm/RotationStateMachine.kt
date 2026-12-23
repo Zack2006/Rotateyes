@@ -159,6 +159,8 @@ class RotationStateMachine(
     private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
     private var currentForegroundPackage: String = ""
     private var isOnLauncherOrRecents: Boolean = false
+    private var pendingFoldRecheck: Boolean = false
+    private var pendingFoldGravity: ScreenOrientation? = null
 
     fun updateSettings(newSettings: AppSettings) {
         settings = newSettings
@@ -193,6 +195,8 @@ class RotationStateMachine(
         hasAppliedControl = false
         externalCameraBusy = false
         pendingDesiredOrientation = null
+        pendingFoldRecheck = false
+        pendingFoldGravity = null
         cooldownUntilMs = 0L
         pendingGravityCandidate = null
         deferredSettledEvent = null
@@ -211,6 +215,8 @@ class RotationStateMachine(
         pendingGravityCandidate = null
         deferredSettledEvent = null
         pendingDesiredOrientation = null
+        pendingFoldRecheck = false
+        pendingFoldGravity = null
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
@@ -225,6 +231,8 @@ class RotationStateMachine(
         pendingGravityCandidate = null
         deferredSettledEvent = null
         pendingDesiredOrientation = null
+        pendingFoldRecheck = false
+        pendingFoldGravity = null
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
@@ -257,12 +265,16 @@ class RotationStateMachine(
         _state.value = ServiceState.IDLE_MONITORING
         syncForegroundOverrideState()
         if (_activeForegroundOverride.value.suspendsFaceProbes()) {
+            pendingFoldRecheck = false
             return
         }
-        if (settings.recheckOnUnlock) {
+        val shouldForceFold = pendingFoldRecheck
+        if (settings.recheckOnUnlock || shouldForceFold) {
+            pendingFoldRecheck = false
+            pendingFoldGravity = null
             onAnchorAcknowledged?.invoke()
             launchProbe(
-                reason = TriggerReason.UNLOCK_RECHECK,
+                reason = if (shouldForceFold) TriggerReason.FOLD_STATE_CHANGED else TriggerReason.UNLOCK_RECHECK,
                 proposedGravity = proposedGravity,
                 includeDebugImage = false,
                 settleContext = SettleContext(
@@ -280,9 +292,12 @@ class RotationStateMachine(
 
     /**
      * Triggered when a foldable device transitions between folded cover screen and unfolded inner
-     * screen. Clears stale per-posture control state, re-evaluates launcher/app override for the new
-     * screen form factor, and schedules a single clean calibration probe once the unfold animation
-     * & Android DeviceStateAutoRotateSettingController posture switch settle.
+     * screen (via DisplayListener, Configuration change, or hardware TYPE_HINGE_ANGLE sensor).
+     *
+     * Arms a sticky [pendingFoldRecheck] flag so even if the user's hands are still moving while
+     * closing/opening the hinge (and later stop with 0° wrist rotation!), or an old probe was
+     * in flight, or the camera HAL briefly swaps panels, Rotateyes ALWAYS runs a clean visual
+     * recalibration probe on the new display & front camera.
      */
     fun onFoldProfileChanged(
         newProfile: DisplayFoldProfile,
@@ -291,8 +306,16 @@ class RotationStateMachine(
     ) {
         currentFoldProfile = newProfile
         val st = _state.value
-        if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED || st == ServiceState.PAUSED_SCREEN_OFF) {
+        if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED) {
             _currentOrientation.value = liveOrientation
+            return
+        }
+        if (st == ServiceState.PAUSED_SCREEN_OFF) {
+            // Folding shut can briefly turn screen off during cover handoff; arm sticky recheck
+            // so waking onto cover screen immediately recalibrates even if recheckOnUnlock=false.
+            _currentOrientation.value = liveOrientation
+            pendingFoldRecheck = true
+            pendingFoldGravity = proposedGravity
             return
         }
         clearPendingReapply()
@@ -303,17 +326,33 @@ class RotationStateMachine(
         pendingGravityCandidate = null
         deferredSettledEvent = null
         hasAppliedControl = false
+        _isYieldedToSystem.value = false
         _currentOrientation.value = liveOrientation
         syncForegroundOverrideState(forceReapplyCurrentOverride = true)
 
         if (_activeForegroundOverride.value.suspendsFaceProbes()) {
+            pendingFoldRecheck = false
+            pendingFoldGravity = null
             return
         }
+
+        // Always arm sticky fold recalibration regardless of momentary motion, cooldown, or in-flight probe!
+        pendingFoldRecheck = true
+        pendingFoldGravity = proposedGravity
+        cooldownUntilMs = 0L
+
         if (externalCameraBusy || !preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) {
             return
         }
-        if (st == ServiceState.CAPTURING || st == ServiceState.INFERRING) return
+        if (st == ServiceState.CAPTURING || st == ServiceState.INFERRING) {
+            // In-flight probe completion will immediately dispatch the pending fold recalibration
+            return
+        }
 
+        scheduleFoldRecheckFollowUp(proposedGravity)
+    }
+
+    private fun scheduleFoldRecheckFollowUp(proposedGravity: ScreenOrientation?) {
         val foldPlan = FollowUpPlan(
             totalDelayMs = FOLD_TRANSITION_RECHECK_DELAY_MS,
             reason = TriggerReason.FOLD_STATE_CHANGED,
@@ -372,14 +411,22 @@ class RotationStateMachine(
         when (desiredOverride) {
             EffectiveForegroundOverride.None -> {
                 if (prevOverride != EffectiveForegroundOverride.None) {
-                    if (!_isYieldedToSystem.value && !externalCameraBusy && hasAppliedControl) {
-                        val desired = _currentOrientation.value
-                        rotationApplier.applyOrientation(desired)
-                        if (displayOrientationProvider != null) {
-                            startPendingReapplyWatchdog(desired)
+                    if (!_isYieldedToSystem.value && !externalCameraBusy) {
+                        if (hasAppliedControl || prevOverride == EffectiveForegroundOverride.LauncherNaturalLock) {
+                            // ZERO-FLASH GUARANTEE: Never yield back to ACCELEROMETER_ROTATION=1 when
+                            // transitioning from Home/Recents into a launching App (even before the first
+                            // visual probe finishes). Hold the current orientation seamlessly until
+                            // visual confirmation completes so Android's gyroscope cannot flash Landscape.
+                            val desired = _currentOrientation.value
+                            rotationApplier.applyOrientation(desired)
+                            if (hasAppliedControl && displayOrientationProvider != null) {
+                                startPendingReapplyWatchdog(desired)
+                            }
+                        } else {
+                            // Exiting a non-launcher per-app rule (e.g. ForceFixed / SystemNative) before
+                            // AI has ever taken control -> cleanly restore OS control.
+                            rotationApplier.yieldToSystem()
                         }
-                    } else if (!_isYieldedToSystem.value && !externalCameraBusy) {
-                        rotationApplier.yieldToSystem()
                     }
                 }
             }
@@ -482,6 +529,16 @@ class RotationStateMachine(
             pendingGravityCandidate = null
             deferredSettledEvent = null
 
+            // Lockscreen Face Unlock briefly grabs the front camera right before entering Home.
+            // Do NOT yieldToSystem() while keyguard is locked, otherwise ACCELEROMETER_ROTATION flips
+            // back to 1 right before the user taps an App -> instant landscape flash!
+            if (preconditions.isKeyguardLocked()) {
+                if (currentState == ServiceState.DEBOUNCING || currentState == ServiceState.RECHECKING) {
+                    _state.value = ServiceState.IDLE_MONITORING
+                }
+                return
+            }
+
             val curOrient = _currentOrientation.value
             val summary = if (activeSettings.cameraBusyPolicy == dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM) {
                 rotationApplier.yieldToSystem()
@@ -518,11 +575,16 @@ class RotationStateMachine(
             if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) return
             if (isDeviceMoving) return
 
+            val recoveryReason = if (pendingFoldRecheck) {
+                TriggerReason.FOLD_STATE_CHANGED
+            } else {
+                TriggerReason.CAMERA_RELEASED_RECHECK
+            }
             val recoveryPlan = FollowUpPlan(
                 totalDelayMs = CAMERA_RELEASE_RECHECK_DELAY_MS,
-                reason = TriggerReason.CAMERA_RELEASED_RECHECK,
+                reason = recoveryReason,
                 nextContext = SettleContext(
-                    proposedGravity = proposedGravity,
+                    proposedGravity = proposedGravity ?: pendingFoldGravity,
                     delta3DDeg = 0f,
                     pitchDeltaDeg = 0f,
                     isBedPosture = false,
@@ -578,6 +640,42 @@ class RotationStateMachine(
 
             is MotionEvent.Settled -> {
                 isDeviceMoving = false
+
+                // If a foldable fold/unfold transition occurred while hands were moving, ALWAYS
+                // run a clean FOLD_STATE_CHANGED probe once hands settle — even if the user kept
+                // the exact same posture (0° rotation delta) and gravity bucket didn't change!
+                if (pendingFoldRecheck) {
+                    if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
+                        pendingFoldGravity = event.proposedGravity ?: pendingFoldGravity
+                        return
+                    }
+                    val grav = event.proposedGravity ?: pendingFoldGravity
+                    pendingFoldRecheck = false
+                    pendingFoldGravity = null
+                    followUpJob?.cancel()
+                    followUpJob = null
+                    debounceJob?.cancel()
+                    debounceJob = null
+                    pendingGravityCandidate = null
+                    deferredSettledEvent = null
+                    onAnchorAcknowledged?.invoke()
+                    launchProbe(
+                        reason = TriggerReason.FOLD_STATE_CHANGED,
+                        proposedGravity = grav,
+                        includeDebugImage = false,
+                        settleContext = SettleContext(
+                            proposedGravity = grav,
+                            delta3DDeg = event.delta3DDeg,
+                            pitchDeltaDeg = event.pitchDeltaDeg,
+                            isBedPosture = event.isBedPosture,
+                            allowConfirmation = false,
+                            attempt = 0,
+                            isConfirmation = false
+                        )
+                    )
+                    return
+                }
+
                 if (event.isFaceUpFlat) {
                     followUpJob?.cancel()
                     followUpJob = null
@@ -749,7 +847,16 @@ class RotationStateMachine(
                 else -> null
             }
             if (skipReason != null) {
+                // During brief unlock Face-Auth HAL teardown or foldable inner/outer camera swap,
+                // keep existing rotation lock intact instead of flipping ACCELEROMETER_ROTATION=1!
+                val isTransientSystemHandoff = reason == TriggerReason.UNLOCK_RECHECK ||
+                    reason == TriggerReason.FOLD_STATE_CHANGED
+                if (reason == TriggerReason.FOLD_STATE_CHANGED) {
+                    pendingFoldRecheck = true
+                    pendingFoldGravity = proposedGravity ?: pendingFoldGravity
+                }
                 val effectiveReason = if (cameraBusyOnly &&
+                    !isTransientSystemHandoff &&
                     activeSettings.cameraBusyPolicy == dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM
                 ) {
                     rotationApplier.yieldToSystem()
@@ -777,10 +884,10 @@ class RotationStateMachine(
                     decisionSummary = effectiveReason,
                     yieldedToSystem = _isYieldedToSystem.value
                 )
-                // For brief unlock face-auth handoff, allow a gentle retry; for sustained external usage,
-                // onExternalCameraBusyChanged(false) will automatically wake us once released.
+                // For brief unlock face-auth handoff or foldable camera swap, allow a gentle retry;
+                // for sustained external usage, onExternalCameraBusyChanged(false) wakes us automatically.
                 if (cameraBusyOnly &&
-                    reason == TriggerReason.UNLOCK_RECHECK &&
+                    isTransientSystemHandoff &&
                     activeSettings.postSettleRecheckEnabled &&
                     settleContext != null
                 ) {
@@ -800,6 +907,12 @@ class RotationStateMachine(
                 }
                 return
             }
+        }
+
+        if (reason == TriggerReason.FOLD_STATE_CHANGED) {
+            // Clear BEFORE executing so a second fold/unfold mid-capture re-arms pendingFoldRecheck!
+            pendingFoldRecheck = false
+            pendingFoldGravity = null
         }
 
         probeJob?.cancel()
@@ -874,7 +987,9 @@ class RotationStateMachine(
                                 appliedNow = true
                             } else if (!hasAppliedControl && execResult.outcome is ProbeOutcome.FaceMatched) {
                                 val gravityDisagrees = proposedGravity != null && proposedGravity != decision.targetOrientation
-                                if (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE) {
+                                val forceAssertReason = reason == TriggerReason.SERVICE_STARTED ||
+                                    reason == TriggerReason.FOLD_STATE_CHANGED
+                                if (forceAssertReason || (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE)) {
                                     rotationApplier.applyOrientation(decision.targetOrientation)
                                     hasAppliedControl = true
                                     appliedNow = true
@@ -933,6 +1048,21 @@ class RotationStateMachine(
             }
 
             if (_state.value == ServiceState.PAUSED_SCREEN_OFF || _state.value == ServiceState.STOPPED) {
+                return@launch
+            }
+
+            // If a fold/unfold transition arrived while this probe was in flight, immediately
+            // schedule the fresh FOLD_STATE_CHANGED probe on the new screen/camera without cooldown lag!
+            if (pendingFoldRecheck) {
+                if (!externalCameraBusy &&
+                    !_activeForegroundOverride.value.suspendsFaceProbes() &&
+                    preconditions.isScreenInteractive() &&
+                    !preconditions.isKeyguardLocked()
+                ) {
+                    scheduleFoldRecheckFollowUp(pendingFoldGravity)
+                } else {
+                    _state.value = ServiceState.IDLE_MONITORING
+                }
                 return@launch
             }
 

@@ -43,7 +43,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (event == null) return
+        val type = event.eventType
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         if (pkg.isEmpty()) return
         val cls = event.className?.toString()
@@ -52,10 +53,59 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             refreshHomePackages()
         }
 
+        val hintText = if (pkg == "com.android.systemui" || type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
+            buildString {
+                event.contentDescription?.let { append(it).append(' ') }
+                event.text?.forEach { append(it).append(' ') }
+            }.trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        // Fast-path filter: for non-window-state events, ONLY inspect explicit Home/Recents
+        // transitions so normal in-app UI interactions incur near-zero CPU overhead and 0 false triggers.
+        when (type) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Unit
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                if (pkg !in homePackages && pkg != "com.android.systemui") return
+                val clsLower = cls.orEmpty().lowercase()
+                val looksLikeRecentsOrHome = pkg in homePackages ||
+                    clsLower.contains("recents") ||
+                    clsLower.contains("overview") ||
+                    clsLower.contains("taskview") ||
+                    clsLower.contains("taskstack")
+                if (!looksLikeRecentsOrHome) return
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // Only catch QuickStep Recents overlays (e.g. HyperOS RecentsView / TaskStackView)
+                // that don't emit TYPE_WINDOW_STATE_CHANGED; ignore background home clock/widgets.
+                if (pkg !in homePackages && pkg != "com.android.systemui") return
+                val clsLower = cls.orEmpty().lowercase()
+                val isRecentsView = clsLower.contains("recents") ||
+                    clsLower.contains("taskstack") ||
+                    clsLower.contains("taskview") ||
+                    clsLower.contains("overview")
+                if (!isRecentsView) return
+            }
+            AccessibilityEvent.TYPE_ANNOUNCEMENT -> {
+                if (pkg !in homePackages && pkg != "com.android.systemui") return
+                val hintLower = hintText.orEmpty().lowercase()
+                val isRecentsOrHomeAnnouncement = hintLower.contains("最近任务") ||
+                    hintLower.contains("多任务") ||
+                    hintLower.contains("recents") ||
+                    hintLower.contains("overview") ||
+                    hintLower.contains("主屏幕") ||
+                    hintLower.contains("桌面")
+                if (!isRecentsOrHomeAnnouncement) return
+            }
+            else -> return
+        }
+
         val category = LauncherGuardPolicy.classifyWindow(
             packageName = pkg,
             className = cls,
-            homePackages = homePackages
+            homePackages = homePackages,
+            eventHintText = hintText
         )
         if (category == WindowCategory.IGNORE) return
 
@@ -63,6 +113,10 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         if (lastReportedPkg == pkg && lastReportedHome == isHome) return
         lastReportedPkg = pkg
         lastReportedHome = isHome
+
+        val shortCls = cls?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
+        val catLabel = if (isHome) "桌面/多任务" else "普通应用"
+        _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
 
         val app = application as? RotateyesApplication ?: return
         app.container.onForegroundAppChanged(packageName = pkg, isHomeOrRecents = isHome)
@@ -82,6 +136,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     private fun clearState() {
         _isRunning.value = false
+        _lastWindowDiagnostic.value = "未运行"
         lastReportedPkg = null
         lastReportedHome = null
         val app = application as? RotateyesApplication ?: return
@@ -110,6 +165,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     companion object {
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _lastWindowDiagnostic = MutableStateFlow("尚未感知到窗口切换")
+        val lastWindowDiagnostic: StateFlow<String> = _lastWindowDiagnostic.asStateFlow()
 
         fun isEnabledInSettings(context: Context): Boolean {
             if (_isRunning.value) return true

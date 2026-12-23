@@ -72,6 +72,15 @@ class SystemSettingsRotationController(
             Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
         }.getOrNull()
 
+        if (controlling &&
+            desiredOrientation == orientation &&
+            liveAuto == 0 &&
+            liveUserRot == orientation.surfaceRotation
+        ) {
+            // Already cleanly locked at desired orientation; avoid redundant SettingsProvider churn
+            return
+        }
+
         if (!controlling || liveAuto == 1) {
             if (savedAutoRotate == null) {
                 savedAutoRotate = liveAuto
@@ -152,28 +161,15 @@ class SystemSettingsRotationController(
     }
 
     override fun suspendForLauncher(lockNatural: Boolean) {
-        cancelPendingVerify()
-        if (!hasPermission()) return
-        if (!lockNatural) return
-        val resolver = context.contentResolver
-        if (!controlling) {
-            if (savedAutoRotate == null) {
-                savedAutoRotate = runCatching {
-                    Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
-                }.getOrNull()
-            }
-            if (savedUserRotation == null) {
-                savedUserRotation = runCatching {
-                    Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
-                }.getOrNull()
-            }
-            controlling = true
+        if (!lockNatural) {
+            yieldToSystem()
+            return
         }
-        desiredOrientation = ScreenOrientation.PORTRAIT
-        runCatching {
-            Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
-            Settings.System.putInt(resolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
-        }
+        // Delegate to applyOrientation(PORTRAIT) to inherit:
+        // 1) early no-op when already cleanly locked at 0° (0 SettingsProvider churn),
+        // 2) USER_ROTATION=0 written before & after ACCELEROMETER_ROTATION=0,
+        // 3) +120ms anti-freezeRotation(-1) verification & live-display mismatch toggle.
+        applyOrientation(ScreenOrientation.PORTRAIT)
     }
 
     override fun forceSystemAutoRotate() {

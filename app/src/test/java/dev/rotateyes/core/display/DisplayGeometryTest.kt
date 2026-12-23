@@ -167,4 +167,26 @@ class DisplayGeometryTest {
         assertEquals(AppRotationRule.SYSTEM_AUTO_ROTATE, decoded["tv.danmaku.bili"])
         assertFalse(decoded.containsKey("com.example.default"))
     }
+
+    @Test
+    fun classifyWindow_catchesHyperOsRecentsPopupWindowAndSystemUiAnnouncement() {
+        val homes = setOf("com.miui.home")
+        assertEquals(
+            WindowCategory.HOME_OR_RECENTS,
+            LauncherGuardPolicy.classifyWindow("com.miui.home", "android.widget.PopupWindow\$PopupDecorView", homes)
+        )
+        assertEquals(
+            WindowCategory.HOME_OR_RECENTS,
+            LauncherGuardPolicy.classifyWindow(
+                packageName = "com.android.systemui",
+                className = "android.widget.FrameLayout",
+                homePackages = homes,
+                eventHintText = "最近任务"
+            )
+        )
+        assertEquals(
+            WindowCategory.IGNORE,
+            LauncherGuardPolicy.classifyWindow("com.tencent.mm", "android.widget.PopupWindow", homes)
+        )
+    }
 }

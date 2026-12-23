@@ -344,17 +344,33 @@ private fun MainControlScreen(
                 Text("桌面与多任务防乱序策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
                     text = if (accessibilityEnabled) {
-                        "桌面防乱序感知已就绪：退回桌面/多任务时将在 10ms 内按下方规则自动处理，点开应用瞬间恢复方向（0 相机唤醒）。"
+                        "桌面与多任务感知已就绪：外屏/直板进入桌面或上滑多任务时立即锁回正立 0°（禁止外屏桌面横屏错位与多任务横竖错乱），点开应用无闪屏瞬间生效（0 相机唤醒）。"
                     } else {
-                        "提示：在温和模式下系统会自带桌面保护；若使用强力悬浮窗模式或希望彻底禁止外屏多任务横竖错乱，请在上方权限清单开启可选「桌面防乱序感知（无障碍）」。"
+                        "当前尚未开启「桌面防乱序感知（无障碍）」：无论温和模式还是悬浮窗模式，开启后才能在退回桌面/上滑多任务瞬间精准锁回正立 0° 并彻底杜绝错乱。"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (accessibilityEnabled) {
                         MaterialTheme.colorScheme.primary
                     } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                        MaterialTheme.colorScheme.error
                     }
                 )
+                if (!accessibilityEnabled) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onRequestAccessibilityGuard,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("去开启无障碍感知", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAppDetails,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 LauncherRotationPolicy.entries.forEach { policy ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),

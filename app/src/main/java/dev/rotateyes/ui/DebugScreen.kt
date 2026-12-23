@@ -71,6 +71,7 @@ fun DebugDiagnosticScreen(
     val state by container.stateMachine.state.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
+    val lastWindowDiag by LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle()
     val busy = state == ServiceState.CAPTURING || state == ServiceState.INFERRING
     val scope = rememberCoroutineScope()
 
@@ -103,7 +104,7 @@ fun DebugDiagnosticScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "真机视觉校准与折叠屏旋转诊断（V0.4.1）",
+            text = "真机视觉校准与折叠屏旋转诊断（V0.4.2）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
@@ -183,6 +184,7 @@ fun DebugDiagnosticScreen(
                 )
                 MetricLine("当前接管通道", backendLabel)
                 MetricLine("桌面防乱序无障碍", if (accessibilityLive) "运行中" else "未开启")
+                MetricLine("最近窗口感知", lastWindowDiag)
 
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(

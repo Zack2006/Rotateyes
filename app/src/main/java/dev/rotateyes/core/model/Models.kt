@@ -407,6 +407,7 @@ data class OrientationScoreCard(
 )
 
 enum class TriggerReason(val labelZh: String) {
+    SERVICE_STARTED("服务启动校准"),
     GRAVITY_CHANGE("重力姿态变化"),
     POSTURE_SETTLED("姿态停稳触发"),
     POST_SETTLE_CONFIRM("稳态二次复核"),

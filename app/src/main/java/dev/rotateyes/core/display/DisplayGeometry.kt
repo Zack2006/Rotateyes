@@ -133,21 +133,23 @@ object LauncherGuardPolicy {
     }
 
     /**
-     * Classifies an Android Accessibility `TYPE_WINDOW_STATE_CHANGED` event using ONLY package
-     * and class names (zero screen content access).
+     * Classifies an Android Accessibility window event using ONLY package name, class name,
+     * and optional system event announcement text (zero screen view-tree reading).
      */
     fun classifyWindow(
         packageName: String?,
         className: String?,
-        homePackages: Set<String>
+        homePackages: Set<String>,
+        eventHintText: String? = null
     ): WindowCategory {
         val pkg = packageName?.trim().orEmpty()
         if (pkg.isEmpty()) return WindowCategory.IGNORE
         val cls = className?.trim().orEmpty()
         val clsLower = cls.lowercase()
         val pkgLower = pkg.lowercase()
+        val hintLower = eventHintText?.trim().orEmpty().lowercase()
 
-        // Ignore transient overlays, keyboard windows, volume sliders, toasts, and our trampoline
+        // Ignore our own invisible trampoline and IMEs/keyboards
         if (cls.contains("ForegroundTrampolineActivity")) return WindowCategory.IGNORE
         if (clsLower.contains("inputmethod") ||
             clsLower.contains("softinput") ||
@@ -160,38 +162,51 @@ object LauncherGuardPolicy {
         ) {
             return WindowCategory.IGNORE
         }
-        if (clsLower.contains("toast") ||
-            clsLower.contains("volume") ||
-            clsLower.contains("popupwindow")
-        ) {
-            return WindowCategory.IGNORE
+
+        // Default system Home launcher (on HyperOS/MIUI `com.miui.home` hosts BOTH Home and Recents;
+        // check BEFORE PopupWindow filtering because OEM Recents overlays sometimes use PopupWindow/FrameLayout)
+        if (pkg in homePackages) {
+            if (clsLower.contains("toast") || clsLower.contains("volume")) {
+                return WindowCategory.IGNORE
+            }
+            return WindowCategory.HOME_OR_RECENTS
         }
 
-        // SystemUI: ignore status bar / notification shade / quick settings, EXCEPT Recents/Overview
+        // SystemUI: ignore status bar / notification shade / quick settings, EXCEPT Recents / Overview
         if (pkg == "com.android.systemui") {
-            return if (clsLower.contains("recents") || clsLower.contains("overview")) {
+            val isRecentsHint = clsLower.contains("recents") ||
+                clsLower.contains("overview") ||
+                clsLower.contains("taskstack") ||
+                clsLower.contains("taskview") ||
+                hintLower.contains("最近任务") ||
+                hintLower.contains("多任务") ||
+                hintLower.contains("recents") ||
+                hintLower.contains("overview")
+            return if (isRecentsHint) {
                 WindowCategory.HOME_OR_RECENTS
             } else {
                 WindowCategory.IGNORE
             }
         }
 
-        // Generic framework dialogs (e.g. chooser/permission overlay) shouldn't flip launcher state
-        if (pkg == "android" || pkg == "com.android.permissioncontroller") {
-            return WindowCategory.IGNORE
-        }
-
-        // Default system Home launcher (on HyperOS/MIUI `com.miui.home` hosts BOTH Home and Recents)
-        if (pkg in homePackages) {
-            return WindowCategory.HOME_OR_RECENTS
-        }
-
-        // Fallback match for OEM standalone Recents / Overview activities outside the default Home package
+        // Explicit OEM standalone Recents / Overview activities outside default Home package
         if (clsLower.contains("recentsactivity") ||
+            clsLower.contains("recentsview") ||
             clsLower.contains("fallbackrecents") ||
-            clsLower.contains("overviewactivity")
+            clsLower.contains("overviewactivity") ||
+            clsLower.contains("taskstackview")
         ) {
             return WindowCategory.HOME_OR_RECENTS
+        }
+
+        // Ignore transient overlays, volume sliders, toasts, and framework chooser dialogs
+        if (clsLower.contains("toast") ||
+            clsLower.contains("volume") ||
+            clsLower.contains("popupwindow") ||
+            pkg == "android" ||
+            pkg == "com.android.permissioncontroller"
+        ) {
+            return WindowCategory.IGNORE
         }
 
         return WindowCategory.NORMAL_APP

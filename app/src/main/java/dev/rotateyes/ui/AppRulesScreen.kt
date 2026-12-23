@@ -138,171 +138,186 @@ fun AppRulesScreen(
             )
     }
 
-    Column(
-        modifier = modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Status & standalone-tool explanation banner
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = if (accessibilityEnabled && hasAnyRotationPerm) {
-                    MaterialTheme.colorScheme.secondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.errorContainer
-                }
-            )
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = if (accessibilityEnabled && hasAnyRotationPerm) {
-                            Icons.Default.CheckCircle
-                        } else {
-                            Icons.Default.Warning
-                        },
-                        contentDescription = null,
-                        tint = if (accessibilityEnabled && hasAnyRotationPerm) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        }
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+        item(key = "header_status") {
+            // Status & standalone-tool explanation banner (scrolls away cleanly with the page)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (accessibilityEnabled && hasAnyRotationPerm) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.errorContainer
+                    }
+                )
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                Icons.Default.CheckCircle
+                            } else {
+                                Icons.Default.Warning
+                            },
+                            contentDescription = null,
+                            tint = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                "按应用自定义规则已就绪（已配置 $configuredCount 个）"
+                            } else {
+                                "开启下方权限后，按应用方向规则即刻生效"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            }
+                        )
+                    }
                     Text(
-                        text = if (accessibilityEnabled && hasAnyRotationPerm) {
-                            "按应用自定义规则已就绪（已配置 $configuredCount 个）"
-                        } else {
-                            "开启下方权限后，按应用方向规则即刻生效"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
+                        text = "可为任意应用设置白名单或固定四向；关闭智能旋转总开关时仍作为独立 0 相机工具生效。",
+                        style = MaterialTheme.typography.bodySmall,
                         color = if (accessibilityEnabled && hasAnyRotationPerm) {
                             MaterialTheme.colorScheme.onSecondaryContainer
                         } else {
                             MaterialTheme.colorScheme.onErrorContainer
                         }
                     )
-                }
-                Text(
-                    text = "可为任意 App 设置白名单（听系统/听陀螺仪/纯锁定）或固定上下左右四向。即使关闭智能人脸旋转总开关，自定义方向规则仍作为独立 0 相机小工具生效。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (accessibilityEnabled && hasAnyRotationPerm) {
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onErrorContainer
+                    standaloneActive?.let { (pkg, activeRule) ->
+                        Text(
+                            text = "独立小工具生效中：$pkg → ${activeRule.shortLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
-                )
-                standaloneActive?.let { (pkg, activeRule) ->
-                    Text(
-                        text = "独立小工具生效中：$pkg → ${activeRule.shortLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
+                    if (!accessibilityEnabled || !hasAnyRotationPerm) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!accessibilityEnabled) {
+                                FilledTonalButton(
+                                    onClick = onRequestAccessibilityGuard,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("开启应用感知无障碍", style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenAppDetails,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (!hasAnyRotationPerm) {
+                                FilledTonalButton(
+                                    onClick = onRequestWriteSettings,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("授予修改系统设置", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "header_search") {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("搜索应用名称或包名") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "清除搜索")
+                        }
+                    }
+                }
+            )
+        }
+
+        item(key = "header_filters") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !onlyConfigured,
+                        onClick = { onlyConfigured = false },
+                        label = { Text("全部应用 (${installedApps.size})") }
+                    )
+                    FilterChip(
+                        selected = onlyConfigured,
+                        onClick = { onlyConfigured = true },
+                        label = { Text("已自定义 ($configuredCount)") }
                     )
                 }
-                if (!accessibilityEnabled || !hasAnyRotationPerm) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!accessibilityEnabled) {
-                            FilledTonalButton(
-                                onClick = onRequestAccessibilityGuard,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                            ) {
-                                Text("开启应用感知无障碍", style = MaterialTheme.typography.labelSmall)
-                            }
-                            OutlinedButton(
-                                onClick = onOpenAppDetails,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                        if (!hasAnyRotationPerm) {
-                            FilledTonalButton(
-                                onClick = onRequestWriteSettings,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                            ) {
-                                Text("授予修改系统设置", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
+                if (configuredCount > 0) {
+                    TextButton(
+                        onClick = { scope.launch { container.settingsRepository.clearAllPerAppRules() } }
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("清空", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
         }
 
-        // Search input
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            placeholder = { Text("搜索应用名称或包名（如 微信、原神、B站）") },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { searchQuery = "" }) {
-                        Icon(Icons.Default.Close, contentDescription = "清除搜索")
-                    }
-                }
-            }
-        )
-
-        // Filter row + clear all
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = !onlyConfigured,
-                    onClick = { onlyConfigured = false },
-                    label = { Text("全部应用 (${installedApps.size})") }
-                )
-                FilterChip(
-                    selected = onlyConfigured,
-                    onClick = { onlyConfigured = true },
-                    label = { Text("已自定义 ($configuredCount)") }
-                )
-            }
-            if (configuredCount > 0) {
-                TextButton(
-                    onClick = { scope.launch { container.settingsRepository.clearAllPerAppRules() } }
-                ) {
-                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("清空", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-        }
-
-        // App list
         if (loadingApps) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+            item(key = "state_loading") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
             }
         } else if (filteredApps.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = if (onlyConfigured) "尚未配置任何应用规则，切到「全部应用」点选配置" else "未找到匹配的应用",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 16.dp)
-            ) {
-                items(filteredApps, key = { it.packageName }) { app ->
-                    val currentRule = rules[app.packageName] ?: AppRotationRule.DEFAULT
-                    AppRuleRow(
-                        app = app,
-                        rule = currentRule,
-                        onClick = { editingApp = app }
+            item(key = "state_empty") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (onlyConfigured) "尚未配置任何应用规则，切到「全部应用」点选配置" else "未找到匹配的应用",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        } else {
+            items(filteredApps, key = { it.packageName }) { app ->
+                val currentRule = rules[app.packageName] ?: AppRotationRule.DEFAULT
+                AppRuleRow(
+                    app = app,
+                    rule = currentRule,
+                    onClick = { editingApp = app }
+                )
+            }
+            item(key = "footer_spacer") {
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }

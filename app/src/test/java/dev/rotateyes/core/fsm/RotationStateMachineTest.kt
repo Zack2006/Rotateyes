@@ -1227,4 +1227,236 @@ class RotationStateMachineTest {
         assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, applied.last())
         assertEquals(1, probeCount)
     }
+
+    @Test
+    fun leavingLauncherNaturalLock_beforeFirstProbe_holdsPortraitWithoutYieldingToSystem() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        var yieldCount = 0
+        var launcherSuspends = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("No probe triggered yet") },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                }
+
+                override fun suspendForLauncher(lockNatural: Boolean) {
+                    if (lockNatural) launcherSuspends++
+                }
+
+                override fun yieldToSystem() {
+                    yieldCount++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        fsm.updateSettings(
+            AppSettings(launcherRotationPolicy = dev.rotateyes.core.model.LauncherRotationPolicy.RESPECT_SYSTEM_AUTO)
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // User starts on Home before any face probe has completed (hasAppliedControl == false)
+        fsm.onForegroundAppChanged("com.miui.home", isHomeOrRecents = true)
+        assertEquals(1, launcherSuspends)
+
+        // User launches an App while lying sideways with system Auto-Rotate unlocked:
+        // FSM MUST hold PORTRAIT directly and NEVER yieldToSystem() (which would flash Landscape!).
+        fsm.onForegroundAppChanged("com.microsoft.emmx", isHomeOrRecents = false)
+        assertEquals(0, yieldCount)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
+    }
+
+    @Test
+    fun lockscreenFaceUnlock_andUnlockRecheckCameraTeardown_doNotYieldToSystem() = runTest {
+        var yieldCount = 0
+        val preconditions = FakePreconditions(
+            interactive = true,
+            keyguardLocked = true,
+            cameraAvailable = false
+        )
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.PORTRAIT,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 180,
+                        rotatedHeight = 240,
+                        cwRotateDeg = 270
+                    )
+                )
+            },
+            rotationApplier = applier(onYield = { yieldCount++ }),
+            preconditions = preconditions,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                cameraBusyPolicy = dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM,
+                recheckOnUnlock = true,
+                postSettleRecheckEnabled = true,
+                settleRetryDelayMs = 800L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. Face Unlock opens front camera while keyguard is still locked -> MUST NOT yield!
+        fsm.onExternalCameraBusyChanged(busy = true)
+        assertEquals(0, yieldCount)
+        assertFalse(fsm.isYieldedToSystem.value)
+
+        // 2. Keyguard dismisses while Face Unlock HAL is still releasing camera for ~150ms ->
+        // UNLOCK_RECHECK skips gently WITHOUT yielding to ACCELEROMETER_ROTATION=1!
+        preconditions.keyguardLocked = false
+        preconditions.cameraAvailable = false
+        fsm.onScreenUnlocked(ScreenOrientation.LANDSCAPE)
+        runCurrent()
+        assertEquals(0, yieldCount)
+        assertFalse(fsm.isYieldedToSystem.value)
+
+        // 3. Camera finishes releasing -> retry succeeds cleanly with 0 yield flashes!
+        preconditions.cameraAvailable = true
+        advanceTimeBy(900L)
+        runCurrent()
+        assertEquals(0, yieldCount)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+    }
+
+    @Test
+    fun foldTransition_duringHandMotionAndZeroAngleDelta_stillForcesRecalibration() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        val reasons = mutableListOf<TriggerReason>()
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 95f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.PORTRAIT,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 180,
+                        rotatedHeight = 240,
+                        cwRotateDeg = 270
+                    )
+                )
+            },
+            rotationApplier = applier(onApply = { applied += it }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 600L))
+        fsm.start(ScreenOrientation.LANDSCAPE, dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED)
+
+        // User folds phone shut in place -> outer screen is stuck in LANDSCAPE while hands are moving!
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            liveOrientation = ScreenOrientation.LANDSCAPE
+        )
+        // Hands still closing hinge cancel the immediate followUp timer
+        advanceTimeBy(100L)
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.LANDSCAPE, 20f, 35f))
+
+        // Hands settle with almost ZERO wrist rotation (3° delta, gravity bucket unchanged!)
+        advanceTimeBy(250L)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 3f,
+                peakExcursionDeg = 4f,
+                pitchDeltaDeg = 1f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), reasons)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+    }
+
+    @Test
+    fun foldTransition_duringInFlightProbe_immediatelyDispatchesFreshFoldRecheck() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val applied = mutableListOf<ScreenOrientation>()
+        var callIndex = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                callIndex++
+                if (callIndex == 1) {
+                    // Simulate slow in-flight probe on inner screen during which user folds shut
+                    kotlinx.coroutines.delay(300L)
+                }
+                val matched = if (callIndex == 1) ScreenOrientation.LANDSCAPE else ScreenOrientation.PORTRAIT
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 95f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = matched,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 180,
+                        rotatedHeight = 240,
+                        cwRotateDeg = 270
+                    )
+                )
+            },
+            rotationApplier = applier(onApply = { applied += it }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 2000L))
+        fsm.start(ScreenOrientation.LANDSCAPE, dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED)
+
+        // Start a normal probe on inner screen
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, bypassCooldown = true)
+        advanceTimeBy(100L)
+        assertEquals(ServiceState.CAPTURING, fsm.state.value)
+
+        // User folds shut mid-probe!
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            liveOrientation = ScreenOrientation.LANDSCAPE
+        )
+
+        // Finish first probe + 550ms fold settle delay (well before 2000ms normal cooldown!)
+        advanceTimeBy(900L)
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.FOLD_STATE_CHANGED), reasons)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals(ScreenOrientation.PORTRAIT, applied.last())
+    }
 }
