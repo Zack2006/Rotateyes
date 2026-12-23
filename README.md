@@ -29,12 +29,22 @@
 ## 构建与验证
 
 ```bash
-# 运行核心数学与状态机 JVM 单元测试
-./gradlew testDebugUnitTest
+# 1. 下载 Tencent ncnn Android 预编译库（只需执行一次）
+./scripts/fetch_ncnn.sh
 
-# 编译 Debug & Release APK
-./gradlew assembleDebug assembleRelease
+# 2. 运行核心数学与状态机 JVM 单元测试
+gradle testDebugUnitTest
 
-# 校验产物零网络权限
+# 3. 编译 Debug & Release APK（需要 Android SDK 35 + NDK 27 + CMake 3.22.1）
+gradle assembleDebug assembleRelease
+
+# 4. 校验产物零网络权限
 aapt2 dump permissions app/build/outputs/apk/release/app-release.apk
 ```
+
+## 架构文档与开源致谢
+
+- 完整技术架构、坐标系数学推导与状态机设计见 [`docs/architecture_design.md`](docs/architecture_design.md)。
+- 端侧人脸检测模型权重基于 [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)（MIT License），经 PNNX 转换为动态分辨率 FP16 格式。
+- 端侧高性能推理运行时基于 [Tencent ncnn](https://github.com/Tencent/ncnn)（BSD-3-Clause License）。
+
