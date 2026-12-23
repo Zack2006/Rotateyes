@@ -66,8 +66,13 @@ data class AppSettings(
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
     val lowLightBoostEnabled: Boolean = true,
-    val debounceMs: Long = 280L,
+    val postSettleRecheckEnabled: Boolean = true,
+    val debounceMs: Long = 450L,
     val cooldownMs: Long = 1200L,
+    val settleConfirmDelayMs: Long = 2000L,
+    val settleRetryDelayMs: Long = 1600L,
+    val settleSecondRetryDelayMs: Long = 2400L,
+    val postureShiftTriggerDeg: Float = 28f,
     val gravitySwitchThresholdDeg: Float = 55f,
     val rollConfirmMaxDeg: Float = 35f,
     val rollDeadzoneMaxDeg: Float = 55f
@@ -134,6 +139,9 @@ data class OrientationScoreCard(
 
 enum class TriggerReason(val labelZh: String) {
     GRAVITY_CHANGE("重力姿态变化"),
+    POSTURE_SETTLED("姿态停稳触发"),
+    POST_SETTLE_CONFIRM("稳态二次复核"),
+    POST_SETTLE_RETRY("稳态自动补检"),
     UNLOCK_RECHECK("亮屏解锁校准"),
     MANUAL_TILE("快捷磁贴触发"),
     MANUAL_NOTIFICATION("通知栏校准"),
@@ -144,10 +152,11 @@ enum class ServiceState(val labelZh: String) {
     STOPPED("未运行"),
     IDLE_MONITORING("监听中（0 相机占用）"),
     PAUSED_SCREEN_OFF("息屏休眠"),
-    DEBOUNCING("姿态防抖中"),
+    DEBOUNCING("等待姿势稳定"),
     CAPTURING("瞬时抓拍中"),
     INFERRING("离线识别中"),
     COOLDOWN("冷却防抖中"),
+    RECHECKING("等待稳态复核"),
     DEGRADED("已暂停（需点击恢复）")
 }
 

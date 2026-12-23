@@ -1,0 +1,277 @@
+package dev.rotateyes.core.motion
+
+import dev.rotateyes.core.model.ScreenOrientation
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+class MotionSettlementTrackerTest {
+
+    private fun quatFromAxisAngle(ax: Float, ay: Float, az: Float, deg: Float): FloatArray {
+        val halfRad = (deg * PI / 360.0)
+        val s = sin(halfRad).toFloat()
+        val c = cos(halfRad).toFloat()
+        return floatArrayOf(ax * s, ay * s, az * s, c)
+    }
+
+    private fun sampleForTiltZ(
+        tMs: Long,
+        rollDeg: Float,
+        pitchDeg: Float = 0f,
+        yawDeg: Float = 0f,
+        withQuat: Boolean = true
+    ): PoseSample {
+        // Gravity for roll around Z (0 = upright portrait +Y, 90 = landscape +X) and pitch into Z
+        val rRad = rollDeg * PI / 180.0
+        val pRad = pitchDeg * PI / 180.0
+        val horiz = cos(pRad).toFloat()
+        val gx = 9.81f * horiz * sin(rRad).toFloat()
+        val gy = 9.81f * horiz * cos(rRad).toFloat()
+        val gz = 9.81f * sin(pRad).toFloat()
+
+        if (!withQuat) {
+            return PoseSample(tMs, gx, gy, gz, hasQuaternion = false)
+        }
+        // Compose simple quaternion (yaw around Z when pitch=-90, or pitch+roll)
+        val qRoll = quatFromAxisAngle(0f, 0f, 1f, rollDeg + yawDeg)
+        val qPitch = quatFromAxisAngle(1f, 0f, 0f, pitchDeg)
+        // Hamilton product qPitch * qRoll
+        val x1 = qPitch[0]; val y1 = qPitch[1]; val z1 = qPitch[2]; val w1 = qPitch[3]
+        val x2 = qRoll[0]; val y2 = qRoll[1]; val z2 = qRoll[2]; val w2 = qRoll[3]
+        val qx = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
+        val qy = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
+        val qz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2
+        val qw = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
+        return PoseSample(tMs, gx, gy, gz, qx, qy, qz, qw, hasQuaternion = true)
+    }
+
+    @Test
+    fun continuousLieDownMotion_holdsOffUntilTrulyStill() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 450L) }
+        var t = 0L
+
+        // Initial upright portrait anchor
+        assertNull(tracker.onSample(sampleForTiltZ(t, rollDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f))
+
+        // Slowly roll onto side over 1500ms (0° -> 90° roll, 0° -> -40° pitch toward face)
+        val settledDuringMotion = mutableListOf<MotionEvent.Settled>()
+        var sawMoving = false
+        for (step in 1..15) {
+            t += 100L
+            val frac = step / 15f
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f * frac, pitchDeg = -40f * frac),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Moving) sawMoving = true
+            if (ev is MotionEvent.Settled) settledDuringMotion += ev
+        }
+        assertTrue("Expected Moving events during lie-down", sawMoving)
+        assertTrue("Must NOT emit Settled while still moving", settledDuringMotion.isEmpty())
+
+        // Now hold completely steady for 900ms; should emit Settled once after ~450ms stillness
+        val settledAfterStop = mutableListOf<MotionEvent.Settled>()
+        for (step in 1..9) {
+            t += 100L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f, pitchDeg = -40f),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) settledAfterStop += ev
+        }
+        assertEquals("Should emit exactly one Settled event after holding still", 1, settledAfterStop.size)
+        val settled = settledAfterStop.first()
+        assertEquals(ScreenOrientation.LANDSCAPE, settled.proposedGravity)
+        assertTrue("Expected large 3D delta (>= 80°), got ${settled.delta3DDeg}", settled.delta3DDeg >= 80f)
+        assertTrue("Expected pitch delta (>= 30°), got ${settled.pitchDeltaDeg}", settled.pitchDeltaDeg >= 30f)
+        assertTrue("Expected bed posture flag when tilted toward face", settled.isBedPosture)
+        assertFalse(settled.isFaceUpFlat)
+    }
+
+    @Test
+    fun sideLyingStillnessAfterAnchor_emitsZeroRepeatedEvents() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
+        var t = 0L
+
+        // User is already lying on side (gravity = LANDSCAPE) while screen stays PORTRAIT
+        assertNull(tracker.onSample(sampleForTiltZ(t, rollDeg = 90f, pitchDeg = -20f), ScreenOrientation.PORTRAIT, false, 55f))
+        tracker.acknowledgeAnchor()
+
+        // Remain still for 10 full seconds while gravity != screen orientation
+        for (i in 1..100) {
+            t += 100L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f, pitchDeg = -20f),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            assertNull("Must remain 100% quiet while lying still, got $ev at t=$t", ev)
+        }
+    }
+
+    @Test
+    fun sameGravityBucket_3dAimAdjustment_triggersSettled() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
+        var t = 0L
+
+        // Already anchored in LANDSCAPE (screen = LANDSCAPE, gravity = LANDSCAPE)
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 90f, pitchDeg = 0f), ScreenOrientation.LANDSCAPE, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // User tilts phone 38° toward their face (pitch 0° -> -38°), still in LANDSCAPE gravity bucket!
+        for (step in 1..4) {
+            t += 100L
+            tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f, pitchDeg = -38f * (step / 4f)),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+        }
+
+        // Hold steady until settled
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f, pitchDeg = -38f),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+
+        assertNotNull("3D posture adjustment within same gravity bucket must emit Settled", settled)
+        assertTrue("Expected delta3DDeg >= 28°, got ${settled!!.delta3DDeg}", settled.delta3DDeg >= 28f)
+        assertFalse("Discrete gravity bucket stayed LANDSCAPE", settled.gravityBucketChanged)
+    }
+
+    @Test
+    fun flatOnBackOverheadSpin_detectedViaQuaternion() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
+        var t = 0L
+
+        // Lying flat on back, phone face-down overhead (pitch = -90°, gz = -9.81)
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -90f, yawDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // Spin phone 90° overhead while gravity stays (0, 0, -9.81)
+        for (step in 1..5) {
+            t += 100L
+            tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -90f, yawDeg = 90f * (step / 5f)),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+        }
+
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -90f, yawDeg = 90f),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+
+        assertNotNull("Overhead spin while lying on back must emit Settled", settled)
+        assertTrue("Expected ~90° 3D rotation, got ${settled!!.delta3DDeg}", settled.delta3DDeg >= 75f)
+        assertTrue("Expected face-down flat flag", settled.isFaceDownFlat)
+        assertFalse("Face-down overhead must NOT be flagged as face-up desk flat", settled.isFaceUpFlat)
+    }
+
+    @Test
+    fun faceUpOnTable_flaggedAndIgnoredThenPickupTriggers() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
+        var t = 0L
+
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+
+        // Put phone down face-up on table (pitch -> +90°, gz = +9.81)
+        for (step in 1..5) {
+            t += 100L
+            tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f * (step / 5f)), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+        var deskSettled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) deskSettled = ev
+        }
+        assertNotNull(deskSettled)
+        assertTrue("Phone face-up on desk must set isFaceUpFlat=true", deskSettled!!.isFaceUpFlat)
+
+        // Now pick phone back up to upright portrait
+        for (step in 1..5) {
+            t += 100L
+            tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f * (1f - step / 5f)), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+        var pickupSettled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) pickupSettled = ev
+        }
+        assertNotNull("Picking phone up from table should emit Settled", pickupSettled)
+        assertFalse(pickupSettled!!.isFaceUpFlat)
+        assertTrue(pickupSettled.delta3DDeg >= 70f)
+    }
+
+    @Test
+    fun microHandTremorWhileReading_triggersNothing() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
+        var t = 0L
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -15f), ScreenOrientation.PORTRAIT, false, 55f)
+
+        for (i in 1..40) {
+            t += 100L
+            val wobble = if (i % 2 == 0) 2.5f else -2.5f
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = wobble, pitchDeg = -15f + wobble * 0.5f),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            assertNull("Small reading tremor should never trigger motion events, got $ev", ev)
+        }
+    }
+
+    @Test
+    fun wristTwistOutAndBack_capturesPeakExcursion() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
+        var t = 0L
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+
+        // Deliberate 45° wrist twist out and right back to 0°
+        val angles = listOf(15f, 30f, 45f, 30f, 15f, 0f)
+        for (deg in angles) {
+            t += 100L
+            tracker.onSample(sampleForTiltZ(t, rollDeg = deg, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+        assertNotNull("Wrist twist out and back should emit Settled", settled)
+        assertTrue("Expected peakExcursionDeg >= 35°, got ${settled!!.peakExcursionDeg}", settled.peakExcursionDeg >= 35f)
+    }
+}

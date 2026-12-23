@@ -7,6 +7,7 @@ import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.core.motion.MotionEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 data class ProbeRequest(
     val reason: TriggerReason,
@@ -52,8 +54,8 @@ interface PreconditionChecker {
 }
 
 /**
- * Event-driven state machine coordinating gravity debounce, screen/camera guards,
- * one-shot visual probes, fallback policies, and cooldowns.
+ * Event-driven state machine coordinating 3D motion-settlement detection, bounded post-settle
+ * confirmation/retry rechecks, screen/camera guards, one-shot visual probes, and cooldowns.
  */
 class RotationStateMachine(
     private val scope: CoroutineScope,
@@ -62,6 +64,22 @@ class RotationStateMachine(
     private val preconditions: PreconditionChecker,
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
+    private data class SettleContext(
+        val proposedGravity: ScreenOrientation?,
+        val delta3DDeg: Float,
+        val pitchDeltaDeg: Float,
+        val isBedPosture: Boolean,
+        val allowConfirmation: Boolean,
+        val attempt: Int = 0,
+        val isConfirmation: Boolean = false
+    )
+
+    private data class FollowUpPlan(
+        val totalDelayMs: Long,
+        val reason: TriggerReason,
+        val nextContext: SettleContext
+    )
+
     private val _state = MutableStateFlow(ServiceState.STOPPED)
     val state: StateFlow<ServiceState> = _state.asStateFlow()
 
@@ -71,13 +89,24 @@ class RotationStateMachine(
     private val _lastReport = MutableStateFlow<ProbeReport?>(null)
     val lastReport: StateFlow<ProbeReport?> = _lastReport.asStateFlow()
 
+    /**
+     * Optional hook wired by the active sensor monitor so the 3D motion tracker locks its
+     * reference anchor onto the exact posture that was probed.
+     */
+    @Volatile
+    var onAnchorAcknowledged: (() -> Unit)? = null
+
     @Volatile
     private var settings: AppSettings = AppSettings()
 
     private var debounceJob: Job? = null
     private var probeJob: Job? = null
+    private var followUpJob: Job? = null
     private var cooldownUntilMs: Long = 0L
     private var pendingGravityCandidate: ScreenOrientation? = null
+    private var deferredSettledEvent: MotionEvent.Settled? = null
+    private var motionGeneration: Long = 0L
+    private var isDeviceMoving: Boolean = false
 
     fun updateSettings(newSettings: AppSettings) {
         settings = newSettings
@@ -87,6 +116,10 @@ class RotationStateMachine(
         cancelTimers()
         _currentOrientation.value = initialOrientation
         cooldownUntilMs = 0L
+        pendingGravityCandidate = null
+        deferredSettledEvent = null
+        motionGeneration = 0L
+        isDeviceMoving = false
         _state.value = if (preconditions.isScreenInteractive()) {
             ServiceState.IDLE_MONITORING
         } else {
@@ -97,12 +130,16 @@ class RotationStateMachine(
     fun stop() {
         cancelTimers()
         pendingGravityCandidate = null
+        deferredSettledEvent = null
+        isDeviceMoving = false
         _state.value = ServiceState.STOPPED
     }
 
     fun markDegraded() {
         cancelTimers()
         pendingGravityCandidate = null
+        deferredSettledEvent = null
+        isDeviceMoving = false
         _state.value = ServiceState.DEGRADED
     }
 
@@ -110,22 +147,149 @@ class RotationStateMachine(
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) return
         debounceJob?.cancel()
         debounceJob = null
+        followUpJob?.cancel()
+        followUpJob = null
         pendingGravityCandidate = null
+        deferredSettledEvent = null
+        isDeviceMoving = false
         _state.value = ServiceState.PAUSED_SCREEN_OFF
     }
 
     fun onScreenUnlocked(proposedGravity: ScreenOrientation? = null) {
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) return
+        isDeviceMoving = false
         _state.value = ServiceState.IDLE_MONITORING
         if (settings.recheckOnUnlock) {
-            triggerManualProbe(
+            onAnchorAcknowledged?.invoke()
+            launchProbe(
                 reason = TriggerReason.UNLOCK_RECHECK,
                 proposedGravity = proposedGravity,
-                bypassCooldown = true
+                includeDebugImage = false,
+                settleContext = SettleContext(
+                    proposedGravity = proposedGravity,
+                    delta3DDeg = 0f,
+                    pitchDeltaDeg = 0f,
+                    isBedPosture = false,
+                    allowConfirmation = false,
+                    attempt = 0,
+                    isConfirmation = false
+                )
             )
         }
     }
 
+    /**
+     * Primary V0.3+ sensor entrypoint driven by [dev.rotateyes.core.motion.MotionSettlementTracker].
+     * Holds off while the phone is moving, probes once truly still, defers settlements that arrive
+     * during cooldown instead of dropping them, and stays 100% quiet once settled.
+     */
+    fun onMotionEvent(event: MotionEvent) {
+        val currentState = _state.value
+        if (currentState == ServiceState.STOPPED ||
+            currentState == ServiceState.DEGRADED ||
+            currentState == ServiceState.PAUSED_SCREEN_OFF
+        ) {
+            return
+        }
+
+        when (event) {
+            is MotionEvent.Moving -> {
+                motionGeneration++
+                isDeviceMoving = true
+                followUpJob?.cancel()
+                followUpJob = null
+                debounceJob?.cancel()
+                debounceJob = null
+                pendingGravityCandidate = null
+                deferredSettledEvent = null
+                if (currentState == ServiceState.IDLE_MONITORING || currentState == ServiceState.RECHECKING) {
+                    _state.value = ServiceState.DEBOUNCING
+                }
+            }
+
+            is MotionEvent.Settled -> {
+                isDeviceMoving = false
+                if (event.isFaceUpFlat) {
+                    followUpJob?.cancel()
+                    followUpJob = null
+                    deferredSettledEvent = null
+                    if (currentState == ServiceState.DEBOUNCING || currentState == ServiceState.RECHECKING) {
+                        _state.value = ServiceState.IDLE_MONITORING
+                    }
+                    return
+                }
+
+                val activeSettings = settings
+                val curOrient = _currentOrientation.value
+                val bucketActionable = event.gravityBucketChanged &&
+                    event.proposedGravity != null &&
+                    event.proposedGravity != curOrient
+                val shouldTrigger = event.delta3DDeg >= activeSettings.postureShiftTriggerDeg ||
+                    event.peakExcursionDeg >= (activeSettings.postureShiftTriggerDeg + 7f) ||
+                    bucketActionable
+
+                if (!shouldTrigger) {
+                    if (currentState == ServiceState.DEBOUNCING) {
+                        _state.value = ServiceState.IDLE_MONITORING
+                    }
+                    return
+                }
+
+                // If currently busy or in cooldown, retain this settled pose so it runs right after
+                // cooldown finishes (unless superseded by newer motion).
+                if (currentState == ServiceState.CAPTURING ||
+                    currentState == ServiceState.INFERRING ||
+                    currentState == ServiceState.COOLDOWN ||
+                    clockMs() < cooldownUntilMs
+                ) {
+                    deferredSettledEvent = event
+                    if (probeJob?.isActive != true) {
+                        val remainingMs = (cooldownUntilMs - clockMs()).coerceAtLeast(0L)
+                        followUpJob?.cancel()
+                        _state.value = ServiceState.COOLDOWN
+                        followUpJob = scope.launch {
+                            if (remainingMs > 0L) delay(remainingMs)
+                            val pending = deferredSettledEvent ?: return@launch
+                            deferredSettledEvent = null
+                            if (_state.value == ServiceState.COOLDOWN) {
+                                dispatchSettledProbe(pending)
+                            }
+                        }
+                    }
+                    return
+                }
+
+                dispatchSettledProbe(event)
+            }
+        }
+    }
+
+    private fun dispatchSettledProbe(event: MotionEvent.Settled) {
+        followUpJob?.cancel()
+        followUpJob = null
+        debounceJob?.cancel()
+        debounceJob = null
+        pendingGravityCandidate = null
+        onAnchorAcknowledged?.invoke()
+        launchProbe(
+            reason = TriggerReason.POSTURE_SETTLED,
+            proposedGravity = event.proposedGravity,
+            includeDebugImage = false,
+            settleContext = SettleContext(
+                proposedGravity = event.proposedGravity,
+                delta3DDeg = event.delta3DDeg,
+                pitchDeltaDeg = event.pitchDeltaDeg,
+                isBedPosture = event.isBedPosture,
+                allowConfirmation = true,
+                attempt = 0,
+                isConfirmation = false
+            )
+        )
+    }
+
+    /**
+     * Legacy gravity-bucket-only entrypoint preserved for unit tests and direct fallback callers.
+     */
     fun onGravityCandidate(candidate: ScreenOrientation) {
         val currentState = _state.value
         if (currentState != ServiceState.IDLE_MONITORING && currentState != ServiceState.DEBOUNCING) {
@@ -158,7 +322,8 @@ class RotationStateMachine(
             launchProbe(
                 reason = TriggerReason.GRAVITY_CHANGE,
                 proposedGravity = candidate,
-                includeDebugImage = false
+                includeDebugImage = false,
+                settleContext = null
             )
         }
     }
@@ -181,20 +346,30 @@ class RotationStateMachine(
         }
         debounceJob?.cancel()
         debounceJob = null
+        followUpJob?.cancel()
+        followUpJob = null
         pendingGravityCandidate = null
-        launchProbe(reason, proposedGravity, includeDebugImage)
+        deferredSettledEvent = null
+        if (reason != TriggerReason.MANUAL_DEBUG) {
+            onAnchorAcknowledged?.invoke()
+        }
+        launchProbe(reason, proposedGravity, includeDebugImage, settleContext = null)
     }
 
     private fun launchProbe(
         reason: TriggerReason,
         proposedGravity: ScreenOrientation?,
-        includeDebugImage: Boolean
+        includeDebugImage: Boolean,
+        settleContext: SettleContext?
     ) {
         val prevState = _state.value
         val curOrientation = _currentOrientation.value
         val activeSettings = settings
 
         if (reason != TriggerReason.MANUAL_DEBUG) {
+            val cameraBusyOnly = preconditions.isScreenInteractive() &&
+                !preconditions.isKeyguardLocked() &&
+                !preconditions.isFrontCameraAvailable()
             val skipReason = when {
                 !preconditions.isScreenInteractive() -> "屏幕已熄灭，跳过探测"
                 preconditions.isKeyguardLocked() -> "锁屏状态，避免与人脸解锁冲突"
@@ -202,6 +377,7 @@ class RotationStateMachine(
                 else -> null
             }
             if (skipReason != null) {
+                val skippedOutcome = ProbeOutcome.Skipped(skipReason)
                 _lastReport.value = ProbeReport(
                     timestampMs = clockMs(),
                     triggerReason = reason,
@@ -214,9 +390,21 @@ class RotationStateMachine(
                     totalPasses = 0,
                     meanLuma = 0f,
                     usedLowLightBoost = false,
-                    outcome = ProbeOutcome.Skipped(skipReason),
+                    outcome = skippedOutcome,
                     decisionSummary = skipReason
                 )
+                if (cameraBusyOnly && activeSettings.postSettleRecheckEnabled && settleContext != null) {
+                    val plan = computeFollowUpPlan(
+                        outcome = skippedOutcome,
+                        appliedOrientation = curOrientation,
+                        context = settleContext,
+                        settings = activeSettings
+                    )
+                    if (plan != null) {
+                        scheduleFollowUp(plan, delayMs = plan.totalDelayMs)
+                        return
+                    }
+                }
                 if (_state.value != ServiceState.STOPPED && _state.value != ServiceState.PAUSED_SCREEN_OFF) {
                     _state.value = ServiceState.IDLE_MONITORING
                 }
@@ -225,6 +413,7 @@ class RotationStateMachine(
         }
 
         probeJob?.cancel()
+        val startMotionGen = motionGeneration
         probeJob = scope.launch {
             val restoreStoppedAfter = (prevState == ServiceState.STOPPED)
             _state.value = ServiceState.CAPTURING
@@ -295,14 +484,126 @@ class RotationStateMachine(
                 return@launch
             }
 
+            val followUpPlan = if (activeSettings.postSettleRecheckEnabled &&
+                settleContext != null &&
+                deferredSettledEvent == null &&
+                motionGeneration == startMotionGen &&
+                !isDeviceMoving
+            ) {
+                computeFollowUpPlan(
+                    outcome = execResult.outcome,
+                    appliedOrientation = targetOrientation,
+                    context = settleContext,
+                    settings = activeSettings
+                )
+            } else {
+                null
+            }
+
             val cooldownMs = activeSettings.cooldownMs
             cooldownUntilMs = clockMs() + cooldownMs
             _state.value = ServiceState.COOLDOWN
             delay(cooldownMs)
-            if (_state.value == ServiceState.COOLDOWN) {
-                _state.value = ServiceState.IDLE_MONITORING
+
+            if (_state.value != ServiceState.COOLDOWN) {
+                return@launch
+            }
+
+            // If user moved and settled into a brand-new posture during capture/cooldown, serve it now
+            val pendingDeferred = deferredSettledEvent
+            if (pendingDeferred != null) {
+                deferredSettledEvent = null
+                dispatchSettledProbe(pendingDeferred)
+                return@launch
+            }
+
+            // If user is currently mid-motion, wait for their fresh MotionEvent.Settled
+            if (isDeviceMoving) {
+                _state.value = ServiceState.DEBOUNCING
+                return@launch
+            }
+
+            // Otherwise, run bounded post-settle confirmation or uncertain-outcome retry if no newer motion occurred
+            if (followUpPlan != null && motionGeneration == startMotionGen) {
+                val remainingMs = (followUpPlan.totalDelayMs - cooldownMs).coerceAtLeast(100L)
+                scheduleFollowUp(followUpPlan, delayMs = remainingMs)
+                return@launch
+            }
+
+            _state.value = ServiceState.IDLE_MONITORING
+        }
+    }
+
+    private fun scheduleFollowUp(plan: FollowUpPlan, delayMs: Long) {
+        followUpJob?.cancel()
+        _state.value = ServiceState.RECHECKING
+        followUpJob = scope.launch {
+            delay(delayMs)
+            if (_state.value != ServiceState.RECHECKING) return@launch
+            onAnchorAcknowledged?.invoke()
+            launchProbe(
+                reason = plan.reason,
+                proposedGravity = plan.nextContext.proposedGravity,
+                includeDebugImage = false,
+                settleContext = plan.nextContext
+            )
+        }
+    }
+
+    private fun computeFollowUpPlan(
+        outcome: ProbeOutcome,
+        appliedOrientation: ScreenOrientation,
+        context: SettleContext,
+        settings: AppSettings
+    ): FollowUpPlan? {
+        // Hard cap: never repeat after confirmation or more than 2 retries
+        if (context.isConfirmation || context.attempt >= 2) return null
+
+        val isUncertain = outcome is ProbeOutcome.NoFaceFound ||
+            outcome is ProbeOutcome.InRollDeadzone ||
+            outcome is ProbeOutcome.Ambiguous180 ||
+            outcome is ProbeOutcome.Skipped
+
+        if (isUncertain) {
+            val nextAttempt = context.attempt + 1
+            val delayMs = if (nextAttempt == 1) settings.settleRetryDelayMs else settings.settleSecondRetryDelayMs
+            return FollowUpPlan(
+                totalDelayMs = delayMs,
+                reason = TriggerReason.POST_SETTLE_RETRY,
+                nextContext = context.copy(
+                    attempt = nextAttempt,
+                    isConfirmation = false
+                )
+            )
+        }
+
+        // Initial settled probe matched a face: schedule 1 single confirmation recheck after a major
+        // posture transition (e.g. lying down in bed where head settles onto pillow ~1-2s after hand).
+        if (context.attempt == 0 &&
+            context.allowConfirmation &&
+            (outcome is ProbeOutcome.FaceMatched || outcome is ProbeOutcome.DisallowedOrientation)
+        ) {
+            val rollBorderline = outcome is ProbeOutcome.FaceMatched && abs(outcome.residualRollDeg) >= 15f
+            val gravityDisagrees = context.proposedGravity != null && context.proposedGravity != appliedOrientation
+            val majorTransition = context.delta3DDeg >= 45f ||
+                context.pitchDeltaDeg >= 20f ||
+                context.isBedPosture ||
+                gravityDisagrees ||
+                rollBorderline
+
+            if (majorTransition) {
+                return FollowUpPlan(
+                    totalDelayMs = settings.settleConfirmDelayMs,
+                    reason = TriggerReason.POST_SETTLE_CONFIRM,
+                    nextContext = context.copy(
+                        attempt = 1,
+                        isConfirmation = true
+                    )
+                )
             }
         }
+
+        return null
     }
 
     private fun resolveDecision(
@@ -350,5 +651,7 @@ class RotationStateMachine(
         debounceJob = null
         probeJob?.cancel()
         probeJob = null
+        followUpJob?.cancel()
+        followUpJob = null
     }
 }

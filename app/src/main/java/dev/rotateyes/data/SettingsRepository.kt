@@ -25,7 +25,8 @@ class SettingsRepository(private val context: Context) {
         val ALLOW_REVERSE_PORTRAIT = booleanPreferencesKey("allow_reverse_portrait")
         val RECHECK_ON_UNLOCK = booleanPreferencesKey("recheck_on_unlock")
         val LOW_LIGHT_BOOST = booleanPreferencesKey("low_light_boost")
-        val DEBOUNCE_MS = longPreferencesKey("debounce_ms")
+        val POST_SETTLE_RECHECK = booleanPreferencesKey("post_settle_recheck")
+        val SETTLE_STILLNESS_MS = longPreferencesKey("settle_stillness_ms")
         val COOLDOWN_MS = longPreferencesKey("cooldown_ms")
         val GRAVITY_THRESHOLD_DEG = floatPreferencesKey("gravity_threshold_deg")
     }
@@ -41,7 +42,8 @@ class SettingsRepository(private val context: Context) {
             allowReversePortrait = prefs[Keys.ALLOW_REVERSE_PORTRAIT] ?: false,
             recheckOnUnlock = prefs[Keys.RECHECK_ON_UNLOCK] ?: true,
             lowLightBoostEnabled = prefs[Keys.LOW_LIGHT_BOOST] ?: true,
-            debounceMs = prefs[Keys.DEBOUNCE_MS] ?: 280L,
+            postSettleRecheckEnabled = prefs[Keys.POST_SETTLE_RECHECK] ?: true,
+            debounceMs = prefs[Keys.SETTLE_STILLNESS_MS] ?: 450L,
             cooldownMs = prefs[Keys.COOLDOWN_MS] ?: 1200L,
             gravitySwitchThresholdDeg = prefs[Keys.GRAVITY_THRESHOLD_DEG] ?: 55f
         )
@@ -67,7 +69,11 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.LOW_LIGHT_BOOST] = enabled }
     }
 
+    suspend fun setPostSettleRecheckEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.POST_SETTLE_RECHECK] = enabled }
+    }
+
     suspend fun setDebounceMs(ms: Long) {
-        context.settingsDataStore.edit { it[Keys.DEBOUNCE_MS] = ms.coerceIn(100L, 1000L) }
+        context.settingsDataStore.edit { it[Keys.SETTLE_STILLNESS_MS] = ms.coerceIn(200L, 1200L) }
     }
 }

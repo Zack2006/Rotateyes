@@ -136,9 +136,18 @@ class SmartRotateService : Service() {
             currentOrientationProvider = { container.stateMachine.currentOrientation.value },
             allowReversePortraitProvider = { container.settings.value.allowReversePortrait },
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
-            onCandidateChanged = { candidate -> container.stateMachine.onGravityCandidate(candidate) }
+            settlementConfigProvider = {
+                val s = container.settings.value
+                dev.rotateyes.core.motion.SettlementConfig(
+                    stillnessWindowMs = s.debounceMs,
+                    settleTrigger3DDeg = s.postureShiftTriggerDeg,
+                    peakExcursionTriggerDeg = s.postureShiftTriggerDeg + 7f
+                )
+            },
+            onMotionEvent = { motionEvent -> container.stateMachine.onMotionEvent(motionEvent) }
         )
         gravityMonitor = gMon
+        container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
         gMon.start()
 
         val sMon = ScreenStateMonitor(
@@ -188,6 +197,7 @@ class SmartRotateService : Service() {
     }
 
     private fun cleanupMonitors() {
+        container.stateMachine.onAnchorAcknowledged = null
         gravityMonitor?.stop()
         gravityMonitor = null
         screenStateMonitor?.stop()

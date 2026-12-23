@@ -230,7 +230,7 @@ private fun MainControlScreen(
                     HorizontalDivider()
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "最近判定：${report.decisionSummary}",
+                        text = "最近判定（${report.triggerReason.labelZh}）：${report.decisionSummary}",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium
                     )
@@ -280,10 +280,61 @@ private fun MainControlScreen(
             }
         }
 
-        // Fallback & advanced toggles
+        // Posture settlement & fallback strategy card
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("暗光兜底与识别策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("姿势停稳触发与兜底策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "姿势停稳等待时长（移动中不抢拍）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "通过 3D 姿态矢量持续等待手机完全拿稳后再抓拍；微调角度 ≥28° 或轻转手腕停稳可重检，平放桌面不误触。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val presets = listOf(
+                            300L to "快速 0.3s",
+                            450L to "均衡 0.45s",
+                            700L to "稳健 0.7s"
+                        )
+                        presets.forEach { (ms, label) ->
+                            val selected = settings.debounceMs == ms
+                            if (selected) {
+                                FilledTonalButton(
+                                    onClick = { scope.launch { container.settingsRepository.setDebounceMs(ms) } },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.labelMedium)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { scope.launch { container.settingsRepository.setDebounceMs(ms) } },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingToggleRow(
+                    title = "躺卧稳态二次复核（推荐）",
+                    subtitle = "大角度躺下/翻身后约 2 秒自动复核一次，首拍遮挡或无人脸时最多补检 2 次，防止还没靠稳枕头导致方向一直错着",
+                    checked = settings.postSettleRecheckEnabled,
+                    onCheckedChange = { scope.launch { container.settingsRepository.setPostSettleRecheckEnabled(it) } }
+                )
+
+                HorizontalDivider()
+
                 FallbackPolicy.entries.forEach { policy ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
