@@ -1,0 +1,40 @@
+# Rotateyes
+
+**100% 离线、零联网权限**的开源 Android 智能人脸朝向自动旋转工具。
+
+## 核心特点
+
+- **零网络权限（可审计）**：`AndroidManifest.xml` 中显式移除 `INTERNET` 与 `ACCESS_NETWORK_STATE`。所有相机帧仅驻留内存，推理完毕立刻释放，不落盘、不上传。
+- **事件驱动、日常 0 相机调用**：静默期只监听低功耗硬件重力传感器；息屏时自动注销传感器。仅在手机倾斜跨越迟滞阈值（默认 55°）并防抖稳定后，才瞬时唤醒前摄抓拍 1 帧并立刻关闭相机（单次 ~250–450ms）。
+- **极致效率与准确度（ncnn ARMv8.2 FP16 + YuNet）**：
+  - 核心模型为 OpenCV Zoo **YuNet**（FP16 权重仅 ~108 KB，5 点人脸关键点），在暗光、半遮挡、戴眼镜场景下召回率领先。
+  - 原生 C++ 融合 `YUV_420_888 → 旋转 BGR → 暗光自适应 Gamma 拉伸 → ncnn 大核绑定推理 → 5 点解码与 NMS`，零 JVM 堆抖动。
+  - 按优先级多方向探测（重力候选方向 → 当前方向 → 其余方向），解决轻量人脸模型侧躺漏检问题。
+- **双模式全局方向控制**：
+  - **温和模式（默认，`WRITE_SETTINGS`）**：写入 `USER_ROTATION`，兼容 B 站 / YouTube 手动全屏按钮与横屏游戏，停止服务时自动还原系统原始旋转设置。
+  - **强力悬浮窗模式（可选，`SYSTEM_ALERT_WINDOW`）**：0×0 不可触摸透明悬浮窗全局接管方向，可覆盖锁死竖屏的应用。
+- **内置真机诊断页**：一键触发单次抓拍，直观查看旋转后输入帧、人脸框、双眼连线、5 点关键点、Roll 角以及抓拍/推理耗时（ms）。
+
+## 权限说明
+
+| 权限 | 用途 | 是否必需 |
+| :--- | :--- | :--- |
+| `CAMERA` | 姿态变化防抖后瞬时抓拍 1 帧低分图并立刻释放 | 必需 |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Android 14+ 后台按需调用前摄的前台服务声明（待机不亮小绿点） | 必需 |
+| `WRITE_SETTINGS` | 温和模式修改系统 `USER_ROTATION` | 温和模式必需 |
+| `SYSTEM_ALERT_WINDOW` | 强力模式挂载 0×0 透明方向悬浮窗 | 仅强力模式可选 |
+| `POST_NOTIFICATIONS` | 常驻状态通知、一键校准、系统回收后点击恢复提醒 | 推荐 |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 减少国产 ROM 后台杀进程概率 | 可选 |
+
+## 构建与验证
+
+```bash
+# 运行核心数学与状态机 JVM 单元测试
+./gradlew testDebugUnitTest
+
+# 编译 Debug & Release APK
+./gradlew assembleDebug assembleRelease
+
+# 校验产物零网络权限
+aapt2 dump permissions app/build/outputs/apk/release/app-release.apk
+```

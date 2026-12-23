@@ -1,0 +1,49 @@
+package dev.rotateyes.vision.impl
+
+import android.content.res.AssetManager
+
+/**
+ * Flattened JNI return payload from native ncnn YuNet inference.
+ * Each detection occupies 15 consecutive floats:
+ * [x, y, w, h, rightEyeX, rightEyeY, leftEyeX, leftEyeY, noseX, noseY, rightMouthX, rightMouthY, leftMouthX, leftMouthY, score]
+ */
+class NativeProbeOutput(
+    val detectionsFlat: FloatArray,
+    val rotatedWidth: Int,
+    val rotatedHeight: Int,
+    val meanLuma: Float,
+    val previewRgba: ByteArray?
+)
+
+internal object NcnnYuNetNative {
+    init {
+        System.loadLibrary("rotateyes_vision")
+    }
+
+    external fun nativeInit(
+        assetManager: AssetManager,
+        paramAssetPath: String,
+        binAssetPath: String,
+        numThreads: Int
+    ): Long
+
+    external fun nativeDetectYuv(
+        handle: Long,
+        yPlane: ByteArray,
+        uPlane: ByteArray,
+        vPlane: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        yRowStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        cwRotateDeg: Int,
+        maxLongEdge: Int,
+        scoreThreshold: Float,
+        nmsThreshold: Float,
+        enhanceLowLight: Boolean,
+        returnPreviewRgba: Boolean
+    ): NativeProbeOutput?
+
+    external fun nativeRelease(handle: Long)
+}

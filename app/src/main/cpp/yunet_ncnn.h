@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#ifdef __ANDROID__
+#include <android/asset_manager.h>
+#endif
+
+#include "net.h"
+
+namespace rotateyes {
+
+struct YuNetFace {
+    float x = 0.f;
+    float y = 0.f;
+    float w = 0.f;
+    float h = 0.f;
+    // Landmarks: [rightEye, leftEye, nose, rightMouth, leftMouth]
+    float landmarks[10] = {0.f};
+    float score = 0.f;
+};
+
+/**
+ * High-efficiency Tencent ncnn runner for OpenCV Zoo YuNet (dynamic H/W, FP16 big-core).
+ * Compiles identically on Android ARM64/ARMv7 and Linux x86_64 for host parity testing.
+ */
+class YuNetNcnnEngine {
+public:
+    YuNetNcnnEngine() = default;
+    ~YuNetNcnnEngine();
+
+#ifdef __ANDROID__
+    bool loadFromAssets(
+        AAssetManager* assetManager,
+        const char* paramPath,
+        const char* binPath,
+        int numThreads = 2
+    );
+#endif
+
+    bool loadFromFiles(
+        const char* paramPath,
+        const char* binPath,
+        int numThreads = 2
+    );
+
+    /**
+     * Detects faces from packed BGR uint8 [width * height * 3].
+     * Matches OpenCV FaceDetectorYN (BGR [0..255], bottom-right zero pad to multiple of 32).
+     */
+    std::vector<YuNetFace> detectBgr(
+        const uint8_t* bgr,
+        int width,
+        int height,
+        float scoreThreshold = 0.62f,
+        float nmsThreshold = 0.30f,
+        int topK = 500
+    ) const;
+
+    bool isLoaded() const { return loaded_; }
+
+private:
+    void configureOptions(int numThreads);
+    static float computeIoU(const YuNetFace& a, const YuNetFace& b);
+
+    ncnn::Net net_;
+    bool loaded_ = false;
+    int numThreads_ = 2;
+};
+
+} // namespace rotateyes
