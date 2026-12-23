@@ -22,6 +22,32 @@ enum class ScreenOrientation(
         REVERSE_LANDSCAPE -> LANDSCAPE
     }
 
+    /**
+     * Human-readable orientation label aware of whether the active display's natural 0° state
+     * is landscape (e.g. wide book-style foldable inner screens like 2364x1672) or portrait.
+     */
+    fun labelForDisplay(isNaturalLandscape: Boolean): String = if (!isNaturalLandscape) {
+        labelZh
+    } else {
+        when (this) {
+            PORTRAIT -> "自然横屏 (0°)"
+            LANDSCAPE -> "竖屏 (90°)"
+            REVERSE_PORTRAIT -> "反向横屏 (180°)"
+            REVERSE_LANDSCAPE -> "竖屏 (270°)"
+        }
+    }
+
+    fun shortLabelForDisplay(isNaturalLandscape: Boolean): String = if (!isNaturalLandscape) {
+        shortLabel
+    } else {
+        when (this) {
+            PORTRAIT -> "横屏 0°"
+            LANDSCAPE -> "竖屏 90°"
+            REVERSE_PORTRAIT -> "反横 180°"
+            REVERSE_LANDSCAPE -> "竖屏 270°"
+        }
+    }
+
     companion object {
         fun fromSurfaceRotation(rotation: Int): ScreenOrientation =
             entries.firstOrNull { it.surfaceRotation == rotation } ?: PORTRAIT
@@ -203,11 +229,105 @@ enum class FallbackPolicy(val labelZh: String, val descZh: String) {
     )
 }
 
+enum class LauncherRotationPolicy(val labelZh: String, val descZh: String) {
+    RESPECT_SYSTEM_AUTO(
+        labelZh = "智能遵循系统桌面规则（推荐）",
+        descZh = "直板机与折叠屏外屏进入桌面/多任务时自动撤下强制横屏并锁回默认竖屏，防止多任务界面横竖错乱；展开内屏大屏允许桌面旋转；切回应用瞬间恢复视觉方向"
+    ),
+    ALWAYS_LOCK_NATURAL(
+        labelZh = "始终禁止桌面与多任务旋转",
+        descZh = "无论外屏、直板机还是展开内屏，进入系统桌面或多任务一律锁回默认方向 (0°)，切回普通应用立即恢复"
+    ),
+    ALLOW_FOLLOW_FACE(
+        labelZh = "允许桌面与多任务跟随人脸旋转",
+        descZh = "不对桌面与多任务做特殊保护（仅建议系统原生支持横屏桌面的设备或平板开启）"
+    )
+}
+
+enum class AppRuleCategory(val titleZh: String) {
+    FOLLOW("一、跟随与智能控制"),
+    SYSTEM_OR_LOCK("二、交由系统与锁定"),
+    FIXED_DIRECTION("三、固定四个方向（与识别无关）")
+}
+
+/**
+ * Per-app orientation rule supporting both AI-service whitelist overrides and standalone
+ * custom orientation locking even when the camera face-rotation service is OFF.
+ */
+enum class AppRotationRule(
+    val category: AppRuleCategory,
+    val labelZh: String,
+    val shortLabel: String,
+    val descZh: String
+) {
+    DEFAULT(
+        category = AppRuleCategory.FOLLOW,
+        labelZh = "默认（跟随总开关）",
+        shortLabel = "默认",
+        descZh = "优先听总开关：开启智能旋转时用人脸识别；关闭智能旋转时完全交回系统原生控制"
+    ),
+    FOLLOW_ROTATEYES(
+        category = AppRuleCategory.FOLLOW,
+        labelZh = "听 Rotateyes 人脸识别",
+        shortLabel = "听本软件",
+        descZh = "进入此应用时强制由本软件人脸识别接管（需智能旋转总开关已开启）"
+    ),
+    SYSTEM_NATIVE(
+        category = AppRuleCategory.SYSTEM_OR_LOCK,
+        labelZh = "听系统原生（白名单跳过）",
+        shortLabel = "听系统",
+        descZh = "完全交还操作系统：系统开了自动旋转就自动转，系统锁了方向就按系统锁定的来，不干涉"
+    ),
+    SYSTEM_AUTO_ROTATE(
+        category = AppRuleCategory.SYSTEM_OR_LOCK,
+        labelZh = "强制听陀螺仪（自动旋转）",
+        shortLabel = "听陀螺仪",
+        descZh = "忽略人脸与系统锁定，进入时自动开启系统陀螺仪旋转；退出该应用自动还原"
+    ),
+    LOCK_CURRENT(
+        category = AppRuleCategory.SYSTEM_OR_LOCK,
+        labelZh = "纯锁定当前方向",
+        shortLabel = "纯锁定",
+        descZh = "人脸与陀螺仪都不听，保持进入该应用前原本的屏幕方向不动"
+    ),
+    FORCE_PORTRAIT(
+        category = AppRuleCategory.FIXED_DIRECTION,
+        labelZh = "固定竖屏（正立 0°）",
+        shortLabel = "固定 0°",
+        descZh = "打开即锁定 0° 正立方向（无论怎么拿手机、是否开启人脸识别）"
+    ),
+    FORCE_LANDSCAPE_LEFT(
+        category = AppRuleCategory.FIXED_DIRECTION,
+        labelZh = "固定左横屏（90°）",
+        shortLabel = "固定左横",
+        descZh = "打开即锁定 90° 左横屏（适合横屏游戏/视频，开闭总开关均生效）"
+    ),
+    FORCE_REVERSE_PORTRAIT(
+        category = AppRuleCategory.FIXED_DIRECTION,
+        labelZh = "固定倒置（倒立 180°）",
+        shortLabel = "固定 180°",
+        descZh = "打开即锁定 180° 倒立方向（宽屏折叠内屏对应反向横屏）"
+    ),
+    FORCE_LANDSCAPE_RIGHT(
+        category = AppRuleCategory.FIXED_DIRECTION,
+        labelZh = "固定右横屏（270°）",
+        shortLabel = "固定右横",
+        descZh = "打开即锁定 270° 右横屏（开闭总开关均生效）"
+    );
+
+    companion object {
+        fun fromNameOrDefault(raw: String?): AppRotationRule =
+            entries.firstOrNull { it.name == raw } ?: DEFAULT
+    }
+}
+
 data class AppSettings(
     val rotationMode: RotationMode = RotationMode.SYSTEM_SETTINGS,
     val sensitivityProfile: SensitivityProfile = SensitivityProfile.BALANCED,
     val cameraBusyPolicy: CameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+    val launcherRotationPolicy: LauncherRotationPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+    val perAppRules: Map<String, AppRotationRule> = emptyMap(),
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
     val lowLightBoostEnabled: Boolean = true,
@@ -291,6 +411,7 @@ enum class TriggerReason(val labelZh: String) {
     POSTURE_SETTLED("姿态停稳触发"),
     POST_SETTLE_CONFIRM("稳态二次复核"),
     POST_SETTLE_RETRY("稳态自动补检"),
+    FOLD_STATE_CHANGED("折叠/展开形态切换"),
     CAMERA_RELEASED_RECHECK("前摄释放复核"),
     UNLOCK_RECHECK("亮屏解锁校准"),
     MANUAL_TILE("快捷磁贴触发"),

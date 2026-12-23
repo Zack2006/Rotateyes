@@ -317,10 +317,12 @@ class OrientationProbePipeline(
             }
 
             val isDark = meanLuma < LOW_LIGHT_LUMA_THRESHOLD
+            val geometry = cameraTracker.currentDisplayGeometry()
+            val effectiveAllow180 = geometry.shouldAllowRotation180(request.settings.allowReversePortrait)
             val (winner, outcome) = CoordinateMapper.arbitrateFourWay(
                 candidates = candidates,
                 currentOrientation = request.currentOrientation,
-                allowReversePortrait = request.settings.allowReversePortrait,
+                allowReversePortrait = effectiveAllow180,
                 isDarkFrame = isDark,
                 hasAnatomyVerifier = verifierReady
             )

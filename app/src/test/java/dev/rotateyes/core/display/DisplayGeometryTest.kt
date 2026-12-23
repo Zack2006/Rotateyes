@@ -1,0 +1,170 @@
+package dev.rotateyes.core.display
+
+import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.LauncherRotationPolicy
+import dev.rotateyes.core.model.ScreenOrientation
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DisplayGeometryTest {
+
+    @Test
+    fun xiaomi18Fold_outerCoverScreen_classifiedAsOuterPortraitNatural() {
+        // Xiaomi 18 Fold 5.38" outer screen: 1168x1712 @ 440dpi (density 2.75)
+        val geoDefaultDpi = DisplayGeometry.fromMetrics(1168, 1712, 2.75f, surfaceRotation = 0)
+        assertEquals(DisplayFoldProfile.OUTER_OR_SLAB, geoDefaultDpi.foldProfile)
+        assertFalse(geoDefaultDpi.isNaturalLandscape)
+        assertFalse(geoDefaultDpi.isLargeScreen)
+        assertFalse(geoDefaultDpi.shouldAllowRotation180(false))
+
+        // Even under smaller user display scaling (e.g. 380dpi -> density 2.375, sw ~491dp, aspect 1.466)
+        val geoCustomDpi = DisplayGeometry.fromMetrics(1168, 1712, 2.375f, surfaceRotation = 0)
+        assertEquals(DisplayFoldProfile.OUTER_OR_SLAB, geoCustomDpi.foldProfile)
+        assertFalse(geoCustomDpi.isLargeScreen)
+    }
+
+    @Test
+    fun xiaomi18Fold_unfoldedInnerScreen_landscapeNaturalAndLargeScreenAcrossRotations() {
+        // Xiaomi 18 Fold 7.58" unfolded inner screen: 2364x1672 @ 440dpi (860x608dp)
+        val atRot0 = DisplayGeometry.fromMetrics(2364, 1672, 2.75f, surfaceRotation = 0)
+        assertEquals(DisplayFoldProfile.INNER_UNFOLDED, atRot0.foldProfile)
+        assertTrue(atRot0.isNaturalLandscape)
+        assertTrue(atRot0.isLargeScreen)
+        assertTrue("Landscape-natural unfolded inner screen must permit ROTATION_180 (reverse landscape)", atRot0.shouldAllowRotation180(false))
+
+        // When rotated 90° CCW (vertical 1672x2364), natural geometry must STILL resolve to 2364x1672 landscape-natural!
+        val atRot90 = DisplayGeometry.fromMetrics(1672, 2364, 2.75f, surfaceRotation = 1)
+        assertEquals(2364, atRot90.naturalWidthPx)
+        assertEquals(1672, atRot90.naturalHeightPx)
+        assertTrue(atRot90.isNaturalLandscape)
+        assertTrue(atRot90.isLargeScreen)
+        assertEquals(DisplayFoldProfile.INNER_UNFOLDED, atRot90.foldProfile)
+
+        // Exact AOSP DisplayRotation mapping for landscape-natural display
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_LANDSCAPE, atRot0.toActivityOrientation(ScreenOrientation.PORTRAIT))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_PORTRAIT, atRot0.toActivityOrientation(ScreenOrientation.LANDSCAPE))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE, atRot0.toActivityOrientation(ScreenOrientation.REVERSE_PORTRAIT))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_PORTRAIT, atRot0.toActivityOrientation(ScreenOrientation.REVERSE_LANDSCAPE))
+    }
+
+    @Test
+    fun portraitNaturalDisplay_activityOrientationMappingMatchesStandardAosp() {
+        val phone = DisplayGeometry.fromMetrics(1080, 2400, 2.75f, surfaceRotation = 0)
+        assertFalse(phone.isNaturalLandscape)
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_PORTRAIT, phone.toActivityOrientation(ScreenOrientation.PORTRAIT))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_LANDSCAPE, phone.toActivityOrientation(ScreenOrientation.LANDSCAPE))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_PORTRAIT, phone.toActivityOrientation(ScreenOrientation.REVERSE_PORTRAIT))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE, phone.toActivityOrientation(ScreenOrientation.REVERSE_LANDSCAPE))
+    }
+
+    @Test
+    fun launcherGuardPolicy_respectsSystemAutoDistinguishesOuterVsUnfolded() {
+        assertTrue(
+            LauncherGuardPolicy.shouldGuardLauncher(
+                LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+        assertFalse(
+            LauncherGuardPolicy.shouldGuardLauncher(
+                LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                DisplayFoldProfile.INNER_UNFOLDED
+            )
+        )
+        assertTrue(
+            LauncherGuardPolicy.shouldGuardLauncher(
+                LauncherRotationPolicy.ALWAYS_LOCK_NATURAL,
+                DisplayFoldProfile.INNER_UNFOLDED
+            )
+        )
+        assertFalse(
+            LauncherGuardPolicy.shouldGuardLauncher(
+                LauncherRotationPolicy.ALLOW_FOLLOW_FACE,
+                DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+    }
+
+    @Test
+    fun classifyWindow_hyperOsHomeRecentsImeSystemUiAndApps() {
+        val homes = setOf("com.miui.home", "com.google.android.apps.nexuslauncher")
+        assertEquals(
+            WindowCategory.HOME_OR_RECENTS,
+            LauncherGuardPolicy.classifyWindow("com.miui.home", "com.miui.home.launcher.Launcher", homes)
+        )
+        assertEquals(
+            WindowCategory.HOME_OR_RECENTS,
+            LauncherGuardPolicy.classifyWindow("com.miui.home", "com.miui.home.recents.views.RecentsView", homes)
+        )
+        assertEquals(
+            WindowCategory.HOME_OR_RECENTS,
+            LauncherGuardPolicy.classifyWindow("com.android.systemui", "com.android.systemui.recents.RecentsActivity", homes)
+        )
+        assertEquals(
+            WindowCategory.IGNORE,
+            LauncherGuardPolicy.classifyWindow("com.android.systemui", "com.android.systemui.shade.NotificationShadeWindowView", homes)
+        )
+        assertEquals(
+            WindowCategory.IGNORE,
+            LauncherGuardPolicy.classifyWindow("com.sohu.inputmethod.sogou", "android.inputmethodservice.SoftInputWindow", homes)
+        )
+        assertEquals(
+            WindowCategory.NORMAL_APP,
+            LauncherGuardPolicy.classifyWindow("com.tencent.mm", "com.tencent.mm.ui.LauncherUI", homes)
+        )
+    }
+
+    @Test
+    fun resolveForegroundOverride_explicitAppRuleOverridesDefaultLauncherGuard() {
+        // Default on outer Home -> LauncherNaturalLock
+        assertEquals(
+            EffectiveForegroundOverride.LauncherNaturalLock,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                isHomeOrRecents = true,
+                launcherPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+        // Explicit FORCE_LANDSCAPE_LEFT on game -> ForceFixed(LANDSCAPE)
+        assertEquals(
+            EffectiveForegroundOverride.ForceFixed(ScreenOrientation.LANDSCAPE),
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                isHomeOrRecents = false,
+                launcherPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+        // Explicit FOLLOW_ROTATEYES on Home overrides default launcher lock
+        assertEquals(
+            EffectiveForegroundOverride.None,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.FOLLOW_ROTATEYES,
+                isHomeOrRecents = true,
+                launcherPolicy = LauncherRotationPolicy.ALWAYS_LOCK_NATURAL,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+    }
+
+    @Test
+    fun perAppRuleCodec_roundTripsAndDropsDefaults() {
+        val original = mapOf(
+            "com.miHoYo.Yuanshen" to AppRotationRule.FORCE_LANDSCAPE_LEFT,
+            "com.tencent.mm" to AppRotationRule.SYSTEM_NATIVE,
+            "com.example.default" to AppRotationRule.DEFAULT,
+            "tv.danmaku.bili" to AppRotationRule.SYSTEM_AUTO_ROTATE
+        )
+        val encoded = PerAppRuleCodec.encode(original)
+        val decoded = PerAppRuleCodec.decode(encoded)
+        assertEquals(3, decoded.size)
+        assertEquals(AppRotationRule.FORCE_LANDSCAPE_LEFT, decoded["com.miHoYo.Yuanshen"])
+        assertEquals(AppRotationRule.SYSTEM_NATIVE, decoded["com.tencent.mm"])
+        assertEquals(AppRotationRule.SYSTEM_AUTO_ROTATE, decoded["tv.danmaku.bili"])
+        assertFalse(decoded.containsKey("com.example.default"))
+    }
+}

@@ -1,0 +1,43 @@
+package dev.rotateyes.rotation
+
+import android.content.Context
+import android.hardware.display.DisplayManager
+import android.util.DisplayMetrics
+import android.view.Display
+import android.view.Surface
+import dev.rotateyes.core.display.DisplayGeometry
+import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.ScreenOrientation
+
+/**
+ * Reads live logical display geometry, fold profile, natural orientation (portrait vs landscape),
+ * and surface rotation directly from [DisplayManager] (avoiding stale Application WindowManager
+ * references across foldable fold/unfold transitions).
+ */
+class DisplayGeometryReader(context: Context) {
+
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+
+    @Suppress("DEPRECATION")
+    fun read(): DisplayGeometry {
+        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+            ?: return DisplayGeometry.fromMetrics(1080, 2400, 2.75f, Surface.ROTATION_0)
+        val metrics = DisplayMetrics()
+        display.getRealMetrics(metrics)
+        return DisplayGeometry.fromMetrics(
+            widthPx = metrics.widthPixels,
+            heightPx = metrics.heightPixels,
+            density = metrics.density,
+            surfaceRotation = display.rotation
+        )
+    }
+
+    fun currentOrientation(): ScreenOrientation {
+        val rot = displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        return ScreenOrientation.fromSurfaceRotation(rot)
+    }
+
+    fun currentFoldProfile(): DisplayFoldProfile = read().foldProfile
+
+    fun defaultDisplay(): Display? = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+}

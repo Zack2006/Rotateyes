@@ -1,5 +1,8 @@
 package dev.rotateyes.core.fsm
 
+import dev.rotateyes.core.display.EffectiveForegroundOverride
+import dev.rotateyes.core.display.LauncherGuardPolicy
+import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
@@ -48,8 +51,11 @@ fun interface ProbeExecutor {
 
 interface RotationApplier {
     fun applyOrientation(orientation: ScreenOrientation)
+    fun needsReassert(desiredOrientation: ScreenOrientation): Boolean = false
     fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) =
         applyOrientation(desired)
+    fun suspendForLauncher(lockNatural: Boolean) {}
+    fun forceSystemAutoRotate() {}
     fun yieldToSystem() {}
 }
 
@@ -61,8 +67,10 @@ interface PreconditionChecker {
 
 /**
  * Event-driven state machine coordinating 3D motion-settlement detection, bounded post-settle
- * confirmation/retry rechecks, dark/low-confidence yield-to-system non-interference,
- * locked-launcher pending-reapply recovery, screen/camera guards, one-shot visual probes, and cooldowns.
+ * confirmation/retry rechecks, foldable fold/unfold posture transitions, per-app custom rotation
+ * rules / whitelist, Launcher/Recents anti-glitch protection, dark/low-confidence yield-to-system
+ * non-interference, locked-launcher pending-reapply recovery, screen/camera guards, one-shot
+ * visual probes, and cooldowns.
  */
 class RotationStateMachine(
     private val scope: CoroutineScope,
@@ -117,6 +125,12 @@ class RotationStateMachine(
     private val _isYieldedToSystem = MutableStateFlow(false)
     val isYieldedToSystem: StateFlow<Boolean> = _isYieldedToSystem.asStateFlow()
 
+    private val _isLauncherGuarded = MutableStateFlow(false)
+    val isLauncherGuarded: StateFlow<Boolean> = _isLauncherGuarded.asStateFlow()
+
+    private val _activeForegroundOverride = MutableStateFlow<EffectiveForegroundOverride>(EffectiveForegroundOverride.None)
+    val activeForegroundOverride: StateFlow<EffectiveForegroundOverride> = _activeForegroundOverride.asStateFlow()
+
     private val _lastReport = MutableStateFlow<ProbeReport?>(null)
     val lastReport: StateFlow<ProbeReport?> = _lastReport.asStateFlow()
 
@@ -142,9 +156,13 @@ class RotationStateMachine(
     private var isDeviceMoving: Boolean = false
     private var hasAppliedControl: Boolean = false
     private var externalCameraBusy: Boolean = false
+    private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+    private var currentForegroundPackage: String = ""
+    private var isOnLauncherOrRecents: Boolean = false
 
     fun updateSettings(newSettings: AppSettings) {
         settings = newSettings
+        syncForegroundOverrideState()
     }
 
     /**
@@ -162,10 +180,16 @@ class RotationStateMachine(
         )
     }
 
-    fun start(initialOrientation: ScreenOrientation) {
+    fun start(
+        initialOrientation: ScreenOrientation,
+        initialFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+    ) {
         cancelTimers()
         _currentOrientation.value = initialOrientation
+        currentFoldProfile = initialFoldProfile
         _isYieldedToSystem.value = false
+        _isLauncherGuarded.value = false
+        _activeForegroundOverride.value = EffectiveForegroundOverride.None
         hasAppliedControl = false
         externalCameraBusy = false
         pendingDesiredOrientation = null
@@ -179,6 +203,7 @@ class RotationStateMachine(
         } else {
             ServiceState.PAUSED_SCREEN_OFF
         }
+        syncForegroundOverrideState()
     }
 
     fun stop() {
@@ -190,6 +215,8 @@ class RotationStateMachine(
         hasAppliedControl = false
         externalCameraBusy = false
         _isYieldedToSystem.value = false
+        _isLauncherGuarded.value = false
+        _activeForegroundOverride.value = EffectiveForegroundOverride.None
         _state.value = ServiceState.STOPPED
     }
 
@@ -202,6 +229,8 @@ class RotationStateMachine(
         hasAppliedControl = false
         externalCameraBusy = false
         _isYieldedToSystem.value = false
+        _isLauncherGuarded.value = false
+        _activeForegroundOverride.value = EffectiveForegroundOverride.None
         _state.value = ServiceState.DEGRADED
     }
 
@@ -216,6 +245,8 @@ class RotationStateMachine(
         deferredSettledEvent = null
         isDeviceMoving = false
         externalCameraBusy = false
+        _isLauncherGuarded.value = false
+        _activeForegroundOverride.value = EffectiveForegroundOverride.None
         _state.value = ServiceState.PAUSED_SCREEN_OFF
     }
 
@@ -224,6 +255,10 @@ class RotationStateMachine(
         isDeviceMoving = false
         externalCameraBusy = !preconditions.isFrontCameraAvailable()
         _state.value = ServiceState.IDLE_MONITORING
+        syncForegroundOverrideState()
+        if (_activeForegroundOverride.value.suspendsFaceProbes()) {
+            return
+        }
         if (settings.recheckOnUnlock) {
             onAnchorAcknowledged?.invoke()
             launchProbe(
@@ -244,6 +279,156 @@ class RotationStateMachine(
     }
 
     /**
+     * Triggered when a foldable device transitions between folded cover screen and unfolded inner
+     * screen. Clears stale per-posture control state, re-evaluates launcher/app override for the new
+     * screen form factor, and schedules a single clean calibration probe once the unfold animation
+     * & Android DeviceStateAutoRotateSettingController posture switch settle.
+     */
+    fun onFoldProfileChanged(
+        newProfile: DisplayFoldProfile,
+        liveOrientation: ScreenOrientation,
+        proposedGravity: ScreenOrientation? = null
+    ) {
+        currentFoldProfile = newProfile
+        val st = _state.value
+        if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED || st == ServiceState.PAUSED_SCREEN_OFF) {
+            _currentOrientation.value = liveOrientation
+            return
+        }
+        clearPendingReapply()
+        debounceJob?.cancel()
+        debounceJob = null
+        followUpJob?.cancel()
+        followUpJob = null
+        pendingGravityCandidate = null
+        deferredSettledEvent = null
+        hasAppliedControl = false
+        _currentOrientation.value = liveOrientation
+        syncForegroundOverrideState(forceReapplyCurrentOverride = true)
+
+        if (_activeForegroundOverride.value.suspendsFaceProbes()) {
+            return
+        }
+        if (externalCameraBusy || !preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) {
+            return
+        }
+        if (st == ServiceState.CAPTURING || st == ServiceState.INFERRING) return
+
+        val foldPlan = FollowUpPlan(
+            totalDelayMs = FOLD_TRANSITION_RECHECK_DELAY_MS,
+            reason = TriggerReason.FOLD_STATE_CHANGED,
+            nextContext = SettleContext(
+                proposedGravity = proposedGravity,
+                delta3DDeg = 0f,
+                pitchDeltaDeg = 0f,
+                isBedPosture = false,
+                allowConfirmation = false,
+                attempt = 0,
+                isConfirmation = false
+            )
+        )
+        scheduleFollowUp(foldPlan, delayMs = FOLD_TRANSITION_RECHECK_DELAY_MS)
+    }
+
+    /**
+     * Instant foreground app / Launcher notification from the optional lightweight
+     * [dev.rotateyes.service.LauncherGuardAccessibilityService] (package/class name only).
+     */
+    fun onForegroundAppChanged(packageName: String, isHomeOrRecents: Boolean) {
+        if (currentForegroundPackage == packageName && isOnLauncherOrRecents == isHomeOrRecents) return
+        val pkgChanged = currentForegroundPackage != packageName
+        currentForegroundPackage = packageName
+        isOnLauncherOrRecents = isHomeOrRecents
+        syncForegroundOverrideState(forceReapplyCurrentOverride = pkgChanged)
+    }
+
+    fun onForegroundWindowChanged(isHomeOrRecents: Boolean) {
+        onForegroundAppChanged(packageName = "", isHomeOrRecents = isHomeOrRecents)
+    }
+
+    private fun syncForegroundOverrideState(forceReapplyCurrentOverride: Boolean = false) {
+        val st = _state.value
+        if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED || st == ServiceState.PAUSED_SCREEN_OFF) {
+            _isLauncherGuarded.value = false
+            _activeForegroundOverride.value = EffectiveForegroundOverride.None
+            return
+        }
+
+        val rule = settings.perAppRules[currentForegroundPackage] ?: AppRotationRule.DEFAULT
+        val desiredOverride = LauncherGuardPolicy.resolveForegroundOverride(
+            rule = rule,
+            isHomeOrRecents = isOnLauncherOrRecents,
+            launcherPolicy = settings.launcherRotationPolicy,
+            foldProfile = currentFoldProfile
+        )
+        val prevOverride = _activeForegroundOverride.value
+        if (desiredOverride == prevOverride && !forceReapplyCurrentOverride) {
+            return
+        }
+
+        _activeForegroundOverride.value = desiredOverride
+        _isLauncherGuarded.value = (desiredOverride == EffectiveForegroundOverride.LauncherNaturalLock)
+
+        when (desiredOverride) {
+            EffectiveForegroundOverride.None -> {
+                if (prevOverride != EffectiveForegroundOverride.None) {
+                    if (!_isYieldedToSystem.value && !externalCameraBusy && hasAppliedControl) {
+                        val desired = _currentOrientation.value
+                        rotationApplier.applyOrientation(desired)
+                        if (displayOrientationProvider != null) {
+                            startPendingReapplyWatchdog(desired)
+                        }
+                    } else if (!_isYieldedToSystem.value && !externalCameraBusy) {
+                        rotationApplier.yieldToSystem()
+                    }
+                }
+            }
+
+            EffectiveForegroundOverride.LauncherNaturalLock -> {
+                clearPendingReapply()
+                if (!_isYieldedToSystem.value && !externalCameraBusy) {
+                    rotationApplier.suspendForLauncher(lockNatural = true)
+                }
+            }
+
+            EffectiveForegroundOverride.SystemNative -> {
+                suspendActiveProbesForPerAppRule()
+                rotationApplier.yieldToSystem()
+            }
+
+            EffectiveForegroundOverride.ForceSystemAutoRotate -> {
+                suspendActiveProbesForPerAppRule()
+                rotationApplier.forceSystemAutoRotate()
+            }
+
+            EffectiveForegroundOverride.LockCurrent -> {
+                suspendActiveProbesForPerAppRule()
+                val liveNow = displayOrientationProvider?.invoke() ?: _currentOrientation.value
+                rotationApplier.applyOrientation(liveNow)
+            }
+
+            is EffectiveForegroundOverride.ForceFixed -> {
+                suspendActiveProbesForPerAppRule()
+                rotationApplier.applyOrientation(desiredOverride.orientation)
+            }
+        }
+    }
+
+    private fun suspendActiveProbesForPerAppRule() {
+        debounceJob?.cancel()
+        debounceJob = null
+        followUpJob?.cancel()
+        followUpJob = null
+        clearPendingReapply()
+        pendingGravityCandidate = null
+        deferredSettledEvent = null
+        val st = _state.value
+        if (st == ServiceState.DEBOUNCING || st == ServiceState.RECHECKING) {
+            _state.value = ServiceState.IDLE_MONITORING
+        }
+    }
+
+    /**
      * Lightweight hint triggered by [android.hardware.display.DisplayManager.DisplayListener]
      * (e.g. display mode/refresh/fold change when switching from portrait-locked launcher to a rotatable app).
      * Zero camera opens: if a prior verified orientation was blocked, immediately re-checks and nudges it.
@@ -256,6 +441,7 @@ class RotationStateMachine(
             st == ServiceState.DEGRADED ||
             st == ServiceState.PAUSED_SCREEN_OFF ||
             _isYieldedToSystem.value ||
+            _activeForegroundOverride.value != EffectiveForegroundOverride.None ||
             externalCameraBusy ||
             !preconditions.isScreenInteractive()
         ) {
@@ -363,8 +549,9 @@ class RotationStateMachine(
             return
         }
 
-        // While another app (selfie/payment/video call) actively owns the front camera, stay strictly hands-off
-        if (externalCameraBusy) {
+        // While another app (selfie/payment/video call) owns the front camera OR a per-app
+        // whitelist/fixed-direction rule is active, stay strictly hands-off (0 wasted camera wakes).
+        if (externalCameraBusy || _activeForegroundOverride.value.suspendsFaceProbes()) {
             if (event is MotionEvent.Moving) {
                 motionGeneration++
                 isDeviceMoving = true
@@ -475,6 +662,9 @@ class RotationStateMachine(
     fun onGravityCandidate(candidate: ScreenOrientation) {
         val currentState = _state.value
         if (currentState != ServiceState.IDLE_MONITORING && currentState != ServiceState.DEBOUNCING) {
+            return
+        }
+        if (externalCameraBusy || _activeForegroundOverride.value.suspendsFaceProbes()) {
             return
         }
 
@@ -649,34 +839,54 @@ class RotationStateMachine(
             )
 
             var yieldedNow = _isYieldedToSystem.value
+            var finalSummary = decision.summary
             if (!restoreStoppedAfter && reason != TriggerReason.MANUAL_DEBUG) {
-                when (decision) {
+                if (_activeForegroundOverride.value.suspendsFaceProbes()) {
+                    finalSummary = "${decision.summary}（当前应用已配置自定义规则：${_activeForegroundOverride.value.shortLabelZh()}）"
+                } else when (decision) {
                     is DecisionAction.Apply -> {
-                        val needsReassert = _isYieldedToSystem.value || !hasAppliedControl
-                        val orientationChanged = decision.targetOrientation != curOrientation
-                        val actualMismatch = displayOrientationProvider != null &&
-                            displayOrientationProvider.invoke() != decision.targetOrientation
-                        var appliedNow = false
-
-                        if (orientationChanged || actualMismatch || (needsReassert && decision.targetOrientation == curOrientation && _isYieldedToSystem.value)) {
+                        if (_isLauncherGuarded.value) {
+                            // User is currently on a guarded Home/Recents screen: remember the verified
+                            // target orientation so leaving Home into any app applies it instantly (<10ms),
+                            // while keeping Home/Recents cleanly locked upright right now.
                             _currentOrientation.value = decision.targetOrientation
-                            rotationApplier.applyOrientation(decision.targetOrientation)
                             hasAppliedControl = true
-                            appliedNow = true
-                        } else if (!hasAppliedControl && execResult.outcome is ProbeOutcome.FaceMatched) {
-                            val gravityDisagrees = proposedGravity != null && proposedGravity != decision.targetOrientation
-                            if (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE) {
+                            _isYieldedToSystem.value = false
+                            yieldedNow = false
+                            clearPendingReapply()
+                            rotationApplier.suspendForLauncher(lockNatural = true)
+                            finalSummary = "${decision.summary}（桌面防乱序保护中，切回应用自动生效）"
+                        } else {
+                            val orientationChanged = decision.targetOrientation != curOrientation
+                            val actualMismatch = displayOrientationProvider != null &&
+                                displayOrientationProvider.invoke() != decision.targetOrientation
+                            val controllerNeedsReassert = rotationApplier.needsReassert(decision.targetOrientation)
+                            var appliedNow = false
+
+                            if (orientationChanged ||
+                                actualMismatch ||
+                                _isYieldedToSystem.value ||
+                                (controllerNeedsReassert && execResult.outcome is ProbeOutcome.FaceMatched)
+                            ) {
+                                _currentOrientation.value = decision.targetOrientation
                                 rotationApplier.applyOrientation(decision.targetOrientation)
                                 hasAppliedControl = true
                                 appliedNow = true
+                            } else if (!hasAppliedControl && execResult.outcome is ProbeOutcome.FaceMatched) {
+                                val gravityDisagrees = proposedGravity != null && proposedGravity != decision.targetOrientation
+                                if (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE) {
+                                    rotationApplier.applyOrientation(decision.targetOrientation)
+                                    hasAppliedControl = true
+                                    appliedNow = true
+                                }
                             }
-                        }
-                        _isYieldedToSystem.value = false
-                        yieldedNow = false
-                        if (appliedNow && displayOrientationProvider != null) {
-                            startPendingReapplyWatchdog(decision.targetOrientation)
-                        } else {
-                            clearPendingReapply()
+                            _isYieldedToSystem.value = false
+                            yieldedNow = false
+                            if (appliedNow && displayOrientationProvider != null) {
+                                startPendingReapplyWatchdog(decision.targetOrientation)
+                            } else {
+                                clearPendingReapply()
+                            }
                         }
                     }
                     is DecisionAction.YieldToSystem -> {
@@ -707,7 +917,7 @@ class RotationStateMachine(
                 meanLuma = execResult.meanLuma,
                 usedLowLightBoost = execResult.usedLowLightBoost,
                 outcome = execResult.outcome,
-                decisionSummary = decision.summary,
+                decisionSummary = finalSummary,
                 cameraId = execResult.cameraId,
                 displayProfile = execResult.displayProfile,
                 yieldedToSystem = yieldedNow,
@@ -979,6 +1189,7 @@ class RotationStateMachine(
             st != ServiceState.DEGRADED &&
             st != ServiceState.PAUSED_SCREEN_OFF &&
             !_isYieldedToSystem.value &&
+            _activeForegroundOverride.value == EffectiveForegroundOverride.None &&
             !externalCameraBusy &&
             preconditions.isScreenInteractive()
     }
@@ -1001,6 +1212,7 @@ class RotationStateMachine(
     }
 
     companion object {
+        private const val FOLD_TRANSITION_RECHECK_DELAY_MS = 550L
         private const val CAMERA_RELEASE_RECHECK_DELAY_MS = 450L
         private const val REAPPLY_VERIFY_DELAY_MS = 350L
         private const val REAPPLY_INTERVAL_MS = 900L

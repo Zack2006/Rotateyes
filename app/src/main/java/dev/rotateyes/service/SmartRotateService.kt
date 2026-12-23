@@ -136,7 +136,9 @@ class SmartRotateService : Service() {
             container.anatomyVerifier.initialize()
         }
 
-        val initialOrientation = container.currentDisplayOrientation()
+        val initialGeometry = container.currentDisplayGeometry()
+        val initialOrientation = initialGeometry.currentOrientation
+        var lastFoldProfile = initialGeometry.foldProfile
         container.cameraAvailabilityTracker.settingsProvider = { container.settings.value }
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = { busy ->
             container.stateMachine.onExternalCameraBusyChanged(
@@ -146,12 +148,18 @@ class SmartRotateService : Service() {
         }
         container.cameraAvailabilityTracker.start()
         container.attachRotationController(initialOrientation)
-        container.stateMachine.start(initialOrientation)
+        container.stateMachine.start(
+            initialOrientation = initialOrientation,
+            initialFoldProfile = initialGeometry.foldProfile
+        )
 
         val gMon = GravityMonitor(
             context = this,
             currentOrientationProvider = { container.stateMachine.currentOrientation.value },
-            allowReversePortraitProvider = { container.settings.value.allowReversePortrait },
+            allowReversePortraitProvider = {
+                container.currentDisplayGeometry()
+                    .shouldAllowRotation180(container.settings.value.allowReversePortrait)
+            },
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
             settlementConfigProvider = {
                 val p = container.settings.value.sensitivityProfile
@@ -190,7 +198,18 @@ class SmartRotateService : Service() {
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                    container.stateMachine.onDisplayChangeHint()
+                    val liveGeo = container.currentDisplayGeometry()
+                    if (liveGeo.foldProfile != lastFoldProfile) {
+                        lastFoldProfile = liveGeo.foldProfile
+                        container.onFoldProfileChanged(liveGeo.foldProfile)
+                        container.stateMachine.onFoldProfileChanged(
+                            newProfile = liveGeo.foldProfile,
+                            liveOrientation = liveGeo.currentOrientation,
+                            proposedGravity = gravityMonitor?.latestProposedOrientation
+                        )
+                    } else {
+                        container.stateMachine.onDisplayChangeHint()
+                    }
                 }
             }
         }
@@ -325,12 +344,24 @@ class SmartRotateService : Service() {
         )
 
         val yielded = container.stateMachine.isYieldedToSystem.value
-        val modeTag = if (yielded) "系统接管" else container.stateMachine.currentOrientation.value.shortLabel
+        val activeOverride = container.stateMachine.activeForegroundOverride.value
+        val liveGeo = container.currentDisplayGeometry()
+        val modeTag = when {
+            activeOverride != dev.rotateyes.core.display.EffectiveForegroundOverride.None ->
+                activeOverride.shortLabelZh()
+            yielded -> "系统接管"
+            else -> container.stateMachine.currentOrientation.value.shortLabelForDisplay(liveGeo.isNaturalLandscape)
+        }
         val summaryLine = report?.decisionSummary ?: state.labelZh
 
         val bigText = buildString {
             append("状态：${state.labelZh}")
-            if (yielded) append("（低置信/暗光，已交还系统原生决定）")
+            if (activeOverride != dev.rotateyes.core.display.EffectiveForegroundOverride.None) {
+                append("（当前规则：${activeOverride.shortLabelZh()}）")
+            } else if (yielded) {
+                append("（低置信/暗光，已交还系统原生决定）")
+            }
+            append("\n通道：${container.currentActiveBackendLabel()}")
             if (report != null) {
                 if (report.cameraId.isNotBlank()) {
                     append("\n设备：${report.displayProfile.labelZh} · 前摄 #${report.cameraId} (${report.sensorOrientationDeg}°)")

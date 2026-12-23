@@ -35,6 +35,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.SmartRotateService
 import dev.rotateyes.service.SmartRotateTileService
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -46,7 +47,8 @@ data class PermissionSnapshot(
     val notificationsGranted: Boolean,
     val writeSettingsGranted: Boolean,
     val overlayGranted: Boolean,
-    val ignoringBatteryOptimizations: Boolean
+    val ignoringBatteryOptimizations: Boolean,
+    val accessibilityGuardEnabled: Boolean
 )
 
 class MainActivity : ComponentActivity() {
@@ -58,7 +60,8 @@ class MainActivity : ComponentActivity() {
             notificationsGranted = false,
             writeSettingsGranted = false,
             overlayGranted = false,
-            ignoringBatteryOptimizations = false
+            ignoringBatteryOptimizations = false,
+            accessibilityGuardEnabled = false
         )
     )
     private var selectedTab by mutableIntStateOf(0)
@@ -137,7 +140,10 @@ class MainActivity : ComponentActivity() {
                                 Uri.parse("package:$packageName")
                             )
                         )
-                    }
+                    },
+                    onRequestAutoStart = { openOemAutoStartSettings() },
+                    onRequestAccessibilityGuard = { openAccessibilitySettings() },
+                    onOpenAppDetails = { openAppDetailsSettings() }
                 )
             }
         }
@@ -159,6 +165,109 @@ class MainActivity : ComponentActivity() {
         val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager ?: return
         am.appTasks.forEach { task ->
             runCatching { task.setExcludeFromRecents(exclude) }
+        }
+    }
+
+    /**
+     * Jumps directly to OEM background AutoStart settings (Xiaomi HyperOS/MIUI, Honor/Huawei,
+     * OPPO/OnePlus/Realme, vivo/iQOO, Samsung), falling back gracefully to system App Info
+     * (where HyperOS also exposes the AutoStart toggle right on the page).
+     */
+    private fun openOemAutoStartSettings() {
+        val candidates = listOf(
+            // Xiaomi HyperOS / MIUI direct AutoStart management list
+            Intent().setComponent(
+                ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )
+            ),
+            // Xiaomi HyperOS / MIUI app-specific permission & autostart editor
+            Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", packageName),
+            // Honor / Huawei
+            Intent().setComponent(
+                ComponentName(
+                    "com.hihonor.systemmanager",
+                    "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                )
+            ),
+            Intent().setComponent(
+                ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                )
+            ),
+            // OPPO / OnePlus / Realme (ColorOS)
+            Intent().setComponent(
+                ComponentName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+                )
+            ),
+            Intent().setComponent(
+                ComponentName(
+                    "com.oplus.safecenter",
+                    "com.oplus.safecenter.permission.startup.StartupAppListActivity"
+                )
+            ),
+            // vivo / iQOO (OriginOS)
+            Intent().setComponent(
+                ComponentName(
+                    "com.iqoo.secure",
+                    "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"
+                )
+            ),
+            // Samsung
+            Intent().setComponent(
+                ComponentName(
+                    "com.samsung.android.lool",
+                    "com.samsung.android.sm.battery.ui.BatteryActivity"
+                )
+            )
+        )
+
+        for (intent in candidates) {
+            val launched = runCatching {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) return
+        }
+
+        // Universal fallback: App Info page (also contains AutoStart on HyperOS/ColorOS/OriginOS)
+        openAppDetailsSettings()
+        Toast.makeText(
+            this,
+            "请在应用详情中开启「自启动」与无限制省电策略",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun openAccessibilitySettings() {
+        val ok = runCatching {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            openAppDetailsSettings()
+        } else {
+            Toast.makeText(
+                this,
+                "请在「已下载的应用」中开启「Rotateyes 桌面防乱序感知」（若提示受限设置，先去应用详情右上角允许受限设置）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
         }
     }
 
@@ -210,13 +319,15 @@ class MainActivity : ComponentActivity() {
         val overlayGranted = Settings.canDrawOverlays(this)
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
+        val accessibilityGuard = LauncherGuardAccessibilityService.isEnabledInSettings(this)
 
         permissionSnapshot = PermissionSnapshot(
             cameraGranted = cameraGranted,
             notificationsGranted = notificationsGranted,
             writeSettingsGranted = writeSettingsGranted,
             overlayGranted = overlayGranted,
-            ignoringBatteryOptimizations = ignoringBattery
+            ignoringBatteryOptimizations = ignoringBattery,
+            accessibilityGuardEnabled = accessibilityGuard
         )
     }
 }

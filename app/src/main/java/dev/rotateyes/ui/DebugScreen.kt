@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -20,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -31,7 +33,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -51,6 +56,9 @@ import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
+import dev.rotateyes.service.LauncherGuardAccessibilityService
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 
 @Composable
@@ -62,13 +70,23 @@ fun DebugDiagnosticScreen(
 ) {
     val state by container.stateMachine.state.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
+    val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val busy = state == ServiceState.CAPTURING || state == ServiceState.INFERRING
+    val scope = rememberCoroutineScope()
 
-    val frontCameras = remember(lastReport?.timestampMs) {
+    var diagRefreshTick by remember { mutableIntStateOf(0) }
+
+    val frontCameras = remember(lastReport?.timestampMs, diagRefreshTick) {
         container.cameraAvailabilityTracker.listFrontCameras()
     }
-    val displayProfile = remember(lastReport?.timestampMs) {
-        container.cameraAvailabilityTracker.currentDisplayProfile()
+    val displayGeo = remember(lastReport?.timestampMs, diagRefreshTick) {
+        container.currentDisplayGeometry()
+    }
+    val sysRotSnapshot = remember(lastReport?.timestampMs, diagRefreshTick) {
+        container.readSystemRotationSnapshot()
+    }
+    val backendLabel = remember(lastReport?.timestampMs, diagRefreshTick) {
+        container.currentActiveBackendLabel()
     }
 
     // Automatically scrub and free any RAM-only diagnostic preview image when leaving this tab
@@ -85,12 +103,12 @@ fun DebugDiagnosticScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "真机视觉校准与正反解剖校验（V0.4）",
+            text = "真机视觉校准与折叠屏旋转诊断（V0.4.1）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace（含双耳）+ 478 点 FaceMesh（额头/眉眼/鼻/嘴唇/下巴），自动适配折叠屏展开内屏与外屏前摄。",
+            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace（含双耳）+ 478 点 FaceMesh（额头/眉眼/鼻/嘴唇/下巴），自动适配折叠屏内外屏与自然横屏大屏。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -125,11 +143,94 @@ fun DebugDiagnosticScreen(
             }
         }
 
+        // Live Foldable Display Geometry & Rotation Controller Diagnostics (for Xiaomi 18 Fold / HyperOS verification)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "屏幕几何与旋转通道实时诊断",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedButton(
+                        onClick = { diagRefreshTick++ },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("刷新", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                MetricLine(
+                    "逻辑屏尺寸 / swDp",
+                    "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
+                )
+                MetricLine(
+                    "折叠形态 / 自然方向",
+                    "${displayGeo.foldProfile.labelZh} · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}${if (displayGeo.isLargeScreen) " (≥600dp)" else ""}"
+                )
+                MetricLine(
+                    "当前 Display.rotation",
+                    "${displayGeo.currentOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (rot=${displayGeo.currentOrientation.surfaceRotation})"
+                )
+                MetricLine(
+                    "System AUTO / USER_ROT",
+                    "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
+                )
+                MetricLine("当前接管通道", backendLabel)
+                MetricLine("桌面防乱序无障碍", if (accessibilityLive) "运行中" else "未开启")
+
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "一键直测当前屏幕旋转通道（测试后会延时 350ms 自动回读上方状态）：",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ScreenOrientation.entries.forEach { target ->
+                        OutlinedButton(
+                            onClick = {
+                                container.applyDiagnosticOrientation(target)
+                                scope.launch {
+                                    delay(350L)
+                                    diagRefreshTick++
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
+                        ) {
+                            Text("${target.degrees}°", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            container.yieldDiagnosticRotation()
+                            scope.launch {
+                                delay(250L)
+                                diagRefreshTick++
+                            }
+                        },
+                        modifier = Modifier.weight(1.2f),
+                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
+                    ) {
+                        Text("交还", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+
         // Foldable & multi-front-camera hardware status
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "前摄硬件状态（当前：${displayProfile.labelZh}）",
+                    text = "前摄硬件状态（当前：${displayGeo.foldProfile.labelZh}）",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -300,7 +401,8 @@ fun DebugDiagnosticScreen(
             if (report.orientationScores.isNotEmpty()) {
                 FourWayScoreboardCard(
                     scores = report.orientationScores,
-                    winningOrientation = winningOrientation
+                    winningOrientation = winningOrientation,
+                    isNaturalLandscape = displayGeo.isNaturalLandscape
                 )
             }
 
@@ -321,12 +423,18 @@ fun DebugDiagnosticScreen(
                     MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
                     when (val o = report.outcome) {
                         is ProbeOutcome.FaceMatched -> {
-                            MetricLine("胜出方向 / 旋转角", "${o.orientation.labelZh} / ${o.cwRotateDeg}°")
+                            MetricLine(
+                                "胜出方向 / 旋转角",
+                                "${o.orientation.labelForDisplay(displayGeo.isNaturalLandscape)} / ${o.cwRotateDeg}°"
+                            )
                             MetricLine("综合分 / 领先180°优势", "${"%.3f".format(o.fusedScore)} / +${"%.3f".format(o.marginVsOpposite)}")
                             MetricLine("残余歪头角 (Roll)", "${"%.2f".format(o.residualRollDeg)}°")
                         }
                         is ProbeOutcome.InRollDeadzone -> {
-                            MetricLine("死区候选方向", "${o.candidateOrientation.labelZh} / ${o.cwRotateDeg}°")
+                            MetricLine(
+                                "死区候选方向",
+                                "${o.candidateOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} / ${o.cwRotateDeg}°"
+                            )
                             MetricLine("残余歪头角 (Roll)", "${"%.2f".format(o.residualRollDeg)}°")
                         }
                         is ProbeOutcome.Ambiguous180 -> {
@@ -353,7 +461,8 @@ fun DebugDiagnosticScreen(
 @Composable
 private fun FourWayScoreboardCard(
     scores: List<OrientationScoreCard>,
-    winningOrientation: ScreenOrientation?
+    winningOrientation: ScreenOrientation?,
+    isNaturalLandscape: Boolean
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -381,7 +490,7 @@ private fun FourWayScoreboardCard(
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        text = (if (isWin) "★ " else "   ") + card.orientation.shortLabel,
+                        text = (if (isWin) "★ " else "   ") + card.orientation.shortLabelForDisplay(isNaturalLandscape),
                         style = MaterialTheme.typography.bodySmall,
                         color = color,
                         fontWeight = weight,

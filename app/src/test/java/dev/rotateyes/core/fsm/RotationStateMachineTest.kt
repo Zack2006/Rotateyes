@@ -969,4 +969,262 @@ class RotationStateMachineTest {
         assertEquals(ScreenOrientation.LANDSCAPE, liveDisplayOrientation)
         assertEquals("Normal successful rotation must NEVER trigger reapply nudges", 0, reapplyCalls)
     }
+
+    @Test
+    fun foldableUnfoldTransition_recalibratesAndReassertsWhenControllerLostLock() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        val reasons = mutableListOf<TriggerReason>()
+        var controllerNeedsReassert = true
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 90,
+                    captureMs = 180L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 95f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.PORTRAIT, // Same ROTATION_0 as current live display!
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 90
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                    controllerNeedsReassert = false
+                }
+
+                override fun needsReassert(desiredOrientation: ScreenOrientation): Boolean =
+                    controllerNeedsReassert
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { ScreenOrientation.PORTRAIT }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 600L))
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // User unfolds Xiaomi 18 Fold -> OS flips ACCELEROMETER_ROTATION back to 1 (needsReassert=true)
+        controllerNeedsReassert = true
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.PORTRAIT
+        )
+        advanceTimeBy(600L)
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), reasons)
+        assertEquals(
+            "Must re-assert rotation control on unfolded inner screen even when target == current",
+            listOf(ScreenOrientation.PORTRAIT),
+            applied
+        )
+    }
+
+    @Test
+    fun outerScreenLauncherGuard_suspendsSidewaysRecentsAndRestoresOnAppOpenZeroCamera() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        var launcherSuspends = 0
+        var probeCount = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 140L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 100f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 1.5f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                }
+
+                override fun suspendForLauncher(lockNatural: Boolean) {
+                    if (lockNatural) launcherSuspends++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                launcherRotationPolicy = dev.rotateyes.core.model.LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // Side-lying inside Chrome -> rotates to LANDSCAPE
+        fsm.onForegroundAppChanged("com.android.chrome", isHomeOrRecents = false)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 80f,
+                peakExcursionDeg = 80f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), applied)
+        assertEquals(1, probeCount)
+
+        // Swipe up to HyperOS Recents/Home -> immediately suspends sideways landscape & locks 0°
+        fsm.onForegroundAppChanged("com.miui.home", isHomeOrRecents = true)
+        assertTrue(fsm.isLauncherGuarded.value)
+        assertEquals(1, launcherSuspends)
+
+        // Tap WeChat from Recents -> immediately restores LANDSCAPE with ZERO extra camera opens!
+        fsm.onForegroundAppChanged("com.tencent.mm", isHomeOrRecents = false)
+        assertFalse(fsm.isLauncherGuarded.value)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.LANDSCAPE), applied)
+        assertEquals("Restoring orientation after leaving Home must open 0 cameras", 1, probeCount)
+    }
+
+    @Test
+    fun perAppRules_whitelistGyroAndFixedDirectionSuspendProbesAndRestoreOnExit() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        var yieldCount = 0
+        var forceGyroCount = 0
+        var probeCount = 0
+        var liveDisplay = ScreenOrientation.REVERSE_LANDSCAPE
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.REVERSE_LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 180
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                    liveDisplay = orientation
+                }
+
+                override fun forceSystemAutoRotate() {
+                    forceGyroCount++
+                }
+
+                override fun yieldToSystem() {
+                    yieldCount++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf(
+                    "com.game.left" to dev.rotateyes.core.model.AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                    "com.bank.native" to dev.rotateyes.core.model.AppRotationRule.SYSTEM_NATIVE,
+                    "com.video.gyro" to dev.rotateyes.core.model.AppRotationRule.SYSTEM_AUTO_ROTATE,
+                    "com.reader.lock" to dev.rotateyes.core.model.AppRotationRule.LOCK_CURRENT
+                ),
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // Establish AI orientation = REVERSE_LANDSCAPE in a normal app
+        fsm.onForegroundAppChanged("com.normal.app", isHomeOrRecents = false)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(1, probeCount)
+        assertEquals(listOf(ScreenOrientation.REVERSE_LANDSCAPE), applied)
+
+        // 1. Open game with FORCE_LANDSCAPE_LEFT -> immediately forces LANDSCAPE (90°), 0 camera probes!
+        fsm.onForegroundAppChanged("com.game.left", isHomeOrRecents = false)
+        assertEquals(ScreenOrientation.LANDSCAPE, applied.last())
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 90f,
+                peakExcursionDeg = 90f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Motion inside fixed-direction game must not wake camera", 1, probeCount)
+
+        // 2. Open whitelisted banking app (SYSTEM_NATIVE) -> yields to OS
+        fsm.onForegroundAppChanged("com.bank.native", isHomeOrRecents = false)
+        assertEquals(1, yieldCount)
+
+        // 3. Open video app (SYSTEM_AUTO_ROTATE) -> forces gyroscope
+        fsm.onForegroundAppChanged("com.video.gyro", isHomeOrRecents = false)
+        assertEquals(1, forceGyroCount)
+
+        // 4. Open reader (LOCK_CURRENT) -> locks liveDisplay (currently LANDSCAPE)
+        fsm.onForegroundAppChanged("com.reader.lock", isHomeOrRecents = false)
+        assertEquals(ScreenOrientation.LANDSCAPE, applied.last())
+
+        // 5. Return to normal DEFAULT app -> seamlessly restores AI orientation (REVERSE_LANDSCAPE)
+        fsm.onForegroundAppChanged("com.normal.app", isHomeOrRecents = false)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, applied.last())
+        assertEquals(1, probeCount)
+    }
 }

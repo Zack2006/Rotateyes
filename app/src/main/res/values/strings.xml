@@ -7,4 +7,6 @@
     <string name="notif_channel_status_desc">可选常驻通知，实时显示当前运行状态、激活前摄、四向判定与识别耗时</string>
     <string name="notif_channel_alert_name">服务恢复提醒</string>
     <string name="notif_channel_alert_desc">当系统回收后台服务时提醒一键恢复</string>
+    <string name="accessibility_launcher_guard_label">Rotateyes 桌面防乱序感知</string>
+    <string name="accessibility_launcher_guard_desc">仅监听前台窗口切换包名以识别系统桌面与多任务界面（零读取屏幕文字与界面内容），防止外屏/直板机桌面与多任务被强行横屏错乱，切回应用瞬间自动恢复方向。</string>
 </resources>

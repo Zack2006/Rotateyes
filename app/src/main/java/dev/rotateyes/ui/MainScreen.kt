@@ -2,6 +2,7 @@ package dev.rotateyes.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,11 +14,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
@@ -32,6 +35,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -45,14 +49,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
+import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.FrontCameraInfo
+import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.RotationMode
+import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.launch
+import kotlin.math.round
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,8 +77,14 @@ fun RotateyesAppScaffold(
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
     onRequestOverlay: () -> Unit,
-    onRequestBatteryExemption: () -> Unit
+    onRequestBatteryExemption: () -> Unit,
+    onRequestAutoStart: () -> Unit,
+    onRequestAccessibilityGuard: () -> Unit,
+    onOpenAppDetails: () -> Unit
 ) {
+    val settings by container.settings.collectAsStateWithLifecycle()
+    val customRuleCount = settings.perAppRules.size
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -76,7 +92,7 @@ fun RotateyesAppScaffold(
                     Column {
                         Text("Rotateyes", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "100% 本地离线 · 零联网权限 · 折叠屏双前摄 · 三模型防倒立",
+                            text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -93,6 +109,12 @@ fun RotateyesAppScaffold(
                     label = { Text("控制面板") }
                 )
                 NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { onSelectTab(2) },
+                    icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
+                    label = { Text(if (customRuleCount > 0) "应用规则($customRuleCount)" else "应用规则") }
+                )
+                NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { onSelectTab(1) },
                     icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
@@ -101,8 +123,8 @@ fun RotateyesAppScaffold(
             }
         }
     ) { innerPadding ->
-        if (selectedTab == 0) {
-            MainControlScreen(
+        when (selectedTab) {
+            0 -> MainControlScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
@@ -114,10 +136,22 @@ fun RotateyesAppScaffold(
                 onRequestNotifications = onRequestNotifications,
                 onRequestWriteSettings = onRequestWriteSettings,
                 onRequestOverlay = onRequestOverlay,
-                onRequestBatteryExemption = onRequestBatteryExemption
+                onRequestBatteryExemption = onRequestBatteryExemption,
+                onRequestAutoStart = onRequestAutoStart,
+                onRequestAccessibilityGuard = onRequestAccessibilityGuard,
+                onOpenAppDetails = onOpenAppDetails
             )
-        } else {
-            DebugDiagnosticScreen(
+            2 -> AppRulesScreen(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                container = container,
+                permissions = permissions,
+                onRequestAccessibilityGuard = onRequestAccessibilityGuard,
+                onRequestWriteSettings = onRequestWriteSettings,
+                onOpenAppDetails = onOpenAppDetails
+            )
+            else -> DebugDiagnosticScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
@@ -140,26 +174,34 @@ private fun MainControlScreen(
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
     onRequestOverlay: () -> Unit,
-    onRequestBatteryExemption: () -> Unit
+    onRequestBatteryExemption: () -> Unit,
+    onRequestAutoStart: () -> Unit,
+    onRequestAccessibilityGuard: () -> Unit,
+    onOpenAppDetails: () -> Unit
 ) {
     val settings by container.settings.collectAsStateWithLifecycle()
     val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
     val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
     val isYielded by container.stateMachine.isYieldedToSystem.collectAsStateWithLifecycle()
+    val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
+    val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+
+    val accessibilityEnabled = permissions.accessibilityGuardEnabled || accessibilityLive
 
     val frontCameras = remember(serviceState, lastReport?.timestampMs) {
         container.cameraAvailabilityTracker.listFrontCameras()
     }
-    val displayProfile = remember(serviceState, lastReport?.timestampMs) {
-        container.cameraAvailabilityTracker.currentDisplayProfile()
+    val displayGeometry = remember(serviceState, lastReport?.timestampMs, currentOrientation) {
+        container.currentDisplayGeometry()
     }
+    val displayProfile = displayGeometry.foldProfile
 
     val isRunning = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
     val rotationPermReady = when (settings.rotationMode) {
         RotationMode.SYSTEM_SETTINGS -> permissions.writeSettingsGranted
-        RotationMode.OVERLAY_FORCE -> permissions.overlayGranted
+        RotationMode.OVERLAY_FORCE -> permissions.overlayGranted || (displayGeometry.isLargeScreen && permissions.writeSettingsGranted)
     }
     val canStart = permissions.cameraGranted && rotationPermReady
 
@@ -200,14 +242,20 @@ private fun MainControlScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(4.dp))
-                        val controlStatus = if (isRunning && isYielded) {
-                            "已交还系统原生控制（不干涉）"
-                        } else {
-                            "当前方向：${currentOrientation.labelZh}"
+                        val controlStatus = when {
+                            isRunning && activeOverride != EffectiveForegroundOverride.None ->
+                                activeOverride.shortLabelZh()
+                            isRunning && isYielded -> "已交还系统原生控制（不干涉）"
+                            else -> "当前方向：${currentOrientation.labelForDisplay(displayGeometry.isNaturalLandscape)}"
                         }
                         Text(
                             text = "状态：${serviceState.labelZh} · $controlStatus",
                             style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "屏幕：${displayProfile.labelZh}（${displayGeometry.widthPx}×${displayGeometry.heightPx}${if (displayGeometry.isNaturalLandscape) " · 自然横屏" else ""}）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Switch(
@@ -275,16 +323,59 @@ private fun MainControlScreen(
             }
         }
 
-        // Permissions checklist card
+        // Permissions & onboarding checklist card (including OEM AutoStart & optional Launcher Guard)
         PermissionsCard(
             settings = settings,
             permissions = permissions,
+            accessibilityEnabled = accessibilityEnabled,
             onRequestCamera = onRequestCamera,
             onRequestNotifications = onRequestNotifications,
             onRequestWriteSettings = onRequestWriteSettings,
             onRequestOverlay = onRequestOverlay,
-            onRequestBatteryExemption = onRequestBatteryExemption
+            onRequestBatteryExemption = onRequestBatteryExemption,
+            onRequestAutoStart = onRequestAutoStart,
+            onRequestAccessibilityGuard = onRequestAccessibilityGuard,
+            onOpenAppDetails = onOpenAppDetails
         )
+
+        // Launcher & Recents anti-glitch policy card
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("桌面与多任务防乱序策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (accessibilityEnabled) {
+                        "桌面防乱序感知已就绪：退回桌面/多任务时将在 10ms 内按下方规则自动处理，点开应用瞬间恢复方向（0 相机唤醒）。"
+                    } else {
+                        "提示：在温和模式下系统会自带桌面保护；若使用强力悬浮窗模式或希望彻底禁止外屏多任务横竖错乱，请在上方权限清单开启可选「桌面防乱序感知（无障碍）」。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (accessibilityEnabled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                LauncherRotationPolicy.entries.forEach { policy ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = settings.launcherRotationPolicy == policy,
+                            onClick = { scope.launch { container.settingsRepository.setLauncherRotationPolicy(policy) } }
+                        )
+                        Column(modifier = Modifier.padding(start = 6.dp)) {
+                            Text(policy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                policy.descZh,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         // Notification, background recents, and foldable camera card
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -349,6 +440,13 @@ private fun MainControlScreen(
                         }
                     }
                 }
+                if (settings.rotationMode == RotationMode.OVERLAY_FORCE && !permissions.writeSettingsGranted) {
+                    Text(
+                        text = "折叠屏重要提示：Android 16/17 在展开大屏（≥600dp，如小米 18 Fold 内屏）会系统级屏蔽悬浮窗固定方向请求。请同时授予上方「修改系统设置 WRITE_SETTINGS」，Rotateyes 将在展开内屏自动桥接系统 USER_ROTATION 接管方向。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
         }
 
@@ -381,10 +479,10 @@ private fun MainControlScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    androidx.compose.material3.Slider(
+                    Slider(
                         value = profile.level.toFloat(),
                         onValueChange = { raw ->
-                            val target = dev.rotateyes.core.model.SensitivityProfile.fromLevel(kotlin.math.round(raw).toInt())
+                            val target = SensitivityProfile.fromLevel(round(raw).toInt())
                             if (target != profile) {
                                 scope.launch { container.settingsRepository.setSensitivityProfile(target) }
                             }
@@ -405,13 +503,13 @@ private fun MainControlScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        dev.rotateyes.core.model.SensitivityProfile.entries.forEach { tier ->
+                        SensitivityProfile.entries.forEach { tier ->
                             val selected = tier == profile
                             if (selected) {
                                 FilledTonalButton(
                                     onClick = { scope.launch { container.settingsRepository.setSensitivityProfile(tier) } },
                                     modifier = Modifier.weight(1f),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp, vertical = 6.dp)
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
                                 ) {
                                     Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
                                 }
@@ -419,7 +517,7 @@ private fun MainControlScreen(
                                 OutlinedButton(
                                     onClick = { scope.launch { container.settingsRepository.setSensitivityProfile(tier) } },
                                     modifier = Modifier.weight(1f),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp, vertical = 6.dp)
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
                                 ) {
                                     Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
                                 }
@@ -452,7 +550,7 @@ private fun MainControlScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
-                dev.rotateyes.core.model.CameraBusyPolicy.entries.forEach { busyPolicy ->
+                CameraBusyPolicy.entries.forEach { busyPolicy ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -516,8 +614,8 @@ private fun MainControlScreen(
                 )
 
                 SettingToggleRow(
-                    title = "允许 180° 倒置竖屏",
-                    subtitle = "默认关闭，开启后倒拿手机也能翻转",
+                    title = "允许外屏/直板 180° 倒置竖屏",
+                    subtitle = "默认关闭（折叠屏展开内屏与自然横屏设备已自动开放四向旋转，无需开启此项）",
                     checked = settings.allowReversePortrait,
                     onCheckedChange = { scope.launch { container.settingsRepository.setAllowReversePortrait(it) } }
                 )
@@ -618,15 +716,19 @@ private fun CameraChoiceRow(
 private fun PermissionsCard(
     settings: AppSettings,
     permissions: PermissionSnapshot,
+    accessibilityEnabled: Boolean,
     onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
     onRequestOverlay: () -> Unit,
-    onRequestBatteryExemption: () -> Unit
+    onRequestBatteryExemption: () -> Unit,
+    onRequestAutoStart: () -> Unit,
+    onRequestAccessibilityGuard: () -> Unit,
+    onOpenAppDetails: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("权限状态", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("权限与新手引导清单", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
             PermissionRow(
                 title = "前置摄像头（必需）",
@@ -636,15 +738,17 @@ private fun PermissionsCard(
             )
 
             PermissionRow(
-                title = "修改系统设置 WRITE_SETTINGS" + if (settings.rotationMode == RotationMode.SYSTEM_SETTINGS) "（当前模式必需）" else "（温和模式用）",
-                subtitle = "用于写入系统 USER_ROTATION，暗光交还系统时自动还原",
+                title = "修改系统设置 WRITE_SETTINGS" +
+                    if (settings.rotationMode == RotationMode.SYSTEM_SETTINGS) "（当前模式必需）" else "（折叠屏展开大屏必需）",
+                subtitle = "用于写入系统 USER_ROTATION；折叠屏展开内屏（≥600dp）亦需此权限绕过系统悬浮窗屏蔽",
                 granted = permissions.writeSettingsGranted,
                 onGrant = onRequestWriteSettings
             )
 
             PermissionRow(
-                title = "悬浮窗权限 SYSTEM_ALERT_WINDOW" + if (settings.rotationMode == RotationMode.OVERLAY_FORCE) "（当前模式必需）" else "（仅强锁模式用）",
-                subtitle = "仅在开启强力悬浮窗模式时使用，暗光交还系统时自动撤除",
+                title = "悬浮窗权限 SYSTEM_ALERT_WINDOW" +
+                    if (settings.rotationMode == RotationMode.OVERLAY_FORCE) "（当前模式必需）" else "（仅强锁小屏用）",
+                subtitle = "仅在开启强力悬浮窗模式时覆盖锁死竖屏的应用，退回桌面或暗光时自动撤除",
                 granted = permissions.overlayGranted,
                 onGrant = onRequestOverlay
             )
@@ -657,11 +761,88 @@ private fun PermissionsCard(
             )
 
             PermissionRow(
-                title = "忽略电池优化（推荐）",
-                subtitle = "防止国产系统在后台回收传感器监听服务",
+                title = "忽略电池优化 / 无限制省电（推荐）",
+                subtitle = "防止国产系统在息屏或后台回收传感器监听服务",
                 granted = permissions.ignoringBatteryOptimizations,
                 onGrant = onRequestBatteryExemption
             )
+
+            // OEM AutoStart deep-link jump (HyperOS / MIUI / ColorOS / OriginOS / Harmony / OneUI)
+            ActionJumpRow(
+                title = "添加到后台自启动（国产系统防杀推荐）",
+                subtitle = "直达小米澎湃 OS 等系统自启动设置页，避免清理后台或息屏后被系统强杀",
+                buttonLabel = "去开启",
+                onClick = onRequestAutoStart
+            )
+
+            // Optional zero-content Accessibility Launcher/Recents guard
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                PermissionRow(
+                    title = "桌面防乱序感知 · 无障碍（可选推荐）",
+                    subtitle = "零读取屏幕内容（仅识别前台是否进入桌面/多任务），防止外屏多任务横竖错乱，点开应用 10ms 恢复方向",
+                    granted = accessibilityEnabled,
+                    onGrant = onRequestAccessibilityGuard,
+                    actionLabel = "去开启"
+                )
+                if (!accessibilityEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "侧载安装若提示「受限设置」，先点右侧打开应用详情 → 右上角更多 → 允许受限设置",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        OutlinedButton(
+                            onClick = onOpenAppDetails,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("应用详情", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionJumpRow(
+    title: String,
+    subtitle: String,
+    buttonLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Settings,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column {
+                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedButton(onClick = onClick) {
+            Text(buttonLabel)
         }
     }
 }
@@ -671,7 +852,8 @@ private fun PermissionRow(
     title: String,
     subtitle: String,
     granted: Boolean,
-    onGrant: () -> Unit
+    onGrant: () -> Unit,
+    actionLabel: String = "去授权"
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -700,7 +882,7 @@ private fun PermissionRow(
         if (!granted) {
             Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(onClick = onGrant) {
-                Text("去授权")
+                Text(actionLabel)
             }
         }
     }

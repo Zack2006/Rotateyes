@@ -119,17 +119,25 @@ class CameraAvailabilityTracker(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    fun currentDisplayProfile(): DisplayFoldProfile {
+    fun currentDisplayGeometry(): dev.rotateyes.core.display.DisplayGeometry {
         val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
-            ?: return DisplayFoldProfile.OUTER_OR_SLAB
+            ?: return dev.rotateyes.core.display.DisplayGeometry.fromMetrics(
+                1080,
+                2400,
+                2.75f,
+                android.view.Surface.ROTATION_0
+            )
         val metrics = DisplayMetrics()
         display.getRealMetrics(metrics)
-        return FoldableCameraSelector.classifyDisplayProfile(
+        return dev.rotateyes.core.display.DisplayGeometry.fromMetrics(
             widthPx = metrics.widthPixels,
             heightPx = metrics.heightPixels,
-            density = metrics.density
+            density = metrics.density,
+            surfaceRotation = display.rotation
         )
     }
+
+    fun currentDisplayProfile(): DisplayFoldProfile = currentDisplayGeometry().foldProfile
 
     fun isFrontCameraAvailable(settings: AppSettings = AppSettings()): Boolean {
         val fronts = listFrontCameras()

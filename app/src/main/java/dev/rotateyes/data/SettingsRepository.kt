@@ -8,9 +8,12 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.rotateyes.core.display.PerAppRuleCodec
+import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.RotationMode
 import dev.rotateyes.core.model.SensitivityProfile
 import kotlinx.coroutines.flow.Flow
@@ -25,6 +28,8 @@ class SettingsRepository(private val context: Context) {
         val SENSITIVITY_PROFILE = stringPreferencesKey("sensitivity_profile_v4")
         val CAMERA_BUSY_POLICY = stringPreferencesKey("camera_busy_policy_v4")
         val FALLBACK_POLICY_V4 = stringPreferencesKey("fallback_policy_v4")
+        val LAUNCHER_ROTATION_POLICY = stringPreferencesKey("launcher_rotation_policy_v41")
+        val PER_APP_RULES = stringPreferencesKey("per_app_rules_v41")
         val ALLOW_REVERSE_PORTRAIT = booleanPreferencesKey("allow_reverse_portrait")
         val RECHECK_ON_UNLOCK = booleanPreferencesKey("recheck_on_unlock")
         val LOW_LIGHT_BOOST = booleanPreferencesKey("low_light_boost")
@@ -52,6 +57,10 @@ class SettingsRepository(private val context: Context) {
             fallbackPolicy = prefs[Keys.FALLBACK_POLICY_V4]
                 ?.let { runCatching { FallbackPolicy.valueOf(it) }.getOrNull() }
                 ?: FallbackPolicy.YIELD_TO_SYSTEM,
+            launcherRotationPolicy = prefs[Keys.LAUNCHER_ROTATION_POLICY]
+                ?.let { runCatching { LauncherRotationPolicy.valueOf(it) }.getOrNull() }
+                ?: LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+            perAppRules = PerAppRuleCodec.decode(prefs[Keys.PER_APP_RULES]),
             allowReversePortrait = prefs[Keys.ALLOW_REVERSE_PORTRAIT] ?: false,
             recheckOnUnlock = prefs[Keys.RECHECK_ON_UNLOCK] ?: true,
             lowLightBoostEnabled = prefs[Keys.LOW_LIGHT_BOOST] ?: true,
@@ -84,6 +93,28 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setFallbackPolicy(policy: FallbackPolicy) {
         context.settingsDataStore.edit { it[Keys.FALLBACK_POLICY_V4] = policy.name }
+    }
+
+    suspend fun setLauncherRotationPolicy(policy: LauncherRotationPolicy) {
+        context.settingsDataStore.edit { it[Keys.LAUNCHER_ROTATION_POLICY] = policy.name }
+    }
+
+    suspend fun setPerAppRule(packageName: String, rule: AppRotationRule) {
+        context.settingsDataStore.edit { prefs ->
+            val map = PerAppRuleCodec.decode(prefs[Keys.PER_APP_RULES]).toMutableMap()
+            if (rule == AppRotationRule.DEFAULT) {
+                map.remove(packageName)
+            } else {
+                map[packageName] = rule
+            }
+            prefs[Keys.PER_APP_RULES] = PerAppRuleCodec.encode(map)
+        }
+    }
+
+    suspend fun clearAllPerAppRules() {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.PER_APP_RULES] = ""
+        }
     }
 
     suspend fun setAllowReversePortrait(enabled: Boolean) {

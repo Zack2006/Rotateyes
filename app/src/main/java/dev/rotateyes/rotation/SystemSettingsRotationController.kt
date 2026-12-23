@@ -1,28 +1,45 @@
 package dev.rotateyes.rotation
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.view.Surface
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.ScreenOrientation
 
+data class SystemRotationSnapshot(
+    val canWrite: Boolean,
+    val accelerometerRotation: Int?,
+    val userRotation: Int?
+)
+
 /**
- * Default gentle rotation controller using [Settings.System.USER_ROTATION] with
+ * Gentle rotation controller using [Settings.System.USER_ROTATION] with
  * [Settings.System.ACCELEROMETER_ROTATION] = 0 ONLY while actively asserting a face-verified orientation.
  *
- * Non-interference guarantee:
- * - On [attach], stays hands-off until a visual decision actively takes control.
- * - Right before transitioning into active control, snapshots the user's LIVE system
- *   [Settings.System.ACCELEROMETER_ROTATION] preference (auto-rotate ON or locked OFF).
- * - On [yieldToSystem] (e.g. dark bedroom / low confidence), immediately restores the user's
- *   exact system auto-rotate setting so Android's gyroscope or user's own lock takes over untouched.
+ * Foldable & Android 13-17 (HyperOS 4.0) hardening:
+ * - Tracks live [Settings.System.ACCELEROMETER_ROTATION] so foldable posture transitions
+ *   (DeviceStateAutoRotateSettingController switching auto-rotate back to 1 on unfold) are
+ *   detected via [needsReassert] and cleanly re-asserted.
+ * - Guards against the AOSP/OEM async `freezeRotation(-1)` race when transitioning
+ *   `ACCELEROMETER_ROTATION` from 1 -> 0 by writing USER_ROTATION before & after and performing
+ *   a single lightweight 120ms verification write if needed.
+ * - Resets per-posture saved snapshots on [onFoldProfileChanged] so folded/unfolded postures
+ *   never pollute each other's saved auto-rotate preference.
  */
 class SystemSettingsRotationController(
-    private val context: Context
+    private val context: Context,
+    private val displayOrientationProvider: (() -> ScreenOrientation)? = null
 ) : RotationController {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var savedAutoRotate: Int? = null
     private var savedUserRotation: Int? = null
+    private var desiredOrientation: ScreenOrientation? = null
     private var attached = false
     private var controlling = false
+    private var pendingVerifyRunnable: Runnable? = null
 
     override fun hasPermission(): Boolean = Settings.System.canWrite(context)
 
@@ -31,21 +48,79 @@ class SystemSettingsRotationController(
         attached = true
     }
 
+    override fun needsReassert(desiredOrientation: ScreenOrientation): Boolean {
+        if (!hasPermission()) return false
+        if (!controlling) return true
+        val resolver = context.contentResolver
+        val liveAuto = runCatching {
+            Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+        }.getOrNull()
+        val liveUserRot = runCatching {
+            Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+        }.getOrNull()
+        return liveAuto != 0 || liveUserRot != desiredOrientation.surfaceRotation
+    }
+
     override fun applyOrientation(orientation: ScreenOrientation) {
         if (!hasPermission()) return
+        cancelPendingVerify()
         val resolver = context.contentResolver
-        if (!controlling) {
-            savedAutoRotate = runCatching {
-                Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
-            }.getOrNull()
-            savedUserRotation = runCatching {
-                Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
-            }.getOrNull()
+        val liveAuto = runCatching {
+            Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+        }.getOrNull()
+        val liveUserRot = runCatching {
+            Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+        }.getOrNull()
+
+        if (!controlling || liveAuto == 1) {
+            if (savedAutoRotate == null) {
+                savedAutoRotate = liveAuto
+            }
+            if (savedUserRotation == null) {
+                savedUserRotation = liveUserRot
+            }
             controlling = true
         }
+        desiredOrientation = orientation
+
         runCatching {
+            // Write USER_ROTATION both before and after ACCELEROMETER_ROTATION=0 to minimize race
+            // against DisplayRotation.SettingsObserver / DeviceStateAutoRotateSettingController.
+            Settings.System.putInt(resolver, Settings.System.USER_ROTATION, orientation.surfaceRotation)
             Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
             Settings.System.putInt(resolver, Settings.System.USER_ROTATION, orientation.surfaceRotation)
+        }
+
+        // When transitioning ACCELEROMETER_ROTATION 1 -> 0 (very common right after unfolding),
+        // WindowManager may asynchronously run freezeRotation(-1) and overwrite USER_ROTATION back
+        // to the previous angle ~20-100ms later. Run ONE lightweight check at +120ms to re-assert.
+        if (liveAuto != 0) {
+            val verify = Runnable {
+                pendingVerifyRunnable = null
+                if (!controlling || desiredOrientation != orientation || !hasPermission()) return@Runnable
+                val curAuto = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+                }.getOrNull()
+                val curUserRot = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+                }.getOrNull()
+                val liveDisplay = displayOrientationProvider?.invoke()
+                if (curAuto != 0 || curUserRot != orientation.surfaceRotation) {
+                    runCatching {
+                        Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+                        Settings.System.putInt(resolver, Settings.System.USER_ROTATION, orientation.surfaceRotation)
+                    }
+                } else if (liveDisplay != null && liveDisplay != orientation) {
+                    // SettingsProvider deduplicates identical values; toggle through liveDisplay
+                    // (0 flicker) then target so WindowManager re-evaluates DisplayRotation.
+                    runCatching {
+                        Settings.System.putInt(resolver, Settings.System.USER_ROTATION, liveDisplay.surfaceRotation)
+                        Settings.System.putInt(resolver, Settings.System.USER_ROTATION, orientation.surfaceRotation)
+                    }
+                }
+            }
+            pendingVerifyRunnable = verify
+            mainHandler.postDelayed(verify, AUTO_ROTATE_TRANSITION_VERIFY_MS)
         }
     }
 
@@ -59,6 +134,7 @@ class SystemSettingsRotationController(
             applyOrientation(desiredOrientation)
             return
         }
+        this.desiredOrientation = desiredOrientation
         runCatching {
             Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
             val storedRot = runCatching {
@@ -75,7 +151,67 @@ class SystemSettingsRotationController(
         }
     }
 
+    override fun suspendForLauncher(lockNatural: Boolean) {
+        cancelPendingVerify()
+        if (!hasPermission()) return
+        if (!lockNatural) return
+        val resolver = context.contentResolver
+        if (!controlling) {
+            if (savedAutoRotate == null) {
+                savedAutoRotate = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+                }.getOrNull()
+            }
+            if (savedUserRotation == null) {
+                savedUserRotation = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+                }.getOrNull()
+            }
+            controlling = true
+        }
+        desiredOrientation = ScreenOrientation.PORTRAIT
+        runCatching {
+            Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+            Settings.System.putInt(resolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
+        }
+    }
+
+    override fun forceSystemAutoRotate() {
+        cancelPendingVerify()
+        if (!hasPermission()) return
+        val resolver = context.contentResolver
+        if (!controlling) {
+            if (savedAutoRotate == null) {
+                savedAutoRotate = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+                }.getOrNull()
+            }
+            if (savedUserRotation == null) {
+                savedUserRotation = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+                }.getOrNull()
+            }
+            controlling = true
+        }
+        desiredOrientation = null
+        runCatching {
+            Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1)
+        }
+    }
+
+    override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
+        // Android's DeviceStateAutoRotateSettingController maintains independent auto-rotate state
+        // per fold posture. Drop the previous posture's snapshot without writing it onto the new posture.
+        cancelPendingVerify()
+        controlling = false
+        desiredOrientation = null
+        savedAutoRotate = null
+        savedUserRotation = null
+    }
+
     override fun yieldToSystem() {
+        cancelPendingVerify()
+        desiredOrientation = null
         if (!controlling) return
         controlling = false
         if (!hasPermission()) {
@@ -94,12 +230,14 @@ class SystemSettingsRotationController(
     }
 
     override fun release() {
+        cancelPendingVerify()
         if (!attached && !controlling) return
         val wasControlling = controlling
         val origAuto = savedAutoRotate
         val origRot = savedUserRotation
         attached = false
         controlling = false
+        desiredOrientation = null
         savedAutoRotate = null
         savedUserRotation = null
         if (!wasControlling || !hasPermission()) return
@@ -112,5 +250,29 @@ class SystemSettingsRotationController(
                 Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, it)
             }
         }
+    }
+
+    override fun activeBackendLabel(): String = "系统 USER_ROTATION（温和模式）"
+
+    fun readLiveSnapshot(): SystemRotationSnapshot {
+        val resolver = context.contentResolver
+        return SystemRotationSnapshot(
+            canWrite = hasPermission(),
+            accelerometerRotation = runCatching {
+                Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+            }.getOrNull(),
+            userRotation = runCatching {
+                Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+            }.getOrNull()
+        )
+    }
+
+    private fun cancelPendingVerify() {
+        pendingVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingVerifyRunnable = null
+    }
+
+    companion object {
+        private const val AUTO_ROTATE_TRANSITION_VERIFY_MS = 120L
     }
 }

@@ -30,6 +30,18 @@
         android:name="android.hardware.sensor.accelerometer"
         android:required="true" />
 
+    <!-- Minimal package visibility for Home launcher detection and launchable app picker (no QUERY_ALL_PACKAGES) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".app.RotateyesApplication"
         android:allowBackup="false"
@@ -46,6 +58,10 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Long-pressing the Control Center Quick Settings tile opens Rotateyes directly -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
         </activity>
 
@@ -76,6 +92,20 @@
             <meta-data
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="true" />
+        </service>
+
+        <!-- Optional lightweight Launcher/Recents guard (package/class only, canRetrieveWindowContent=false) -->
+        <service
+            android:name=".service.LauncherGuardAccessibilityService"
+            android:exported="false"
+            android:label="@string/accessibility_launcher_guard_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice.accessibilityservice"
+                android:resource="@xml/launcher_guard_accessibility" />
         </service>
     </application>
 
