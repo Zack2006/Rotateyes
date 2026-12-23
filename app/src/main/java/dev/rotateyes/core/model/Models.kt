@@ -15,6 +15,13 @@ enum class ScreenOrientation(
     REVERSE_PORTRAIT(2, 180, "倒置竖屏 (180°)", "倒竖 180°"),
     REVERSE_LANDSCAPE(3, 270, "右横屏 (270°)", "右横 270°");
 
+    fun opposite(): ScreenOrientation = when (this) {
+        PORTRAIT -> REVERSE_PORTRAIT
+        REVERSE_PORTRAIT -> PORTRAIT
+        LANDSCAPE -> REVERSE_LANDSCAPE
+        REVERSE_LANDSCAPE -> LANDSCAPE
+    }
+
     companion object {
         fun fromSurfaceRotation(rotation: Int): ScreenOrientation =
             entries.firstOrNull { it.surfaceRotation == rotation } ?: PORTRAIT
@@ -94,6 +101,37 @@ data class FaceDetection(
     val centerY: Float get() = y + height * 0.5f
 }
 
+/**
+ * Key anatomical landmarks extracted from 478-point FaceMesh mapped back into the rotated frame.
+ * Verifies upright polarity: forehead < eyes < nose < lips < chin, plus left/right ears.
+ */
+data class AnatomyLandmarks(
+    val forehead: Point2D,
+    val rightEyeOuter: Point2D,
+    val leftEyeOuter: Point2D,
+    val noseTip: Point2D,
+    val upperLip: Point2D,
+    val lowerLip: Point2D,
+    val chin: Point2D,
+    val rightEar: Point2D,
+    val leftEar: Point2D
+)
+
+/**
+ * Per-orientation score breakdown across all 3 offline models for 4-way arbitration & debugging.
+ */
+data class OrientationScoreCard(
+    val orientation: ScreenOrientation,
+    val cwRotateDeg: Int,
+    val yunetScore: Float,
+    val blazeScore: Float,
+    val meshLogit: Float,
+    val meshProb: Float,
+    val fusedScore: Float,
+    val rollDeg: Float?,
+    val anatomyOrderValid: Boolean
+)
+
 enum class TriggerReason(val labelZh: String) {
     GRAVITY_CHANGE("重力姿态变化"),
     UNLOCK_RECHECK("亮屏解锁校准"),
@@ -121,7 +159,10 @@ sealed class ProbeOutcome {
         val probePassIndex: Int,
         val rotatedWidth: Int,
         val rotatedHeight: Int,
-        val cwRotateDeg: Int
+        val cwRotateDeg: Int,
+        val fusedScore: Float = detection.score,
+        val marginVsOpposite: Float = 1f,
+        val anatomy: AnatomyLandmarks? = null
     ) : ProbeOutcome()
 
     data class InRollDeadzone(
@@ -130,7 +171,20 @@ sealed class ProbeOutcome {
         val residualRollDeg: Float,
         val rotatedWidth: Int,
         val rotatedHeight: Int,
-        val cwRotateDeg: Int
+        val cwRotateDeg: Int,
+        val anatomy: AnatomyLandmarks? = null
+    ) : ProbeOutcome()
+
+    data class Ambiguous180(
+        val bestOrientation: ScreenOrientation,
+        val oppositeOrientation: ScreenOrientation,
+        val bestFusedScore: Float,
+        val oppositeFusedScore: Float
+    ) : ProbeOutcome()
+
+    data class DisallowedOrientation(
+        val detectedOrientation: ScreenOrientation,
+        val fusedScore: Float
     ) : ProbeOutcome()
 
     data class NoFaceFound(
@@ -160,6 +214,7 @@ data class ProbeReport(
     val usedLowLightBoost: Boolean,
     val outcome: ProbeOutcome,
     val decisionSummary: String,
+    val orientationScores: List<OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
     val debugHeight: Int = 0
@@ -180,6 +235,7 @@ data class ProbeReport(
             usedLowLightBoost == other.usedLowLightBoost &&
             outcome == other.outcome &&
             decisionSummary == other.decisionSummary &&
+            orientationScores == other.orientationScores &&
             debugWidth == other.debugWidth &&
             debugHeight == other.debugHeight
     }

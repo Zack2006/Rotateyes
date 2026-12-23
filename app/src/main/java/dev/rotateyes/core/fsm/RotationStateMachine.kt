@@ -31,6 +31,7 @@ data class ProbeExecutionResult(
     val meanLuma: Float,
     val usedLowLightBoost: Boolean,
     val outcome: ProbeOutcome,
+    val orientationScores: List<dev.rotateyes.core.model.OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
     val debugHeight: Int = 0
@@ -279,6 +280,7 @@ class RotationStateMachine(
                 usedLowLightBoost = execResult.usedLowLightBoost,
                 outcome = execResult.outcome,
                 decisionSummary = summary,
+                orientationScores = execResult.orientationScores,
                 debugRgbaBytes = execResult.debugRgbaBytes,
                 debugWidth = execResult.debugWidth,
                 debugHeight = execResult.debugHeight
@@ -312,14 +314,20 @@ class RotationStateMachine(
         return when (outcome) {
             is ProbeOutcome.FaceMatched -> {
                 val action = if (outcome.orientation == currentOrientation) {
-                    "人脸确认保持 ${outcome.orientation.shortLabel}"
+                    "三模型确认保持 ${outcome.orientation.shortLabel}"
                 } else {
-                    "人脸匹配切换至 ${outcome.orientation.shortLabel}"
+                    "三模型匹配切换至 ${outcome.orientation.shortLabel}"
                 }
-                outcome.orientation to "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°)"
+                outcome.orientation to "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)})"
             }
             is ProbeOutcome.InRollDeadzone -> {
                 currentOrientation to "歪头死区 (Roll=${"%.1f".format(outcome.residualRollDeg)}°)，保持 ${currentOrientation.shortLabel}"
+            }
+            is ProbeOutcome.Ambiguous180 -> {
+                currentOrientation to "正反差值过小 (${outcome.bestOrientation.shortLabel} ${"%.2f".format(outcome.bestFusedScore)} vs ${outcome.oppositeOrientation.shortLabel} ${"%.2f".format(outcome.oppositeFusedScore)})，防误翻保持 ${currentOrientation.shortLabel}"
+            }
+            is ProbeOutcome.DisallowedOrientation -> {
+                currentOrientation to "检测到 ${outcome.detectedOrientation.shortLabel}（已关闭 180° 倒置），保持 ${currentOrientation.shortLabel}"
             }
             is ProbeOutcome.NoFaceFound -> {
                 val prefix = if (outcome.isDark) "暗光无人脸" else "未检测到人脸"

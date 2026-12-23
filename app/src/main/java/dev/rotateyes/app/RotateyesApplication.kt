@@ -20,6 +20,7 @@ import dev.rotateyes.rotation.OverlayRotationController
 import dev.rotateyes.rotation.RotationController
 import dev.rotateyes.rotation.SystemSettingsRotationController
 import dev.rotateyes.vision.OrientationProbePipeline
+import dev.rotateyes.vision.impl.LiteRtAnatomyVerifier
 import dev.rotateyes.vision.impl.NcnnYuNetDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +57,8 @@ class AppContainer(private val appContext: Context) {
     val cameraAvailabilityTracker = CameraAvailabilityTracker(appContext)
     val oneShotCameraCapture = OneShotCameraCapture(appContext)
     val faceDetector = NcnnYuNetDetector(appContext)
-    val probePipeline = OrientationProbePipeline(oneShotCameraCapture, faceDetector)
+    val anatomyVerifier = LiteRtAnatomyVerifier(appContext)
+    val probePipeline = OrientationProbePipeline(oneShotCameraCapture, faceDetector, anatomyVerifier)
 
     val systemSettingsController = SystemSettingsRotationController(appContext)
     val overlayController = OverlayRotationController(appContext)

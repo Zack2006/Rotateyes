@@ -13,8 +13,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -33,6 +33,10 @@ android {
         }
     }
 
+    androidResources {
+        noCompress += listOf("tflite", "bin", "param")
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -41,7 +45,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign with debug key for V0.1 sideload testing when no release keystore is configured
+            // Sign with debug key for V0.2 sideload testing when no release keystore is configured
             signingConfig = signingConfigs.getByName("debug")
         }
         debug {
@@ -88,6 +92,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Standalone offline LiteRT runtime (Apache 2.0, zero GMS, zero INTERNET) for BlazeFace + 478-pt FaceMesh
+    implementation("com.google.ai.edge.litert:litert:1.4.2")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)

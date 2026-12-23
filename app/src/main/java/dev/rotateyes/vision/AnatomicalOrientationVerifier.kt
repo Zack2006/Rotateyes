@@ -1,0 +1,40 @@
+package dev.rotateyes.vision
+
+import dev.rotateyes.core.model.AnatomyLandmarks
+import dev.rotateyes.core.model.FaceDetection
+import java.io.Closeable
+
+data class MeshVerificationResult(
+    val faceFlagLogit: Float,
+    val faceFlagProb: Float,
+    val anatomyOrderValid: Boolean,
+    val meshRollDeg: Float?,
+    val anatomy: AnatomyLandmarks?
+)
+
+/**
+ * Independent anatomical uprightness verifier combining:
+ * 1. MediaPipe BlazeFace Short-Range (6 keypoints incl. both ears — massive 0° vs 180° selfie margin)
+ * 2. MediaPipe FaceMesh 478-pt (forehead, eyebrows, eyes, nose, lips, chin, ears + upright face_flag logit)
+ */
+interface AnatomicalOrientationVerifier : Closeable {
+    suspend fun initialize(): Boolean
+    fun isInitialized(): Boolean
+
+    /**
+     * Evaluates the full rotated RGBA frame with BlazeFace Short-Range (square letterboxed to 128x128)
+     * and returns the peak upright face probability in [0, 1].
+     */
+    fun scoreBlazeFace(rgba: ByteArray, width: Int, height: Int): Float
+
+    /**
+     * Crops a 1.45x padded square around [faceBox] (capturing forehead, hair, ears, and chin),
+     * runs 478-pt FaceMesh, and verifies anatomical top-to-bottom polarity.
+     */
+    fun verifyFaceMesh(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        faceBox: FaceDetection
+    ): MeshVerificationResult
+}

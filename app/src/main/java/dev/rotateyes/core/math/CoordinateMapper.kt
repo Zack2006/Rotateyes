@@ -1,9 +1,14 @@
 package dev.rotateyes.core.math
 
+import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.FaceDetection
+import dev.rotateyes.core.model.OrientationScoreCard
+import dev.rotateyes.core.model.Point2D
+import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -26,20 +31,198 @@ data class FaceRollEvaluation(
 )
 
 /**
- * Pure-Kotlin coordinate & geometry math shared across sensor triggers and vision probes.
+ * Full evaluation bundle for one of the 4 candidate screen orientations (0°/90°/180°/270°).
+ */
+data class FourWayCandidate(
+    val scoreCard: OrientationScoreCard,
+    val detection: FaceDetection?,
+    val rollEvaluation: FaceRollEvaluation?,
+    val anatomy: AnatomyLandmarks?,
+    val rotatedWidth: Int,
+    val rotatedHeight: Int
+)
+
+/**
+ * Pure-Kotlin coordinate, geometry, and 4-way anti-180° arbitration math.
  * Zero Android framework dependencies so every formula is 100% JVM unit-testable.
  */
 object CoordinateMapper {
 
+    fun sigmoid(x: Float): Float {
+        val clamped = x.coerceIn(-60f, 60f)
+        return (1.0 / (1.0 + exp(-clamped.toDouble()))).toFloat()
+    }
+
+    /**
+     * Converts raw MediaPipe 478-pt FaceMesh face_flag logit (typically +10..+20 for upright,
+     * -5..-30 for upside-down/invalid) into a calibrated [0, 1] uprightness probability.
+     */
+    fun meshLogitToProb(logit: Float): Float = sigmoid(logit / 5.0f)
+
+    /**
+     * Fuses independent upright evidence from:
+     * - YuNet (5-pt detector, excels in dark & half-occluded faces)
+     * - BlazeFace Short-Range (6-pt incl. ears, +0.30..0.38 margin on close-up selfies)
+     * - FaceMesh 478-pt (forehead, eyebrows, eyes, nose, lips, chin, ears, +15..30 logit gap)
+     */
+    fun computeFusedUprightScore(
+        yunetScore: Float,
+        blazeScore: Float,
+        meshLogit: Float,
+        meshProb: Float,
+        anatomyOrderValid: Boolean,
+        hasAnatomyVerifier: Boolean
+    ): Float {
+        if (!hasAnatomyVerifier) return yunetScore
+        val base = 0.45f * yunetScore + 0.35f * blazeScore + 0.20f * meshProb
+        val penalty = if (meshLogit > 0f && !anatomyOrderValid) 0.12f else 0f
+        return (base - penalty).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Mirrors a face bounding box 180° inside an image of size [width] x [height] so FaceMesh
+     * can directly inspect the 180°-opposite orientation even if YuNet missed one side.
+     */
+    fun rotateFaceBox180(box: FaceDetection, width: Int, height: Int): FaceDetection {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        fun rotPt(p: Point2D) = Point2D(w - p.x, h - p.y)
+        return FaceDetection(
+            x = (w - (box.x + box.width)).coerceIn(0f, w),
+            y = (h - (box.y + box.height)).coerceIn(0f, h),
+            width = box.width,
+            height = box.height,
+            score = 0f,
+            rightEye = rotPt(box.leftEye),
+            leftEye = rotPt(box.rightEye),
+            nose = rotPt(box.nose),
+            rightMouth = rotPt(box.leftMouth),
+            leftMouth = rotPt(box.rightMouth)
+        )
+    }
+
+    /**
+     * Exhaustive 4-way orientation arbitration with Anti-180° margin guard.
+     *
+     * Key anti-180° guarantees:
+     * 1. Evaluates ALL 4 orientations (0°, 90°, 180°, 270°) — never early-stops on a weak 180° false positive.
+     * 2. Includes 180° (REVERSE_PORTRAIT) in the competition even when [allowReversePortrait] is false,
+     *    so a genuine upside-down face beats a false-positive 0° detection and is safely suppressed.
+     * 3. Requires a clear margin (>= [minOppositeMargin]) over the 180°-opposite orientation;
+     *    if 0° vs 180° is ambiguous, returns [ProbeOutcome.Ambiguous180] instead of flipping blindly.
+     */
+    fun arbitrateFourWay(
+        candidates: List<FourWayCandidate>,
+        currentOrientation: ScreenOrientation,
+        allowReversePortrait: Boolean,
+        isDarkFrame: Boolean,
+        hasAnatomyVerifier: Boolean,
+        minFusedScore: Float = 0.55f,
+        minOppositeMargin: Float = 0.08f
+    ): Pair<FourWayCandidate?, ProbeOutcome> {
+        if (candidates.isEmpty()) {
+            return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
+        }
+
+        val byOrientation = candidates.associateBy { it.scoreCard.orientation }
+
+        // Consider candidates that have either a valid YuNet face or strong BlazeFace + FaceMesh confirmation
+        val eligible = candidates.filter { c ->
+            val sc = c.scoreCard
+            val yunetOk = c.detection != null &&
+                c.rollEvaluation != null &&
+                c.rollEvaluation.verdict != RollVerdict.REJECTED_GEOMETRY &&
+                (sc.yunetScore >= 0.56f || (hasAnatomyVerifier && sc.yunetScore >= 0.45f && sc.blazeScore >= 0.65f))
+            val anatomyOverrideOk = hasAnatomyVerifier &&
+                c.anatomy != null &&
+                sc.anatomyOrderValid &&
+                sc.blazeScore >= 0.72f &&
+                sc.meshLogit >= 5.0f
+            (yunetOk || anatomyOverrideOk) && sc.fusedScore >= minFusedScore
+        }
+
+        val winner = eligible.maxByOrNull { it.scoreCard.fusedScore }
+            ?: return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
+
+        val winCard = winner.scoreCard
+        val opposite = byOrientation[winCard.orientation.opposite()]
+        val oppositeFused = opposite?.scoreCard?.fusedScore ?: 0f
+        val marginVsOpposite = winCard.fusedScore - oppositeFused
+
+        if (marginVsOpposite < minOppositeMargin) {
+            return winner to ProbeOutcome.Ambiguous180(
+                bestOrientation = winCard.orientation,
+                oppositeOrientation = winCard.orientation.opposite(),
+                bestFusedScore = winCard.fusedScore,
+                oppositeFusedScore = oppositeFused
+            )
+        }
+
+        // Only filter disallowed REVERSE_PORTRAIT AFTER it has won the 4-way competition
+        if (winCard.orientation == ScreenOrientation.REVERSE_PORTRAIT &&
+            !allowReversePortrait &&
+            currentOrientation != ScreenOrientation.REVERSE_PORTRAIT
+        ) {
+            return winner to ProbeOutcome.DisallowedOrientation(
+                detectedOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+                fusedScore = winCard.fusedScore
+            )
+        }
+
+        val effectiveDetection = winner.detection ?: synthesizeDetectionFromAnatomy(winner.anatomy!!, winCard.fusedScore)
+        val effectiveRoll = winner.rollEvaluation?.residualRollDeg ?: winCard.rollDeg ?: 0f
+
+        if (winner.rollEvaluation?.verdict == RollVerdict.DEADZONE) {
+            return winner to ProbeOutcome.InRollDeadzone(
+                candidateOrientation = winCard.orientation,
+                detection = effectiveDetection,
+                residualRollDeg = effectiveRoll,
+                rotatedWidth = winner.rotatedWidth,
+                rotatedHeight = winner.rotatedHeight,
+                cwRotateDeg = winCard.cwRotateDeg,
+                anatomy = winner.anatomy
+            )
+        }
+
+        return winner to ProbeOutcome.FaceMatched(
+            orientation = winCard.orientation,
+            detection = effectiveDetection,
+            residualRollDeg = effectiveRoll,
+            probePassIndex = candidates.indexOf(winner),
+            rotatedWidth = winner.rotatedWidth,
+            rotatedHeight = winner.rotatedHeight,
+            cwRotateDeg = winCard.cwRotateDeg,
+            fusedScore = winCard.fusedScore,
+            marginVsOpposite = marginVsOpposite,
+            anatomy = winner.anatomy
+        )
+    }
+
+    private fun synthesizeDetectionFromAnatomy(anatomy: AnatomyLandmarks, score: Float): FaceDetection {
+        val minX = minOf(anatomy.rightEar.x, anatomy.rightEyeOuter.x, anatomy.forehead.x)
+        val maxX = maxOf(anatomy.leftEar.x, anatomy.leftEyeOuter.x, anatomy.forehead.x)
+        val minY = anatomy.forehead.y
+        val maxY = anatomy.chin.y
+        val mouthHalf = (maxX - minX) * 0.14f
+        val mouthMidX = (anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f
+        val mouthMidY = (anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f
+        return FaceDetection(
+            x = minX,
+            y = minY,
+            width = (maxX - minX).coerceAtLeast(10f),
+            height = (maxY - minY).coerceAtLeast(10f),
+            score = score,
+            rightEye = anatomy.rightEyeOuter,
+            leftEye = anatomy.leftEyeOuter,
+            nose = anatomy.noseTip,
+            rightMouth = Point2D(mouthMidX - mouthHalf, mouthMidY),
+            leftMouth = Point2D(mouthMidX + mouthHalf, mouthMidY)
+        )
+    }
+
     /**
      * Converts Android accelerometer/gravity vector (m/s^2, +X right, +Y top, +Z out of screen)
      * into a target [ScreenOrientation] with flat-surface guard and hysteresis.
-     *
-     * Verified alignment with [android.view.Surface.ROTATION_*]:
-     * - Upright portrait (0, +g, 0)       -> alpha = 0°   -> PORTRAIT (ROTATION_0)
-     * - 90° CCW landscape (+g, 0, 0)      -> alpha = 90°  -> LANDSCAPE (ROTATION_90)
-     * - Upside-down portrait (0, -g, 0)   -> alpha = 180° -> REVERSE_PORTRAIT (ROTATION_180)
-     * - 90° CW landscape (-g, 0, 0)       -> alpha = 270° -> REVERSE_LANDSCAPE (ROTATION_270)
      */
     fun computeGravityOrientation(
         gx: Float,
@@ -104,8 +287,25 @@ object CoordinateMapper {
     }
 
     /**
-     * Returns candidate display orientations ordered by highest hit probability so the
-     * multi-orientation detector early-stops on pass 1 or 2 in >95% of real-world cases.
+     * Returns all 4 orientations (always including REVERSE_PORTRAIT for 4-way anti-180° competition),
+     * ordered cleanly with proposed & current first.
+     */
+    fun buildAllFourOrientations(
+        proposedGravity: ScreenOrientation?,
+        currentOrientation: ScreenOrientation
+    ): List<ScreenOrientation> {
+        val result = LinkedHashSet<ScreenOrientation>()
+        proposedGravity?.let { result.add(it) }
+        result.add(currentOrientation)
+        result.add(ScreenOrientation.PORTRAIT)
+        result.add(ScreenOrientation.LANDSCAPE)
+        result.add(ScreenOrientation.REVERSE_PORTRAIT)
+        result.add(ScreenOrientation.REVERSE_LANDSCAPE)
+        return result.toList()
+    }
+
+    /**
+     * Kept for backward compatibility & display ordering of allowed targets.
      */
     fun buildProbeOrder(
         proposedGravity: ScreenOrientation?,
@@ -132,7 +332,6 @@ object CoordinateMapper {
 
     /**
      * Evaluates a detected face's 5-point landmarks in an unmirrored upright-candidate image.
-     * Enforces mouth-below-eyes & face-axis consistency so low-light false positives are rejected.
      */
     fun evaluateFaceRoll(
         detection: FaceDetection,
@@ -169,8 +368,6 @@ object CoordinateMapper {
         }
 
         val eyeRollDeg = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
-        // For an upright face tilted clockwise by theta, eye vector is (cos theta, sin theta)
-        // and downward axis (eyes -> mouth) is (-sin theta, cos theta), so atan2(-downDx, downDy) == theta.
         val axisRollDeg = Math.toDegrees(atan2((-downDx).toDouble(), downDy.toDouble())).toFloat()
         val consistencyDiff = ScreenOrientation.angularDistance(eyeRollDeg, axisRollDeg)
 

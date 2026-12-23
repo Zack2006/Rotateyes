@@ -72,7 +72,7 @@ fun RotateyesAppScaffold(
                     Column {
                         Text("Rotateyes", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "100% 本地离线 · 零联网权限 · ${container.faceDetector.engineName}",
+                            text = "100% 本地离线 · 零联网权限 · YuNet + BlazeFace + 478点FaceMesh",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

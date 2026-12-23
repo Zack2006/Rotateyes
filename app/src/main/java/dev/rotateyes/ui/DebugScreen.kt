@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,8 +37,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
+import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.FaceDetection
+import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.ProbeOutcome
+import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import java.nio.ByteBuffer
 
@@ -59,12 +63,12 @@ fun DebugDiagnosticScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "真机视觉校准与性能诊断",
+            text = "真机视觉校准与正反解剖校验（V0.2）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "点击下方按钮将执行一次完整的 Camera2 单帧抓拍 + ncnn YuNet 多方向离线探测，并叠加绘制检测到的双眼连线、5 点关键点与 Roll 角（仅驻留内存展示，不落盘）。",
+            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace（含双耳）+ 478 点 FaceMesh（额头/眉眼/鼻/嘴唇/下巴），直观对比四方向得分并杜绝 180° 误翻。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -79,16 +83,23 @@ fun DebugDiagnosticScreen(
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(if (busy) "抓拍与识别中..." else "立即单次抓拍并诊断")
+                Text(if (busy) "抓拍与三模型四向识别中..." else "立即单次抓拍并诊断")
             }
         }
 
         val report = lastReport
         if (report != null) {
-            // Render captured low-res rotated frame + landmarks overlay if available
             val rgba = report.debugRgbaBytes
             val imgW = report.debugWidth
             val imgH = report.debugHeight
+            val winningOrientation: ScreenOrientation? = when (val o = report.outcome) {
+                is ProbeOutcome.FaceMatched -> o.orientation
+                is ProbeOutcome.InRollDeadzone -> o.candidateOrientation
+                is ProbeOutcome.Ambiguous180 -> o.bestOrientation
+                is ProbeOutcome.DisallowedOrientation -> o.detectedOrientation
+                else -> null
+            }
+
             if (rgba != null && imgW > 0 && imgH > 0 && rgba.size == imgW * imgH * 4) {
                 val bitmap = remember(report.timestampMs, imgW, imgH) {
                     Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).apply {
@@ -100,11 +111,16 @@ fun DebugDiagnosticScreen(
                     is ProbeOutcome.InRollDeadzone -> o.detection
                     else -> null
                 }
+                val anatomy: AnatomyLandmarks? = when (val o = report.outcome) {
+                    is ProbeOutcome.FaceMatched -> o.anatomy
+                    is ProbeOutcome.InRollDeadzone -> o.anatomy
+                    else -> null
+                }
 
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
-                            text = "命中候选帧（${imgW}×${imgH}，未镜像前摄输入）",
+                            text = "胜出方向帧（${imgW}×${imgH}，未镜像前摄输入）",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -122,49 +138,81 @@ fun DebugDiagnosticScreen(
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.FillBounds
                             )
-                            if (detection != null) {
+                            if (detection != null || anatomy != null) {
                                 Canvas(modifier = Modifier.fillMaxSize()) {
                                     val sx = size.width / imgW.toFloat()
                                     val sy = size.height / imgH.toFloat()
 
-                                    // Face bounding box
-                                    drawRect(
-                                        color = Color(0xFF22C55E),
-                                        topLeft = Offset(detection.x * sx, detection.y * sy),
-                                        size = Size(detection.width * sx, detection.height * sy),
-                                        style = Stroke(width = 4f)
-                                    )
+                                    if (detection != null) {
+                                        drawRect(
+                                            color = Color(0xFF22C55E),
+                                            topLeft = Offset(detection.x * sx, detection.y * sy),
+                                            size = Size(detection.width * sx, detection.height * sy),
+                                            style = Stroke(width = 3.5f)
+                                        )
 
-                                    val re = Offset(detection.rightEye.x * sx, detection.rightEye.y * sy)
-                                    val le = Offset(detection.leftEye.x * sx, detection.leftEye.y * sy)
-                                    val nose = Offset(detection.nose.x * sx, detection.nose.y * sy)
-                                    val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
-                                    val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
+                                        val re = Offset(detection.rightEye.x * sx, detection.rightEye.y * sy)
+                                        val le = Offset(detection.leftEye.x * sx, detection.leftEye.y * sy)
+                                        val nose = Offset(detection.nose.x * sx, detection.nose.y * sy)
+                                        val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
+                                        val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
 
-                                    // Eye-line vector (cyan)
-                                    drawLine(
-                                        color = Color(0xFF38BDF8),
-                                        start = re,
-                                        end = le,
-                                        strokeWidth = 5f
-                                    )
-                                    // 5 landmarks: rightEye(red), leftEye(blue), nose(yellow), mouth(magenta)
-                                    drawCircle(color = Color(0xFFEF4444), radius = 8f, center = re)
-                                    drawCircle(color = Color(0xFF3B82F6), radius = 8f, center = le)
-                                    drawCircle(color = Color(0xFFFACC15), radius = 7f, center = nose)
-                                    drawCircle(color = Color(0xFFE879F9), radius = 7f, center = rm)
-                                    drawCircle(color = Color(0xFFE879F9), radius = 7f, center = lm)
+                                        // Eye-line vector (cyan)
+                                        drawLine(
+                                            color = Color(0xFF38BDF8),
+                                            start = re,
+                                            end = le,
+                                            strokeWidth = 5f
+                                        )
+                                        drawCircle(color = Color(0xFFEF4444), radius = 7f, center = re)
+                                        drawCircle(color = Color(0xFF3B82F6), radius = 7f, center = le)
+                                        drawCircle(color = Color(0xFFFACC15), radius = 6f, center = nose)
+                                        drawCircle(color = Color(0xFFE879F9), radius = 6f, center = rm)
+                                        drawCircle(color = Color(0xFFE879F9), radius = 6f, center = lm)
+                                    }
+
+                                    // 478-pt FaceMesh anatomical axis: Forehead (emerald) <-> Chin (orange) + Ears (teal)
+                                    if (anatomy != null) {
+                                        val fh = Offset(anatomy.forehead.x * sx, anatomy.forehead.y * sy)
+                                        val ch = Offset(anatomy.chin.x * sx, anatomy.chin.y * sy)
+                                        val rEar = Offset(anatomy.rightEar.x * sx, anatomy.rightEar.y * sy)
+                                        val lEar = Offset(anatomy.leftEar.x * sx, anatomy.leftEar.y * sy)
+                                        val lip = Offset(
+                                            ((anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f) * sx,
+                                            ((anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f) * sy
+                                        )
+
+                                        drawLine(
+                                            color = Color(0xFF10B981),
+                                            start = ch,
+                                            end = fh,
+                                            strokeWidth = 4f
+                                        )
+                                        drawCircle(color = Color(0xFF10B981), radius = 9f, center = fh)
+                                        drawCircle(color = Color(0xFFF97316), radius = 9f, center = ch)
+                                        drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = rEar)
+                                        drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = lEar)
+                                        drawCircle(color = Color(0xFFF43F5E), radius = 6f, center = lip)
+                                    }
                                 }
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "红点=右眼(图左) · 蓝点=左眼(图右) · 青线=双眼连线 · 黄点=鼻尖 · 紫点=嘴角",
+                            text = "翠绿大点=额头 · 橙色大点=下巴 · 绿轴=正立方向 · 青绿点=双耳廓 · 红/蓝=双眼 · 粉/紫=嘴唇",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+            }
+
+            // 4-Way Multi-Model Scoreboard Card
+            if (report.orientationScores.isNotEmpty()) {
+                FourWayScoreboardCard(
+                    scores = report.orientationScores,
+                    winningOrientation = winningOrientation
+                )
             }
 
             // Detailed telemetry card
@@ -175,18 +223,27 @@ fun DebugDiagnosticScreen(
                     MetricLine("触发来源", report.triggerReason.labelZh)
                     MetricLine("前摄 SENSOR_ORIENTATION", "${report.sensorOrientationDeg}°")
                     MetricLine("Camera2 抓拍耗时", "${report.captureMs} ms")
-                    MetricLine("ncnn YuNet 推理耗时", "${report.inferMs} ms（共 ${report.totalPasses} 轮探测）")
+                    MetricLine("三模型四向推理总耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
                     MetricLine("画面平均亮度 (Y)", "${"%.1f".format(report.meanLuma)} / 255")
                     MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
                     when (val o = report.outcome) {
                         is ProbeOutcome.FaceMatched -> {
-                            MetricLine("命中方向 / 顺时针旋转", "${o.orientation.labelZh} / ${o.cwRotateDeg}°")
-                            MetricLine("人脸置信度", "${"%.3f".format(o.detection.score)}")
+                            MetricLine("胜出方向 / 旋转角", "${o.orientation.labelZh} / ${o.cwRotateDeg}°")
+                            MetricLine("综合分 / 领先180°优势", "${"%.3f".format(o.fusedScore)} / +${"%.3f".format(o.marginVsOpposite)}")
                             MetricLine("残余歪头角 (Roll)", "${"%.2f".format(o.residualRollDeg)}°")
                         }
                         is ProbeOutcome.InRollDeadzone -> {
                             MetricLine("死区候选方向", "${o.candidateOrientation.labelZh} / ${o.cwRotateDeg}°")
                             MetricLine("残余歪头角 (Roll)", "${"%.2f".format(o.residualRollDeg)}°")
+                        }
+                        is ProbeOutcome.Ambiguous180 -> {
+                            MetricLine(
+                                "正反冲突防护",
+                                "${o.bestOrientation.shortLabel}(${"%.2f".format(o.bestFusedScore)}) vs ${o.oppositeOrientation.shortLabel}(${"%.2f".format(o.oppositeFusedScore)})"
+                            )
+                        }
+                        is ProbeOutcome.DisallowedOrientation -> {
+                            MetricLine("检测方向（已禁）", "${o.detectedOrientation.labelZh} (${"%.2f".format(o.fusedScore)})")
                         }
                         is ProbeOutcome.NoFaceFound -> {
                             MetricLine("检测结果", if (o.isDark) "暗光无人脸" else "未检测到人脸")
@@ -194,6 +251,81 @@ fun DebugDiagnosticScreen(
                         is ProbeOutcome.Skipped -> MetricLine("跳过原因", o.reason)
                         is ProbeOutcome.Failed -> MetricLine("错误信息", o.error)
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FourWayScoreboardCard(
+    scores: List<OrientationScoreCard>,
+    winningOrientation: ScreenOrientation?
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "四方向三模型对比得分（防 180° 倒置）",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("方向", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1.3f))
+                Text("YuNet", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.9f))
+                Text("Blaze", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.9f))
+                Text("Mesh", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1.0f))
+                Text("综合", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.9f))
+            }
+            HorizontalDivider()
+            scores.forEach { card ->
+                val isWin = card.orientation == winningOrientation
+                val color = if (isWin) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                val weight = if (isWin) FontWeight.Bold else FontWeight.Normal
+                val meshStr = if (card.meshLogit <= -40f) {
+                    "--"
+                } else {
+                    "${"%+.1f".format(card.meshLogit)}${if (card.anatomyOrderValid) "✓" else "✗"}"
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = (if (isWin) "★ " else "   ") + card.orientation.shortLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = color,
+                        fontWeight = weight,
+                        modifier = Modifier.weight(1.3f)
+                    )
+                    Text(
+                        text = "%.2f".format(card.yunetScore),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = color,
+                        fontWeight = weight,
+                        modifier = Modifier.weight(0.9f)
+                    )
+                    Text(
+                        text = "%.2f".format(card.blazeScore),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = color,
+                        fontWeight = weight,
+                        modifier = Modifier.weight(0.9f)
+                    )
+                    Text(
+                        text = meshStr,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = color,
+                        fontWeight = weight,
+                        modifier = Modifier.weight(1.0f)
+                    )
+                    Text(
+                        text = "%.2f".format(card.fusedScore),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = color,
+                        fontWeight = weight,
+                        modifier = Modifier.weight(0.9f)
+                    )
                 }
             }
         }

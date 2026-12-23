@@ -120,9 +120,10 @@ class SmartRotateService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID_RECOVERY)
 
-        // Pre-warm offline ncnn model in background IO thread so first rotation probe is instant
+        // Pre-warm offline ncnn YuNet + LiteRT BlazeFace & 478-pt FaceMesh models in IO thread
         serviceScope.launch {
             container.faceDetector.initialize()
+            container.anatomyVerifier.initialize()
         }
 
         val initialOrientation = container.currentDisplayOrientation()

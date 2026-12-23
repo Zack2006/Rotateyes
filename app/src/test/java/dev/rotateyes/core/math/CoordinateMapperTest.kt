@@ -195,4 +195,132 @@ class CoordinateMapperTest {
         val picked = CoordinateMapper.selectPrimaryFace(listOf(smallCorner, bigCenter), 320, 240)
         assertEquals(bigCenter, picked)
     }
+
+    private fun uprightSampleFace(score: Float): FaceDetection = FaceDetection(
+        x = 50f, y = 30f, width = 120f, height = 140f, score = score,
+        rightEye = Point2D(85f, 80f),
+        leftEye = Point2D(135f, 80f),
+        nose = Point2D(110f, 110f),
+        rightMouth = Point2D(90f, 140f),
+        leftMouth = Point2D(130f, 140f)
+    )
+
+    private fun makeCandidate(
+        orientation: ScreenOrientation,
+        yunet: Float,
+        blaze: Float,
+        meshLogit: Float,
+        anatomyValid: Boolean
+    ): FourWayCandidate {
+        val det = if (yunet > 0f) uprightSampleFace(yunet) else null
+        val rollEval = det?.let { CoordinateMapper.evaluateFaceRoll(it) }
+        val meshProb = CoordinateMapper.meshLogitToProb(meshLogit)
+        val fused = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = yunet,
+            blazeScore = blaze,
+            meshLogit = meshLogit,
+            meshProb = meshProb,
+            anatomyOrderValid = anatomyValid,
+            hasAnatomyVerifier = true
+        )
+        return FourWayCandidate(
+            scoreCard = dev.rotateyes.core.model.OrientationScoreCard(
+                orientation = orientation,
+                cwRotateDeg = CoordinateMapper.frontCameraCwRotationDeg(270, orientation),
+                yunetScore = yunet,
+                blazeScore = blaze,
+                meshLogit = meshLogit,
+                meshProb = meshProb,
+                fusedScore = fused,
+                rollDeg = rollEval?.residualRollDeg,
+                anatomyOrderValid = anatomyValid
+            ),
+            detection = det,
+            rollEvaluation = rollEval,
+            anatomy = null,
+            rotatedWidth = 256,
+            rotatedHeight = 192
+        )
+    }
+
+    @Test
+    fun arbitrateFourWay_upsideDownFalsePositiveListedFirst_trueUprightStillWins() {
+        // Reproduces real close-up selfie: 90° (upside-down false positive) listed BEFORE 270° (true upright)
+        val candidates = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0f, 0.55f, -50f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.84f, 0.52f, -14.6f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.58f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0.92f, 0.88f, +15.6f, true)
+        )
+
+        val (_, outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = candidates,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true
+        )
+
+        assertTrue(outcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        val matched = outcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, matched.orientation)
+        assertTrue(matched.marginVsOpposite > 0.25f)
+    }
+
+    @Test
+    fun arbitrateFourWay_actual180FaceWhenReverseDisabled_suppressedInsteadOfFalse0() {
+        // User holds phone 180° upside-down while allowReversePortrait=false:
+        // 0° gets 0.83 false positive, 180° gets true 0.92 + Blaze 0.88 + Mesh +15 -> must NOT falsely match 0°!
+        val candidates = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.83f, 0.53f, -6.0f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.50f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.92f, 0.88f, +14.5f, true),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.50f, -50f, false)
+        )
+
+        val (_, outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = candidates,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true
+        )
+
+        assertTrue(outcome is dev.rotateyes.core.model.ProbeOutcome.DisallowedOrientation)
+        assertEquals(
+            ScreenOrientation.REVERSE_PORTRAIT,
+            (outcome as dev.rotateyes.core.model.ProbeOutcome.DisallowedOrientation).detectedOrientation
+        )
+    }
+
+    @Test
+    fun arbitrateFourWay_ambiguous0vs180Margin_triggersAnti180Guard() {
+        val candidates = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.72f, 0.66f, +1.0f, true),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.40f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.70f, 0.64f, +0.5f, true),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.40f, -50f, false)
+        )
+
+        val (_, outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = candidates,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = true,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true
+        )
+
+        assertTrue(outcome is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180)
+    }
+
+    @Test
+    fun rotateFaceBox180_isExactInvolution() {
+        val orig = uprightSampleFace(0.9f)
+        val rot = CoordinateMapper.rotateFaceBox180(orig, 256, 192)
+        val back = CoordinateMapper.rotateFaceBox180(rot, 256, 192)
+        assertEquals(orig.x, back.x, 0.01f)
+        assertEquals(orig.y, back.y, 0.01f)
+        assertEquals(orig.width, back.width, 0.01f)
+        assertEquals(orig.height, back.height, 0.01f)
+    }
 }
