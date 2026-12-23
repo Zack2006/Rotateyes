@@ -274,4 +274,72 @@ class MotionSettlementTrackerTest {
         assertNotNull("Wrist twist out and back should emit Settled", settled)
         assertTrue("Expected peakExcursionDeg >= 35°, got ${settled!!.peakExcursionDeg}", settled.peakExcursionDeg >= 35f)
     }
+
+    @Test
+    fun uprightHandheldMicroSway_doesNotStallSettlement() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 320L) }
+        var t = 0L
+
+        // Start lying sideways (LANDSCAPE)
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 90f, pitchDeg = -15f), ScreenOrientation.LANDSCAPE, false, 55f)
+
+        // User turns phone upright to PORTRAIT over 400ms
+        for (step in 1..4) {
+            t += 100L
+            val frac = step / 4f
+            tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f * (1f - frac), pitchDeg = -15f * (1f - frac)),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+        }
+
+        // Now user holds phone upright in one hand with natural ±1.8° micro-sway (~18°/s)
+        var settledAtMs: Long? = null
+        val stopTimeMs = t
+        for (step in 1..10) {
+            t += 100L
+            val sway = if (step % 2 == 0) 1.5f else -1.5f
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = sway, pitchDeg = sway * 0.5f),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled && settledAtMs == null) {
+                settledAtMs = t
+            }
+        }
+
+        assertNotNull("Upright handheld micro-sway must NOT stall settlement", settledAtMs)
+        val settleLatency = settledAtMs!! - stopTimeMs
+        assertTrue("Expected crisp upright settle <= 600ms, got ${settleLatency}ms", settleLatency <= 600L)
+    }
+
+    @Test
+    fun maxMotionHoldCap_preventsInfiniteStarvationOnShakyWalk() {
+        val tracker = MotionSettlementTracker {
+            SettlementConfig(stillnessWindowMs = 320L, maxMotionHoldMs = 1400L)
+        }
+        var t = 0L
+
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 90f, pitchDeg = 0f), ScreenOrientation.LANDSCAPE, false, 55f)
+
+        // Turn upright, then keep wobbling ±4° every 100ms while walking (exceeds quiet threshold!)
+        for (step in 1..3) {
+            t += 100L
+            tracker.onSample(sampleForTiltZ(t, rollDeg = 90f - 30f * step, pitchDeg = 0f), ScreenOrientation.LANDSCAPE, false, 55f)
+        }
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..20) {
+            t += 100L
+            val wobble = if (step % 2 == 0) 4.0f else -4.0f
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = wobble, pitchDeg = 0f), ScreenOrientation.LANDSCAPE, false, 55f)
+            if (ev is MotionEvent.Settled && settled == null) settled = ev
+        }
+
+        assertNotNull("Max-hold anti-starvation cap must eventually emit Settled while walking", settled)
+        assertEquals(ScreenOrientation.PORTRAIT, settled!!.proposedGravity)
+    }
 }

@@ -1,6 +1,7 @@
 package dev.rotateyes.core.fsm
 
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ProbeReport
@@ -33,6 +34,8 @@ data class ProbeExecutionResult(
     val meanLuma: Float,
     val usedLowLightBoost: Boolean,
     val outcome: ProbeOutcome,
+    val cameraId: String = "",
+    val displayProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
     val orientationScores: List<dev.rotateyes.core.model.OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
@@ -43,8 +46,11 @@ fun interface ProbeExecutor {
     suspend fun execute(request: ProbeRequest): ProbeExecutionResult
 }
 
-fun interface RotationApplier {
+interface RotationApplier {
     fun applyOrientation(orientation: ScreenOrientation)
+    fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) =
+        applyOrientation(desired)
+    fun yieldToSystem() {}
 }
 
 interface PreconditionChecker {
@@ -55,14 +61,16 @@ interface PreconditionChecker {
 
 /**
  * Event-driven state machine coordinating 3D motion-settlement detection, bounded post-settle
- * confirmation/retry rechecks, screen/camera guards, one-shot visual probes, and cooldowns.
+ * confirmation/retry rechecks, dark/low-confidence yield-to-system non-interference,
+ * locked-launcher pending-reapply recovery, screen/camera guards, one-shot visual probes, and cooldowns.
  */
 class RotationStateMachine(
     private val scope: CoroutineScope,
     private val probeExecutor: ProbeExecutor,
     private val rotationApplier: RotationApplier,
     private val preconditions: PreconditionChecker,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val displayOrientationProvider: (() -> ScreenOrientation)? = null
 ) {
     private data class SettleContext(
         val proposedGravity: ScreenOrientation?,
@@ -80,11 +88,34 @@ class RotationStateMachine(
         val nextContext: SettleContext
     )
 
+    private sealed class DecisionAction {
+        abstract val targetOrientation: ScreenOrientation
+        abstract val summary: String
+
+        data class Apply(
+            override val targetOrientation: ScreenOrientation,
+            override val summary: String
+        ) : DecisionAction()
+
+        data class KeepOnly(
+            override val targetOrientation: ScreenOrientation,
+            override val summary: String
+        ) : DecisionAction()
+
+        data class YieldToSystem(
+            override val targetOrientation: ScreenOrientation,
+            override val summary: String
+        ) : DecisionAction()
+    }
+
     private val _state = MutableStateFlow(ServiceState.STOPPED)
     val state: StateFlow<ServiceState> = _state.asStateFlow()
 
     private val _currentOrientation = MutableStateFlow(ScreenOrientation.PORTRAIT)
     val currentOrientation: StateFlow<ScreenOrientation> = _currentOrientation.asStateFlow()
+
+    private val _isYieldedToSystem = MutableStateFlow(false)
+    val isYieldedToSystem: StateFlow<Boolean> = _isYieldedToSystem.asStateFlow()
 
     private val _lastReport = MutableStateFlow<ProbeReport?>(null)
     val lastReport: StateFlow<ProbeReport?> = _lastReport.asStateFlow()
@@ -102,19 +133,42 @@ class RotationStateMachine(
     private var debounceJob: Job? = null
     private var probeJob: Job? = null
     private var followUpJob: Job? = null
+    private var pendingReapplyJob: Job? = null
     private var cooldownUntilMs: Long = 0L
     private var pendingGravityCandidate: ScreenOrientation? = null
     private var deferredSettledEvent: MotionEvent.Settled? = null
+    private var pendingDesiredOrientation: ScreenOrientation? = null
     private var motionGeneration: Long = 0L
     private var isDeviceMoving: Boolean = false
+    private var hasAppliedControl: Boolean = false
+    private var externalCameraBusy: Boolean = false
 
     fun updateSettings(newSettings: AppSettings) {
         settings = newSettings
     }
 
+    /**
+     * Immediately zeroes out any in-memory debug preview frame (RAM-only, never persisted to disk)
+     * and removes the reference from [lastReport] while keeping text diagnostics intact.
+     */
+    fun clearDebugPreview() {
+        val current = _lastReport.value ?: return
+        val bytes = current.debugRgbaBytes ?: return
+        bytes.fill(0)
+        _lastReport.value = current.copy(
+            debugRgbaBytes = null,
+            debugWidth = 0,
+            debugHeight = 0
+        )
+    }
+
     fun start(initialOrientation: ScreenOrientation) {
         cancelTimers()
         _currentOrientation.value = initialOrientation
+        _isYieldedToSystem.value = false
+        hasAppliedControl = false
+        externalCameraBusy = false
+        pendingDesiredOrientation = null
         cooldownUntilMs = 0L
         pendingGravityCandidate = null
         deferredSettledEvent = null
@@ -131,7 +185,11 @@ class RotationStateMachine(
         cancelTimers()
         pendingGravityCandidate = null
         deferredSettledEvent = null
+        pendingDesiredOrientation = null
         isDeviceMoving = false
+        hasAppliedControl = false
+        externalCameraBusy = false
+        _isYieldedToSystem.value = false
         _state.value = ServiceState.STOPPED
     }
 
@@ -139,7 +197,11 @@ class RotationStateMachine(
         cancelTimers()
         pendingGravityCandidate = null
         deferredSettledEvent = null
+        pendingDesiredOrientation = null
         isDeviceMoving = false
+        hasAppliedControl = false
+        externalCameraBusy = false
+        _isYieldedToSystem.value = false
         _state.value = ServiceState.DEGRADED
     }
 
@@ -149,15 +211,18 @@ class RotationStateMachine(
         debounceJob = null
         followUpJob?.cancel()
         followUpJob = null
+        clearPendingReapply()
         pendingGravityCandidate = null
         deferredSettledEvent = null
         isDeviceMoving = false
+        externalCameraBusy = false
         _state.value = ServiceState.PAUSED_SCREEN_OFF
     }
 
     fun onScreenUnlocked(proposedGravity: ScreenOrientation? = null) {
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) return
         isDeviceMoving = false
+        externalCameraBusy = !preconditions.isFrontCameraAvailable()
         _state.value = ServiceState.IDLE_MONITORING
         if (settings.recheckOnUnlock) {
             onAnchorAcknowledged?.invoke()
@@ -179,6 +244,112 @@ class RotationStateMachine(
     }
 
     /**
+     * Lightweight hint triggered by [android.hardware.display.DisplayManager.DisplayListener]
+     * (e.g. display mode/refresh/fold change when switching from portrait-locked launcher to a rotatable app).
+     * Zero camera opens: if a prior verified orientation was blocked, immediately re-checks and nudges it.
+     */
+    fun onDisplayChangeHint() {
+        val desired = pendingDesiredOrientation ?: return
+        val provider = displayOrientationProvider ?: return
+        val st = _state.value
+        if (st == ServiceState.STOPPED ||
+            st == ServiceState.DEGRADED ||
+            st == ServiceState.PAUSED_SCREEN_OFF ||
+            _isYieldedToSystem.value ||
+            externalCameraBusy ||
+            !preconditions.isScreenInteractive()
+        ) {
+            return
+        }
+        val liveActual = provider.invoke()
+        if (liveActual == desired) {
+            clearPendingReapply()
+        } else {
+            rotationApplier.reapplyOrientation(liveActual, desired)
+        }
+    }
+
+    /**
+     * Real-time external front-camera occupation hook (selfie camera, face payment / KYC liveness,
+     * video calls). Strictly avoids competing for camera hardware, applies [CameraBusyPolicy], and
+     * automatically schedules a single clean recovery recheck once the external app releases the camera.
+     */
+    fun onExternalCameraBusyChanged(busy: Boolean, proposedGravity: ScreenOrientation? = null) {
+        val currentState = _state.value
+        if (currentState == ServiceState.STOPPED ||
+            currentState == ServiceState.DEGRADED ||
+            currentState == ServiceState.PAUSED_SCREEN_OFF
+        ) {
+            externalCameraBusy = busy
+            return
+        }
+
+        externalCameraBusy = busy
+        val activeSettings = settings
+
+        if (busy) {
+            debounceJob?.cancel()
+            debounceJob = null
+            followUpJob?.cancel()
+            followUpJob = null
+            clearPendingReapply()
+            pendingGravityCandidate = null
+            deferredSettledEvent = null
+
+            val curOrient = _currentOrientation.value
+            val summary = if (activeSettings.cameraBusyPolicy == dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM) {
+                rotationApplier.yieldToSystem()
+                _isYieldedToSystem.value = true
+                hasAppliedControl = false
+                "前摄正被其他应用占用（自拍/刷脸/通话），已避让并交还系统原生控制"
+            } else {
+                "前摄正被其他应用占用（自拍/刷脸/通话），已避让并保持 ${curOrient.shortLabel}"
+            }
+
+            _lastReport.value?.debugRgbaBytes?.fill(0)
+            _lastReport.value = ProbeReport(
+                timestampMs = clockMs(),
+                triggerReason = TriggerReason.POSTURE_SETTLED,
+                sensorOrientationDeg = -1,
+                proposedGravityOrientation = proposedGravity,
+                previousOrientation = curOrient,
+                appliedOrientation = curOrient,
+                captureMs = 0L,
+                inferMs = 0L,
+                totalPasses = 0,
+                meanLuma = 0f,
+                usedLowLightBoost = false,
+                outcome = ProbeOutcome.Skipped(summary),
+                decisionSummary = summary,
+                yieldedToSystem = _isYieldedToSystem.value
+            )
+            if (currentState == ServiceState.DEBOUNCING || currentState == ServiceState.RECHECKING) {
+                _state.value = ServiceState.IDLE_MONITORING
+            }
+        } else {
+            // External app released front camera -> schedule a single clean recovery probe after 450ms
+            if (!preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) return
+            if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) return
+            if (isDeviceMoving) return
+
+            val recoveryPlan = FollowUpPlan(
+                totalDelayMs = CAMERA_RELEASE_RECHECK_DELAY_MS,
+                reason = TriggerReason.CAMERA_RELEASED_RECHECK,
+                nextContext = SettleContext(
+                    proposedGravity = proposedGravity,
+                    delta3DDeg = 0f,
+                    pitchDeltaDeg = 0f,
+                    isBedPosture = false,
+                    allowConfirmation = false,
+                    attempt = 0,
+                    isConfirmation = false
+                )
+            )
+            scheduleFollowUp(recoveryPlan, delayMs = CAMERA_RELEASE_RECHECK_DELAY_MS)
+        }
+    }
+
+    /**
      * Primary V0.3+ sensor entrypoint driven by [dev.rotateyes.core.motion.MotionSettlementTracker].
      * Holds off while the phone is moving, probes once truly still, defers settlements that arrive
      * during cooldown instead of dropping them, and stays 100% quiet once settled.
@@ -189,6 +360,17 @@ class RotationStateMachine(
             currentState == ServiceState.DEGRADED ||
             currentState == ServiceState.PAUSED_SCREEN_OFF
         ) {
+            return
+        }
+
+        // While another app (selfie/payment/video call) actively owns the front camera, stay strictly hands-off
+        if (externalCameraBusy) {
+            if (event is MotionEvent.Moving) {
+                motionGeneration++
+                isDeviceMoving = true
+            } else if (event is MotionEvent.Settled) {
+                isDeviceMoving = false
+            }
             return
         }
 
@@ -224,8 +406,10 @@ class RotationStateMachine(
                 val bucketActionable = event.gravityBucketChanged &&
                     event.proposedGravity != null &&
                     event.proposedGravity != curOrient
+                val peakThreshold = activeSettings.sensitivityProfile.peakExcursionTriggerDeg
+                    .coerceAtLeast(activeSettings.postureShiftTriggerDeg + 6f)
                 val shouldTrigger = event.delta3DDeg >= activeSettings.postureShiftTriggerDeg ||
-                    event.peakExcursionDeg >= (activeSettings.postureShiftTriggerDeg + 7f) ||
+                    event.peakExcursionDeg >= peakThreshold ||
                     bucketActionable
 
                 if (!shouldTrigger) {
@@ -235,8 +419,6 @@ class RotationStateMachine(
                     return
                 }
 
-                // If currently busy or in cooldown, retain this settled pose so it runs right after
-                // cooldown finishes (unless superseded by newer motion).
                 if (currentState == ServiceState.CAPTURING ||
                     currentState == ServiceState.INFERRING ||
                     currentState == ServiceState.COOLDOWN ||
@@ -377,7 +559,18 @@ class RotationStateMachine(
                 else -> null
             }
             if (skipReason != null) {
-                val skippedOutcome = ProbeOutcome.Skipped(skipReason)
+                val effectiveReason = if (cameraBusyOnly &&
+                    activeSettings.cameraBusyPolicy == dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM
+                ) {
+                    rotationApplier.yieldToSystem()
+                    _isYieldedToSystem.value = true
+                    hasAppliedControl = false
+                    "前摄正被其他应用占用（自拍/刷脸/通话），已避让并交还系统原生控制"
+                } else {
+                    skipReason
+                }
+                val skippedOutcome = ProbeOutcome.Skipped(effectiveReason)
+                _lastReport.value?.debugRgbaBytes?.fill(0)
                 _lastReport.value = ProbeReport(
                     timestampMs = clockMs(),
                     triggerReason = reason,
@@ -391,9 +584,16 @@ class RotationStateMachine(
                     meanLuma = 0f,
                     usedLowLightBoost = false,
                     outcome = skippedOutcome,
-                    decisionSummary = skipReason
+                    decisionSummary = effectiveReason,
+                    yieldedToSystem = _isYieldedToSystem.value
                 )
-                if (cameraBusyOnly && activeSettings.postSettleRecheckEnabled && settleContext != null) {
+                // For brief unlock face-auth handoff, allow a gentle retry; for sustained external usage,
+                // onExternalCameraBusyChanged(false) will automatically wake us once released.
+                if (cameraBusyOnly &&
+                    reason == TriggerReason.UNLOCK_RECHECK &&
+                    activeSettings.postSettleRecheckEnabled &&
+                    settleContext != null
+                ) {
                     val plan = computeFollowUpPlan(
                         outcome = skippedOutcome,
                         appliedOrientation = curOrientation,
@@ -441,34 +641,76 @@ class RotationStateMachine(
 
             _state.value = ServiceState.INFERRING
 
-            val (targetOrientation, summary) = resolveDecision(
+            val decision = resolveDecision(
                 outcome = execResult.outcome,
                 currentOrientation = curOrientation,
                 proposedGravity = proposedGravity,
                 policy = activeSettings.fallbackPolicy
             )
 
+            var yieldedNow = _isYieldedToSystem.value
             if (!restoreStoppedAfter && reason != TriggerReason.MANUAL_DEBUG) {
-                if (targetOrientation != curOrientation) {
-                    _currentOrientation.value = targetOrientation
-                    rotationApplier.applyOrientation(targetOrientation)
+                when (decision) {
+                    is DecisionAction.Apply -> {
+                        val needsReassert = _isYieldedToSystem.value || !hasAppliedControl
+                        val orientationChanged = decision.targetOrientation != curOrientation
+                        val actualMismatch = displayOrientationProvider != null &&
+                            displayOrientationProvider.invoke() != decision.targetOrientation
+                        var appliedNow = false
+
+                        if (orientationChanged || actualMismatch || (needsReassert && decision.targetOrientation == curOrientation && _isYieldedToSystem.value)) {
+                            _currentOrientation.value = decision.targetOrientation
+                            rotationApplier.applyOrientation(decision.targetOrientation)
+                            hasAppliedControl = true
+                            appliedNow = true
+                        } else if (!hasAppliedControl && execResult.outcome is ProbeOutcome.FaceMatched) {
+                            val gravityDisagrees = proposedGravity != null && proposedGravity != decision.targetOrientation
+                            if (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE) {
+                                rotationApplier.applyOrientation(decision.targetOrientation)
+                                hasAppliedControl = true
+                                appliedNow = true
+                            }
+                        }
+                        _isYieldedToSystem.value = false
+                        yieldedNow = false
+                        if (appliedNow && displayOrientationProvider != null) {
+                            startPendingReapplyWatchdog(decision.targetOrientation)
+                        } else {
+                            clearPendingReapply()
+                        }
+                    }
+                    is DecisionAction.YieldToSystem -> {
+                        clearPendingReapply()
+                        rotationApplier.yieldToSystem()
+                        _isYieldedToSystem.value = true
+                        hasAppliedControl = false
+                        yieldedNow = true
+                    }
+                    is DecisionAction.KeepOnly -> {
+                        // Keep current control state unchanged
+                    }
                 }
             }
 
+            // Actively zero out any previous in-memory preview frame before replacing report
+            _lastReport.value?.debugRgbaBytes?.fill(0)
             _lastReport.value = ProbeReport(
                 timestampMs = clockMs(),
                 triggerReason = reason,
                 sensorOrientationDeg = execResult.sensorOrientationDeg,
                 proposedGravityOrientation = proposedGravity,
                 previousOrientation = curOrientation,
-                appliedOrientation = targetOrientation,
+                appliedOrientation = decision.targetOrientation,
                 captureMs = execResult.captureMs,
                 inferMs = execResult.inferMs,
                 totalPasses = execResult.totalPasses,
                 meanLuma = execResult.meanLuma,
                 usedLowLightBoost = execResult.usedLowLightBoost,
                 outcome = execResult.outcome,
-                decisionSummary = summary,
+                decisionSummary = decision.summary,
+                cameraId = execResult.cameraId,
+                displayProfile = execResult.displayProfile,
+                yieldedToSystem = yieldedNow,
                 orientationScores = execResult.orientationScores,
                 debugRgbaBytes = execResult.debugRgbaBytes,
                 debugWidth = execResult.debugWidth,
@@ -492,7 +734,7 @@ class RotationStateMachine(
             ) {
                 computeFollowUpPlan(
                     outcome = execResult.outcome,
-                    appliedOrientation = targetOrientation,
+                    appliedOrientation = decision.targetOrientation,
                     context = settleContext,
                     settings = activeSettings
                 )
@@ -509,7 +751,6 @@ class RotationStateMachine(
                 return@launch
             }
 
-            // If user moved and settled into a brand-new posture during capture/cooldown, serve it now
             val pendingDeferred = deferredSettledEvent
             if (pendingDeferred != null) {
                 deferredSettledEvent = null
@@ -517,13 +758,11 @@ class RotationStateMachine(
                 return@launch
             }
 
-            // If user is currently mid-motion, wait for their fresh MotionEvent.Settled
             if (isDeviceMoving) {
                 _state.value = ServiceState.DEBOUNCING
                 return@launch
             }
 
-            // Otherwise, run bounded post-settle confirmation or uncertain-outcome retry if no newer motion occurred
             if (followUpPlan != null && motionGeneration == startMotionGen) {
                 val remainingMs = (followUpPlan.totalDelayMs - cooldownMs).coerceAtLeast(100L)
                 scheduleFollowUp(followUpPlan, delayMs = remainingMs)
@@ -556,8 +795,15 @@ class RotationStateMachine(
         context: SettleContext,
         settings: AppSettings
     ): FollowUpPlan? {
-        // Hard cap: never repeat after confirmation or more than 2 retries
+        val profile = settings.sensitivityProfile
         if (context.isConfirmation || context.attempt >= 2) return null
+
+        // Under YIELD_TO_SYSTEM, pitch-black no-face or low-confidence ambiguity yields immediately
+        // without flashing the camera repeatedly in the dark.
+        if (settings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM) {
+            if (outcome is ProbeOutcome.NoFaceFound && outcome.isDark) return null
+            if (outcome is ProbeOutcome.Ambiguous180) return null
+        }
 
         val isUncertain = outcome is ProbeOutcome.NoFaceFound ||
             outcome is ProbeOutcome.InRollDeadzone ||
@@ -565,6 +811,15 @@ class RotationStateMachine(
             outcome is ProbeOutcome.Skipped
 
         if (isUncertain) {
+            val baseMaxRetries = if (settings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
+                outcome is ProbeOutcome.NoFaceFound
+            ) {
+                1
+            } else {
+                2
+            }
+            val maxRetries = minOf(baseMaxRetries, profile.maxUncertainRetries)
+            if (context.attempt >= maxRetries) return null
             val nextAttempt = context.attempt + 1
             val delayMs = if (nextAttempt == 1) settings.settleRetryDelayMs else settings.settleSecondRetryDelayMs
             return FollowUpPlan(
@@ -577,10 +832,9 @@ class RotationStateMachine(
             )
         }
 
-        // Initial settled probe matched a face: schedule 1 single confirmation recheck after a major
-        // posture transition (e.g. lying down in bed where head settles onto pillow ~1-2s after hand).
         if (context.attempt == 0 &&
             context.allowConfirmation &&
+            profile.allowConfirmRecheck &&
             (outcome is ProbeOutcome.FaceMatched || outcome is ProbeOutcome.DisallowedOrientation)
         ) {
             val rollBorderline = outcome is ProbeOutcome.FaceMatched && abs(outcome.residualRollDeg) >= 15f
@@ -611,7 +865,7 @@ class RotationStateMachine(
         currentOrientation: ScreenOrientation,
         proposedGravity: ScreenOrientation?,
         policy: FallbackPolicy
-    ): Pair<ScreenOrientation, String> {
+    ): DecisionAction {
         return when (outcome) {
             is ProbeOutcome.FaceMatched -> {
                 val action = if (outcome.orientation == currentOrientation) {
@@ -619,31 +873,120 @@ class RotationStateMachine(
                 } else {
                     "三模型匹配切换至 ${outcome.orientation.shortLabel}"
                 }
-                outcome.orientation to "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)})"
+                DecisionAction.Apply(
+                    targetOrientation = outcome.orientation,
+                    summary = "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)})"
+                )
             }
             is ProbeOutcome.InRollDeadzone -> {
-                currentOrientation to "歪头死区 (Roll=${"%.1f".format(outcome.residualRollDeg)}°)，保持 ${currentOrientation.shortLabel}"
+                DecisionAction.KeepOnly(
+                    targetOrientation = currentOrientation,
+                    summary = "歪头死区 (Roll=${"%.1f".format(outcome.residualRollDeg)}°)，保持 ${currentOrientation.shortLabel}"
+                )
             }
             is ProbeOutcome.Ambiguous180 -> {
-                currentOrientation to "正反差值过小 (${outcome.bestOrientation.shortLabel} ${"%.2f".format(outcome.bestFusedScore)} vs ${outcome.oppositeOrientation.shortLabel} ${"%.2f".format(outcome.oppositeFusedScore)})，防误翻保持 ${currentOrientation.shortLabel}"
+                val detail = "正反置信度过低 (${outcome.bestOrientation.shortLabel} ${"%.2f".format(outcome.bestFusedScore)} vs ${outcome.oppositeOrientation.shortLabel} ${"%.2f".format(outcome.oppositeFusedScore)})"
+                if (policy == FallbackPolicy.YIELD_TO_SYSTEM) {
+                    DecisionAction.YieldToSystem(
+                        targetOrientation = currentOrientation,
+                        summary = "$detail，已交还系统原生决定"
+                    )
+                } else {
+                    DecisionAction.KeepOnly(
+                        targetOrientation = currentOrientation,
+                        summary = "$detail，防误翻保持 ${currentOrientation.shortLabel}"
+                    )
+                }
             }
             is ProbeOutcome.DisallowedOrientation -> {
-                currentOrientation to "检测到 ${outcome.detectedOrientation.shortLabel}（已关闭 180° 倒置），保持 ${currentOrientation.shortLabel}"
+                DecisionAction.KeepOnly(
+                    targetOrientation = currentOrientation,
+                    summary = "检测到 ${outcome.detectedOrientation.shortLabel}（已关闭 180° 倒置），保持 ${currentOrientation.shortLabel}"
+                )
             }
             is ProbeOutcome.NoFaceFound -> {
-                val prefix = if (outcome.isDark) "暗光无人脸" else "未检测到人脸"
+                val prefix = if (outcome.isDark) "黑灯暗光低置信度" else "未检测到清晰人脸"
                 when (policy) {
-                    FallbackPolicy.KEEP_CURRENT ->
-                        currentOrientation to "$prefix，按兜底策略保持 ${currentOrientation.shortLabel}"
+                    FallbackPolicy.YIELD_TO_SYSTEM -> DecisionAction.YieldToSystem(
+                        targetOrientation = currentOrientation,
+                        summary = "$prefix，不干涉方向，已交还系统原生控制"
+                    )
+                    FallbackPolicy.KEEP_CURRENT -> DecisionAction.KeepOnly(
+                        targetOrientation = currentOrientation,
+                        summary = "$prefix，按兜底策略保持 ${currentOrientation.shortLabel}"
+                    )
                     FallbackPolicy.FALLBACK_TO_GRAVITY -> {
                         val grav = proposedGravity ?: currentOrientation
-                        grav to "$prefix，按兜底策略回退重力方向 ${grav.shortLabel}"
+                        DecisionAction.Apply(
+                            targetOrientation = grav,
+                            summary = "$prefix，按兜底策略回退重力方向 ${grav.shortLabel}"
+                        )
                     }
                 }
             }
-            is ProbeOutcome.Skipped -> currentOrientation to outcome.reason
-            is ProbeOutcome.Failed -> currentOrientation to "探测失败（${outcome.error}），保持 ${currentOrientation.shortLabel}"
+            is ProbeOutcome.Skipped -> DecisionAction.KeepOnly(currentOrientation, outcome.reason)
+            is ProbeOutcome.Failed -> {
+                if (policy == FallbackPolicy.YIELD_TO_SYSTEM) {
+                    DecisionAction.YieldToSystem(
+                        targetOrientation = currentOrientation,
+                        summary = "探测异常（${outcome.error}），已交还系统原生控制"
+                    )
+                } else {
+                    DecisionAction.KeepOnly(
+                        targetOrientation = currentOrientation,
+                        summary = "探测失败（${outcome.error}），保持 ${currentOrientation.shortLabel}"
+                    )
+                }
+            }
         }
+    }
+
+    private fun startPendingReapplyWatchdog(desired: ScreenOrientation) {
+        val provider = displayOrientationProvider ?: return
+        pendingReapplyJob?.cancel()
+        pendingDesiredOrientation = null
+        pendingReapplyJob = scope.launch {
+            delay(REAPPLY_VERIFY_DELAY_MS)
+            if (!isWatchdogEligible()) return@launch
+            val initialActual = provider.invoke()
+            if (initialActual == desired) {
+                pendingDesiredOrientation = null
+                return@launch
+            }
+
+            // Foreground window (e.g. foldable cover-screen portrait-locked launcher) rejected rotation.
+            // Silently nudge WindowManager until the user opens a rotatable app (0 camera usage).
+            pendingDesiredOrientation = desired
+            repeat(REAPPLY_MAX_ATTEMPTS) {
+                if (!isWatchdogEligible() || pendingDesiredOrientation != desired) return@launch
+                val liveActual = provider.invoke()
+                if (liveActual == desired) {
+                    pendingDesiredOrientation = null
+                    return@launch
+                }
+                rotationApplier.reapplyOrientation(liveActual, desired)
+                delay(REAPPLY_INTERVAL_MS)
+            }
+            if (provider.invoke() == desired) {
+                pendingDesiredOrientation = null
+            }
+        }
+    }
+
+    private fun isWatchdogEligible(): Boolean {
+        val st = _state.value
+        return st != ServiceState.STOPPED &&
+            st != ServiceState.DEGRADED &&
+            st != ServiceState.PAUSED_SCREEN_OFF &&
+            !_isYieldedToSystem.value &&
+            !externalCameraBusy &&
+            preconditions.isScreenInteractive()
+    }
+
+    private fun clearPendingReapply() {
+        pendingReapplyJob?.cancel()
+        pendingReapplyJob = null
+        pendingDesiredOrientation = null
     }
 
     private fun cancelTimers() {
@@ -653,5 +996,14 @@ class RotationStateMachine(
         probeJob = null
         followUpJob?.cancel()
         followUpJob = null
+        pendingReapplyJob?.cancel()
+        pendingReapplyJob = null
+    }
+
+    companion object {
+        private const val CAMERA_RELEASE_RECHECK_DELAY_MS = 450L
+        private const val REAPPLY_VERIFY_DELAY_MS = 350L
+        private const val REAPPLY_INTERVAL_MS = 900L
+        private const val REAPPLY_MAX_ATTEMPTS = 25
     }
 }

@@ -3,36 +3,61 @@ package dev.rotateyes.camera
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.Display
+import dev.rotateyes.core.camera.FoldableCameraSelector
+import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.FrontCameraInfo
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Tracks whether the front camera is currently free using [CameraManager.AvailabilityCallback].
- * Prevents competing with video calls (WeChat, Meet), camera apps, or face payment.
+ * Dynamically tracks ALL front-facing cameras via [CameraManager.AvailabilityCallback], detects
+ * foldable inner (unfolded) vs outer/slab display state, and detects EXTERNAL front-camera usage
+ * (selfie camera, face payment / KYC liveness, WeChat/Zoom video calls) while cleanly filtering
+ * out Rotateyes's own brief one-shot captures.
  */
-class CameraAvailabilityTracker(context: Context) {
+class CameraAvailabilityTracker(private val context: Context) {
+
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val frontCameraId: String? = findFrontCameraId(cameraManager)
-    private val frontAvailable = AtomicBoolean(true)
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+
+    private val availabilityById = ConcurrentHashMap<String, Boolean>()
+    private val learnedWinnerByProfile = ConcurrentHashMap<DisplayFoldProfile, String>()
     private var registered = false
+
+    // Isolate Rotateyes's own capture window so AvailabilityCallback never misclassifies it as external usage
+    private val selfCaptureActive = AtomicBoolean(false)
+    private val selfCaptureEndedAtMs = AtomicLong(0L)
+    private val externalBusyState = AtomicBoolean(false)
+
+    @Volatile
+    var settingsProvider: () -> AppSettings = { AppSettings() }
+
+    @Volatile
+    var onExternalCameraBusyChanged: ((Boolean) -> Unit)? = null
 
     private val callback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
-            if (cameraId == frontCameraId) {
-                frontAvailable.set(true)
-            }
+            availabilityById[cameraId] = true
+            evaluateExternalBusyTransition()
         }
 
         override fun onCameraUnavailable(cameraId: String) {
-            if (cameraId == frontCameraId) {
-                frontAvailable.set(false)
-            }
+            availabilityById[cameraId] = false
+            evaluateExternalBusyTransition()
         }
     }
 
     fun start() {
         if (registered) return
+        externalBusyState.set(false)
         cameraManager.registerAvailabilityCallback(callback, Handler(Looper.getMainLooper()))
         registered = true
     }
@@ -41,13 +66,134 @@ class CameraAvailabilityTracker(context: Context) {
         if (!registered) return
         runCatching { cameraManager.unregisterAvailabilityCallback(callback) }
         registered = false
+        externalBusyState.set(false)
     }
 
-    fun isFrontCameraAvailable(): Boolean = frontCameraId != null && frontAvailable.get()
+    fun markSelfCaptureStarted() {
+        selfCaptureActive.set(true)
+    }
 
-    fun getFrontCameraId(): String? = frontCameraId
+    fun markSelfCaptureEnded() {
+        selfCaptureEndedAtMs.set(SystemClock.elapsedRealtime())
+        selfCaptureActive.set(false)
+    }
+
+    private fun isWithinSelfCaptureGraceWindow(): Boolean {
+        if (selfCaptureActive.get()) return true
+        val endedAt = selfCaptureEndedAtMs.get()
+        if (endedAt == 0L) return false
+        return (SystemClock.elapsedRealtime() - endedAt) < SELF_CAPTURE_GRACE_MS
+    }
+
+    private fun evaluateExternalBusyTransition() {
+        if (isWithinSelfCaptureGraceWindow()) return
+        val nowBusy = !isFrontCameraAvailable(settingsProvider())
+        val prevBusy = externalBusyState.getAndSet(nowBusy)
+        if (nowBusy != prevBusy) {
+            onExternalCameraBusyChanged?.invoke(nowBusy)
+        }
+    }
+
+    /**
+     * Dynamically enumerates every openable front-facing camera currently exposed by Camera2.
+     */
+    fun listFrontCameras(): List<FrontCameraInfo> {
+        return runCatching {
+            cameraManager.cameraIdList.mapNotNull { id ->
+                val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
+                    ?: return@mapNotNull null
+                if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_FRONT) {
+                    return@mapNotNull null
+                }
+                val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+                val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                FrontCameraInfo(
+                    id = id,
+                    sensorOrientationDeg = sensorOrient,
+                    isAvailable = availabilityById[id] ?: true,
+                    pixelArrayWidth = activeRect?.width() ?: 0,
+                    pixelArrayHeight = activeRect?.height() ?: 0
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    @Suppress("DEPRECATION")
+    fun currentDisplayProfile(): DisplayFoldProfile {
+        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+            ?: return DisplayFoldProfile.OUTER_OR_SLAB
+        val metrics = DisplayMetrics()
+        display.getRealMetrics(metrics)
+        return FoldableCameraSelector.classifyDisplayProfile(
+            widthPx = metrics.widthPixels,
+            heightPx = metrics.heightPixels,
+            density = metrics.density
+        )
+    }
+
+    fun isFrontCameraAvailable(settings: AppSettings = AppSettings()): Boolean {
+        val fronts = listFrontCameras()
+        if (fronts.isEmpty()) return false
+        val profile = currentDisplayProfile()
+        val pinned = pinnedIdFor(settings, profile)
+        if (pinned.isNotBlank()) {
+            val match = fronts.firstOrNull { it.id == pinned }
+            if (match != null) return match.isAvailable
+        }
+        val learned = learnedWinnerByProfile[profile]
+        if (learned != null) {
+            val match = fronts.firstOrNull { it.id == learned }
+            if (match != null) return match.isAvailable
+        }
+        return fronts.any { it.isAvailable }
+    }
+
+    fun getRankedFrontCameras(
+        settings: AppSettings,
+        profile: DisplayFoldProfile = currentDisplayProfile()
+    ): List<FrontCameraInfo> {
+        val fronts = listFrontCameras()
+        val pinned = pinnedIdFor(settings, profile)
+        val learned = learnedWinnerByProfile[profile]
+        val oppositeProfile = if (profile == DisplayFoldProfile.INNER_UNFOLDED) {
+            DisplayFoldProfile.OUTER_OR_SLAB
+        } else {
+            DisplayFoldProfile.INNER_UNFOLDED
+        }
+        val oppositeWinner = learnedWinnerByProfile[oppositeProfile]
+            ?: pinnedIdFor(settings, oppositeProfile).takeIf { it.isNotBlank() }
+
+        return FoldableCameraSelector.rankFrontCameraCandidates(
+            cameras = fronts,
+            profile = profile,
+            userPinnedId = pinned,
+            learnedWinnerId = learned,
+            knownOppositeWinnerId = oppositeWinner
+        )
+    }
+
+    fun recordCameraSuccess(profile: DisplayFoldProfile, cameraId: String) {
+        if (cameraId.isNotBlank()) {
+            learnedWinnerByProfile[profile] = cameraId
+        }
+    }
+
+    fun isLearnedWinner(profile: DisplayFoldProfile, cameraId: String): Boolean {
+        return learnedWinnerByProfile[profile] == cameraId
+    }
+
+    fun getLearnedWinner(profile: DisplayFoldProfile): String? = learnedWinnerByProfile[profile]
+
+    private fun pinnedIdFor(settings: AppSettings, profile: DisplayFoldProfile): String {
+        return when (profile) {
+            DisplayFoldProfile.INNER_UNFOLDED -> settings.preferredInnerCameraId
+            DisplayFoldProfile.OUTER_OR_SLAB -> settings.preferredOuterCameraId
+        }
+    }
 
     companion object {
+        private const val SELF_CAPTURE_GRACE_MS = 650L
+
         fun findFrontCameraId(cameraManager: CameraManager): String? {
             return runCatching {
                 cameraManager.cameraIdList.firstOrNull { id ->

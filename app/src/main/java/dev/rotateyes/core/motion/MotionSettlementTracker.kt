@@ -53,13 +53,15 @@ sealed class MotionEvent {
 }
 
 data class SettlementConfig(
-    val stillnessWindowMs: Long = 450L,
-    val movingSpeedThresholdDegPerSec: Float = 14f,
-    val quietDriftThresholdDeg: Float = 5.0f,
+    val stillnessWindowMs: Long = 320L,
+    val movingSpeedThresholdDegPerSec: Float = 26f,
+    val quietDriftThresholdDeg: Float = 7.5f,
     val motionEpisodeStartDeg: Float = 10f,
-    val motionEpisodeStartSpeedDegPerSec: Float = 22f,
-    val settleTrigger3DDeg: Float = 28f,
-    val peakExcursionTriggerDeg: Float = 35f,
+    val motionEpisodeStartSpeedDegPerSec: Float = 28f,
+    val maxMotionHoldMs: Long = 1600L,
+    val maxHoldSettleSpeedDegPerSec: Float = 75f,
+    val settleTrigger3DDeg: Float = 26f,
+    val peakExcursionTriggerDeg: Float = 34f,
     val faceUpFlatZRatio: Float = 0.90f,
     val faceDownFlatZRatio: Float = -0.90f,
     val bedPostureZRatio: Float = -0.35f
@@ -68,13 +70,13 @@ data class SettlementConfig(
 /**
  * Physics-based 3D posture & motion-settlement tracker.
  *
- * Solves two core real-world bed-usage problems:
- * 1. Mid-motion misfires: continuously resets its stillness window while the user is still lying
- *    down, rolling over, or adjusting grip, only firing [MotionEvent.Settled] once truly steady.
- * 2. Stuck wrong orientation after settling: tracks full 3D attitude relative to the last probed
- *    [anchorPose] (including pitch changes and overhead face-down rotations), so re-aiming the phone
- *    or shifting posture re-triggers cleanly even within the same discrete gravity bucket, while
- *    staying 100% quiet (0 camera wakes) when the user lies still.
+ * Solves three real-world usage problems:
+ * 1. Mid-motion misfires: waits until active rotation finishes before firing [MotionEvent.Settled].
+ * 2. Upright handheld stalls: tolerates natural one-hand micro-sway (~15–22°/s) with a fast 35ms
+ *    filter and bounded max-hold cap so lifting the phone upright triggers crisply without hanging.
+ * 3. Stuck wrong orientation after settling: tracks full 3D attitude relative to the last probed
+ *    [anchorPose] (including pitch changes and overhead face-down spins), while staying 100% quiet
+ *    (0 camera wakes) when the user lies still.
  */
 class MotionSettlementTracker(
     private val configProvider: () -> SettlementConfig = { SettlementConfig() }
@@ -101,12 +103,16 @@ class MotionSettlementTracker(
     private var quietStartMs: Long = 0L
 
     private var inMotionEpisode: Boolean = false
+    private var motionEpisodeStartMs: Long = 0L
     private var peakExcursionDeg: Float = 0f
     private var settledEmittedForCurrentRest: Boolean = false
 
     // Remember the latest settled pose so acknowledgeAnchor() locks onto the exact pose that was probed
     private var latestSmoothedPose: SmoothedPose? = null
     private var latestGravityBucket: ScreenOrientation? = null
+
+    val currentProposedOrientation: ScreenOrientation?
+        get() = latestGravityBucket
 
     fun reset() {
         smoothedPose = null
@@ -116,6 +122,7 @@ class MotionSettlementTracker(
         quietStartPose = null
         quietStartMs = 0L
         inMotionEpisode = false
+        motionEpisodeStartMs = 0L
         peakExcursionDeg = 0f
         settledEmittedForCurrentRest = false
         latestSmoothedPose = null
@@ -167,6 +174,7 @@ class MotionSettlementTracker(
             quietStartPose = rawNorm
             quietStartMs = sample.timestampMs
             inMotionEpisode = false
+            motionEpisodeStartMs = 0L
             peakExcursionDeg = 0f
             settledEmittedForCurrentRest = false
             return null
@@ -203,7 +211,15 @@ class MotionSettlementTracker(
         val isMovingNow = speedDegPerSec >= cfg.movingSpeedThresholdDegPerSec ||
             driftFromQuietStart >= cfg.quietDriftThresholdDeg
 
-        if (isMovingNow) {
+        // Anti-starvation cap: if user holds phone upright in one hand / walking so slight sway keeps
+        // nudging the quiet window, settle cleanly once maxMotionHoldMs elapses and active spin subsides.
+        val holdCapExceeded = inMotionEpisode &&
+            !settledEmittedForCurrentRest &&
+            (sample.timestampMs - motionEpisodeStartMs) >= cfg.maxMotionHoldMs &&
+            speedDegPerSec < cfg.maxHoldSettleSpeedDegPerSec &&
+            (deltaFromAnchor >= cfg.settleTrigger3DDeg || bucketChanged)
+
+        if (isMovingNow && !holdCapExceeded) {
             quietStartMs = sample.timestampMs
             quietStartPose = next
             settledEmittedForCurrentRest = false
@@ -213,6 +229,9 @@ class MotionSettlementTracker(
                 bucketChanged
 
             if (significantMotion) {
+                if (!inMotionEpisode) {
+                    motionEpisodeStartMs = sample.timestampMs
+                }
                 inMotionEpisode = true
                 return MotionEvent.Moving(
                     proposedGravity = currentBucket,
@@ -227,9 +246,8 @@ class MotionSettlementTracker(
             return null
         }
 
-        // Device is currently within the quiet band; check if it has stayed steady long enough
         val quietElapsedMs = sample.timestampMs - quietStartMs
-        if (quietElapsedMs < cfg.stillnessWindowMs) {
+        if (!holdCapExceeded && quietElapsedMs < cfg.stillnessWindowMs) {
             return null
         }
 
@@ -258,9 +276,8 @@ class MotionSettlementTracker(
             isBedPosture = isBedPosture
         )
 
-        // End this motion episode cleanly; anchor itself is updated by acknowledgeAnchor() when a probe
-        // runs (or immediately if placed face-up on a desk so picking it back up triggers cleanly).
         inMotionEpisode = false
+        motionEpisodeStartMs = 0L
         settledEmittedForCurrentRest = true
         quietStartMs = sample.timestampMs
         quietStartPose = next
@@ -272,8 +289,6 @@ class MotionSettlementTracker(
             peakExcursionDeg < cfg.peakExcursionTriggerDeg &&
             !bucketChanged
         ) {
-            // Minor sub-threshold wiggle: keep anchorPose so cumulative small shifts still add up,
-            // only reset peak excursion back to current displacement from anchor.
             peakExcursionDeg = deltaFromAnchor
         }
 
@@ -323,8 +338,8 @@ class MotionSettlementTracker(
     }
 
     private fun smoothPose(prev: SmoothedPose, raw: SmoothedPose, dtMs: Long): SmoothedPose {
-        // Time-constant ~80ms low-pass filter: rejects bus/hand micro-vibration while tracking real turns crisply
-        val alpha = (dtMs.toFloat() / (dtMs.toFloat() + 80f)).coerceIn(0.25f, 0.85f)
+        // Fast ~35ms low-pass filter: rejects micro-vibration without lagging behind upright stops
+        val alpha = (dtMs.toFloat() / (dtMs.toFloat() + 35f)).coerceIn(0.35f, 0.90f)
         val inv = 1f - alpha
 
         val gx = inv * prev.ugx + alpha * raw.ugx

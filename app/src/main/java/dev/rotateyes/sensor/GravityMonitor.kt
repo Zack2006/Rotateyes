@@ -6,7 +6,6 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
-import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.motion.MotionEvent
 import dev.rotateyes.core.motion.MotionSettlementTracker
@@ -165,18 +164,6 @@ class GravityMonitor(
         val allowRev = allowReversePortraitProvider()
         val switchThresh = switchThresholdProvider()
 
-        val gReading = CoordinateMapper.computeGravityOrientation(
-            gx = lastGx,
-            gy = lastGy,
-            gz = lastGz,
-            currentOrientation = curOrient,
-            allowReversePortrait = allowRev,
-            switchThresholdDeg = switchThresh
-        )
-        if (!gReading.isFlat && gReading.proposedOrientation != null) {
-            latestProposedOrientation = gReading.proposedOrientation
-        }
-
         val sample = PoseSample(
             timestampMs = nowMs,
             gx = lastGx,
@@ -195,6 +182,7 @@ class GravityMonitor(
             allowReversePortrait = allowRev,
             gravitySwitchThresholdDeg = switchThresh
         )
+        tracker.currentProposedOrientation?.let { latestProposedOrientation = it }
         if (motionEvent != null) {
             onMotionEvent(motionEvent)
         }

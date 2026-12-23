@@ -1,6 +1,7 @@
 package dev.rotateyes.core.math
 
 import dev.rotateyes.core.model.FaceDetection
+import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ScreenOrientation
 import org.junit.Assert.assertEquals
@@ -322,5 +323,66 @@ class CoordinateMapperTest {
         assertEquals(orig.y, back.y, 0.01f)
         assertEquals(orig.width, back.width, 0.01f)
         assertEquals(orig.height, back.height, 0.01f)
+    }
+
+    @Test
+    fun arbitrateFourWay_dimBedroomBlazeBlind_redistributesWeightAndMatchesCleanly() {
+        // Low screen brightness in dark bedroom: YuNet sees upright face (0.72 vs 0.00),
+        // FaceMesh sees moderate upright probability (logit +3.0 -> prob ~0.65),
+        // but BlazeFace misses all 4 orientations (0.00 across frame -> blazeActiveAcrossFrame=false).
+        val meshProbUp = CoordinateMapper.meshLogitToProb(3.0f)
+        val fusedUp = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0.72f,
+            blazeScore = 0f,
+            meshLogit = 3.0f,
+            meshProb = meshProbUp,
+            anatomyOrderValid = true,
+            hasAnatomyVerifier = true,
+            blazeActiveAcrossFrame = false
+        )
+        val fusedOpp = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0f,
+            blazeScore = 0f,
+            meshLogit = -8.0f,
+            meshProb = CoordinateMapper.meshLogitToProb(-8.0f),
+            anatomyOrderValid = false,
+            hasAnatomyVerifier = true,
+            blazeActiveAcrossFrame = false
+        )
+        val face = uprightSampleFace(0.72f)
+        val eval = CoordinateMapper.evaluateFaceRoll(face)
+        val candidates = listOf(
+            FourWayCandidate(
+                scoreCard = OrientationScoreCard(ScreenOrientation.PORTRAIT, 270, 0.72f, 0f, 3.0f, meshProbUp, fusedUp, eval.residualRollDeg, true),
+                detection = face,
+                rollEvaluation = eval,
+                anatomy = null,
+                rotatedWidth = 200,
+                rotatedHeight = 240
+            ),
+            FourWayCandidate(
+                scoreCard = OrientationScoreCard(ScreenOrientation.LANDSCAPE, 0, 0f, 0f, -50f, 0f, 0f, null, false),
+                detection = null, rollEvaluation = null, anatomy = null, rotatedWidth = 240, rotatedHeight = 200
+            ),
+            FourWayCandidate(
+                scoreCard = OrientationScoreCard(ScreenOrientation.REVERSE_PORTRAIT, 90, 0f, 0f, -8.0f, CoordinateMapper.meshLogitToProb(-8.0f), fusedOpp, null, false),
+                detection = null, rollEvaluation = null, anatomy = null, rotatedWidth = 200, rotatedHeight = 240
+            ),
+            FourWayCandidate(
+                scoreCard = OrientationScoreCard(ScreenOrientation.REVERSE_LANDSCAPE, 180, 0f, 0f, -50f, 0f, 0f, null, false),
+                detection = null, rollEvaluation = null, anatomy = null, rotatedWidth = 240, rotatedHeight = 200
+            )
+        )
+
+        val (_, outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = candidates,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = false,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true
+        )
+
+        assertTrue("Dim room clear YuNet face should match instead of stalling, got $outcome", outcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.PORTRAIT, (outcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched).orientation)
     }
 }

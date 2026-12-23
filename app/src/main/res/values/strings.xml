@@ -1,8 +1,10 @@
 <resources>
     <string name="app_name">Rotateyes</string>
-    <string name="tile_label">Rotateyes</string>
-    <string name="notif_channel_service_name">智能旋转监听服务</string>
-    <string name="notif_channel_service_desc">保持重力监听与按需离线人脸朝向识别（不调用相机时不亮绿点）</string>
+    <string name="tile_label">智能旋转</string>
+    <string name="notif_channel_minimal_name">后台服务保活（静默）</string>
+    <string name="notif_channel_minimal_desc">Android 前台相机服务必需的最低优先级静默占位通知，不推送实时判定</string>
+    <string name="notif_channel_status_name">实时状态与识别详情（可选）</string>
+    <string name="notif_channel_status_desc">可选常驻通知，实时显示当前运行状态、激活前摄、四向判定与识别耗时</string>
     <string name="notif_channel_alert_name">服务恢复提醒</string>
     <string name="notif_channel_alert_desc">当系统回收后台服务时提醒一键恢复</string>
 </resources>

@@ -27,6 +27,7 @@ import kotlin.math.abs
  * immediately before running inference (minimizing camera-active duration & green privacy dot).
  */
 data class CapturedYuvFrame(
+    val cameraId: String,
     val width: Int,
     val height: Int,
     val sensorOrientationDeg: Int,
@@ -41,9 +42,10 @@ data class CapturedYuvFrame(
 
 /**
  * One-shot, preview-less front camera grabber using Camera2 with:
+ * - Explicit target camera ID support (for foldable inner vs outer front cameras)
  * - Smallest viable YUV_420_888 resolution (~320x240)
  * - Fast AE early-stop (converged / flash_required / 6 frames / 350ms cap)
- * - Strict 1200ms watchdog timeout & guaranteed close in finally
+ * - Strict 1400ms watchdog timeout & guaranteed close in finally
  */
 class OneShotCameraCapture(context: Context) {
 
@@ -51,11 +53,13 @@ class OneShotCameraCapture(context: Context) {
 
     @SuppressLint("MissingPermission")
     suspend fun captureSingleFrame(
-        watchdogTimeoutMs: Long = 1400L,
-        aeMaxWaitMs: Long = 360L,
-        aeMaxFrames: Int = 6
+        targetCameraId: String? = null,
+        watchdogTimeoutMs: Long = 1200L,
+        aeMaxWaitMs: Long = 260L,
+        aeMaxFrames: Int = 5
     ): CapturedYuvFrame {
-        val frontId = CameraAvailabilityTracker.findFrontCameraId(cameraManager)
+        val frontId = targetCameraId?.takeIf { it.isNotBlank() }
+            ?: CameraAvailabilityTracker.findFrontCameraId(cameraManager)
             ?: throw IllegalStateException("未找到前置摄像头")
 
         val characteristics = cameraManager.getCameraCharacteristics(frontId)
@@ -102,6 +106,7 @@ class OneShotCameraCapture(context: Context) {
 
                         if (shouldTake && finished.compareAndSet(false, true)) {
                             val copied = copyYuvImage(
+                                cameraId = frontId,
                                 image = image,
                                 sensorOrientationDeg = sensorOrientation,
                                 captureDurationMs = SystemClock.elapsedRealtime() - startMs
@@ -208,6 +213,7 @@ class OneShotCameraCapture(context: Context) {
     }
 
     private fun copyYuvImage(
+        cameraId: String,
         image: Image,
         sensorOrientationDeg: Int,
         captureDurationMs: Long
@@ -223,6 +229,7 @@ class OneShotCameraCapture(context: Context) {
         }
 
         return CapturedYuvFrame(
+            cameraId = cameraId,
             width = image.width,
             height = image.height,
             sensorOrientationDeg = sensorOrientationDeg,

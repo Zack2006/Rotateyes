@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Home
@@ -19,7 +20,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,7 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.core.model.RotationMode
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
@@ -59,6 +62,7 @@ fun RotateyesAppScaffold(
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     onToggleService: (Boolean) -> Unit,
+    onRequestAddQuickSettingsTile: () -> Unit,
     onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
@@ -72,7 +76,7 @@ fun RotateyesAppScaffold(
                     Column {
                         Text("Rotateyes", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "100% 本地离线 · 零联网权限 · YuNet + BlazeFace + 478点FaceMesh",
+                            text = "100% 本地离线 · 零联网权限 · 折叠屏双前摄 · 三模型防倒立",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -105,6 +109,7 @@ fun RotateyesAppScaffold(
                 container = container,
                 permissions = permissions,
                 onToggleService = onToggleService,
+                onRequestAddQuickSettingsTile = onRequestAddQuickSettingsTile,
                 onRequestCamera = onRequestCamera,
                 onRequestNotifications = onRequestNotifications,
                 onRequestWriteSettings = onRequestWriteSettings,
@@ -130,6 +135,7 @@ private fun MainControlScreen(
     container: AppContainer,
     permissions: PermissionSnapshot,
     onToggleService: (Boolean) -> Unit,
+    onRequestAddQuickSettingsTile: () -> Unit,
     onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
@@ -139,8 +145,16 @@ private fun MainControlScreen(
     val settings by container.settings.collectAsStateWithLifecycle()
     val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
     val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
+    val isYielded by container.stateMachine.isYieldedToSystem.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+
+    val frontCameras = remember(serviceState, lastReport?.timestampMs) {
+        container.cameraAvailabilityTracker.listFrontCameras()
+    }
+    val displayProfile = remember(serviceState, lastReport?.timestampMs) {
+        container.cameraAvailabilityTracker.currentDisplayProfile()
+    }
 
     val isRunning = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
     val rotationPermReady = when (settings.rotationMode) {
@@ -159,7 +173,7 @@ private fun MainControlScreen(
         AssistChip(
             onClick = {},
             leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
-            label = { Text("已从 Manifest 移除 INTERNET 权限 · 图像帧仅驻内存即刻销毁") }
+            label = { Text("零联网与零存储权限 · 图像帧仅驻内存用完即清零销毁") }
         )
 
         // Master switch card
@@ -186,8 +200,13 @@ private fun MainControlScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(4.dp))
+                        val controlStatus = if (isRunning && isYielded) {
+                            "已交还系统原生控制（不干涉）"
+                        } else {
+                            "当前方向：${currentOrientation.labelZh}"
+                        }
                         Text(
-                            text = "状态：${serviceState.labelZh} · 当前方向：${currentOrientation.labelZh}",
+                            text = "状态：${serviceState.labelZh} · $controlStatus",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -207,9 +226,12 @@ private fun MainControlScreen(
                     )
                 }
 
-                if (isRunning) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isRunning) {
                         FilledTonalButton(
                             onClick = {
                                 container.stateMachine.triggerManualProbe(
@@ -219,9 +241,14 @@ private fun MainControlScreen(
                             }
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("立即校准一次")
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("立即校准")
                         }
+                    }
+                    OutlinedButton(onClick = onRequestAddQuickSettingsTile) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("添加到控制中心")
                     }
                 }
 
@@ -234,8 +261,13 @@ private fun MainControlScreen(
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium
                     )
+                    val camInfo = if (report.cameraId.isNotBlank()) {
+                        "${report.displayProfile.labelZh}前摄#${report.cameraId} · "
+                    } else {
+                        ""
+                    }
                     Text(
-                        text = "抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms (${report.totalPasses} 轮) · 亮度 ${"%.0f".format(report.meanLuma)}${if (report.usedLowLightBoost) " · 暗光增强" else ""}",
+                        text = "${camInfo}抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(report.meanLuma)}${if (report.usedLowLightBoost) " · 暗光增强" else ""}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -253,6 +285,46 @@ private fun MainControlScreen(
             onRequestOverlay = onRequestOverlay,
             onRequestBatteryExemption = onRequestBatteryExemption
         )
+
+        // Notification, background recents, and foldable camera card
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("系统集成与折叠屏选项", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                SettingToggleRow(
+                    title = "常驻实时状态通知（可选）",
+                    subtitle = "关闭时仅保留系统前台相机服务所需的最低优先级静默占位，不推送判定；开启后在通知栏实时显示运行状态、前摄、四向得分与一键校准",
+                    checked = settings.statusNotificationEnabled,
+                    onCheckedChange = { enabled ->
+                        scope.launch { container.settingsRepository.setStatusNotificationEnabled(enabled) }
+                        if (enabled && !permissions.notificationsGranted) {
+                            onRequestNotifications()
+                        }
+                    }
+                )
+
+                HorizontalDivider()
+
+                SettingToggleRow(
+                    title = "在后台多任务中隐藏任务卡片",
+                    subtitle = "开启后退出界面自动从最近任务列表隐藏，服务仍在后台运行，可通过桌面图标或控制中心「智能旋转」开关再次打开",
+                    checked = settings.excludeFromRecentsEnabled,
+                    onCheckedChange = { enabled ->
+                        scope.launch { container.settingsRepository.setExcludeFromRecentsEnabled(enabled) }
+                    }
+                )
+
+                HorizontalDivider()
+
+                FoldableCameraSection(
+                    frontCameras = frontCameras,
+                    currentProfile = displayProfile,
+                    settings = settings,
+                    onSelectOuter = { id -> scope.launch { container.settingsRepository.setPreferredOuterCameraId(id) } },
+                    onSelectInner = { id -> scope.launch { container.settingsRepository.setPreferredInnerCameraId(id) } }
+                )
+            }
+        }
 
         // Dual-mode rotation strategy card
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -280,61 +352,133 @@ private fun MainControlScreen(
             }
         }
 
-        // Posture settlement & fallback strategy card
+        // Posture settlement, 5-tier sensitivity & camera-busy / dark fallback card
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("姿势停稳触发与兜底策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("灵敏度档位与避让/暗光策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
+                val profile = settings.sensitivityProfile
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "触发灵敏度与功耗档位（5 档）",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = profile.shortLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     Text(
-                        text = "姿势停稳等待时长（移动中不抢拍）",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "通过 3D 姿态矢量持续等待手机完全拿稳后再抓拍；微调角度 ≥28° 或轻转手腕停稳可重检，平放桌面不误触。",
+                        text = profile.descZh,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    androidx.compose.material3.Slider(
+                        value = profile.level.toFloat(),
+                        onValueChange = { raw ->
+                            val target = dev.rotateyes.core.model.SensitivityProfile.fromLevel(kotlin.math.round(raw).toInt())
+                            if (target != profile) {
+                                scope.launch { container.settingsRepository.setSensitivityProfile(target) }
+                            }
+                        },
+                        valueRange = 1f..5f,
+                        steps = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        val presets = listOf(
-                            300L to "快速 0.3s",
-                            450L to "均衡 0.45s",
-                            700L to "稳健 0.7s"
-                        )
-                        presets.forEach { (ms, label) ->
-                            val selected = settings.debounceMs == ms
+                        Text("1 极简省电", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("3 均衡(默认)", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                        Text("5 极速高频", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        dev.rotateyes.core.model.SensitivityProfile.entries.forEach { tier ->
+                            val selected = tier == profile
                             if (selected) {
                                 FilledTonalButton(
-                                    onClick = { scope.launch { container.settingsRepository.setDebounceMs(ms) } },
-                                    modifier = Modifier.weight(1f)
+                                    onClick = { scope.launch { container.settingsRepository.setSensitivityProfile(tier) } },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp, vertical = 6.dp)
                                 ) {
-                                    Text(label, style = MaterialTheme.typography.labelMedium)
+                                    Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
                                 }
                             } else {
                                 OutlinedButton(
-                                    onClick = { scope.launch { container.settingsRepository.setDebounceMs(ms) } },
-                                    modifier = Modifier.weight(1f)
+                                    onClick = { scope.launch { container.settingsRepository.setSensitivityProfile(tier) } },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp, vertical = 6.dp)
                                 ) {
-                                    Text(label, style = MaterialTheme.typography.labelMedium)
+                                    Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                         }
                     }
+                    Text(
+                        text = "当前参数：停稳 ${profile.stillnessWindowMs}ms · 冷却 ${profile.cooldownMs}ms · 触发角 ≥${profile.postureShiftTriggerDeg.toInt()}° · " +
+                            if (profile.allowConfirmRecheck) "复核 ${profile.settleConfirmDelayMs / 1000f}s (最多补检 ${profile.maxUncertainRetries} 次)" else "关闭自动补检",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 SettingToggleRow(
                     title = "躺卧稳态二次复核（推荐）",
-                    subtitle = "大角度躺下/翻身后约 2 秒自动复核一次，首拍遮挡或无人脸时最多补检 2 次，防止还没靠稳枕头导致方向一直错着",
-                    checked = settings.postSettleRecheckEnabled,
+                    subtitle = if (profile.allowConfirmRecheck) {
+                        "大角度躺下/翻身后约 ${"%.1f".format(profile.settleConfirmDelayMs / 1000f)} 秒自动复核一次，防止首拍时头还没靠稳枕头导致方向一直错着"
+                    } else {
+                        "当前处于「1档·极简省电」，已自动禁用二次复核以减少前摄唤醒"
+                    },
+                    checked = settings.postSettleRecheckEnabled && profile.allowConfirmRecheck,
                     onCheckedChange = { scope.launch { container.settingsRepository.setPostSettleRecheckEnabled(it) } }
                 )
 
                 HorizontalDivider()
 
+                Text(
+                    text = "前摄被占用时的避让策略（自拍 / 刷脸支付 / 视频通话）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                dev.rotateyes.core.model.CameraBusyPolicy.entries.forEach { busyPolicy ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = settings.cameraBusyPolicy == busyPolicy,
+                            onClick = { scope.launch { container.settingsRepository.setCameraBusyPolicy(busyPolicy) } }
+                        )
+                        Column(modifier = Modifier.padding(start = 6.dp)) {
+                            Text(busyPolicy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                busyPolicy.descZh,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "黑灯暗光 / 低置信度时的处理方式",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
                 FallbackPolicy.entries.forEach { policy ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -359,7 +503,7 @@ private fun MainControlScreen(
 
                 SettingToggleRow(
                     title = "暗光二段自适应提亮",
-                    subtitle = "首轮未检出且画面偏暗时自动做 Native Gamma 拉伸补检",
+                    subtitle = "低屏亮黑灯环境自动重分配模型权重并做 Native Gamma 拉伸补检，减少无谓拒识",
                     checked = settings.lowLightBoostEnabled,
                     onCheckedChange = { scope.launch { container.settingsRepository.setLowLightBoostEnabled(it) } }
                 )
@@ -385,6 +529,92 @@ private fun MainControlScreen(
 }
 
 @Composable
+private fun FoldableCameraSection(
+    frontCameras: List<FrontCameraInfo>,
+    currentProfile: DisplayFoldProfile,
+    settings: AppSettings,
+    onSelectOuter: (String) -> Unit,
+    onSelectInner: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "折叠屏与多前摄识别",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium
+        )
+        val summary = if (frontCameras.isEmpty()) {
+            "当前屏幕：${currentProfile.labelZh} · 未枚举到前置摄像头"
+        } else {
+            val ids = frontCameras.joinToString("，") { "#${it.id}(${it.sensorOrientationDeg}°)" }
+            "当前屏幕：${currentProfile.labelZh} · 发现 ${frontCameras.size} 颗前摄：$ids"
+        }
+        Text(
+            text = summary,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (frontCameras.size >= 2) {
+            Text(
+                text = "展开内屏前摄（默认自动探测并记忆）：",
+                style = MaterialTheme.typography.labelMedium
+            )
+            CameraChoiceRow(
+                cameras = frontCameras,
+                selectedId = settings.preferredInnerCameraId,
+                onSelect = onSelectInner
+            )
+            Text(
+                text = "折叠外屏前摄（默认自动探测并记忆）：",
+                style = MaterialTheme.typography.labelMedium
+            )
+            CameraChoiceRow(
+                cameras = frontCameras,
+                selectedId = settings.preferredOuterCameraId,
+                onSelect = onSelectOuter
+            )
+        } else {
+            Text(
+                text = "已支持展开内屏动态前摄切换；单前摄或由系统底层自动路由内外屏前摄的机型无需手动配置。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun CameraChoiceRow(
+    cameras: List<FrontCameraInfo>,
+    selectedId: String,
+    onSelect: (String) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        val options = listOf("" to "自动") + cameras.map { it.id to "前摄 #${it.id}" }
+        options.forEach { (id, label) ->
+            if (selectedId == id) {
+                FilledTonalButton(
+                    onClick = { onSelect(id) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(label, style = MaterialTheme.typography.labelSmall)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { onSelect(id) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(label, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PermissionsCard(
     settings: AppSettings,
     permissions: PermissionSnapshot,
@@ -400,35 +630,35 @@ private fun PermissionsCard(
 
             PermissionRow(
                 title = "前置摄像头（必需）",
-                subtitle = "仅在姿态变化后瞬时抓拍 1 帧并立即关闭",
+                subtitle = "仅在姿态停稳后瞬时抓拍 1 帧并立即关闭",
                 granted = permissions.cameraGranted,
                 onGrant = onRequestCamera
             )
 
             PermissionRow(
                 title = "修改系统设置 WRITE_SETTINGS" + if (settings.rotationMode == RotationMode.SYSTEM_SETTINGS) "（当前模式必需）" else "（温和模式用）",
-                subtitle = "用于写入系统 USER_ROTATION，兼容视频全屏",
+                subtitle = "用于写入系统 USER_ROTATION，暗光交还系统时自动还原",
                 granted = permissions.writeSettingsGranted,
                 onGrant = onRequestWriteSettings
             )
 
             PermissionRow(
                 title = "悬浮窗权限 SYSTEM_ALERT_WINDOW" + if (settings.rotationMode == RotationMode.OVERLAY_FORCE) "（当前模式必需）" else "（仅强锁模式用）",
-                subtitle = "仅在开启强力悬浮窗模式时使用",
+                subtitle = "仅在开启强力悬浮窗模式时使用，暗光交还系统时自动撤除",
                 granted = permissions.overlayGranted,
                 onGrant = onRequestOverlay
             )
 
             PermissionRow(
-                title = "通知权限（推荐）",
-                subtitle = "用于显示常驻状态栏控制与一键校准入口",
+                title = "通知权限（可选）",
+                subtitle = "仅在开启「常驻实时状态通知」或接收后台恢复提醒时需要",
                 granted = permissions.notificationsGranted,
                 onGrant = onRequestNotifications
             )
 
             PermissionRow(
                 title = "忽略电池优化（推荐）",
-                subtitle = "防止国产系统在后台回收重力监听服务",
+                subtitle = "防止国产系统在后台回收传感器监听服务",
                 granted = permissions.ignoringBatteryOptimizations,
                 onGrant = onRequestBatteryExemption
             )

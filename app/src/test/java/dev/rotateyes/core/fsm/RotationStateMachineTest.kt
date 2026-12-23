@@ -7,11 +7,15 @@ import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
+import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.core.motion.MotionEvent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,6 +30,14 @@ class RotationStateMachineTest {
         override fun isScreenInteractive(): Boolean = interactive
         override fun isKeyguardLocked(): Boolean = keyguardLocked
         override fun isFrontCameraAvailable(): Boolean = cameraAvailable
+    }
+
+    private fun applier(
+        onApply: (ScreenOrientation) -> Unit = {},
+        onYield: () -> Unit = {}
+    ): RotationApplier = object : RotationApplier {
+        override fun applyOrientation(orientation: ScreenOrientation) = onApply(orientation)
+        override fun yieldToSystem() = onYield()
     }
 
     private fun sampleFace(): FaceDetection = FaceDetection(
@@ -62,7 +74,7 @@ class RotationStateMachineTest {
                     )
                 )
             },
-            rotationApplier = { appliedCount++ },
+            rotationApplier = applier(onApply = { appliedCount++ }),
             preconditions = preconditions,
             clockMs = { testScheduler.currentTime }
         )
@@ -71,7 +83,6 @@ class RotationStateMachineTest {
         fsm.start(ScreenOrientation.PORTRAIT)
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
 
-        // User lies on side -> gravity proposes LANDSCAPE
         fsm.onGravityCandidate(ScreenOrientation.LANDSCAPE)
         assertEquals(ServiceState.DEBOUNCING, fsm.state.value)
 
@@ -111,7 +122,7 @@ class RotationStateMachineTest {
                     )
                 )
             },
-            rotationApplier = { applied += it },
+            rotationApplier = applier(onApply = { applied += it }),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
@@ -137,7 +148,7 @@ class RotationStateMachineTest {
                 executorCalls++
                 error("Should not invoke camera when unavailable")
             },
-            rotationApplier = {},
+            rotationApplier = applier(),
             preconditions = preconditions,
             clockMs = { testScheduler.currentTime }
         )
@@ -170,12 +181,11 @@ class RotationStateMachineTest {
                     outcome = ProbeOutcome.NoFaceFound(isDark = true)
                 )
             },
-            rotationApplier = { applied += it },
+            rotationApplier = applier(onApply = { applied += it }),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
 
-        // Default KEEP_CURRENT
         fsm.updateSettings(AppSettings(debounceMs = 200L, cooldownMs = 500L, fallbackPolicy = FallbackPolicy.KEEP_CURRENT))
         fsm.start(ScreenOrientation.PORTRAIT)
         fsm.onGravityCandidate(ScreenOrientation.LANDSCAPE)
@@ -183,7 +193,6 @@ class RotationStateMachineTest {
         runCurrent()
         assertTrue(applied.isEmpty())
 
-        // Wait cooldown and test FALLBACK_TO_GRAVITY
         advanceTimeBy(500L)
         runCurrent()
         fsm.updateSettings(AppSettings(debounceMs = 200L, cooldownMs = 500L, fallbackPolicy = FallbackPolicy.FALLBACK_TO_GRAVITY))
@@ -202,7 +211,7 @@ class RotationStateMachineTest {
                 executorCalls++
                 error("Should have been cancelled")
             },
-            rotationApplier = {},
+            rotationApplier = applier(),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
@@ -222,7 +231,7 @@ class RotationStateMachineTest {
     @Test
     fun bedLieDown_headSettlesAfterHand_confirmationRecheckAutoCorrectsAndStops() = runTest {
         val applied = mutableListOf<ScreenOrientation>()
-        val reasons = mutableListOf<dev.rotateyes.core.model.TriggerReason>()
+        val reasons = mutableListOf<TriggerReason>()
         var anchorCount = 0
         var probeIndex = 0
 
@@ -231,8 +240,6 @@ class RotationStateMachineTest {
             probeExecutor = { req ->
                 reasons += req.reason
                 probeIndex++
-                // Probe #1 catches user mid-settle (head still upright -> LANDSCAPE);
-                // Probe #2 (+2s confirmation) catches user settled sideways on pillow (-> PORTRAIT)!
                 val matched = if (probeIndex == 1) ScreenOrientation.LANDSCAPE else ScreenOrientation.PORTRAIT
                 ProbeExecutionResult(
                     sensorOrientationDeg = 270,
@@ -252,7 +259,7 @@ class RotationStateMachineTest {
                     )
                 )
             },
-            rotationApplier = { applied += it },
+            rotationApplier = applier(onApply = { applied += it }),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
@@ -266,18 +273,11 @@ class RotationStateMachineTest {
         )
         fsm.start(ScreenOrientation.PORTRAIT)
 
-        // User lies down: moving then settled with large 3D + pitch change
-        fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Moving(
-                proposedGravity = ScreenOrientation.LANDSCAPE,
-                speedDegPerSec = 50f,
-                peakExcursionDeg = 60f
-            )
-        )
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.LANDSCAPE, 50f, 60f))
         assertEquals(ServiceState.DEBOUNCING, fsm.state.value)
 
         fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Settled(
+            MotionEvent.Settled(
                 proposedGravity = ScreenOrientation.LANDSCAPE,
                 delta3DDeg = 85f,
                 peakExcursionDeg = 85f,
@@ -290,28 +290,18 @@ class RotationStateMachineTest {
         )
         runCurrent()
 
-        // Probe #1 temporarily rotated to LANDSCAPE
         assertEquals(listOf(ScreenOrientation.LANDSCAPE), applied)
         assertEquals(ServiceState.COOLDOWN, fsm.state.value)
 
-        // After 1000ms cooldown, enters RECHECKING waiting for the remaining 1000ms of 2000ms confirm delay
         advanceTimeBy(1000L)
         runCurrent()
         assertEquals(ServiceState.RECHECKING, fsm.state.value)
 
-        // At +2000ms total, confirmation recheck fires and corrects back to PORTRAIT
         advanceTimeBy(1000L)
         runCurrent()
         assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.PORTRAIT), applied)
-        assertEquals(
-            listOf(
-                dev.rotateyes.core.model.TriggerReason.POSTURE_SETTLED,
-                dev.rotateyes.core.model.TriggerReason.POST_SETTLE_CONFIRM
-            ),
-            reasons
-        )
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM), reasons)
 
-        // After final cooldown, stops completely (no infinite looping!)
         advanceTimeBy(10000L)
         runCurrent()
         assertEquals(2, reasons.size)
@@ -320,8 +310,8 @@ class RotationStateMachineTest {
     }
 
     @Test
-    fun uncertainFirstProbe_retriesAtMostTwiceThenStopsCleanly() = runTest {
-        val reasons = mutableListOf<dev.rotateyes.core.model.TriggerReason>()
+    fun uncertainFirstProbe_underKeepCurrent_retriesAtMostTwiceThenStopsCleanly() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
         val fsm = RotationStateMachine(
             scope = this,
             probeExecutor = { req ->
@@ -336,12 +326,13 @@ class RotationStateMachineTest {
                     outcome = ProbeOutcome.NoFaceFound(isDark = true)
                 )
             },
-            rotationApplier = {},
+            rotationApplier = applier(),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
         fsm.updateSettings(
             AppSettings(
+                fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
                 cooldownMs = 1000L,
                 postSettleRecheckEnabled = true,
                 settleRetryDelayMs = 1600L,
@@ -351,7 +342,7 @@ class RotationStateMachineTest {
         fsm.start(ScreenOrientation.PORTRAIT)
 
         fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Settled(
+            MotionEvent.Settled(
                 proposedGravity = ScreenOrientation.LANDSCAPE,
                 delta3DDeg = 50f,
                 peakExcursionDeg = 50f,
@@ -362,19 +353,165 @@ class RotationStateMachineTest {
                 isBedPosture = false
             )
         )
-        // Advance far into the future: should run 1 initial + max 2 retries = 3 total, then stop
         advanceTimeBy(30000L)
         runCurrent()
 
         assertEquals(
             listOf(
-                dev.rotateyes.core.model.TriggerReason.POSTURE_SETTLED,
-                dev.rotateyes.core.model.TriggerReason.POST_SETTLE_RETRY,
-                dev.rotateyes.core.model.TriggerReason.POST_SETTLE_RETRY
+                TriggerReason.POSTURE_SETTLED,
+                TriggerReason.POST_SETTLE_RETRY,
+                TriggerReason.POST_SETTLE_RETRY
             ),
             reasons
         )
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+    }
+
+    @Test
+    fun darkLowConfidence_yieldToSystem_restoresNativeControlAndReengagesWhenLit() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        var yieldCount = 0
+        var probeCount = 0
+        var roomIsDark = true
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                if (roomIsDark) {
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270,
+                        captureMs = 250L,
+                        inferMs = 30L,
+                        totalPasses = 8,
+                        meanLuma = 6f,
+                        usedLowLightBoost = true,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                    )
+                } else {
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270,
+                        captureMs = 200L,
+                        inferMs = 25L,
+                        totalPasses = 4,
+                        meanLuma = 110f,
+                        usedLowLightBoost = false,
+                        outcome = ProbeOutcome.FaceMatched(
+                            orientation = ScreenOrientation.PORTRAIT,
+                            detection = sampleFace(),
+                            residualRollDeg = 3f,
+                            probePassIndex = 0,
+                            rotatedWidth = 180,
+                            rotatedHeight = 240,
+                            cwRotateDeg = 270
+                        )
+                    )
+                }
+            },
+            rotationApplier = applier(
+                onApply = { applied += it },
+                onYield = { yieldCount++ }
+            ),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        fsm.updateSettings(
+            AppSettings(
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                cooldownMs = 800L,
+                postSettleRecheckEnabled = true
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Pitch-black room -> yields immediately, zero extra retry camera flashes
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 70f,
+                peakExcursionDeg = 70f,
+                pitchDeltaDeg = 20f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+        )
+        advanceTimeBy(10000L)
+        runCurrent()
+
+        assertEquals(1, probeCount)
+        assertEquals(1, yieldCount)
+        assertTrue(fsm.isYieldedToSystem.value)
+        assertTrue(applied.isEmpty())
+
+        // Lights turn on -> even though face matches PORTRAIT (same as stored currentOrientation),
+        // FSM MUST re-engage applyOrientation(PORTRAIT) because it was previously yielded!
+        roomIsDark = false
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 35f,
+                peakExcursionDeg = 35f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+
+        assertFalse(fsm.isYieldedToSystem.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
+    }
+
+    @Test
+    fun ambiguous180_yieldToSystem_handsBackWithoutForcing() = runTest {
+        var yieldCount = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 200L,
+                    inferMs = 25L,
+                    totalPasses = 4,
+                    meanLuma = 35f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.Ambiguous180(
+                        bestOrientation = ScreenOrientation.PORTRAIT,
+                        oppositeOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+                        bestFusedScore = 0.62f,
+                        oppositeFusedScore = 0.59f
+                    )
+                )
+            },
+            rotationApplier = applier(onYield = { yieldCount++ }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM, cooldownMs = 800L))
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 50f,
+                peakExcursionDeg = 50f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(5000L)
+        runCurrent()
+
+        assertEquals(1, yieldCount)
+        assertTrue(fsm.isYieldedToSystem.value)
     }
 
     @Test
@@ -402,21 +539,15 @@ class RotationStateMachineTest {
                     )
                 )
             },
-            rotationApplier = {},
+            rotationApplier = applier(),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
-        fsm.updateSettings(
-            AppSettings(
-                cooldownMs = 1000L,
-                postSettleRecheckEnabled = false
-            )
-        )
+        fsm.updateSettings(AppSettings(cooldownMs = 1000L, postSettleRecheckEnabled = false))
         fsm.start(ScreenOrientation.PORTRAIT)
 
-        // Probe #1 fires and enters 1000ms COOLDOWN
         fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Settled(
+            MotionEvent.Settled(
                 proposedGravity = ScreenOrientation.LANDSCAPE,
                 delta3DDeg = 60f,
                 peakExcursionDeg = 60f,
@@ -431,14 +562,11 @@ class RotationStateMachineTest {
         assertEquals(1, probeCount)
         assertEquals(ServiceState.COOLDOWN, fsm.state.value)
 
-        // At t=400ms (during cooldown), user moves and settles into a new pose -> must be deferred!
         advanceTimeBy(400L)
-        fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Moving(ScreenOrientation.REVERSE_LANDSCAPE, 45f, 40f)
-        )
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.REVERSE_LANDSCAPE, 45f, 40f))
         advanceTimeBy(200L)
         fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Settled(
+            MotionEvent.Settled(
                 proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
                 delta3DDeg = 40f,
                 peakExcursionDeg = 40f,
@@ -450,9 +578,8 @@ class RotationStateMachineTest {
             )
         )
         runCurrent()
-        assertEquals(1, probeCount) // Still waiting for cooldown
+        assertEquals(1, probeCount)
 
-        // When cooldown finishes at t=1000ms, deferred settled pose fires automatically!
         advanceTimeBy(400L)
         runCurrent()
         assertEquals(2, probeCount)
@@ -467,19 +594,17 @@ class RotationStateMachineTest {
                 probeCount++
                 error("Should never open camera when placed face-up on table")
             },
-            rotationApplier = {},
+            rotationApplier = applier(),
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
         fsm.start(ScreenOrientation.PORTRAIT)
 
-        fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Moving(null, 40f, 70f)
-        )
+        fsm.onMotionEvent(MotionEvent.Moving(null, 40f, 70f))
         assertEquals(ServiceState.DEBOUNCING, fsm.state.value)
 
         fsm.onMotionEvent(
-            dev.rotateyes.core.motion.MotionEvent.Settled(
+            MotionEvent.Settled(
                 proposedGravity = null,
                 delta3DDeg = 85f,
                 peakExcursionDeg = 85f,
@@ -495,5 +620,353 @@ class RotationStateMachineTest {
 
         assertEquals(0, probeCount)
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+    }
+
+    @Test
+    fun clearDebugPreview_zeroesRamBufferAndDropsReference() = runTest {
+        val rawPixels = ByteArray(16) { 0x7F.toByte() }
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.NoFaceFound(isDark = false),
+                    debugRgbaBytes = rawPixels,
+                    debugWidth = 2,
+                    debugHeight = 2
+                )
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        fsm.triggerManualProbe(
+            reason = TriggerReason.MANUAL_DEBUG,
+            includeDebugImage = true,
+            bypassCooldown = true
+        )
+        runCurrent()
+        assertEquals(16, fsm.lastReport.value?.debugRgbaBytes?.size)
+
+        fsm.clearDebugPreview()
+        assertNull(fsm.lastReport.value?.debugRgbaBytes)
+        assertTrue("RAM buffer must be explicitly overwritten with zeros", rawPixels.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun externalCameraBusy_yieldToSystem_avoidsCameraAndAutoRecoversOnRelease() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        val reasons = mutableListOf<TriggerReason>()
+        var yieldCount = 0
+        val preconditions = FakePreconditions(cameraAvailable = true)
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 100f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.PORTRAIT,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 180,
+                        rotatedHeight = 240,
+                        cwRotateDeg = 270
+                    )
+                )
+            },
+            rotationApplier = applier(
+                onApply = { applied += it },
+                onYield = { yieldCount++ }
+            ),
+            preconditions = preconditions,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                cameraBusyPolicy = dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM,
+                cooldownMs = 800L
+            )
+        )
+        fsm.start(ScreenOrientation.LANDSCAPE)
+
+        // Another app (Alipay face pay / selfie camera / WeChat video) opens front camera!
+        preconditions.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(busy = true)
+        assertEquals(1, yieldCount)
+        assertTrue(fsm.isYieldedToSystem.value)
+
+        // Motion while external app owns camera must NOT attempt to open camera
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 80f,
+                peakExcursionDeg = 80f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(3000L)
+        runCurrent()
+        assertTrue("Must not open camera while external app occupies it", reasons.isEmpty())
+
+        // External app closes camera -> after 450ms recovery delay, Rotateyes rechecks and resumes control!
+        preconditions.cameraAvailable = true
+        fsm.onExternalCameraBusyChanged(busy = false)
+        assertEquals(ServiceState.RECHECKING, fsm.state.value)
+
+        advanceTimeBy(450L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
+        assertFalse(fsm.isYieldedToSystem.value)
+    }
+
+    @Test
+    fun externalCameraBusy_keepLastOrientation_doesNotYieldOrOpenCamera() = runTest {
+        var yieldCount = 0
+        var probeCount = 0
+        val preconditions = FakePreconditions(cameraAvailable = false)
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                error("Should not open camera while occupied")
+            },
+            rotationApplier = applier(onYield = { yieldCount++ }),
+            preconditions = preconditions,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(cameraBusyPolicy = dev.rotateyes.core.model.CameraBusyPolicy.KEEP_LAST_ORIENTATION)
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        fsm.onExternalCameraBusyChanged(busy = true)
+        advanceTimeBy(5000L)
+        runCurrent()
+
+        assertEquals(0, yieldCount)
+        assertEquals(0, probeCount)
+        assertFalse(fsm.isYieldedToSystem.value)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+    }
+
+    @Test
+    fun sensitivityTier1UltraSaver_disablesFollowUpConfirmAndRetries() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 18f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.ULTRA_SAVER,
+                postSettleRecheckEnabled = true
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 35f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+        )
+        advanceTimeBy(15000L)
+        runCurrent()
+
+        // Tier 1 ULTRA_SAVER must open camera strictly ONCE (no confirm recheck, no retries)
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED), reasons)
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+    }
+
+    @Test
+    fun launcherBlocksRotation_pendingReapplyWatchdog_flipsImmediatelyWhenAppOpens() = runTest {
+        var liveDisplayOrientation = ScreenOrientation.PORTRAIT
+        var inRotatableApp = false
+        var reapplyCalls = 0
+        var probeCalls = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCalls++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    if (inRotatableApp) liveDisplayOrientation = orientation
+                }
+
+                override fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) {
+                    reapplyCalls++
+                    if (inRotatableApp) liveDisplayOrientation = desired
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplayOrientation }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 600L))
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Lying on foldable cover launcher (blocks landscape!) -> probe succeeds with LANDSCAPE
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals(ScreenOrientation.PORTRAIT, liveDisplayOrientation) // Launcher blocked it
+
+        // 1.3s later, user taps a rotatable app (e.g. Chrome/Bilibili) WITHOUT moving the phone!
+        advanceTimeBy(1300L)
+        runCurrent()
+        assertTrue("Watchdog should be attempting silent reapply while blocked", reapplyCalls >= 1)
+        assertEquals(ScreenOrientation.PORTRAIT, liveDisplayOrientation)
+
+        inRotatableApp = true
+        advanceTimeBy(1000L)
+        runCurrent()
+
+        // Newly opened app immediately rotates to LANDSCAPE with ZERO extra camera probes!
+        assertEquals(ScreenOrientation.LANDSCAPE, liveDisplayOrientation)
+        assertEquals(1, probeCalls)
+
+        // Watchdog stops cleanly once display matches desired orientation
+        val callsAfterSuccess = reapplyCalls
+        advanceTimeBy(10000L)
+        runCurrent()
+        assertEquals(callsAfterSuccess, reapplyCalls)
+    }
+
+    @Test
+    fun normalRotationSucceedsImmediately_neverTriggersReapplyNudge() = runTest {
+        var liveDisplayOrientation = ScreenOrientation.PORTRAIT
+        var reapplyCalls = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 150L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    // Normal rotatable app applies immediately
+                    liveDisplayOrientation = orientation
+                }
+
+                override fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) {
+                    reapplyCalls++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplayOrientation }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 600L))
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(5000L)
+        runCurrent()
+
+        assertEquals(ScreenOrientation.LANDSCAPE, liveDisplayOrientation)
+        assertEquals("Normal successful rotation must NEVER trigger reapply nudges", 0, reapplyCalls)
     }
 }

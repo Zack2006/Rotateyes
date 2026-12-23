@@ -14,6 +14,9 @@ import dev.rotateyes.core.model.ScreenOrientation
  * Optional force-lock rotation controller backed by a 0x0 transparent, non-focusable,
  * non-touchable TYPE_APPLICATION_OVERLAY view whose [WindowManager.LayoutParams.screenOrientation]
  * overrides even orientation-locked apps.
+ *
+ * On [yieldToSystem], removes the overlay immediately so Android's native auto-rotate / user's own
+ * orientation lock takes full control with zero interference.
  */
 class OverlayRotationController(
     private val context: Context
@@ -24,10 +27,16 @@ class OverlayRotationController(
 
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var attached = false
 
     override fun hasPermission(): Boolean = Settings.canDrawOverlays(context)
 
     override fun attach(initialOrientation: ScreenOrientation) {
+        if (!hasPermission()) return
+        attached = true
+    }
+
+    override fun applyOrientation(orientation: ScreenOrientation) {
         if (!hasPermission()) return
         runOnMain {
             if (overlayView == null) {
@@ -42,7 +51,7 @@ class OverlayRotationController(
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSPARENT
                 ).apply {
-                    screenOrientation = toActivityOrientation(initialOrientation)
+                    screenOrientation = toActivityOrientation(orientation)
                 }
                 runCatching {
                     windowManager.addView(view, params)
@@ -50,23 +59,34 @@ class OverlayRotationController(
                     layoutParams = params
                 }
             } else {
-                applyOrientationInternal(initialOrientation)
-            }
-        }
-    }
-
-    override fun applyOrientation(orientation: ScreenOrientation) {
-        if (!hasPermission()) return
-        runOnMain {
-            if (overlayView == null) {
-                attach(orientation)
-            } else {
                 applyOrientationInternal(orientation)
             }
         }
     }
 
-    override fun release() {
+    override fun reapplyOrientation(
+        actualCurrentOrientation: ScreenOrientation,
+        desiredOrientation: ScreenOrientation
+    ) {
+        if (!hasPermission()) return
+        runOnMain {
+            val view = overlayView
+            val params = layoutParams
+            if (view == null || params == null) {
+                applyOrientation(desiredOrientation)
+                return@runOnMain
+            }
+            val target = toActivityOrientation(desiredOrientation)
+            runCatching {
+                params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                windowManager.updateViewLayout(view, params)
+                params.screenOrientation = target
+                windowManager.updateViewLayout(view, params)
+            }
+        }
+    }
+
+    override fun yieldToSystem() {
         runOnMain {
             val view = overlayView
             overlayView = null
@@ -75,6 +95,11 @@ class OverlayRotationController(
                 runCatching { windowManager.removeViewImmediate(view) }
             }
         }
+    }
+
+    override fun release() {
+        attached = false
+        yieldToSystem()
     }
 
     private fun applyOrientationInternal(orientation: ScreenOrientation) {

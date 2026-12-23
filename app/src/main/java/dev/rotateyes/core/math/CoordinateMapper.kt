@@ -71,10 +71,19 @@ object CoordinateMapper {
         meshLogit: Float,
         meshProb: Float,
         anatomyOrderValid: Boolean,
-        hasAnatomyVerifier: Boolean
+        hasAnatomyVerifier: Boolean,
+        blazeActiveAcrossFrame: Boolean = true
     ): Float {
         if (!hasAnatomyVerifier) return yunetScore
-        val base = 0.45f * yunetScore + 0.35f * blazeScore + 0.20f * meshProb
+        // In dim screen-glow bedrooms, BlazeFace (128x128) can miss all 4 orientations while YuNet
+        // still sees the face cleanly. Redistribute BlazeFace's weight dynamically so low-light
+        // faces are not artificially rejected below threshold, while keeping full 3-model anti-180°
+        // voting whenever BlazeFace sees any signal on the frame.
+        val base = if (blazeActiveAcrossFrame) {
+            0.45f * yunetScore + 0.35f * blazeScore + 0.20f * meshProb
+        } else {
+            0.72f * yunetScore + 0.28f * meshProb
+        }
         val penalty = if (meshLogit > 0f && !anatomyOrderValid) 0.12f else 0f
         return (base - penalty).coerceIn(0f, 1f)
     }
@@ -117,7 +126,7 @@ object CoordinateMapper {
         allowReversePortrait: Boolean,
         isDarkFrame: Boolean,
         hasAnatomyVerifier: Boolean,
-        minFusedScore: Float = 0.55f,
+        minFusedScore: Float = 0.50f,
         minOppositeMargin: Float = 0.08f
     ): Pair<FourWayCandidate?, ProbeOutcome> {
         if (candidates.isEmpty()) {
@@ -125,6 +134,8 @@ object CoordinateMapper {
         }
 
         val byOrientation = candidates.associateBy { it.scoreCard.orientation }
+        val effectiveMinFused = if (isDarkFrame) minOf(minFusedScore, 0.44f) else minFusedScore
+        val minYunetDirect = if (isDarkFrame) 0.50f else 0.56f
 
         // Consider candidates that have either a valid YuNet face or strong BlazeFace + FaceMesh confirmation
         val eligible = candidates.filter { c ->
@@ -132,13 +143,13 @@ object CoordinateMapper {
             val yunetOk = c.detection != null &&
                 c.rollEvaluation != null &&
                 c.rollEvaluation.verdict != RollVerdict.REJECTED_GEOMETRY &&
-                (sc.yunetScore >= 0.56f || (hasAnatomyVerifier && sc.yunetScore >= 0.45f && sc.blazeScore >= 0.65f))
+                (sc.yunetScore >= minYunetDirect || (hasAnatomyVerifier && sc.yunetScore >= 0.44f && sc.blazeScore >= 0.62f))
             val anatomyOverrideOk = hasAnatomyVerifier &&
                 c.anatomy != null &&
                 sc.anatomyOrderValid &&
                 sc.blazeScore >= 0.72f &&
                 sc.meshLogit >= 5.0f
-            (yunetOk || anatomyOverrideOk) && sc.fusedScore >= minFusedScore
+            (yunetOk || anatomyOverrideOk) && sc.fusedScore >= effectiveMinFused
         }
 
         val winner = eligible.maxByOrNull { it.scoreCard.fusedScore }

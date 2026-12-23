@@ -49,30 +49,179 @@ enum class RotationMode(val labelZh: String, val descZh: String) {
     )
 }
 
+enum class DisplayFoldProfile(val labelZh: String) {
+    OUTER_OR_SLAB("外屏/直板"),
+    INNER_UNFOLDED("展开内屏")
+}
+
+data class FrontCameraInfo(
+    val id: String,
+    val sensorOrientationDeg: Int,
+    val isAvailable: Boolean,
+    val pixelArrayWidth: Int = 0,
+    val pixelArrayHeight: Int = 0
+)
+
+enum class SensitivityProfile(
+    val level: Int,
+    val labelZh: String,
+    val shortLabel: String,
+    val descZh: String,
+    val stillnessWindowMs: Long,
+    val cooldownMs: Long,
+    val postureShiftTriggerDeg: Float,
+    val peakExcursionTriggerDeg: Float,
+    val movingSpeedThresholdDegPerSec: Float,
+    val quietDriftThresholdDeg: Float,
+    val maxMotionHoldMs: Long,
+    val settleConfirmDelayMs: Long,
+    val settleRetryDelayMs: Long,
+    val settleSecondRetryDelayMs: Long,
+    val maxUncertainRetries: Int,
+    val allowConfirmRecheck: Boolean
+) {
+    ULTRA_SAVER(
+        level = 1,
+        labelZh = "1档 · 极简省电（极保守）",
+        shortLabel = "极简省电",
+        descZh = "仅在 ≥52° 明显大翻转且完全静止 0.85s 后触发单次识别，无自动补检，冷却 3.5s，最大化省电与隐私静默",
+        stillnessWindowMs = 850L,
+        cooldownMs = 3500L,
+        postureShiftTriggerDeg = 52f,
+        peakExcursionTriggerDeg = 65f,
+        movingSpeedThresholdDegPerSec = 16f,
+        quietDriftThresholdDeg = 5.0f,
+        maxMotionHoldMs = 3000L,
+        settleConfirmDelayMs = 3200L,
+        settleRetryDelayMs = 2800L,
+        settleSecondRetryDelayMs = 3800L,
+        maxUncertainRetries = 0,
+        allowConfirmRecheck = false
+    ),
+    CONSERVATIVE(
+        level = 2,
+        labelZh = "2档 · 稳健省电",
+        shortLabel = "稳健省电",
+        descZh = "等待 0.52s 停稳、≥38° 姿态变化才识别，冷却 1.8s，最多补检 1 次，少亮绿点且抗误触",
+        stillnessWindowMs = 520L,
+        cooldownMs = 1800L,
+        postureShiftTriggerDeg = 38f,
+        peakExcursionTriggerDeg = 46f,
+        movingSpeedThresholdDegPerSec = 20f,
+        quietDriftThresholdDeg = 6.0f,
+        maxMotionHoldMs = 2200L,
+        settleConfirmDelayMs = 2600L,
+        settleRetryDelayMs = 2200L,
+        settleSecondRetryDelayMs = 3200L,
+        maxUncertainRetries = 1,
+        allowConfirmRecheck = true
+    ),
+    BALANCED(
+        level = 3,
+        labelZh = "3档 · 智能均衡（默认推荐）",
+        shortLabel = "智能均衡",
+        descZh = "停稳 0.32s、≥26° 触发，冷却 0.85s，兼顾躺床稳态复核、单手竖持流畅度与低功耗",
+        stillnessWindowMs = 320L,
+        cooldownMs = 850L,
+        postureShiftTriggerDeg = 26f,
+        peakExcursionTriggerDeg = 34f,
+        movingSpeedThresholdDegPerSec = 26f,
+        quietDriftThresholdDeg = 7.5f,
+        maxMotionHoldMs = 1600L,
+        settleConfirmDelayMs = 2000L,
+        settleRetryDelayMs = 1600L,
+        settleSecondRetryDelayMs = 2400L,
+        maxUncertainRetries = 2,
+        allowConfirmRecheck = true
+    ),
+    RESPONSIVE(
+        level = 4,
+        labelZh = "4档 · 敏捷响应",
+        shortLabel = "敏捷响应",
+        descZh = "停稳 0.22s、≥21° 轻微调整即检，冷却 0.65s，复核提速至 1.7s，适合频繁横竖切换",
+        stillnessWindowMs = 220L,
+        cooldownMs = 650L,
+        postureShiftTriggerDeg = 21f,
+        peakExcursionTriggerDeg = 28f,
+        movingSpeedThresholdDegPerSec = 30f,
+        quietDriftThresholdDeg = 8.5f,
+        maxMotionHoldMs = 1200L,
+        settleConfirmDelayMs = 1700L,
+        settleRetryDelayMs = 1300L,
+        settleSecondRetryDelayMs = 2000L,
+        maxUncertainRetries = 2,
+        allowConfirmRecheck = true
+    ),
+    ULTRA_RESPONSIVE(
+        level = 5,
+        labelZh = "5档 · 极速高频（极灵敏）",
+        shortLabel = "极速高频",
+        descZh = "紧贴硬件调度安全上限：停稳 0.14s、≥16° 微调即检、冷却 0.45s，反应极快但前摄唤醒较频繁",
+        stillnessWindowMs = 140L,
+        cooldownMs = 450L,
+        postureShiftTriggerDeg = 16f,
+        peakExcursionTriggerDeg = 22f,
+        movingSpeedThresholdDegPerSec = 36f,
+        quietDriftThresholdDeg = 10.0f,
+        maxMotionHoldMs = 850L,
+        settleConfirmDelayMs = 1400L,
+        settleRetryDelayMs = 1000L,
+        settleSecondRetryDelayMs = 1600L,
+        maxUncertainRetries = 2,
+        allowConfirmRecheck = true
+    );
+
+    companion object {
+        fun fromLevel(level: Int): SensitivityProfile =
+            entries.firstOrNull { it.level == level } ?: BALANCED
+    }
+}
+
+enum class CameraBusyPolicy(val labelZh: String, val descZh: String) {
+    YIELD_TO_SYSTEM(
+        labelZh = "交还系统原生决定（推荐）",
+        descZh = "自拍、刷脸支付、活体认证或视频通话占用前摄时立刻退让不干涉，交回系统陀螺仪与当前 App 方向约束；前摄释放后自动复核接回"
+    ),
+    KEEP_LAST_ORIENTATION(
+        labelZh = "保持最后一次识别方向",
+        descZh = "前摄被占用期间维持当前方向不变（适合侧躺微信视频防误转；强力悬浮窗模式下若停在横屏可能影响竖屏刷脸页）"
+    )
+}
+
 enum class FallbackPolicy(val labelZh: String, val descZh: String) {
+    YIELD_TO_SYSTEM(
+        labelZh = "交还系统原生决定（推荐）",
+        descZh = "黑灯暗光、遮挡或置信度过低时不干涉，交回系统自身的自动旋转或方向锁设置"
+    ),
     KEEP_CURRENT(
-        labelZh = "保持当前方向（推荐）",
-        descZh = "关灯暗光、遮挡或未检测到人脸时不乱转，专注防误转"
+        labelZh = "保持当前方向",
+        descZh = "暗光或未检测到人脸时不旋转，继续锁定当前方向"
     ),
     FALLBACK_TO_GRAVITY(
         labelZh = "回退重力传感器",
-        descZh = "暗光或未检测到人脸时，按重力方向自然旋转"
+        descZh = "暗光或未检测到人脸时，强制按重力方向旋转"
     )
 }
 
 data class AppSettings(
     val rotationMode: RotationMode = RotationMode.SYSTEM_SETTINGS,
-    val fallbackPolicy: FallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+    val sensitivityProfile: SensitivityProfile = SensitivityProfile.BALANCED,
+    val cameraBusyPolicy: CameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
+    val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
     val lowLightBoostEnabled: Boolean = true,
     val postSettleRecheckEnabled: Boolean = true,
-    val debounceMs: Long = 450L,
-    val cooldownMs: Long = 1200L,
-    val settleConfirmDelayMs: Long = 2000L,
-    val settleRetryDelayMs: Long = 1600L,
-    val settleSecondRetryDelayMs: Long = 2400L,
-    val postureShiftTriggerDeg: Float = 28f,
+    val statusNotificationEnabled: Boolean = false,
+    val excludeFromRecentsEnabled: Boolean = false,
+    val preferredOuterCameraId: String = "",
+    val preferredInnerCameraId: String = "",
+    val debounceMs: Long = sensitivityProfile.stillnessWindowMs,
+    val cooldownMs: Long = sensitivityProfile.cooldownMs,
+    val settleConfirmDelayMs: Long = sensitivityProfile.settleConfirmDelayMs,
+    val settleRetryDelayMs: Long = sensitivityProfile.settleRetryDelayMs,
+    val settleSecondRetryDelayMs: Long = sensitivityProfile.settleSecondRetryDelayMs,
+    val postureShiftTriggerDeg: Float = sensitivityProfile.postureShiftTriggerDeg,
     val gravitySwitchThresholdDeg: Float = 55f,
     val rollConfirmMaxDeg: Float = 35f,
     val rollDeadzoneMaxDeg: Float = 55f
@@ -142,6 +291,7 @@ enum class TriggerReason(val labelZh: String) {
     POSTURE_SETTLED("姿态停稳触发"),
     POST_SETTLE_CONFIRM("稳态二次复核"),
     POST_SETTLE_RETRY("稳态自动补检"),
+    CAMERA_RELEASED_RECHECK("前摄释放复核"),
     UNLOCK_RECHECK("亮屏解锁校准"),
     MANUAL_TILE("快捷磁贴触发"),
     MANUAL_NOTIFICATION("通知栏校准"),
@@ -223,6 +373,9 @@ data class ProbeReport(
     val usedLowLightBoost: Boolean,
     val outcome: ProbeOutcome,
     val decisionSummary: String,
+    val cameraId: String = "",
+    val displayProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
+    val yieldedToSystem: Boolean = false,
     val orientationScores: List<OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
@@ -244,6 +397,9 @@ data class ProbeReport(
             usedLowLightBoost == other.usedLowLightBoost &&
             outcome == other.outcome &&
             decisionSummary == other.decisionSummary &&
+            cameraId == other.cameraId &&
+            displayProfile == other.displayProfile &&
+            yieldedToSystem == other.yieldedToSystem &&
             orientationScores == other.orientationScores &&
             debugWidth == other.debugWidth &&
             debugHeight == other.debugHeight

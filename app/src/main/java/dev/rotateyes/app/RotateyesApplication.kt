@@ -58,7 +58,12 @@ class AppContainer(private val appContext: Context) {
     val oneShotCameraCapture = OneShotCameraCapture(appContext)
     val faceDetector = NcnnYuNetDetector(appContext)
     val anatomyVerifier = LiteRtAnatomyVerifier(appContext)
-    val probePipeline = OrientationProbePipeline(oneShotCameraCapture, faceDetector, anatomyVerifier)
+    val probePipeline = OrientationProbePipeline(
+        cameraCapture = oneShotCameraCapture,
+        cameraTracker = cameraAvailabilityTracker,
+        detector = faceDetector,
+        anatomyVerifier = anatomyVerifier
+    )
 
     val systemSettingsController = SystemSettingsRotationController(appContext)
     val overlayController = OverlayRotationController(appContext)
@@ -71,12 +76,26 @@ class AppContainer(private val appContext: Context) {
     val stateMachine = RotationStateMachine(
         scope = appScope,
         probeExecutor = probePipeline,
-        rotationApplier = { target -> activeController?.applyOrientation(target) },
+        rotationApplier = object : dev.rotateyes.core.fsm.RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) {
+                activeController?.applyOrientation(orientation)
+            }
+
+            override fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) {
+                activeController?.reapplyOrientation(actualCurrent, desired)
+            }
+
+            override fun yieldToSystem() {
+                activeController?.yieldToSystem()
+            }
+        },
         preconditions = object : PreconditionChecker {
             override fun isScreenInteractive(): Boolean = powerManager.isInteractive
             override fun isKeyguardLocked(): Boolean = keyguardManager.isKeyguardLocked
-            override fun isFrontCameraAvailable(): Boolean = cameraAvailabilityTracker.isFrontCameraAvailable()
-        }
+            override fun isFrontCameraAvailable(): Boolean =
+                cameraAvailabilityTracker.isFrontCameraAvailable(settings.value)
+        },
+        displayOrientationProvider = { currentDisplayOrientation() }
     )
 
     init {

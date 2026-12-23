@@ -17,8 +17,10 @@ import androidx.core.app.ServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.core.motion.SettlementConfig
 import dev.rotateyes.sensor.GravityMonitor
 import dev.rotateyes.sensor.ScreenStateMonitor
 import dev.rotateyes.ui.MainActivity
@@ -26,11 +28,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * Foreground camera service that stays idle on low-power gravity sensors (0 camera usage, no green dot)
- * and only opens the front camera for ~250-450ms when triggered by a debounced gravity tilt or manual probe.
+ * Foreground camera service that stays idle on low-power 3D posture sensors (0 camera usage, no green dot)
+ * and only opens the front camera for ~250-450ms when triggered by a settled posture transition.
+ *
+ * Notification behavior is controlled by [dev.rotateyes.core.model.AppSettings.statusNotificationEnabled]:
+ * - OFF (default): uses an IMPORTANCE_MIN silent minimal placeholder required by Android 14+ camera FGS
+ *   with ZERO live status pushes.
+ * - ON (opt-in): live-updates a rich persistent status notification (BigTextStyle) with service state,
+ *   active foldable front camera, 4-way score summary, latency, and one-tap recalibration.
  */
 class SmartRotateService : Service() {
 
@@ -39,6 +49,7 @@ class SmartRotateService : Service() {
 
     private var gravityMonitor: GravityMonitor? = null
     private var screenStateMonitor: ScreenStateMonitor? = null
+    private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
     private var startedForeground = false
 
     override fun onCreate() {
@@ -65,7 +76,6 @@ class SmartRotateService : Service() {
             }
         }
 
-        // Start foreground camera service; gracefully degrade if Android 14+ blocks background launch
         if (!startedForeground) {
             val promoted = promoteToCameraForeground()
             if (!promoted) {
@@ -78,7 +88,6 @@ class SmartRotateService : Service() {
             startMonitoringPipeline()
         }
 
-        // Return START_NOT_STICKY so Android 14+ never crashes attempting background restart of camera FGS
         return START_NOT_STICKY
     }
 
@@ -98,7 +107,10 @@ class SmartRotateService : Service() {
 
     private fun promoteToCameraForeground(): Boolean {
         return try {
-            val notif = buildServiceNotification(ServiceState.IDLE_MONITORING, "监听中（0 相机占用）")
+            val notif = buildCurrentNotification(
+                state = ServiceState.IDLE_MONITORING,
+                report = container.stateMachine.lastReport.value
+            )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
@@ -116,17 +128,22 @@ class SmartRotateService : Service() {
     }
 
     private fun startMonitoringPipeline() {
-        // Cancel any lingering recovery alert
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID_RECOVERY)
 
-        // Pre-warm offline ncnn YuNet + LiteRT BlazeFace & 478-pt FaceMesh models in IO thread
         serviceScope.launch {
             container.faceDetector.initialize()
             container.anatomyVerifier.initialize()
         }
 
         val initialOrientation = container.currentDisplayOrientation()
+        container.cameraAvailabilityTracker.settingsProvider = { container.settings.value }
+        container.cameraAvailabilityTracker.onExternalCameraBusyChanged = { busy ->
+            container.stateMachine.onExternalCameraBusyChanged(
+                busy = busy,
+                proposedGravity = gravityMonitor?.latestProposedOrientation
+            )
+        }
         container.cameraAvailabilityTracker.start()
         container.attachRotationController(initialOrientation)
         container.stateMachine.start(initialOrientation)
@@ -137,11 +154,14 @@ class SmartRotateService : Service() {
             allowReversePortraitProvider = { container.settings.value.allowReversePortrait },
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
             settlementConfigProvider = {
-                val s = container.settings.value
-                dev.rotateyes.core.motion.SettlementConfig(
-                    stillnessWindowMs = s.debounceMs,
-                    settleTrigger3DDeg = s.postureShiftTriggerDeg,
-                    peakExcursionTriggerDeg = s.postureShiftTriggerDeg + 7f
+                val p = container.settings.value.sensitivityProfile
+                SettlementConfig(
+                    stillnessWindowMs = p.stillnessWindowMs,
+                    movingSpeedThresholdDegPerSec = p.movingSpeedThresholdDegPerSec,
+                    quietDriftThresholdDeg = p.quietDriftThresholdDeg,
+                    maxMotionHoldMs = p.maxMotionHoldMs,
+                    settleTrigger3DDeg = p.postureShiftTriggerDeg,
+                    peakExcursionTriggerDeg = p.peakExcursionTriggerDeg
                 )
             },
             onMotionEvent = { motionEvent -> container.stateMachine.onMotionEvent(motionEvent) }
@@ -164,21 +184,67 @@ class SmartRotateService : Service() {
         screenStateMonitor = sMon
         sMon.start()
 
-        // Keep persistent notification reflecting live state and last decision
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+        val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                    container.stateMachine.onDisplayChangeHint()
+                }
+            }
+        }
+        displayListener = dListener
+        dm.registerDisplayListener(dListener, android.os.Handler(android.os.Looper.getMainLooper()))
+
+        // Immediately switch between minimal silent placeholder and detailed live status when user toggles setting
+        serviceScope.launch {
+            container.settings
+                .map { it.statusNotificationEnabled }
+                .distinctUntilChanged()
+                .collect {
+                    if (startedForeground) {
+                        val notif = buildCurrentNotification(
+                            state = container.stateMachine.state.value,
+                            report = container.stateMachine.lastReport.value
+                        )
+                        nm.notify(NOTIF_ID_SERVICE, notif)
+                    }
+                }
+        }
+
+        // Update Quick Settings tile always; only push live status notification when opted in
         serviceScope.launch {
             container.stateMachine.state.collect { state ->
-                val detail = container.stateMachine.lastReport.value?.decisionSummary
-                    ?: state.labelZh
-                nm.notify(NOTIF_ID_SERVICE, buildServiceNotification(state, detail))
+                if (startedForeground && container.settings.value.statusNotificationEnabled) {
+                    nm.notify(
+                        NOTIF_ID_SERVICE,
+                        buildStatusNotification(state, container.stateMachine.lastReport.value)
+                    )
+                }
+                requestTileRefresh()
+            }
+        }
+        serviceScope.launch {
+            container.stateMachine.isYieldedToSystem.collect {
+                if (startedForeground && container.settings.value.statusNotificationEnabled) {
+                    nm.notify(
+                        NOTIF_ID_SERVICE,
+                        buildStatusNotification(
+                            container.stateMachine.state.value,
+                            container.stateMachine.lastReport.value
+                        )
+                    )
+                }
                 requestTileRefresh()
             }
         }
         serviceScope.launch {
             container.stateMachine.lastReport.collect { report ->
-                if (report != null && startedForeground) {
+                if (report != null && startedForeground && container.settings.value.statusNotificationEnabled) {
                     nm.notify(
                         NOTIF_ID_SERVICE,
-                        buildServiceNotification(container.stateMachine.state.value, report.decisionSummary)
+                        buildStatusNotification(container.stateMachine.state.value, report)
                     )
                 }
             }
@@ -198,6 +264,12 @@ class SmartRotateService : Service() {
 
     private fun cleanupMonitors() {
         container.stateMachine.onAnchorAcknowledged = null
+        container.cameraAvailabilityTracker.onExternalCameraBusyChanged = null
+        displayListener?.let { listener ->
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+            runCatching { dm.unregisterDisplayListener(listener) }
+        }
+        displayListener = null
         gravityMonitor?.stop()
         gravityMonitor = null
         screenStateMonitor?.stop()
@@ -205,7 +277,34 @@ class SmartRotateService : Service() {
         container.cameraAvailabilityTracker.stop()
     }
 
-    private fun buildServiceNotification(state: ServiceState, detail: String): Notification {
+    private fun buildCurrentNotification(state: ServiceState, report: ProbeReport?): Notification {
+        return if (container.settings.value.statusNotificationEnabled) {
+            buildStatusNotification(state, report)
+        } else {
+            buildMinimalNotification()
+        }
+    }
+
+    private fun buildMinimalNotification(): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_MINIMAL)
+            .setSmallIcon(R.drawable.ic_tile_rotateyes)
+            .setContentTitle("Rotateyes 运行中")
+            .setContentText("静默监听中 · 可在应用内按需开启实时状态通知")
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setContentIntent(openAppIntent)
+            .build()
+    }
+
+    private fun buildStatusNotification(state: ServiceState, report: ProbeReport?): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
@@ -225,13 +324,40 @@ class SmartRotateService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val currentLabel = container.stateMachine.currentOrientation.value.shortLabel
-        return NotificationCompat.Builder(this, CHANNEL_SERVICE)
+        val yielded = container.stateMachine.isYieldedToSystem.value
+        val modeTag = if (yielded) "系统接管" else container.stateMachine.currentOrientation.value.shortLabel
+        val summaryLine = report?.decisionSummary ?: state.labelZh
+
+        val bigText = buildString {
+            append("状态：${state.labelZh}")
+            if (yielded) append("（低置信/暗光，已交还系统原生决定）")
+            if (report != null) {
+                if (report.cameraId.isNotBlank()) {
+                    append("\n设备：${report.displayProfile.labelZh} · 前摄 #${report.cameraId} (${report.sensorOrientationDeg}°)")
+                }
+                append("\n触发：${report.triggerReason.labelZh}")
+                append("\n判定：${report.decisionSummary}")
+                if (report.orientationScores.isNotEmpty()) {
+                    val scoresStr = report.orientationScores.joinToString(" | ") {
+                        "${it.orientation.degrees}°:${"%.2f".format(it.fusedScore)}"
+                    }
+                    append("\n四向：$scoresStr")
+                }
+                append(
+                    "\n耗时：抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(report.meanLuma)}" +
+                        if (report.usedLowLightBoost) " · 暗光增强" else ""
+                )
+            }
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle("Rotateyes · $currentLabel · ${state.labelZh}")
-            .setContentText(detail)
+            .setContentTitle("Rotateyes · $modeTag · ${state.labelZh}")
+            .setContentText(summaryLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openAppIntent)
             .addAction(0, "立即校准", probeIntent)
@@ -259,13 +385,23 @@ class SmartRotateService : Service() {
 
     private fun ensureNotificationChannels() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val serviceChannel = NotificationChannel(
-            CHANNEL_SERVICE,
-            getString(R.string.notif_channel_service_name),
+        val minimalChannel = NotificationChannel(
+            CHANNEL_MINIMAL,
+            getString(R.string.notif_channel_minimal_name),
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            description = getString(R.string.notif_channel_minimal_desc)
+            setShowBadge(false)
+            setSound(null, null)
+        }
+        val statusChannel = NotificationChannel(
+            CHANNEL_STATUS,
+            getString(R.string.notif_channel_status_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = getString(R.string.notif_channel_service_desc)
+            description = getString(R.string.notif_channel_status_desc)
             setShowBadge(false)
+            setSound(null, null)
         }
         val alertChannel = NotificationChannel(
             CHANNEL_ALERT,
@@ -274,7 +410,8 @@ class SmartRotateService : Service() {
         ).apply {
             description = getString(R.string.notif_channel_alert_desc)
         }
-        nm.createNotificationChannel(serviceChannel)
+        nm.createNotificationChannel(minimalChannel)
+        nm.createNotificationChannel(statusChannel)
         nm.createNotificationChannel(alertChannel)
     }
 
@@ -292,7 +429,8 @@ class SmartRotateService : Service() {
         const val ACTION_STOP = "dev.rotateyes.action.STOP"
         const val ACTION_PROBE_NOW = "dev.rotateyes.action.PROBE_NOW"
 
-        private const val CHANNEL_SERVICE = "rotateyes_service"
+        private const val CHANNEL_MINIMAL = "rotateyes_service_minimal"
+        private const val CHANNEL_STATUS = "rotateyes_service_status"
         private const val CHANNEL_ALERT = "rotateyes_alert"
         private const val NOTIF_ID_SERVICE = 1001
         private const val NOTIF_ID_RECOVERY = 1002

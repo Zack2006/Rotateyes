@@ -14,14 +14,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -56,6 +64,20 @@ fun DebugDiagnosticScreen(
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val busy = state == ServiceState.CAPTURING || state == ServiceState.INFERRING
 
+    val frontCameras = remember(lastReport?.timestampMs) {
+        container.cameraAvailabilityTracker.listFrontCameras()
+    }
+    val displayProfile = remember(lastReport?.timestampMs) {
+        container.cameraAvailabilityTracker.currentDisplayProfile()
+    }
+
+    // Automatically scrub and free any RAM-only diagnostic preview image when leaving this tab
+    DisposableEffect(Unit) {
+        onDispose {
+            container.stateMachine.clearDebugPreview()
+        }
+    }
+
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())
@@ -63,15 +85,72 @@ fun DebugDiagnosticScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "真机视觉校准与正反解剖校验（V0.2）",
+            text = "真机视觉校准与正反解剖校验（V0.4）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace（含双耳）+ 478 点 FaceMesh（额头/眉眼/鼻/嘴唇/下巴），直观对比四方向得分并杜绝 180° 误翻。",
+            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace（含双耳）+ 478 点 FaceMesh（额头/眉眼/鼻/嘴唇/下巴），自动适配折叠屏展开内屏与外屏前摄。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        // Strict RAM-only privacy & zero-persistence deletion guarantee card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "零落盘隐私与自动销毁机制",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+                Text(
+                    text = "• 本页预览帧仅临时存放于运行内存（RAM），绝不写入相册、缓存目录或本地文件，且应用无存储与联网权限。\n" +
+                        "• 自动清零时机：① 点击下方「立即销毁预览帧」立刻覆写清零；② 再次抓拍时自动清零旧帧；③ 切换标签页或应用退到后台时立即执行 ByteArray.fill(0) 覆写清零并释放内存。\n" +
+                        "• 日常后台自动旋转模式全程不生成预览图，推理结束即刻销毁。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+        }
+
+        // Foldable & multi-front-camera hardware status
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "前摄硬件状态（当前：${displayProfile.labelZh}）",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (frontCameras.isEmpty()) {
+                    Text(
+                        text = "未发现可用前置摄像头",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else {
+                    frontCameras.forEach { cam ->
+                        val status = if (cam.isAvailable) "空闲可用" else "不可用/占用中"
+                        Text(
+                            text = "• 前摄 #${cam.id} · 安装角 ${cam.sensorOrientationDeg}° · $status",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
 
         if (!cameraGranted) {
             Button(onClick = onRequestCamera, modifier = Modifier.fillMaxWidth()) {
@@ -119,11 +198,24 @@ fun DebugDiagnosticScreen(
 
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = "胜出方向帧（${imgW}×${imgH}，未镜像前摄输入）",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "内存预览帧（${imgW}×${imgH}，未落盘）",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            OutlinedButton(
+                                onClick = { container.stateMachine.clearDebugPreview() }
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = null)
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("立即销毁预览帧", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                         Spacer(modifier = Modifier.height(8.dp))
                         Box(
                             modifier = Modifier
@@ -157,7 +249,6 @@ fun DebugDiagnosticScreen(
                                         val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
                                         val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
 
-                                        // Eye-line vector (cyan)
                                         drawLine(
                                             color = Color(0xFF38BDF8),
                                             start = re,
@@ -171,7 +262,6 @@ fun DebugDiagnosticScreen(
                                         drawCircle(color = Color(0xFFE879F9), radius = 6f, center = lm)
                                     }
 
-                                    // 478-pt FaceMesh anatomical axis: Forehead (emerald) <-> Chin (orange) + Ears (teal)
                                     if (anatomy != null) {
                                         val fh = Offset(anatomy.forehead.x * sx, anatomy.forehead.y * sy)
                                         val ch = Offset(anatomy.chin.x * sx, anatomy.chin.y * sy)
@@ -207,7 +297,6 @@ fun DebugDiagnosticScreen(
                 }
             }
 
-            // 4-Way Multi-Model Scoreboard Card
             if (report.orientationScores.isNotEmpty()) {
                 FourWayScoreboardCard(
                     scores = report.orientationScores,
@@ -215,12 +304,16 @@ fun DebugDiagnosticScreen(
                 )
             }
 
-            // Detailed telemetry card
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("诊断指标", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     MetricLine("判定结论", report.decisionSummary)
                     MetricLine("触发来源", report.triggerReason.labelZh)
+                    MetricLine(
+                        "使用屏幕 / 前摄",
+                        "${report.displayProfile.labelZh} / " +
+                            if (report.cameraId.isNotBlank()) "前摄 #${report.cameraId}" else "默认前摄"
+                    )
                     MetricLine("前摄 SENSOR_ORIENTATION", "${report.sensorOrientationDeg}°")
                     MetricLine("Camera2 抓拍耗时", "${report.captureMs} ms")
                     MetricLine("三模型四向推理总耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
