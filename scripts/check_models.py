@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
 """Optional CPU smoke test for the model interfaces used by Rotateyes.
 
 Run with the host-only dependencies listed in docs/audit-0.7.0.md.

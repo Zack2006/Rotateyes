@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
 # Run host-side regression tests and inspect the actual APKs, including merged permissions.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

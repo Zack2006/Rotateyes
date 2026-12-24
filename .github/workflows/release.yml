@@ -107,6 +107,7 @@ jobs:
           print(f"- **APK SHA-256**：`{apk_sha}`")
           print(f"- **签名证书 SHA-256**：`{cert_sha}`")
           print("- **权限审计**：零 `INTERNET`、零 `ACCESS_NETWORK_STATE`、零存储、零 `QUERY_ALL_PACKAGES` 权限，已通过 16 KiB 页对齐、C++ ASan/UBSan、JVM 单元测试与 Android Lint。")
+          print("- **开源协议**：[GNU GPL-3.0](https://github.com/Zack2006/Rotateyes/blob/main/LICENSE)（第三方开源许可与版权声明见 [THIRD_PARTY_LICENSES.md](https://github.com/Zack2006/Rotateyes/blob/main/THIRD_PARTY_LICENSES.md)）")
           PY
 
           echo "OUT_APK=$OUT_APK" >> "$GITHUB_ENV"
@@ -121,11 +122,9 @@ jobs:
             echo "Release ${TAG} already exists; skipping publish."
             exit 0
           fi
-          PRERELEASE_FLAG=""
-          if [[ "$TAG" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
+          # Publish as Latest so the repository homepage Releases sidebar and /releases/latest
+          # always surface the newest build directly (beta status is carried in the v*-beta tag).
           gh release create "$TAG" "$OUT_APK" "${OUT_APK}.sha256" \
             --title "Rotateyes ${TAG}" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
-            $PRERELEASE_FLAG
+            --latest

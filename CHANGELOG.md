@@ -2,7 +2,7 @@
 
 ## 0.8.0-beta · 2026-12-24
 
-首个公开 **GitHub Pre-release**，基于 `0.7.0` 全量工程审计优化，版本码升至 **13**，并正式启用永久 RSA-4096 发布签名密钥（APK Signature Scheme v2/v3，有效期至 2076 年）。
+首个公开 **GitHub Release（公开测试版）**，基于 `0.7.0` 全量工程审计优化，版本码升至 **13**，并正式启用永久 RSA-4096 发布签名密钥（APK Signature Scheme v2/v3，有效期至 2076 年）。
 
 > **升级提示**：此前安装了内部测试版（`≤ 0.6.3`，使用调试密钥签名）的设备，首次升级到 `0.8.0-beta` 需先卸载旧版；从 `0.8.0-beta` 起后续所有版本（`0.8.1-beta`、`0.8.2-beta`…）均可直接覆盖升级。
 
@@ -11,9 +11,10 @@
 - **优化诊断页防截屏体验**：仅在真机诊断页实际展示内存人脸预览图时开启 `FLAG_SECURE`；未抓拍或销毁预览帧后自动放行截屏，便于用户截取传感器与四向得分文本反馈问题。
 - **改进验证脚本兼容性**：`scripts/verify.sh` 自动探测 SDK 35 / 最新版 `build-tools` 中的 `aapt2` 与 `zipalign`，并纳入 16 KiB 页对齐校验。
 
-### 正式签名与发布工程
+### 正式签名、发布工程与开源合规
 - **Scheme A 正式签名链路**：`app/build.gradle.kts` 支持通过环境变量（`ROTATEYES_KEYSTORE_*`）或未纳入版本控制的 `keystore.properties` 自动正式签名；未配置密钥时默认输出未签名 Release 包（兼容外部开源贡献者验证），仍保留 `-PsideloadWithDebugKey=true` 调试侧载选项。
-- **自动化 CI 与发布工作流**：新增 `.github/workflows/release.yml`，主干提交自动执行 C++ ASan/UBSan、JVM 单元测试、Android Lint、权限与 16 KiB 对齐检查；推送 `v*` 标签自动完成正式签名并创建 GitHub Release（含 `-beta` 等连字符标签自动标记为 Pre-release）。
+- **自动化 CI 与发布工作流**：新增 `.github/workflows/release.yml`，主干提交自动执行 C++ ASan/UBSan、JVM 单元测试、Android Lint、权限与 16 KiB 对齐检查；推送 `v*` 标签自动完成正式签名并发布为 GitHub `Latest` Release。
+- **开源合规归档（`GPL-3.0-only`）**：全量第一方源码统一添加 `SPDX-License-Identifier: GPL-3.0-only` 与版权声明头，并新增 `THIRD_PARTY_LICENSES.md` 完整归档所有第三方依赖与模型（MIT / BSD-3-Clause / Apache-2.0）版权与兼容性说明。
 
 ---
 

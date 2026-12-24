@@ -17,3 +17,7 @@ third_party/
 keystore.properties
 *.apk
 *.apk.idsig
+
+# Python bytecode
+__pycache__/
+*.pyc

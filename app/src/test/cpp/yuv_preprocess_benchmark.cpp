@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
 // Build from the project root. For an older revision replace the last .cpp with that revision's copy.
 // g++ -std=c++17 -O3 -include cstddef app/src/test/cpp/yuv_preprocess_benchmark.cpp app/src/main/cpp/yuv_preprocess.cpp -o yuv_bench
 // Compare median process CPU time over multiple alternating runs on the same host.

@@ -1,0 +1,113 @@
+<div align="center">
+  <img src="docs/assets/logo.svg" width="120" height="120" alt="Rotateyes Logo" />
+  <h1>Rotateyes</h1>
+  <p>A 100% offline, zero-internet-permission open-source Android app for smart face-orientation auto-rotation.</p>
+
+  <p>
+    <a href="README.md">简体中文</a> · <strong>English</strong>
+  </p>
+
+  <p>
+    <a href="https://github.com/Zack2006/Rotateyes/releases/latest"><img src="https://img.shields.io/github/v/release/Zack2006/Rotateyes?style=flat-square&label=release&color=2563EB" alt="Release" /></a>
+    <a href="https://github.com/Zack2006/Rotateyes/releases"><img src="https://img.shields.io/github/downloads/Zack2006/Rotateyes/total?style=flat-square&logo=github&label=downloads&color=16A34A" alt="Downloads" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-F97316?style=flat-square" alt="License: GPL-3.0" /></a>
+    <a href="https://github.com/Zack2006/Rotateyes/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Zack2006/Rotateyes/release.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/Android-10%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+" />
+  </p>
+
+  <p>
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk">Direct APK</a> ·
+    <a href="#download">Download</a> ·
+    <a href="#features">Features</a> ·
+    <a href="CHANGELOG.md">Changelog</a> ·
+    <a href="#build-from-source">Build from source</a>
+  </p>
+</div>
+
+> [!NOTE]
+> **Current Public Beta: [v0.8.0-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — Verified end-to-end on real devices including Xiaomi 18 Fold (HyperOS / Android 17), with ongoing multi-device and OEM ROM refinement. Starting from `v0.8.0-beta`, all releases are signed with our permanent release key for seamless in-place upgrades.
+
+## How It Works
+
+Rotateyes **never** keeps your camera open continuously. It idles silently on the low-power hardware Sensor Hub and only captures a single low-resolution frame on posture settle, flat-desk/supine yaw rotation, foldable state transitions, screen-unlock rechecks, or manual calibration — running offline on-device inference entirely in RAM before immediately closing the camera and wiping frame buffers.
+
+```mermaid
+flowchart LR
+    A["Sensor / Fold / Yaw Trigger"] --> B["One-Shot Low-Res Frame"]
+    B --> C["3-Model 4-Way Arbitration"]
+    C --> D["Coherent Rotation / Auto-Yield"]
+```
+
+## Features
+
+| Area | Highlights |
+| :--- | :--- |
+| **Auditable Offline Privacy** | Explicitly removes `INTERNET` and `ACCESS_NETWORK_STATE`, with zero storage permissions and zero `QUERY_ALL_PACKAGES`. Frames stay strictly in memory and are zeroed right after inference; the diagnostics screen enables `FLAG_SECURE` automatically while showing a live annotated frame. |
+| **3-Model Anti-Inversion Vision** | Runs **ncnn ARMv8.2 FP16 YuNet (5-pt)** + **LiteRT BlazeFace (6-pt)** + **FaceMesh (478-pt)** across all 4 orientations (`0°/90°/180°/270°`) to prevent upside-down misdetections, with **Pass 2 adaptive low-light enhancement** and **Pass 3 half-face / partial-feature mirror recovery**. |
+| **All-Posture & Wake-Resilient Sensing** | Fuses `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR` quaternions, and 20 Hz hardware `TYPE_GYROSCOPE` (`4.5°/s` deadband) with **5 sensitivity levels**, **flat-desk & supine horizontal rotation**, 5-path wake recovery, a screen-on-only 3.5 s sensor watchdog, and strict clock-domain isolation. |
+| **Coherent System & Video Fullscreen** | Defaults to the zero-overlay native `USER_ROTATION` channel so cover-screen launchers never overlap and recents animations stay seamless. Automatically enables native auto-rotate when face and gravity agree (smooth fullscreen in Bilibili/YouTube & landscape photos in WeChat/QQ), while pre-locking early at `≥ 26°` tilt or flat placement to prevent side-lying flicker. |
+| **Native Foldable Adaptation** | Zero-permission form-factor detection (phone / foldable / tablet — foldable controls stay hidden on bar phones); dynamic multi-front-camera discovery, 3-layer fold recalibration (`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`), and aspect-ratio-aware `NavigationRail` / `NavigationBar`. |
+| **Per-App Custom Rules (9 Modes)** | Default, Follow Rotateyes, System Whitelist, Force Gyroscope, Pure Lock, or **4 Fixed Orientations** with pinhole diagrams and foldable cover/inner scope. **Works as a standalone zero-camera orientation utility even when Smart Rotation is turned off.** |
+| **System Integration & Diagnostics** | Android 13+ Quick Settings tile (**long-press opens the app directly**), optional live status notification, hide-from-recents toggle, OEM auto-start & battery shortcuts, and a live sensor + 4-way model diagnostics console. |
+
+> [!TIP]
+> **Graceful Yielding**: In pitch-black environments where face detection cannot succeed, or whenever another app uses the front camera (selfies, face pay, video calls), Rotateyes immediately hands control back to Android and restores your original auto-rotate setting, then resumes automatically once the camera is free.
+
+## Permissions
+
+> Privacy guarantee (verified automatically in CI): **0 `INTERNET`** · **0 `ACCESS_NETWORK_STATE`** · **0 Storage** · **0 `QUERY_ALL_PACKAGES`**.
+
+| Permission / Capability | Purpose | Required |
+| :--- | :--- | :---: |
+| `CAMERA` | One-shot face orientation detection & manual diagnostics | Smart Rotation only (not needed for standalone rules) |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Camera foreground service on Android 11+ (typed on Android 14+) | Smart Rotation |
+| `WRITE_SETTINGS` | Read, write, and restore system auto-rotate & `USER_ROTATION` | Native channel, large screens & video pass-through |
+| `SYSTEM_ALERT_WINDOW` | Optional in-app overlay lock (e.g., forcing fixed landscape in games) | Optional |
+| `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"` — observes package/class switches only, no view-tree inspection | Per-app rules & launcher protection |
+| `POST_NOTIFICATIONS` | Optional live status notification & recovery alerts | Optional |
+| Battery optimization / Auto-start | Prevents aggressive OEM ROMs from killing the background service | Optional |
+
+## Build from Source
+
+Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **NDK 27.3.13750724**, and **CMake 3.22.1** (Gradle Wrapper `8.10.2` included).
+
+```bash
+# Full verification suite (C++ pixel regression + JVM tests + Android Lint + permission & 16 KiB page-alignment audit)
+./scripts/verify.sh
+
+# Or run step by step
+./scripts/fetch_ncnn.sh
+./gradlew testDebugUnitTest lintDebug
+./gradlew assembleDebug assembleRelease
+```
+
+<details>
+<summary>Release signing & local sideloading notes</summary>
+
+- `assembleRelease` outputs an unsigned APK by default for clean open-source auditing; pass `-PsideloadWithDebugKey=true` for quick local sideloading.
+- Production signing uses environment variables (`ROTATEYES_KEYSTORE_PATH`, `ROTATEYES_KEYSTORE_PASSWORD`, `ROTATEYES_KEY_ALIAS`, `ROTATEYES_KEY_PASSWORD`) or an untracked `keystore.properties` file. Private keys are never committed to Git.
+- Official GitHub Release signing certificate SHA-256 fingerprint:
+  `44:BD:CF:67:DE:AB:19:F5:4C:EC:2E:CA:DF:0C:40:47:D2:13:EF:66:94:DB:ED:AD:43:20:E2:3D:F2:68:C0:53`
+
+</details>
+
+## Architecture & Acknowledgements
+
+- Architecture, coordinate transforms & state machine: [`docs/architecture_design.md`](docs/architecture_design.md) · [`docs/audit-0.7.0.md`](docs/audit-0.7.0.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- On-device models: [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT), [Google MediaPipe BlazeFace & FaceMesh](https://github.com/google-ai-edge/mediapipe) (Apache-2.0)
+- Offline inference runtimes: [Tencent ncnn](https://github.com/Tencent/ncnn) (BSD-3-Clause), [Google LiteRT](https://ai.google.dev/edge/litert) (Apache-2.0, zero GMS dependency)
+- Third-party notices & compatibility: see [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (all shipped libraries and models are MIT / BSD-3-Clause / Apache-2.0, fully compatible with GPL-3.0)
+- License: [GNU General Public License v3.0 (`GPL-3.0-only`)](LICENSE) — `Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)`. Rotateyes is a free personal project officially released only via GitHub Releases; forks and improvements are welcome under GPL-3.0 with proper attribution. Please avoid paid or unofficial mirror downloads.
+
+---
+
+## Download
+
+| Resource | Link | Details |
+| :--- | :--- | :--- |
+| **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
+| **Direct APK Download** | [Rotateyes-v0.8.0-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.0-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk.sha256) | Verify APK integrity |
+| **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
+
+> **Upgrade Note**: Starting with `v0.8.0-beta`, APKs are signed with the permanent release key. If you previously installed an internal `≤ 0.6.3` debug-signed build, uninstall it once before installing `v0.8.0-beta`; all subsequent releases will upgrade seamlessly in place.

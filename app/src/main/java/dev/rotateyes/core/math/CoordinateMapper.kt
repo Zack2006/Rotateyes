@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
 package dev.rotateyes.core.math
 
 import dev.rotateyes.core.model.AnatomyLandmarks

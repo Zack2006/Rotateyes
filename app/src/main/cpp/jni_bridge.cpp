@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
 #include <jni.h>
 #include <android/asset_manager_jni.h>
 #include <android/log.h>

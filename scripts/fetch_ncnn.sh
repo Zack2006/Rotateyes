@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
 set -euo pipefail
 
 NCNN_VERSION="20261020"

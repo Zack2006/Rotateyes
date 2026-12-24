@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
 // Host test: g++ -std=c++17 app/src/{test/cpp/yuv_preprocess_test,main/cpp/yuv_preprocess}.cpp -o yuv_test && ./yuv_test
 #include "../../main/cpp/yuv_preprocess.h"
 #include <algorithm>

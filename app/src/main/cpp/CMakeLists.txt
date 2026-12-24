@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
 cmake_minimum_required(VERSION 3.22.1)
 project(rotateyes_vision LANGUAGES CXX)
 
