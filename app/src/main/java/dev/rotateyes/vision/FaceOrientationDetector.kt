@@ -27,6 +27,7 @@ interface FaceOrientationDetector : Closeable {
         scoreThreshold: Float = 0.62f,
         nmsThreshold: Float = 0.30f,
         enhanceLowLight: Boolean = false,
-        returnPreviewRgba: Boolean = false
+        returnPreviewRgba: Boolean = false,
+        expandPartialFaceCanvas: Boolean = false
     ): DetectorFrameResult
 }

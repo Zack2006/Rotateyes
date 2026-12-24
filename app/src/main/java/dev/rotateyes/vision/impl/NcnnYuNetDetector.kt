@@ -52,7 +52,8 @@ class NcnnYuNetDetector(
         scoreThreshold: Float,
         nmsThreshold: Float,
         enhanceLowLight: Boolean,
-        returnPreviewRgba: Boolean
+        returnPreviewRgba: Boolean,
+        expandPartialFaceCanvas: Boolean
     ): DetectorFrameResult {
         val handle = nativeHandle
         if (handle == 0L) {
@@ -80,7 +81,8 @@ class NcnnYuNetDetector(
             scoreThreshold = scoreThreshold,
             nmsThreshold = nmsThreshold,
             enhanceLowLight = enhanceLowLight,
-            returnPreviewRgba = returnPreviewRgba
+            returnPreviewRgba = returnPreviewRgba,
+            expandPartialFaceCanvas = expandPartialFaceCanvas
         ) ?: return DetectorFrameResult(emptyList(), 0, 0, 0f, null)
 
         val flat = raw.detectionsFlat

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -104,12 +105,12 @@ fun DebugDiagnosticScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "真机视觉校准与折叠屏旋转诊断（V0.4.2）",
+            text = "真机视觉校准与折叠屏旋转诊断（V0.5.0）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace（含双耳）+ 478 点 FaceMesh（额头/眉眼/鼻/嘴唇/下巴），自动适配折叠屏内外屏与自然横屏大屏。",
+            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace 锚框解码 + 478 点 FaceMesh 局部解剖校验，并支持暗光提亮与半脸/边缘残缺镜像补全（Pass 3）。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -323,69 +324,75 @@ fun DebugDiagnosticScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(imgW.toFloat() / imgH.toFloat())
                                 .background(Color.Black),
                             contentAlignment = Alignment.Center
                         ) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
-                                contentDescription = "抓拍调试帧",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.FillBounds
-                            )
-                            if (detection != null || anatomy != null) {
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val sx = size.width / imgW.toFloat()
-                                    val sy = size.height / imgH.toFloat()
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(max = 360.dp)
+                                    .aspectRatio(imgW.toFloat() / imgH.toFloat()),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = "抓拍调试帧",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.FillBounds
+                                )
+                                if (detection != null || anatomy != null) {
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val sx = size.width / imgW.toFloat()
+                                        val sy = size.height / imgH.toFloat()
 
-                                    if (detection != null) {
-                                        drawRect(
-                                            color = Color(0xFF22C55E),
-                                            topLeft = Offset(detection.x * sx, detection.y * sy),
-                                            size = Size(detection.width * sx, detection.height * sy),
-                                            style = Stroke(width = 3.5f)
-                                        )
+                                        if (detection != null) {
+                                            drawRect(
+                                                color = Color(0xFF22C55E),
+                                                topLeft = Offset(detection.x * sx, detection.y * sy),
+                                                size = Size(detection.width * sx, detection.height * sy),
+                                                style = Stroke(width = 3.5f)
+                                            )
 
-                                        val re = Offset(detection.rightEye.x * sx, detection.rightEye.y * sy)
-                                        val le = Offset(detection.leftEye.x * sx, detection.leftEye.y * sy)
-                                        val nose = Offset(detection.nose.x * sx, detection.nose.y * sy)
-                                        val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
-                                        val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
+                                            val re = Offset(detection.rightEye.x * sx, detection.rightEye.y * sy)
+                                            val le = Offset(detection.leftEye.x * sx, detection.leftEye.y * sy)
+                                            val nose = Offset(detection.nose.x * sx, detection.nose.y * sy)
+                                            val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
+                                            val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
 
-                                        drawLine(
-                                            color = Color(0xFF38BDF8),
-                                            start = re,
-                                            end = le,
-                                            strokeWidth = 5f
-                                        )
-                                        drawCircle(color = Color(0xFFEF4444), radius = 7f, center = re)
-                                        drawCircle(color = Color(0xFF3B82F6), radius = 7f, center = le)
-                                        drawCircle(color = Color(0xFFFACC15), radius = 6f, center = nose)
-                                        drawCircle(color = Color(0xFFE879F9), radius = 6f, center = rm)
-                                        drawCircle(color = Color(0xFFE879F9), radius = 6f, center = lm)
-                                    }
+                                            drawLine(
+                                                color = Color(0xFF38BDF8),
+                                                start = re,
+                                                end = le,
+                                                strokeWidth = 5f
+                                            )
+                                            drawCircle(color = Color(0xFFEF4444), radius = 7f, center = re)
+                                            drawCircle(color = Color(0xFF3B82F6), radius = 7f, center = le)
+                                            drawCircle(color = Color(0xFFFACC15), radius = 6f, center = nose)
+                                            drawCircle(color = Color(0xFFE879F9), radius = 6f, center = rm)
+                                            drawCircle(color = Color(0xFFE879F9), radius = 6f, center = lm)
+                                        }
 
-                                    if (anatomy != null) {
-                                        val fh = Offset(anatomy.forehead.x * sx, anatomy.forehead.y * sy)
-                                        val ch = Offset(anatomy.chin.x * sx, anatomy.chin.y * sy)
-                                        val rEar = Offset(anatomy.rightEar.x * sx, anatomy.rightEar.y * sy)
-                                        val lEar = Offset(anatomy.leftEar.x * sx, anatomy.leftEar.y * sy)
-                                        val lip = Offset(
-                                            ((anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f) * sx,
-                                            ((anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f) * sy
-                                        )
+                                        if (anatomy != null) {
+                                            val fh = Offset(anatomy.forehead.x * sx, anatomy.forehead.y * sy)
+                                            val ch = Offset(anatomy.chin.x * sx, anatomy.chin.y * sy)
+                                            val rEar = Offset(anatomy.rightEar.x * sx, anatomy.rightEar.y * sy)
+                                            val lEar = Offset(anatomy.leftEar.x * sx, anatomy.leftEar.y * sy)
+                                            val lip = Offset(
+                                                ((anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f) * sx,
+                                                ((anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f) * sy
+                                            )
 
-                                        drawLine(
-                                            color = Color(0xFF10B981),
-                                            start = ch,
-                                            end = fh,
-                                            strokeWidth = 4f
-                                        )
-                                        drawCircle(color = Color(0xFF10B981), radius = 9f, center = fh)
-                                        drawCircle(color = Color(0xFFF97316), radius = 9f, center = ch)
-                                        drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = rEar)
-                                        drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = lEar)
-                                        drawCircle(color = Color(0xFFF43F5E), radius = 6f, center = lip)
+                                            drawLine(
+                                                color = Color(0xFF10B981),
+                                                start = ch,
+                                                end = fh,
+                                                strokeWidth = 4f
+                                            )
+                                            drawCircle(color = Color(0xFF10B981), radius = 9f, center = fh)
+                                            drawCircle(color = Color(0xFFF97316), radius = 9f, center = ch)
+                                            drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = rEar)
+                                            drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = lEar)
+                                            drawCircle(color = Color(0xFFF43F5E), radius = 6f, center = lip)
+                                        }
                                     }
                                 }
                             }
@@ -423,6 +430,7 @@ fun DebugDiagnosticScreen(
                     MetricLine("三模型四向推理总耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
                     MetricLine("画面平均亮度 (Y)", "${"%.1f".format(report.meanLuma)} / 255")
                     MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
+                    MetricLine("半脸/边缘局部补全", if (report.usedPartialFaceExpansion) "已启用（Pass 3 镜像补全）" else "未触发（常规直出）")
                     when (val o = report.outcome) {
                         is ProbeOutcome.FaceMatched -> {
                             MetricLine(

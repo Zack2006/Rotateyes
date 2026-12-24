@@ -55,8 +55,9 @@ import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.FrontCameraInfo
-import dev.rotateyes.core.model.LauncherRotationPolicy
-import dev.rotateyes.core.model.RotationMode
+import dev.rotateyes.core.model.InnerLauncherPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
+import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
@@ -199,9 +200,9 @@ private fun MainControlScreen(
     val displayProfile = displayGeometry.foldProfile
 
     val isRunning = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
-    val rotationPermReady = when (settings.rotationMode) {
-        RotationMode.SYSTEM_SETTINGS -> permissions.writeSettingsGranted
-        RotationMode.OVERLAY_FORCE -> permissions.overlayGranted || (displayGeometry.isLargeScreen && permissions.writeSettingsGranted)
+    val rotationPermReady = when (settings.outerRotationEngine) {
+        OuterRotationEngine.SYSTEM_COHERENT -> permissions.writeSettingsGranted
+        OuterRotationEngine.OVERLAY_APP_ONLY -> permissions.overlayGranted || (displayGeometry.isLargeScreen && permissions.writeSettingsGranted)
     }
     val canStart = permissions.cameraGranted && rotationPermReady
 
@@ -315,7 +316,9 @@ private fun MainControlScreen(
                         ""
                     }
                     Text(
-                        text = "${camInfo}抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(report.meanLuma)}${if (report.usedLowLightBoost) " · 暗光增强" else ""}",
+                        text = "${camInfo}抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(report.meanLuma)}" +
+                            (if (report.usedLowLightBoost) " · 暗光增强" else "") +
+                            (if (report.usedPartialFaceExpansion) " · 半脸/局部补全" else ""),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -338,21 +341,107 @@ private fun MainControlScreen(
             onOpenAppDetails = onOpenAppDetails
         )
 
-        // Launcher & Recents anti-glitch policy card
+        // Unified Inner / Outer foldable rotation & Desktop/Recents coherence strategy card
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("桌面与多任务防乱序策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("内外屏分层旋转策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                // Section 1: Unfolded Inner Screen (>= 600dp)
                 Text(
-                    text = if (accessibilityEnabled) {
-                        "桌面与多任务感知已就绪：外屏/直板进入桌面或上滑多任务时立即锁回正立 0°（禁止外屏桌面横屏错位与多任务横竖错乱），点开应用无闪屏瞬间生效（0 相机唤醒）。"
-                    } else {
-                        "当前尚未开启「桌面防乱序感知（无障碍）」：无论温和模式还是悬浮窗模式，开启后才能在退回桌面/上滑多任务瞬间精准锁回正立 0° 并彻底杜绝错乱。"
+                    text = "一、折叠屏展开内屏（大屏 ≥600dp）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "展开内屏始终走系统原生 USER_ROTATION 通道（零悬浮窗），直接切换完整桌面与四向方向。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                InnerLauncherPolicy.entries.forEach { innerPolicy ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = settings.innerLauncherPolicy == innerPolicy,
+                            onClick = { scope.launch { container.settingsRepository.setInnerLauncherPolicy(innerPolicy) } }
+                        )
+                        Column(modifier = Modifier.padding(start = 6.dp)) {
+                            Text(innerPolicy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                innerPolicy.descZh,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                // Section 2: Outer Cover Screen / Slab Phone (< 600dp)
+                Text(
+                    text = "二、折叠外屏 / 直板机（小屏 <600dp）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "外屏方向接管通道",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                OuterRotationEngine.entries.forEach { engine ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = settings.outerRotationEngine == engine,
+                            onClick = { scope.launch { container.settingsRepository.setOuterRotationEngine(engine) } }
+                        )
+                        Column(modifier = Modifier.padding(start = 6.dp)) {
+                            Text(engine.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                engine.descZh,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
+                    Text(
+                        text = "重要提示：建议同时授予「修改系统设置 WRITE_SETTINGS」，既用于折叠屏展开内屏（≥600dp）原生接管，也让外屏竖屏 0° 与多任务过渡无需挂载悬浮窗。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "外屏桌面与多任务连贯策略",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                val needsA11yUrgently = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
+                    settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY ||
+                    settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS
+                Text(
+                    text = when {
+                        accessibilityEnabled ->
+                            "窗口感知已就绪：已精准区分「系统桌面」与「系统多任务」，普通应用切多任务与回桌面动画连贯不重叠。"
+                        needsA11yUrgently ->
+                            "尚未开启「桌面与多任务感知（无障碍）」：当前策略需要无障碍准确区分桌面、多任务与普通应用才能撤除悬浮窗或锁回桌面。"
+                        else ->
+                            "当前为「系统原生连贯通道」，即使不开无障碍也绝不会将外屏桌面强掰横屏；开启无障碍后可额外支持按应用规则与精确返回保护。"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (accessibilityEnabled) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.error
+                    color = when {
+                        accessibilityEnabled -> MaterialTheme.colorScheme.primary
+                        needsA11yUrgently -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                 )
                 if (!accessibilityEnabled) {
@@ -371,14 +460,14 @@ private fun MainControlScreen(
                         }
                     }
                 }
-                LauncherRotationPolicy.entries.forEach { policy ->
+                OuterLauncherRecentsPolicy.entries.forEach { policy ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
-                            selected = settings.launcherRotationPolicy == policy,
-                            onClick = { scope.launch { container.settingsRepository.setLauncherRotationPolicy(policy) } }
+                            selected = settings.outerLauncherPolicy == policy,
+                            onClick = { scope.launch { container.settingsRepository.setOuterLauncherPolicy(policy) } }
                         )
                         Column(modifier = Modifier.padding(start = 6.dp)) {
                             Text(policy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -430,39 +519,6 @@ private fun MainControlScreen(
                     onSelectOuter = { id -> scope.launch { container.settingsRepository.setPreferredOuterCameraId(id) } },
                     onSelectInner = { id -> scope.launch { container.settingsRepository.setPreferredInnerCameraId(id) } }
                 )
-            }
-        }
-
-        // Dual-mode rotation strategy card
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("屏幕方向接管模式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                RotationMode.entries.forEach { mode ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = settings.rotationMode == mode,
-                            onClick = { scope.launch { container.settingsRepository.setRotationMode(mode) } }
-                        )
-                        Column(modifier = Modifier.padding(start = 6.dp)) {
-                            Text(mode.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                mode.descZh,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                if (settings.rotationMode == RotationMode.OVERLAY_FORCE && !permissions.writeSettingsGranted) {
-                    Text(
-                        text = "折叠屏重要提示：Android 16/17 在展开大屏（≥600dp，如小米 18 Fold 内屏）会系统级屏蔽悬浮窗固定方向请求。请同时授予上方「修改系统设置 WRITE_SETTINGS」，Rotateyes 将在展开内屏自动桥接系统 USER_ROTATION 接管方向。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
             }
         }
 
@@ -755,16 +811,16 @@ private fun PermissionsCard(
 
             PermissionRow(
                 title = "修改系统设置 WRITE_SETTINGS" +
-                    if (settings.rotationMode == RotationMode.SYSTEM_SETTINGS) "（当前模式必需）" else "（折叠屏展开大屏必需）",
-                subtitle = "用于写入系统 USER_ROTATION；折叠屏展开内屏（≥600dp）亦需此权限绕过系统悬浮窗屏蔽",
+                    if (settings.outerRotationEngine == OuterRotationEngine.SYSTEM_COHERENT) "（默认原生通道必需）" else "（折叠内屏与连贯过渡必需）",
+                subtitle = "用于写入系统 USER_ROTATION；默认原生通道与折叠屏展开内屏（≥600dp）均通过此权限实现零重叠旋转",
                 granted = permissions.writeSettingsGranted,
                 onGrant = onRequestWriteSettings
             )
 
             PermissionRow(
                 title = "悬浮窗权限 SYSTEM_ALERT_WINDOW" +
-                    if (settings.rotationMode == RotationMode.OVERLAY_FORCE) "（当前模式必需）" else "（仅强锁小屏用）",
-                subtitle = "仅在开启强力悬浮窗模式时覆盖锁死竖屏的应用，退回桌面或暗光时自动撤除",
+                    if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) "（当前悬浮窗通道必需）" else "（可选 · 仅强锁小屏竖屏应用用）",
+                subtitle = "仅在选择「悬浮窗强力覆盖」时用于普通应用内部，进入桌面与多任务一律立即撤除",
                 granted = permissions.overlayGranted,
                 onGrant = onRequestOverlay
             )
@@ -794,8 +850,8 @@ private fun PermissionsCard(
             // Optional zero-content Accessibility Launcher/Recents guard
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 PermissionRow(
-                    title = "桌面防乱序感知 · 无障碍（可选推荐）",
-                    subtitle = "零读取屏幕内容（仅识别前台是否进入桌面/多任务），防止外屏多任务横竖错乱，点开应用 10ms 恢复方向",
+                    title = "窗口与桌面感知 · 无障碍（可选推荐）",
+                    subtitle = "零读取屏幕内容（仅区分普通应用 / 系统桌面 / 多任务），支持按应用规则与外屏切换防错乱",
                     granted = accessibilityEnabled,
                     onGrant = onRequestAccessibilityGuard,
                     actionLabel = "去开启"

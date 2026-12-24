@@ -4,6 +4,11 @@ import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.FaceDetection
 import java.io.Closeable
 
+data class BlazeFaceDetection(
+    val score: Float,
+    val detection: FaceDetection?
+)
+
 data class MeshVerificationResult(
     val faceFlagLogit: Float,
     val faceFlagProb: Float,
@@ -23,13 +28,16 @@ interface AnatomicalOrientationVerifier : Closeable {
 
     /**
      * Evaluates the full rotated RGBA frame with BlazeFace Short-Range (square letterboxed to 128x128)
-     * and returns the peak upright face probability in [0, 1].
+     * and returns the peak upright face probability in [0, 1] plus its decoded bounding box/keypoints.
      */
-    fun scoreBlazeFace(rgba: ByteArray, width: Int, height: Int): Float
+    fun detectBlazeFace(rgba: ByteArray, width: Int, height: Int): BlazeFaceDetection
+
+    fun scoreBlazeFace(rgba: ByteArray, width: Int, height: Int): Float =
+        detectBlazeFace(rgba, width, height).score
 
     /**
      * Crops a 1.45x padded square around [faceBox] (capturing forehead, hair, ears, and chin),
-     * runs 478-pt FaceMesh, and verifies anatomical top-to-bottom polarity.
+     * runs 478-pt FaceMesh, and verifies anatomical top-to-bottom polarity (including partial faces).
      */
     fun verifyFaceMesh(
         rgba: ByteArray,

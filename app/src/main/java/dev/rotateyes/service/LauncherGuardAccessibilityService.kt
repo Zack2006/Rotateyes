@@ -32,13 +32,13 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private var homePackages: Set<String> = emptySet()
 
     private var lastReportedPkg: String? = null
-    private var lastReportedHome: Boolean? = null
+    private var lastReportedCategory: WindowCategory? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         refreshHomePackages()
         lastReportedPkg = null
-        lastReportedHome = null
+        lastReportedCategory = null
         _isRunning.value = true
     }
 
@@ -53,7 +53,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             refreshHomePackages()
         }
 
-        val hintText = if (pkg == "com.android.systemui" || type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
+        val hintText = if (pkg == "com.android.systemui" || pkg in homePackages || type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
             buildString {
                 event.contentDescription?.let { append(it).append(' ') }
                 event.text?.forEach { append(it).append(' ') }
@@ -109,17 +109,21 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         )
         if (category == WindowCategory.IGNORE) return
 
-        val isHome = (category == WindowCategory.HOME_OR_RECENTS)
-        if (lastReportedPkg == pkg && lastReportedHome == isHome) return
+        if (lastReportedPkg == pkg && lastReportedCategory == category) return
         lastReportedPkg = pkg
-        lastReportedHome = isHome
+        lastReportedCategory = category
 
         val shortCls = cls?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
-        val catLabel = if (isHome) "桌面/多任务" else "普通应用"
+        val catLabel = when (category) {
+            WindowCategory.HOME_DESKTOP -> "系统桌面"
+            WindowCategory.RECENTS_OVERVIEW -> "系统多任务"
+            WindowCategory.NORMAL_APP -> "普通应用"
+            WindowCategory.IGNORE -> "忽略"
+        }
         _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
 
         val app = application as? RotateyesApplication ?: return
-        app.container.onForegroundAppChanged(packageName = pkg, isHomeOrRecents = isHome)
+        app.container.onForegroundAppChanged(packageName = pkg, windowCategory = category)
     }
 
     override fun onInterrupt() = Unit
@@ -138,9 +142,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         _isRunning.value = false
         _lastWindowDiagnostic.value = "未运行"
         lastReportedPkg = null
-        lastReportedHome = null
+        lastReportedCategory = null
         val app = application as? RotateyesApplication ?: return
-        app.container.onForegroundAppChanged(packageName = "", isHomeOrRecents = false)
+        app.container.onForegroundAppChanged(packageName = "", windowCategory = WindowCategory.NORMAL_APP)
     }
 
     private fun refreshHomePackages() {

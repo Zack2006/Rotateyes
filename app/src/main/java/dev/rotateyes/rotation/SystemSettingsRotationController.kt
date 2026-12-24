@@ -160,16 +160,24 @@ class SystemSettingsRotationController(
         }
     }
 
-    override fun suspendForLauncher(lockNatural: Boolean) {
-        if (!lockNatural) {
-            yieldToSystem()
-            return
+    override fun suspendForLauncher(
+        lockNatural: Boolean,
+        coherentOrientation: ScreenOrientation?
+    ) {
+        if (lockNatural) {
+            // Delegate to applyOrientation(PORTRAIT) to inherit:
+            // 1) early no-op when already cleanly locked at 0° (0 SettingsProvider churn),
+            // 2) USER_ROTATION=0 written before & after ACCELEROMETER_ROTATION=0,
+            // 3) +120ms anti-freezeRotation(-1) verification & live-display mismatch toggle.
+            applyOrientation(ScreenOrientation.PORTRAIT)
+        } else if (coherentOrientation != null) {
+            // Coherent mode with explicit face-verified orientation (e.g. probe finished while on Home):
+            // lock USER_ROTATION cleanly without ever attaching an overlay.
+            applyOrientation(coherentOrientation)
         }
-        // Delegate to applyOrientation(PORTRAIT) to inherit:
-        // 1) early no-op when already cleanly locked at 0° (0 SettingsProvider churn),
-        // 2) USER_ROTATION=0 written before & after ACCELEROMETER_ROTATION=0,
-        // 3) +120ms anti-freezeRotation(-1) verification & live-display mismatch toggle.
-        applyOrientation(ScreenOrientation.PORTRAIT)
+        // Otherwise (lockNatural=false, coherentOrientation=null): preserve current USER_ROTATION &
+        // AUTO=0 cleanly so Landscape App -> Recents stays natively Landscape and Portrait App -> Home/App
+        // never flashes Landscape via ACCELEROMETER_ROTATION=1!
     }
 
     override fun forceSystemAutoRotate() {

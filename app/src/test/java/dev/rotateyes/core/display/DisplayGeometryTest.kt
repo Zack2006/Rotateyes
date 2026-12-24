@@ -2,7 +2,9 @@ package dev.rotateyes.core.display
 
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.LauncherRotationPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.ScreenOrientation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,18 +91,18 @@ class DisplayGeometryTest {
     }
 
     @Test
-    fun classifyWindow_hyperOsHomeRecentsImeSystemUiAndApps() {
+    fun classifyWindow_hyperOsDistinguishesHomeDesktopVsRecentsOverviewImeSystemUiAndApps() {
         val homes = setOf("com.miui.home", "com.google.android.apps.nexuslauncher")
         assertEquals(
-            WindowCategory.HOME_OR_RECENTS,
+            WindowCategory.HOME_DESKTOP,
             LauncherGuardPolicy.classifyWindow("com.miui.home", "com.miui.home.launcher.Launcher", homes)
         )
         assertEquals(
-            WindowCategory.HOME_OR_RECENTS,
+            WindowCategory.RECENTS_OVERVIEW,
             LauncherGuardPolicy.classifyWindow("com.miui.home", "com.miui.home.recents.views.RecentsView", homes)
         )
         assertEquals(
-            WindowCategory.HOME_OR_RECENTS,
+            WindowCategory.RECENTS_OVERVIEW,
             LauncherGuardPolicy.classifyWindow("com.android.systemui", "com.android.systemui.recents.RecentsActivity", homes)
         )
         assertEquals(
@@ -118,34 +120,114 @@ class DisplayGeometryTest {
     }
 
     @Test
-    fun resolveForegroundOverride_explicitAppRuleOverridesDefaultLauncherGuard() {
-        // Default on outer Home -> LauncherNaturalLock
+    fun resolveForegroundOverride_separatesInnerVsOuterAndDesktopVsRecents() {
+        // 1. Unfolded inner screen: ALLOW_ROTATE permits free rotation on both Desktop and Recents
+        assertEquals(
+            EffectiveForegroundOverride.None,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.HOME_DESKTOP,
+                outerPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.INNER_UNFOLDED
+            )
+        )
+        assertEquals(
+            EffectiveForegroundOverride.None,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.RECENTS_OVERVIEW,
+                outerPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.INNER_UNFOLDED
+            )
+        )
+        // Unfolded inner screen: LOCK_NATURAL locks both Desktop and Recents
         assertEquals(
             EffectiveForegroundOverride.LauncherNaturalLock,
             LauncherGuardPolicy.resolveForegroundOverride(
                 rule = AppRotationRule.DEFAULT,
-                isHomeOrRecents = true,
-                launcherPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                windowCategory = WindowCategory.HOME_DESKTOP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.LOCK_NATURAL,
+                foldProfile = DisplayFoldProfile.INNER_UNFOLDED
+            )
+        )
+
+        // 2. Outer screen COHERENT_NATIVE -> withdraws overlay only on both Desktop and Recents
+        assertEquals(
+            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.HOME_DESKTOP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
                 foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
             )
         )
-        // Explicit FORCE_LANDSCAPE_LEFT on game -> ForceFixed(LANDSCAPE)
+        assertEquals(
+            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.RECENTS_OVERVIEW,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+
+        // 3. Outer screen LOCK_DESKTOP_ONLY -> locks Desktop 0° while keeping Recents coherent!
+        assertEquals(
+            EffectiveForegroundOverride.LauncherNaturalLock,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.HOME_DESKTOP,
+                outerPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+        assertEquals(
+            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.RECENTS_OVERVIEW,
+                outerPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+
+        // 4. Outer screen LOCK_DESKTOP_AND_RECENTS -> locks both Desktop and Recents
+        assertEquals(
+            EffectiveForegroundOverride.LauncherNaturalLock,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.RECENTS_OVERVIEW,
+                outerPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
+
+        // 5. Explicit per-app rule always overrides default launcher policy
         assertEquals(
             EffectiveForegroundOverride.ForceFixed(ScreenOrientation.LANDSCAPE),
             LauncherGuardPolicy.resolveForegroundOverride(
                 rule = AppRotationRule.FORCE_LANDSCAPE_LEFT,
-                isHomeOrRecents = false,
-                launcherPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                windowCategory = WindowCategory.NORMAL_APP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
                 foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
             )
         )
-        // Explicit FOLLOW_ROTATEYES on Home overrides default launcher lock
         assertEquals(
             EffectiveForegroundOverride.None,
             LauncherGuardPolicy.resolveForegroundOverride(
                 rule = AppRotationRule.FOLLOW_ROTATEYES,
-                isHomeOrRecents = true,
-                launcherPolicy = LauncherRotationPolicy.ALWAYS_LOCK_NATURAL,
+                windowCategory = WindowCategory.HOME_DESKTOP,
+                outerPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS,
+                innerPolicy = InnerLauncherPolicy.LOCK_NATURAL,
                 foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
             )
         )
@@ -172,11 +254,11 @@ class DisplayGeometryTest {
     fun classifyWindow_catchesHyperOsRecentsPopupWindowAndSystemUiAnnouncement() {
         val homes = setOf("com.miui.home")
         assertEquals(
-            WindowCategory.HOME_OR_RECENTS,
+            WindowCategory.HOME_DESKTOP,
             LauncherGuardPolicy.classifyWindow("com.miui.home", "android.widget.PopupWindow\$PopupDecorView", homes)
         )
         assertEquals(
-            WindowCategory.HOME_OR_RECENTS,
+            WindowCategory.RECENTS_OVERVIEW,
             LauncherGuardPolicy.classifyWindow(
                 packageName = "com.android.systemui",
                 className = "android.widget.FrameLayout",

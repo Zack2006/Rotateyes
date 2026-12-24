@@ -26,12 +26,16 @@ interface RotationController {
     ) = applyOrientation(desiredOrientation)
 
     /**
-     * Temporarily suspends forced orientation while the user is on Home Launcher / Recents
-     * multitasking so portrait-only launchers never glitch sideways or upside-down.
-     * When [lockNatural] is true, holds the display cleanly upright at ROTATION_0 without losing
-     * the pre-control auto-rotate snapshot.
+     * Temporarily suspends Layer-1 overlay orientation while the user is on Home Desktop / Recents.
+     * - When [lockNatural] is true: removes any overlay AND forces system `USER_ROTATION = 0 / AUTO = 0`.
+     * - When [lockNatural] is false (coherent mode): removes any overlay immediately while keeping
+     *   system `USER_ROTATION` coherent with [coherentOrientation] (or unchanged if null) so
+     *   native Recents and "Landscape App -> Portrait Home" animations never glitch or tear.
      */
-    fun suspendForLauncher(lockNatural: Boolean) {}
+    fun suspendForLauncher(
+        lockNatural: Boolean,
+        coherentOrientation: ScreenOrientation? = null
+    ) {}
 
     /**
      * Notifies the controller that a foldable device transitioned between folded outer screen

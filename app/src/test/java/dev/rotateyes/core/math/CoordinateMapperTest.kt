@@ -385,4 +385,77 @@ class CoordinateMapperTest {
         assertTrue("Dim room clear YuNet face should match instead of stalling, got $outcome", outcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
         assertEquals(ScreenOrientation.PORTRAIT, (outcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched).orientation)
     }
+
+    @Test
+    fun evaluateFaceRoll_partialFaceMode_acceptsNarrowReflectedEyesButStillRejectsUpsideDown() {
+        // Reflected half-face can have tighter inter-ocular width (~10% of bbox width) than full face (12% floor)
+        val narrowHalfFace = FaceDetection(
+            x = 80f, y = 40f, width = 100f, height = 110f, score = 0.42f,
+            rightEye = Point2D(125f, 75f),
+            leftEye = Point2D(135f, 75f),
+            nose = Point2D(130f, 92f),
+            rightMouth = Point2D(125f, 110f),
+            leftMouth = Point2D(135f, 110f)
+        )
+        assertEquals(
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(narrowHalfFace, partialFaceMode = false).verdict
+        )
+        assertEquals(
+            RollVerdict.CONFIRMED_UPRIGHT,
+            CoordinateMapper.evaluateFaceRoll(narrowHalfFace, partialFaceMode = true).verdict
+        )
+
+        // Inverted polarity (mouth above eyes) MUST STILL be rejected even in partialFaceMode!
+        val invertedNarrow = narrowHalfFace.copy(
+            rightEye = Point2D(125f, 110f),
+            leftEye = Point2D(135f, 110f),
+            rightMouth = Point2D(125f, 75f),
+            leftMouth = Point2D(135f, 75f)
+        )
+        assertEquals(
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(invertedNarrow, partialFaceMode = true).verdict
+        )
+    }
+
+    @Test
+    fun arbitrateFourWay_partialFaceMode_recoversHalfFaceWithStrongMarginAndGuardsWeakMargin() {
+        // 1. Half-face recovered via Pass 3 (yunet=0.39, blaze=0.56, mesh=+2.6, anatomyValid=true) vs 0 opposite
+        val clearHalfFace = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.39f, 0.56f, +2.6f, true),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.12f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.10f, -8.0f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.10f, -50f, false)
+        )
+        val (_, clearOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = clearHalfFace,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = false,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            partialFaceMode = true
+        )
+        assertTrue("Expected partial-face recovery match, got $clearOutcome", clearOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        val matched = clearOutcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched
+        assertEquals(ScreenOrientation.PORTRAIT, matched.orientation)
+        assertTrue(matched.usedPartialFaceExpansion)
+
+        // 2. Ambiguous 0° vs 180° in partialFaceMode (margin < 0.10) MUST be rejected as Ambiguous180!
+        val ambiguousHalfFace = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.42f, 0.52f, +1.5f, true),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.10f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.40f, 0.48f, +1.0f, true),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.10f, -50f, false)
+        )
+        val (_, ambigOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = ambiguousHalfFace,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = true,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            partialFaceMode = true
+        )
+        assertTrue("Expected Ambiguous180 guard in partialFaceMode, got $ambigOutcome", ambigOutcome is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180)
+    }
 }

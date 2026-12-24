@@ -9,11 +9,13 @@ import dev.rotateyes.camera.OneShotCameraCapture
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.LauncherGuardPolicy
+import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.fsm.PreconditionChecker
 import dev.rotateyes.core.fsm.RotationStateMachine
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.RotationMode
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
@@ -92,7 +94,7 @@ class AppContainer(private val appContext: Context) {
     private var standaloneController: RotationController? = null
 
     private var lastForegroundPackage: String = ""
-    private var lastForegroundIsHome: Boolean = false
+    private var lastForegroundCategory: WindowCategory = WindowCategory.NORMAL_APP
 
     private val _standaloneActiveRule = MutableStateFlow<Pair<String, AppRotationRule>?>(null)
     val standaloneActiveRule: StateFlow<Pair<String, AppRotationRule>?> = _standaloneActiveRule.asStateFlow()
@@ -116,8 +118,11 @@ class AppContainer(private val appContext: Context) {
                 activeController?.reapplyOrientation(actualCurrent, desired)
             }
 
-            override fun suspendForLauncher(lockNatural: Boolean) {
-                activeController?.suspendForLauncher(lockNatural)
+            override fun suspendForLauncher(
+                lockNatural: Boolean,
+                coherentOrientation: ScreenOrientation?
+            ) {
+                activeController?.suspendForLauncher(lockNatural, coherentOrientation)
             }
 
             override fun forceSystemAutoRotate() {
@@ -142,9 +147,9 @@ class AppContainer(private val appContext: Context) {
             settings.collect { newSettings ->
                 stateMachine.updateSettings(newSettings)
                 if (isServiceActive()) {
-                    syncActiveRotationController(newSettings.rotationMode)
+                    syncActiveRotationController(newSettings.outerRotationEngine)
                 } else if (lastForegroundPackage.isNotEmpty()) {
-                    applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundIsHome)
+                    applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
                 }
             }
         }
@@ -155,19 +160,26 @@ class AppContainer(private val appContext: Context) {
         return st != ServiceState.STOPPED && st != ServiceState.DEGRADED
     }
 
+    fun getControllerForEngine(engine: OuterRotationEngine): RotationController = when (engine) {
+        OuterRotationEngine.SYSTEM_COHERENT -> systemSettingsController
+        OuterRotationEngine.OVERLAY_APP_ONLY -> overlayController
+    }
+
     fun getControllerForMode(mode: RotationMode): RotationController = when (mode) {
         RotationMode.SYSTEM_SETTINGS -> systemSettingsController
         RotationMode.OVERLAY_FORCE -> overlayController
     }
 
     fun currentActiveBackendLabel(): String {
-        val controller = activeController ?: standaloneController ?: getControllerForMode(settings.value.rotationMode)
+        val controller = activeController
+            ?: standaloneController
+            ?: getControllerForEngine(settings.value.outerRotationEngine)
         return controller.activeBackendLabel()
     }
 
     fun attachRotationController(initialOrientation: ScreenOrientation) {
         releaseStandaloneController()
-        val desired = getControllerForMode(settings.value.rotationMode)
+        val desired = getControllerForEngine(settings.value.outerRotationEngine)
         if (activeController != desired) {
             activeController?.release()
             activeController = desired
@@ -185,7 +197,7 @@ class AppContainer(private val appContext: Context) {
         activeController = null
         // If user stopped AI service while inside an app with a standalone custom rule, preserve it cleanly
         if (lastForegroundPackage.isNotEmpty()) {
-            applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundIsHome)
+            applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
         }
     }
 
@@ -194,30 +206,31 @@ class AppContainer(private val appContext: Context) {
      * Routes to [stateMachine] when AI face-rotation is active, or to the zero-camera standalone
      * custom-rule controller when the AI service is OFF.
      */
-    fun onForegroundAppChanged(packageName: String, isHomeOrRecents: Boolean) {
+    fun onForegroundAppChanged(packageName: String, windowCategory: WindowCategory) {
         lastForegroundPackage = packageName
-        lastForegroundIsHome = isHomeOrRecents
-        stateMachine.onForegroundAppChanged(packageName, isHomeOrRecents)
+        lastForegroundCategory = windowCategory
+        stateMachine.onForegroundAppChanged(packageName, windowCategory)
 
         if (isServiceActive()) {
             releaseStandaloneController()
         } else {
-            applyStandaloneRuleForCurrentApp(packageName, isHomeOrRecents)
+            applyStandaloneRuleForCurrentApp(packageName, windowCategory)
         }
     }
 
-    private fun applyStandaloneRuleForCurrentApp(packageName: String, isHomeOrRecents: Boolean) {
+    private fun applyStandaloneRuleForCurrentApp(packageName: String, windowCategory: WindowCategory) {
         val activeSettings = settings.value
         val rule = activeSettings.perAppRules[packageName] ?: AppRotationRule.DEFAULT
         val override = LauncherGuardPolicy.resolveForegroundOverride(
             rule = rule,
-            isHomeOrRecents = isHomeOrRecents,
-            launcherPolicy = activeSettings.launcherRotationPolicy,
+            windowCategory = windowCategory,
+            outerPolicy = activeSettings.outerLauncherPolicy,
+            innerPolicy = activeSettings.innerLauncherPolicy,
             foldProfile = currentDisplayGeometry().foldProfile
         )
 
         // When AI service is OFF, only explicit per-app custom overrides engage; DEFAULT / FOLLOW_ROTATEYES /
-        // SYSTEM_NATIVE / LauncherNaturalLock leave the system completely untouched.
+        // SYSTEM_NATIVE / Launcher guards leave the system completely untouched.
         val isStandaloneActionable = rule != AppRotationRule.DEFAULT &&
             rule != AppRotationRule.FOLLOW_ROTATEYES &&
             rule != AppRotationRule.SYSTEM_NATIVE
@@ -227,7 +240,7 @@ class AppContainer(private val appContext: Context) {
             return
         }
 
-        val controller = pickBestPermittedStandaloneController(activeSettings.rotationMode)
+        val controller = pickBestPermittedStandaloneController(activeSettings.outerRotationEngine)
         if (controller == null) {
             releaseStandaloneController()
             return
@@ -248,12 +261,12 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
-    private fun pickBestPermittedStandaloneController(preferredMode: RotationMode): RotationController? {
-        val primary = getControllerForMode(preferredMode)
+    private fun pickBestPermittedStandaloneController(preferredEngine: OuterRotationEngine): RotationController? {
+        val primary = getControllerForEngine(preferredEngine)
         if (primary.hasPermission()) return primary
-        val secondary = when (preferredMode) {
-            RotationMode.SYSTEM_SETTINGS -> overlayController
-            RotationMode.OVERLAY_FORCE -> systemSettingsController
+        val secondary = when (preferredEngine) {
+            OuterRotationEngine.SYSTEM_COHERENT -> overlayController
+            OuterRotationEngine.OVERLAY_APP_ONLY -> systemSettingsController
         }
         return if (secondary.hasPermission()) secondary else null
     }
@@ -264,8 +277,8 @@ class AppContainer(private val appContext: Context) {
         _standaloneActiveRule.value = null
     }
 
-    private fun syncActiveRotationController(mode: RotationMode) {
-        val desired = getControllerForMode(mode)
+    private fun syncActiveRotationController(engine: OuterRotationEngine) {
+        val desired = getControllerForEngine(engine)
         if (activeController != desired) {
             activeController?.release()
             activeController = desired

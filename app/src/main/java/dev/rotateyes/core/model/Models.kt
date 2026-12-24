@@ -229,18 +229,59 @@ enum class FallbackPolicy(val labelZh: String, val descZh: String) {
     )
 }
 
+enum class OuterRotationEngine(val labelZh: String, val descZh: String) {
+    SYSTEM_COHERENT(
+        labelZh = "系统原生连贯通道 · USER_ROTATION（默认推荐）",
+        descZh = "不挂载越权悬浮窗，通过系统方向控制支持旋转的应用；外屏桌面绝不横屏重叠，切多任务与回桌面动画 100% 连贯丝滑"
+    ),
+    OVERLAY_APP_ONLY(
+        labelZh = "仅普通应用悬浮窗强力覆盖（进阶）",
+        descZh = "可将原生锁死竖屏的普通应用强掰横屏；进入桌面/多任务自动撤除悬浮窗，竖屏 0° 不挂悬浮窗（注意：上滑手势首帧早于无障碍回调，强掰横屏后切多任务仍可能出现短暂过渡跳变）"
+    )
+}
+
+enum class OuterLauncherRecentsPolicy(val labelZh: String, val descZh: String) {
+    COHERENT_NATIVE(
+        labelZh = "桌面禁横屏 · 多任务连贯跟随前应用（默认推荐）",
+        descZh = "桌面与多任务绝不挂载悬浮窗；从横屏应用上滑多任务保持原生横屏多任务不撕裂，回桌面由系统原生播放连贯竖屏倒放动画，零图标重叠"
+    ),
+    LOCK_DESKTOP_ONLY(
+        labelZh = "仅桌面强制锁竖屏 0° · 多任务跟随前应用",
+        descZh = "回到桌面时额外锁回 USER_ROTATION=0（适配系统自带外屏横屏桌面的机型），上滑多任务保持与前应用方向一致不撕裂"
+    ),
+    LOCK_DESKTOP_AND_RECENTS(
+        labelZh = "桌面与多任务一律强制锁竖屏 0°",
+        descZh = "进入桌面或上滑多任务均撤除悬浮窗并强制回正竖屏 0°（偏好任何状态下后台卡片均为竖屏时选用）"
+    ),
+    NO_PROTECTION(
+        labelZh = "不干涉桌面与多任务",
+        descZh = "不做特殊处理，完全跟随人脸或系统（仅建议原生适配横屏的第三方桌面）"
+    )
+}
+
+enum class InnerLauncherPolicy(val labelZh: String, val descZh: String) {
+    ALLOW_ROTATE(
+        labelZh = "允许内屏桌面与多任务自由跟随人脸旋转（默认推荐）",
+        descZh = "展开大屏原生适配四向桌面与多任务，直接彻底切换系统方向，动画完全连贯"
+    ),
+    LOCK_NATURAL(
+        labelZh = "内屏桌面与多任务锁回默认 0°",
+        descZh = "仅普通应用跟随人脸旋转，回到内屏桌面或多任务时自动锁回默认自然方向 0°"
+    )
+}
+
 enum class LauncherRotationPolicy(val labelZh: String, val descZh: String) {
     RESPECT_SYSTEM_AUTO(
         labelZh = "智能遵循系统桌面规则（推荐）",
-        descZh = "直板机与折叠屏外屏进入桌面/多任务时自动撤下强制横屏并锁回默认竖屏，防止多任务界面横竖错乱；展开内屏大屏允许桌面旋转；切回应用瞬间恢复视觉方向"
+        descZh = "直板机与折叠屏外屏保护桌面不乱序，展开内屏允许桌面自由旋转"
     ),
     ALWAYS_LOCK_NATURAL(
         labelZh = "始终禁止桌面与多任务旋转",
-        descZh = "无论外屏、直板机还是展开内屏，进入系统桌面或多任务一律锁回默认方向 (0°)，切回普通应用立即恢复"
+        descZh = "无论外屏还是内屏，进入桌面与多任务一律锁回 0°"
     ),
     ALLOW_FOLLOW_FACE(
         labelZh = "允许桌面与多任务跟随人脸旋转",
-        descZh = "不对桌面与多任务做特殊保护（仅建议系统原生支持横屏桌面的设备或平板开启）"
+        descZh = "不对桌面与多任务做特殊保护"
     )
 }
 
@@ -322,7 +363,14 @@ enum class AppRotationRule(
 }
 
 data class AppSettings(
-    val rotationMode: RotationMode = RotationMode.SYSTEM_SETTINGS,
+    val outerRotationEngine: OuterRotationEngine = OuterRotationEngine.SYSTEM_COHERENT,
+    val outerLauncherPolicy: OuterLauncherRecentsPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+    val innerLauncherPolicy: InnerLauncherPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+    val rotationMode: RotationMode = if (outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) {
+        RotationMode.OVERLAY_FORCE
+    } else {
+        RotationMode.SYSTEM_SETTINGS
+    },
     val sensitivityProfile: SensitivityProfile = SensitivityProfile.BALANCED,
     val cameraBusyPolicy: CameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
@@ -443,7 +491,8 @@ sealed class ProbeOutcome {
         val cwRotateDeg: Int,
         val fusedScore: Float = detection.score,
         val marginVsOpposite: Float = 1f,
-        val anatomy: AnatomyLandmarks? = null
+        val anatomy: AnatomyLandmarks? = null,
+        val usedPartialFaceExpansion: Boolean = false
     ) : ProbeOutcome()
 
     data class InRollDeadzone(
@@ -493,6 +542,7 @@ data class ProbeReport(
     val totalPasses: Int,
     val meanLuma: Float,
     val usedLowLightBoost: Boolean,
+    val usedPartialFaceExpansion: Boolean = false,
     val outcome: ProbeOutcome,
     val decisionSummary: String,
     val cameraId: String = "",
@@ -517,6 +567,7 @@ data class ProbeReport(
             totalPasses == other.totalPasses &&
             meanLuma == other.meanLuma &&
             usedLowLightBoost == other.usedLowLightBoost &&
+            usedPartialFaceExpansion == other.usedPartialFaceExpansion &&
             outcome == other.outcome &&
             decisionSummary == other.decisionSummary &&
             cameraId == other.cameraId &&

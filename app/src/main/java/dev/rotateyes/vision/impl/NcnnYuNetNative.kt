@@ -42,7 +42,8 @@ internal object NcnnYuNetNative {
         scoreThreshold: Float,
         nmsThreshold: Float,
         enhanceLowLight: Boolean,
-        returnPreviewRgba: Boolean
+        returnPreviewRgba: Boolean,
+        expandPartialFaceCanvas: Boolean = false
     ): NativeProbeOutput?
 
     external fun nativeRelease(handle: Long)

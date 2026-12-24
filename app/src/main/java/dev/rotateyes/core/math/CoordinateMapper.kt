@@ -127,15 +127,25 @@ object CoordinateMapper {
         isDarkFrame: Boolean,
         hasAnatomyVerifier: Boolean,
         minFusedScore: Float = 0.50f,
-        minOppositeMargin: Float = 0.08f
+        minOppositeMargin: Float = 0.08f,
+        partialFaceMode: Boolean = false
     ): Pair<FourWayCandidate?, ProbeOutcome> {
         if (candidates.isEmpty()) {
             return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
         }
 
         val byOrientation = candidates.associateBy { it.scoreCard.orientation }
-        val effectiveMinFused = if (isDarkFrame) minOf(minFusedScore, 0.44f) else minFusedScore
-        val minYunetDirect = if (isDarkFrame) 0.50f else 0.56f
+        val effectiveMinFused = when {
+            partialFaceMode -> minOf(minFusedScore, 0.38f)
+            isDarkFrame -> minOf(minFusedScore, 0.44f)
+            else -> minFusedScore
+        }
+        val minYunetDirect = when {
+            partialFaceMode -> 0.36f
+            isDarkFrame -> 0.50f
+            else -> 0.56f
+        }
+        val effectiveMinMargin = if (partialFaceMode) maxOf(minOppositeMargin, 0.10f) else minOppositeMargin
 
         // Consider candidates that have either a valid YuNet face or strong BlazeFace + FaceMesh confirmation
         val eligible = candidates.filter { c ->
@@ -143,12 +153,14 @@ object CoordinateMapper {
             val yunetOk = c.detection != null &&
                 c.rollEvaluation != null &&
                 c.rollEvaluation.verdict != RollVerdict.REJECTED_GEOMETRY &&
-                (sc.yunetScore >= minYunetDirect || (hasAnatomyVerifier && sc.yunetScore >= 0.44f && sc.blazeScore >= 0.62f))
+                (sc.yunetScore >= minYunetDirect ||
+                    (hasAnatomyVerifier && sc.yunetScore >= (if (partialFaceMode) 0.30f else 0.44f) &&
+                        sc.blazeScore >= (if (partialFaceMode) 0.48f else 0.62f)))
             val anatomyOverrideOk = hasAnatomyVerifier &&
                 c.anatomy != null &&
                 sc.anatomyOrderValid &&
-                sc.blazeScore >= 0.72f &&
-                sc.meshLogit >= 5.0f
+                sc.blazeScore >= (if (partialFaceMode) 0.52f else 0.72f) &&
+                sc.meshLogit >= (if (partialFaceMode) 2.0f else 5.0f)
             (yunetOk || anatomyOverrideOk) && sc.fusedScore >= effectiveMinFused
         }
 
@@ -160,7 +172,7 @@ object CoordinateMapper {
         val oppositeFused = opposite?.scoreCard?.fusedScore ?: 0f
         val marginVsOpposite = winCard.fusedScore - oppositeFused
 
-        if (marginVsOpposite < minOppositeMargin) {
+        if (marginVsOpposite < effectiveMinMargin) {
             return winner to ProbeOutcome.Ambiguous180(
                 bestOrientation = winCard.orientation,
                 oppositeOrientation = winCard.orientation.opposite(),
@@ -205,7 +217,8 @@ object CoordinateMapper {
             cwRotateDeg = winCard.cwRotateDeg,
             fusedScore = winCard.fusedScore,
             marginVsOpposite = marginVsOpposite,
-            anatomy = winner.anatomy
+            anatomy = winner.anatomy,
+            usedPartialFaceExpansion = partialFaceMode
         )
     }
 
@@ -343,17 +356,21 @@ object CoordinateMapper {
 
     /**
      * Evaluates a detected face's 5-point landmarks in an unmirrored upright-candidate image.
+     * In [partialFaceMode] (half-face / edge-cropped / close-up recovery), relaxes tight eye-spacing
+     * and vertical-span ratios slightly while keeping upright polarity (`downDy > 0`) strictly enforced.
      */
     fun evaluateFaceRoll(
         detection: FaceDetection,
         confirmMaxRollDeg: Float = 35f,
-        deadzoneMaxRollDeg: Float = 55f
+        deadzoneMaxRollDeg: Float = 55f,
+        partialFaceMode: Boolean = false
     ): FaceRollEvaluation {
         val eyeDx = detection.leftEye.x - detection.rightEye.x
         val eyeDy = detection.leftEye.y - detection.rightEye.y
         val eyeDist = hypot(eyeDx, eyeDy)
 
-        if (eyeDist < 4f || (detection.width > 1f && eyeDist < detection.width * 0.12f)) {
+        val minEyeWidthRatio = if (partialFaceMode) 0.085f else 0.12f
+        if (eyeDist < 3.5f || (detection.width > 1f && eyeDist < detection.width * minEyeWidthRatio)) {
             return FaceRollEvaluation(
                 verdict = RollVerdict.REJECTED_GEOMETRY,
                 residualRollDeg = 0f,
@@ -370,7 +387,8 @@ object CoordinateMapper {
         val downDy = mouthMidY - eyeMidY
         val faceVertDist = hypot(downDx, downDy)
 
-        if (downDy <= 0f || faceVertDist < eyeDist * 0.35f) {
+        val minVertRatio = if (partialFaceMode) 0.24f else 0.35f
+        if (downDy <= 0f || faceVertDist < eyeDist * minVertRatio) {
             return FaceRollEvaluation(
                 verdict = RollVerdict.REJECTED_GEOMETRY,
                 residualRollDeg = 180f,
@@ -382,7 +400,8 @@ object CoordinateMapper {
         val axisRollDeg = Math.toDegrees(atan2((-downDx).toDouble(), downDy.toDouble())).toFloat()
         val consistencyDiff = ScreenOrientation.angularDistance(eyeRollDeg, axisRollDeg)
 
-        if (consistencyDiff > 40f) {
+        val maxConsistencyDiff = if (partialFaceMode) 48f else 40f
+        if (consistencyDiff > maxConsistencyDiff) {
             return FaceRollEvaluation(
                 verdict = RollVerdict.REJECTED_GEOMETRY,
                 residualRollDeg = eyeRollDeg,

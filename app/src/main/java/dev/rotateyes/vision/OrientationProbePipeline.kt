@@ -150,11 +150,14 @@ class OrientationProbePipeline(
 
         var totalPasses = 0
 
-        fun evaluatePass(enhanceLowLight: Boolean): PassEvaluation {
+        fun evaluatePass(
+            enhanceLowLight: Boolean,
+            partialFaceExpand: Boolean = false
+        ): PassEvaluation {
             val perOrientation = LinkedHashMap<ScreenOrientation, RawOrientationProbe>(4)
             var meanLuma = 0f
 
-            // Step A: Ultra-fast 4-way ncnn FP16 YuNet scan (~4ms per orientation)
+            // Step A: Ultra-fast 4-way ncnn FP16 YuNet scan (~4-5ms per orientation)
             for (orientation in orientations) {
                 val cwRotate = CoordinateMapper.frontCameraCwRotationDeg(
                     sensorOrientationDeg = frame.sensorOrientationDeg,
@@ -164,11 +167,16 @@ class OrientationProbePipeline(
                 val yunetRes = detector.detectFromYuv(
                     frame = frame,
                     cwRotateDeg = cwRotate,
-                    maxLongEdge = 256,
-                    scoreThreshold = if (enhanceLowLight) 0.40f else 0.44f,
+                    maxLongEdge = if (partialFaceExpand) 160 else 256,
+                    scoreThreshold = when {
+                        partialFaceExpand -> 0.30f
+                        enhanceLowLight -> 0.40f
+                        else -> 0.44f
+                    },
                     nmsThreshold = 0.30f,
                     enhanceLowLight = enhanceLowLight,
-                    returnPreviewRgba = needRgba
+                    returnPreviewRgba = needRgba,
+                    expandPartialFaceCanvas = partialFaceExpand
                 )
                 totalPasses++
                 meanLuma = yunetRes.meanLuma
@@ -177,7 +185,8 @@ class OrientationProbePipeline(
                     val eval = CoordinateMapper.evaluateFaceRoll(
                         detection = det,
                         confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
-                        deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg
+                        deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                        partialFaceMode = partialFaceExpand
                     )
                     if (eval.verdict != RollVerdict.REJECTED_GEOMETRY) det to eval else null
                 }
@@ -196,16 +205,16 @@ class OrientationProbePipeline(
                     rgba = yunetRes.previewRgba,
                     primaryFace = primaryFace,
                     rollEval = primaryEval,
-                    blazeScore = 0f
+                    blazeScore = 0f,
+                    blazeBox = null
                 )
             }
 
-            // Step B: Targeted BlazeFace verification (cuts 50% work in normal background mode by skipping
-            // empty perpendicular axes when YuNet already localized a face; falls back to all 4 if YuNet missed all)
+            // Step B: Targeted BlazeFace verification + bounding-box decoding (0ms extra inference!)
             val yunetHitOrientations = perOrientation.values
                 .filter { it.primaryFace != null }
                 .map { it.orientation }
-            val blazeTargets: Set<ScreenOrientation> = if (request.includeDebugImage || yunetHitOrientations.isEmpty()) {
+            val blazeTargets: Set<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand || yunetHitOrientations.isEmpty()) {
                 orientations.toSet()
             } else {
                 buildSet {
@@ -220,8 +229,11 @@ class OrientationProbePipeline(
                 for (ori in blazeTargets) {
                     val probe = perOrientation[ori] ?: continue
                     val rgba = probe.rgba ?: continue
-                    val score = anatomyVerifier!!.scoreBlazeFace(rgba, probe.width, probe.height)
-                    perOrientation[ori] = probe.copy(blazeScore = score)
+                    val blazeRes = anatomyVerifier!!.detectBlazeFace(rgba, probe.width, probe.height)
+                    perOrientation[ori] = probe.copy(
+                        blazeScore = blazeRes.score,
+                        blazeBox = blazeRes.detection
+                    )
                 }
             }
 
@@ -229,14 +241,12 @@ class OrientationProbePipeline(
             val blazeActive = maxBlazeScore >= 0.35f
 
             // Step C: Smart-gated 478-pt FaceMesh (256x256):
-            // In background mode, if ONE orientation has unanimous strong YuNet (>= 0.78) + BlazeFace (>= 0.70)
-            // while its 180° opposite has ZERO YuNet and low BlazeFace (< 0.35), skip heavy 478-pt FaceMesh
-            // (~50ms saved per probe!) with zero loss of anti-180° accuracy. Always run full FaceMesh on
-            // ambiguous/close-up/dim/180°-competing frames and on DebugScreen.
+            // Feeds YuNet box when available, OR BlazeFace decoded box when YuNet missed a partial face!
             val topYunetProbe = perOrientation.values
                 .filter { it.primaryFace != null }
                 .maxByOrNull { it.primaryFace!!.score }
             val unanimousFastPath = !request.includeDebugImage &&
+                !partialFaceExpand &&
                 verifierReady &&
                 topYunetProbe != null &&
                 topYunetProbe.primaryFace!!.score >= 0.78f &&
@@ -248,11 +258,15 @@ class OrientationProbePipeline(
             val meshBoxes = HashMap<ScreenOrientation, FaceDetection>()
             if (verifierReady && !unanimousFastPath) {
                 for ((ori, probe) in perOrientation) {
-                    val face = probe.primaryFace ?: continue
+                    val face = probe.primaryFace ?: probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f } ?: continue
                     meshBoxes[ori] = face
                     val opp = ori.opposite()
                     val oppProbe = perOrientation[opp]
-                    if (oppProbe != null && oppProbe.primaryFace == null && !meshBoxes.containsKey(opp)) {
+                    if (oppProbe != null &&
+                        oppProbe.primaryFace == null &&
+                        oppProbe.blazeBox == null &&
+                        !meshBoxes.containsKey(opp)
+                    ) {
                         meshBoxes[opp] = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
                     }
                 }
@@ -280,7 +294,6 @@ class OrientationProbePipeline(
 
                 val yunetScore = probe.primaryFace?.score ?: 0f
                 val fused = if (unanimousFastPath) {
-                    // Unanimous YuNet + BlazeFace agreement with zero opposite signal: fuse YuNet + Blaze directly
                     (0.55f * yunetScore + 0.45f * probe.blazeScore).coerceIn(0f, 1f)
                 } else {
                     CoordinateMapper.computeFusedUprightScore(
@@ -306,10 +319,20 @@ class OrientationProbePipeline(
                     anatomyOrderValid = meshRes.anatomyOrderValid
                 )
 
+                val effectiveDet = probe.primaryFace ?: probe.blazeBox
+                val effectiveRollEval = probe.rollEval ?: probe.blazeBox?.let { bBox ->
+                    CoordinateMapper.evaluateFaceRoll(
+                        detection = bBox,
+                        confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                        deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                        partialFaceMode = partialFaceExpand
+                    ).takeIf { it.verdict != RollVerdict.REJECTED_GEOMETRY }
+                }
+
                 FourWayCandidate(
                     scoreCard = scoreCard,
-                    detection = probe.primaryFace,
-                    rollEvaluation = probe.rollEval,
+                    detection = effectiveDet,
+                    rollEvaluation = effectiveRollEval,
                     anatomy = meshRes.anatomy,
                     rotatedWidth = probe.width,
                     rotatedHeight = probe.height
@@ -324,7 +347,8 @@ class OrientationProbePipeline(
                 currentOrientation = request.currentOrientation,
                 allowReversePortrait = effectiveAllow180,
                 isDarkFrame = isDark,
-                hasAnatomyVerifier = verifierReady
+                hasAnatomyVerifier = verifierReady,
+                partialFaceMode = partialFaceExpand
             )
 
             val displayProbe = if (request.includeDebugImage) {
@@ -343,26 +367,47 @@ class OrientationProbePipeline(
                 scoreCards = candidates.map { it.scoreCard }.sortedBy { it.orientation.degrees },
                 debugRgba = displayProbe?.rgba,
                 debugWidth = displayProbe?.width ?: 0,
-                debugHeight = displayProbe?.height ?: 0
+                debugHeight = displayProbe?.height ?: 0,
+                usedPartialFaceExpansion = partialFaceExpand
             )
         }
 
-        // Pass 1: Standard 4-way multi-model evaluation
-        var eval = evaluatePass(enhanceLowLight = false)
+        // Pass 1: Standard fast 4-way multi-model evaluation (0 extra overhead on normal full faces)
+        var eval = evaluatePass(enhanceLowLight = false, partialFaceExpand = false)
         var usedBoost = false
+        var usedPartial = false
 
-        // Pass 2: Adaptive dim-bedroom boost when Pass 1 was uncertain and scene is dim
+        // Pass 2: Adaptive dim-bedroom boost on full frame when Pass 1 was uncertain and scene is dim
         if ((eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) &&
             request.settings.lowLightBoostEnabled &&
             eval.isDark
         ) {
             usedBoost = true
-            val boosted = evaluatePass(enhanceLowLight = true)
+            val boosted = evaluatePass(enhanceLowLight = true, partialFaceExpand = false)
             if (boosted.outcome is ProbeOutcome.FaceMatched ||
                 boosted.outcome is ProbeOutcome.InRollDeadzone ||
                 eval.outcome is ProbeOutcome.NoFaceFound
             ) {
                 eval = boosted
+            }
+        }
+
+        // Pass 3: Partial-face / half-face / edge-cropped / close-up edge-completion recovery:
+        // Horizontal mirror reflection (+38% L/R, strictly preserving upright vertical polarity!) +
+        // dark vertical canvas padding (+30% T/B for forehead+eyes / eyes+nose / nose+mouth crops).
+        if (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) {
+            val needPartialBoost = request.settings.lowLightBoostEnabled && (eval.isDark || eval.meanLuma < 85f)
+            val partialEval = evaluatePass(
+                enhanceLowLight = needPartialBoost,
+                partialFaceExpand = true
+            )
+            if (partialEval.outcome is ProbeOutcome.FaceMatched ||
+                partialEval.outcome is ProbeOutcome.InRollDeadzone ||
+                partialEval.outcome is ProbeOutcome.DisallowedOrientation
+            ) {
+                eval = partialEval
+                usedPartial = true
+                if (needPartialBoost) usedBoost = true
             }
         }
 
@@ -374,6 +419,7 @@ class OrientationProbePipeline(
             totalPasses = totalPasses,
             meanLuma = eval.meanLuma,
             usedLowLightBoost = usedBoost,
+            usedPartialFaceExpansion = usedPartial,
             outcome = eval.outcome,
             cameraId = frame.cameraId,
             displayProfile = displayProfile,
@@ -392,7 +438,8 @@ class OrientationProbePipeline(
         val rgba: ByteArray?,
         val primaryFace: FaceDetection?,
         val rollEval: FaceRollEvaluation?,
-        val blazeScore: Float
+        val blazeScore: Float,
+        val blazeBox: FaceDetection?
     )
 
     private data class PassEvaluation(
@@ -402,7 +449,8 @@ class OrientationProbePipeline(
         val scoreCards: List<OrientationScoreCard>,
         val debugRgba: ByteArray?,
         val debugWidth: Int,
-        val debugHeight: Int
+        val debugHeight: Int,
+        val usedPartialFaceExpansion: Boolean
     )
 
     companion object {

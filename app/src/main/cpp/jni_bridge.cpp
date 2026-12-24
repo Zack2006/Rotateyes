@@ -66,7 +66,8 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     jfloat scoreThreshold,
     jfloat nmsThreshold,
     jboolean enhanceLowLight,
-    jboolean returnPreviewRgba
+    jboolean returnPreviewRgba,
+    jboolean expandPartialFaceCanvas
 ) {
     if (handle == 0 || !yPlaneArr || !uPlaneArr || !vPlaneArr) {
         return nullptr;
@@ -95,7 +96,8 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         static_cast<int>(cwRotateDeg),
         static_cast<int>(maxLongEdge),
         enhanceLowLight == JNI_TRUE,
-        returnPreviewRgba == JNI_TRUE
+        returnPreviewRgba == JNI_TRUE,
+        expandPartialFaceCanvas == JNI_TRUE
     );
 
     env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);

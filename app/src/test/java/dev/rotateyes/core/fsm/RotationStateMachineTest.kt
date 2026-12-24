@@ -1064,7 +1064,10 @@ class RotationStateMachineTest {
                     applied += orientation
                 }
 
-                override fun suspendForLauncher(lockNatural: Boolean) {
+                override fun suspendForLauncher(
+                    lockNatural: Boolean,
+                    coherentOrientation: ScreenOrientation?
+                ) {
                     if (lockNatural) launcherSuspends++
                 }
             },
@@ -1073,7 +1076,7 @@ class RotationStateMachineTest {
         )
         fsm.updateSettings(
             AppSettings(
-                launcherRotationPolicy = dev.rotateyes.core.model.LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
+                outerLauncherPolicy = dev.rotateyes.core.model.OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS,
                 postSettleRecheckEnabled = false,
                 cooldownMs = 500L
             )
@@ -1242,7 +1245,10 @@ class RotationStateMachineTest {
                     applied += orientation
                 }
 
-                override fun suspendForLauncher(lockNatural: Boolean) {
+                override fun suspendForLauncher(
+                    lockNatural: Boolean,
+                    coherentOrientation: ScreenOrientation?
+                ) {
                     if (lockNatural) launcherSuspends++
                 }
 
@@ -1255,7 +1261,7 @@ class RotationStateMachineTest {
         )
 
         fsm.updateSettings(
-            AppSettings(launcherRotationPolicy = dev.rotateyes.core.model.LauncherRotationPolicy.RESPECT_SYSTEM_AUTO)
+            AppSettings(outerLauncherPolicy = dev.rotateyes.core.model.OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY)
         )
         fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
 
@@ -1458,5 +1464,119 @@ class RotationStateMachineTest {
         assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.FOLD_STATE_CHANGED), reasons)
         assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
         assertEquals(ScreenOrientation.PORTRAIT, applied.last())
+    }
+
+    @Test
+    fun outerCoherentNative_vsInnerUnfolded_separatesDesktopRecentsAndFreeInnerRotation() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        val suspendCalls = mutableListOf<Pair<Boolean, ScreenOrientation?>>()
+        var yieldCount = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 130L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 1.5f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                }
+
+                override fun suspendForLauncher(
+                    lockNatural: Boolean,
+                    coherentOrientation: ScreenOrientation?
+                ) {
+                    suspendCalls += (lockNatural to coherentOrientation)
+                }
+
+                override fun yieldToSystem() {
+                    yieldCount++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        // Default V0.5.0 settings: OUTER=COHERENT_NATIVE, INNER=ALLOW_ROTATE
+        fsm.updateSettings(
+            AppSettings(
+                outerLauncherPolicy = dev.rotateyes.core.model.OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerLauncherPolicy = dev.rotateyes.core.model.InnerLauncherPolicy.ALLOW_ROTATE,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // 1. Inside normal app on outer screen -> rotates to LANDSCAPE
+        fsm.onForegroundAppChanged("com.android.chrome", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), applied)
+
+        // 2. Swipe up to Recents on outer screen -> withdraws overlay ONLY (lockNatural=false, 0 yieldToSystem!)
+        fsm.onForegroundAppChanged("com.miui.home", dev.rotateyes.core.display.WindowCategory.RECENTS_OVERVIEW)
+        assertEquals(
+            dev.rotateyes.core.display.EffectiveForegroundOverride.LauncherWithdrawOverlayOnly,
+            fsm.activeForegroundOverride.value
+        )
+        assertEquals(listOf(false to null), suspendCalls)
+        assertEquals(0, yieldCount)
+
+        // 3. Switch outer policy to LOCK_DESKTOP_ONLY -> entering HOME_DESKTOP locks 0°, RECENTS stays coherent!
+        fsm.updateSettings(
+            AppSettings(
+                outerLauncherPolicy = dev.rotateyes.core.model.OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY,
+                innerLauncherPolicy = dev.rotateyes.core.model.InnerLauncherPolicy.ALLOW_ROTATE,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.onForegroundAppChanged("com.miui.home", dev.rotateyes.core.display.WindowCategory.HOME_DESKTOP)
+        assertEquals(
+            dev.rotateyes.core.display.EffectiveForegroundOverride.LauncherNaturalLock,
+            fsm.activeForegroundOverride.value
+        )
+        assertEquals(true to ScreenOrientation.PORTRAIT, suspendCalls.last())
+
+        // 4. Unfold to INNER_UNFOLDED on Desktop -> ALLOW_ROTATE lifts launcher guard so inner desktop rotates freely!
+        val suspendsBeforeUnfold = suspendCalls.size
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.PORTRAIT
+        )
+        assertEquals(
+            dev.rotateyes.core.display.EffectiveForegroundOverride.None,
+            fsm.activeForegroundOverride.value
+        )
+        assertFalse(fsm.isLauncherGuarded.value)
+        assertEquals("Inner unfolded desktop with ALLOW_ROTATE must not invoke suspendForLauncher", suspendsBeforeUnfold, suspendCalls.size)
     }
 }

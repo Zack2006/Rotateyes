@@ -22,7 +22,7 @@ inline int normalizeRotation(int deg) {
 
 } // namespace
 
-void applyLowLightBoostBgr(uint8_t* bgr, int width, int height) {
+void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive) {
     const int pixelCount = width * height;
     if (pixelCount <= 0) return;
 
@@ -55,14 +55,15 @@ void applyLowLightBoostBgr(uint8_t* bgr, int width, int height) {
     }
 
     // Clamp minimum dynamic range so pure sensor noise in pitch darkness doesn't explode
-    const float denom = static_cast<float>(std::max(pHigh - pLow, 28));
-    constexpr float kGamma = 0.52f;
+    const int minRange = aggressive ? 22 : 28;
+    const float denom = static_cast<float>(std::max(pHigh - pLow, minRange));
+    const float gamma = aggressive ? 0.45f : 0.52f;
 
     std::array<uint8_t, 256> lut{};
     for (int v = 0; v < 256; ++v) {
         float norm = (static_cast<float>(v - pLow)) / denom;
         norm = std::clamp(norm, 0.0f, 1.0f);
-        const float lifted = std::pow(norm, kGamma);
+        const float lifted = std::pow(norm, gamma);
         lut[v] = clampByte(static_cast<int>(lifted * 255.0f + 0.5f));
     }
 
@@ -71,6 +72,62 @@ void applyLowLightBoostBgr(uint8_t* bgr, int width, int height) {
         bgr[i] = lut[bgr[i]];
     }
 }
+
+namespace {
+
+/**
+ * Expands a rotated BGR frame for partial-face / half-face / edge-cropped / close-up recovery:
+ * - Left & right borders (+38% width): HORIZONTAL mirror reflection (preserves 100% upright
+ *   vertical polarity while reconstructing edge-bisected half-faces into symmetric two-eye faces).
+ * - Top & bottom borders (+30% height): CONSTANT dark zero padding (NEVER vertical mirror so
+ *   180° polarity is never inverted; gives CNN anchors room for forehead+eyes, eyes+nose, or
+ *   nose+mouth cropped faces and zooms out overly close-up faces).
+ */
+void expandCanvasForPartialFaces(PreprocessedFrame& frame) {
+    const int srcW = frame.dstWidth;
+    const int srcH = frame.dstHeight;
+    if (srcW < 8 || srcH < 8 || frame.bgr.size() < static_cast<size_t>(srcW) * srcH * 3) {
+        return;
+    }
+
+    const int padX = std::clamp((srcW * 38) / 100, 16, srcW - 1);
+    const int padY = std::clamp((srcH * 30) / 100, 12, srcH);
+    const int newW = srcW + 2 * padX;
+    const int newH = srcH + 2 * padY;
+
+    std::vector<uint8_t> expanded(static_cast<size_t>(newW) * newH * 3, 0);
+
+    for (int sy = 0; sy < srcH; ++sy) {
+        const uint8_t* srcRow = frame.bgr.data() + static_cast<size_t>(sy) * srcW * 3;
+        uint8_t* dstRow = expanded.data() + static_cast<size_t>(sy + padY) * newW * 3;
+
+        // Center: original pixels
+        std::copy(srcRow, srcRow + static_cast<size_t>(srcW) * 3, dstRow + static_cast<size_t>(padX) * 3);
+
+        // Left border: horizontal reflection across x = 0 (BORDER_REFLECT_101)
+        for (int i = 0; i < padX; ++i) {
+            const int mirrorX = std::clamp(padX - i, 0, srcW - 1);
+            dstRow[i * 3 + 0] = srcRow[mirrorX * 3 + 0];
+            dstRow[i * 3 + 1] = srcRow[mirrorX * 3 + 1];
+            dstRow[i * 3 + 2] = srcRow[mirrorX * 3 + 2];
+        }
+
+        // Right border: horizontal reflection across x = srcW - 1 (BORDER_REFLECT_101)
+        for (int i = 0; i < padX; ++i) {
+            const int mirrorX = std::clamp(srcW - 2 - i, 0, srcW - 1);
+            const int dstX = padX + srcW + i;
+            dstRow[dstX * 3 + 0] = srcRow[mirrorX * 3 + 0];
+            dstRow[dstX * 3 + 1] = srcRow[mirrorX * 3 + 1];
+            dstRow[dstX * 3 + 2] = srcRow[mirrorX * 3 + 2];
+        }
+    }
+
+    frame.bgr = std::move(expanded);
+    frame.dstWidth = newW;
+    frame.dstHeight = newH;
+}
+
+} // namespace
 
 PreprocessedFrame preprocessYuvToRotatedBgr(
     const uint8_t* yPlane,
@@ -87,7 +144,8 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int cwRotateDeg,
     int maxLongEdge,
     bool enhanceLowLight,
-    bool emitRgba
+    bool emitRgba,
+    bool expandPartialFaceCanvas
 ) {
     PreprocessedFrame out;
     if (!yPlane || !uPlane || !vPlane || srcWidth <= 0 || srcHeight <= 0) {
@@ -167,11 +225,15 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     out.meanLuma = static_cast<float>(lumaSum) / static_cast<float>(dstW * dstH);
 
     if (enhanceLowLight) {
-        applyLowLightBoostBgr(out.bgr.data(), dstW, dstH);
+        applyLowLightBoostBgr(out.bgr.data(), dstW, dstH, expandPartialFaceCanvas);
+    }
+
+    if (expandPartialFaceCanvas) {
+        expandCanvasForPartialFaces(out);
     }
 
     if (emitRgba) {
-        const size_t pixelCount = static_cast<size_t>(dstW) * dstH;
+        const size_t pixelCount = static_cast<size_t>(out.dstWidth) * out.dstHeight;
         out.rgba.resize(pixelCount * 4);
         for (size_t i = 0; i < pixelCount; ++i) {
             out.rgba[i * 4 + 0] = out.bgr[i * 3 + 2]; // R

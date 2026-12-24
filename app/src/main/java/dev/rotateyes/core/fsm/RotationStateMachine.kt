@@ -2,6 +2,7 @@ package dev.rotateyes.core.fsm
 
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.LauncherGuardPolicy
+import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
@@ -42,7 +43,8 @@ data class ProbeExecutionResult(
     val orientationScores: List<dev.rotateyes.core.model.OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
-    val debugHeight: Int = 0
+    val debugHeight: Int = 0,
+    val usedPartialFaceExpansion: Boolean = false
 )
 
 fun interface ProbeExecutor {
@@ -54,7 +56,10 @@ interface RotationApplier {
     fun needsReassert(desiredOrientation: ScreenOrientation): Boolean = false
     fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) =
         applyOrientation(desired)
-    fun suspendForLauncher(lockNatural: Boolean) {}
+    fun suspendForLauncher(
+        lockNatural: Boolean,
+        coherentOrientation: ScreenOrientation? = null
+    ) {}
     fun forceSystemAutoRotate() {}
     fun yieldToSystem() {}
 }
@@ -158,7 +163,7 @@ class RotationStateMachine(
     private var externalCameraBusy: Boolean = false
     private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
     private var currentForegroundPackage: String = ""
-    private var isOnLauncherOrRecents: Boolean = false
+    private var currentWindowCategory: WindowCategory = WindowCategory.NORMAL_APP
     private var pendingFoldRecheck: Boolean = false
     private var pendingFoldGravity: ScreenOrientation? = null
 
@@ -370,15 +375,23 @@ class RotationStateMachine(
     }
 
     /**
-     * Instant foreground app / Launcher notification from the optional lightweight
+     * Instant foreground app / Desktop / Recents notification from the optional lightweight
      * [dev.rotateyes.service.LauncherGuardAccessibilityService] (package/class name only).
      */
-    fun onForegroundAppChanged(packageName: String, isHomeOrRecents: Boolean) {
-        if (currentForegroundPackage == packageName && isOnLauncherOrRecents == isHomeOrRecents) return
+    fun onForegroundAppChanged(packageName: String, windowCategory: WindowCategory) {
+        if (currentForegroundPackage == packageName && currentWindowCategory == windowCategory) return
         val pkgChanged = currentForegroundPackage != packageName
         currentForegroundPackage = packageName
-        isOnLauncherOrRecents = isHomeOrRecents
+        currentWindowCategory = windowCategory
         syncForegroundOverrideState(forceReapplyCurrentOverride = pkgChanged)
+    }
+
+    /** Convenience overload kept for backward compatibility with unit tests. */
+    fun onForegroundAppChanged(packageName: String, isHomeOrRecents: Boolean) {
+        onForegroundAppChanged(
+            packageName = packageName,
+            windowCategory = if (isHomeOrRecents) WindowCategory.HOME_DESKTOP else WindowCategory.NORMAL_APP
+        )
     }
 
     fun onForegroundWindowChanged(isHomeOrRecents: Boolean) {
@@ -396,8 +409,9 @@ class RotationStateMachine(
         val rule = settings.perAppRules[currentForegroundPackage] ?: AppRotationRule.DEFAULT
         val desiredOverride = LauncherGuardPolicy.resolveForegroundOverride(
             rule = rule,
-            isHomeOrRecents = isOnLauncherOrRecents,
-            launcherPolicy = settings.launcherRotationPolicy,
+            windowCategory = currentWindowCategory,
+            outerPolicy = settings.outerLauncherPolicy,
+            innerPolicy = settings.innerLauncherPolicy,
             foldProfile = currentFoldProfile
         )
         val prevOverride = _activeForegroundOverride.value
@@ -406,13 +420,13 @@ class RotationStateMachine(
         }
 
         _activeForegroundOverride.value = desiredOverride
-        _isLauncherGuarded.value = (desiredOverride == EffectiveForegroundOverride.LauncherNaturalLock)
+        _isLauncherGuarded.value = desiredOverride.isLauncherGuard()
 
         when (desiredOverride) {
             EffectiveForegroundOverride.None -> {
                 if (prevOverride != EffectiveForegroundOverride.None) {
                     if (!_isYieldedToSystem.value && !externalCameraBusy) {
-                        if (hasAppliedControl || prevOverride == EffectiveForegroundOverride.LauncherNaturalLock) {
+                        if (hasAppliedControl || prevOverride.isLauncherGuard()) {
                             // ZERO-FLASH GUARANTEE: Never yield back to ACCELEROMETER_ROTATION=1 when
                             // transitioning from Home/Recents into a launching App (even before the first
                             // visual probe finishes). Hold the current orientation seamlessly until
@@ -431,10 +445,20 @@ class RotationStateMachine(
                 }
             }
 
+            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
+                clearPendingReapply()
+                if (!_isYieldedToSystem.value && !externalCameraBusy) {
+                    // Withdraw any Layer-1 overlay IMMEDIATELY while preserving coherent USER_ROTATION
+                    // so Landscape App -> Recents stays natively Landscape and Landscape App -> outer Home
+                    // plays Android's native reverse animation with 0 icon overlap!
+                    rotationApplier.suspendForLauncher(lockNatural = false, coherentOrientation = null)
+                }
+            }
+
             EffectiveForegroundOverride.LauncherNaturalLock -> {
                 clearPendingReapply()
                 if (!_isYieldedToSystem.value && !externalCameraBusy) {
-                    rotationApplier.suspendForLauncher(lockNatural = true)
+                    rotationApplier.suspendForLauncher(lockNatural = true, coherentOrientation = ScreenOrientation.PORTRAIT)
                 }
             }
 
@@ -958,17 +982,34 @@ class RotationStateMachine(
                     finalSummary = "${decision.summary}（当前应用已配置自定义规则：${_activeForegroundOverride.value.shortLabelZh()}）"
                 } else when (decision) {
                     is DecisionAction.Apply -> {
-                        if (_isLauncherGuarded.value) {
-                            // User is currently on a guarded Home/Recents screen: remember the verified
-                            // target orientation so leaving Home into any app applies it instantly (<10ms),
-                            // while keeping Home/Recents cleanly locked upright right now.
+                        val activeOv = _activeForegroundOverride.value
+                        if (activeOv == EffectiveForegroundOverride.LauncherNaturalLock) {
+                            // Hard-locked Desktop/Recents (0°): record verified target so leaving Home
+                            // applies it in <10ms, while holding Home/Recents strictly upright 0°.
                             _currentOrientation.value = decision.targetOrientation
                             hasAppliedControl = true
                             _isYieldedToSystem.value = false
                             yieldedNow = false
                             clearPendingReapply()
-                            rotationApplier.suspendForLauncher(lockNatural = true)
-                            finalSummary = "${decision.summary}（桌面防乱序保护中，切回应用自动生效）"
+                            rotationApplier.suspendForLauncher(
+                                lockNatural = true,
+                                coherentOrientation = ScreenOrientation.PORTRAIT
+                            )
+                            finalSummary = "${decision.summary}（桌面防乱序锁0°中，切回应用自动生效）"
+                        } else if (activeOv == EffectiveForegroundOverride.LauncherWithdrawOverlayOnly) {
+                            // Coherent Desktop/Recents mode: NEVER attach an overlay on Home/Recents,
+                            // but update coherent USER_ROTATION so native outer Home stays Portrait 0°
+                            // while newly launched rotatable apps open straight in verified orientation!
+                            _currentOrientation.value = decision.targetOrientation
+                            hasAppliedControl = true
+                            _isYieldedToSystem.value = false
+                            yieldedNow = false
+                            clearPendingReapply()
+                            rotationApplier.suspendForLauncher(
+                                lockNatural = false,
+                                coherentOrientation = decision.targetOrientation
+                            )
+                            finalSummary = "${decision.summary}（桌面/多任务连贯保护中）"
                         } else {
                             val orientationChanged = decision.targetOrientation != curOrientation
                             val actualMismatch = displayOrientationProvider != null &&
@@ -1031,6 +1072,7 @@ class RotationStateMachine(
                 totalPasses = execResult.totalPasses,
                 meanLuma = execResult.meanLuma,
                 usedLowLightBoost = execResult.usedLowLightBoost,
+                usedPartialFaceExpansion = execResult.usedPartialFaceExpansion,
                 outcome = execResult.outcome,
                 decisionSummary = finalSummary,
                 cameraId = execResult.cameraId,
@@ -1213,9 +1255,10 @@ class RotationStateMachine(
                 } else {
                     "三模型匹配切换至 ${outcome.orientation.shortLabel}"
                 }
+                val partialTag = if (outcome.usedPartialFaceExpansion) ", 半脸/局部补全" else ""
                 DecisionAction.Apply(
                     targetOrientation = outcome.orientation,
-                    summary = "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)})"
+                    summary = "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)}$partialTag)"
                 )
             }
             is ProbeOutcome.InRollDeadzone -> {

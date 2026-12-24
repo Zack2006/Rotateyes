@@ -6,6 +6,7 @@ import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.vision.AnatomicalOrientationVerifier
+import dev.rotateyes.vision.BlazeFaceDetection
 import dev.rotateyes.vision.MeshVerificationResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -133,9 +134,9 @@ class LiteRtAnatomyVerifier(
 
     override fun isInitialized(): Boolean = blazeInterpreter != null && meshInterpreter != null
 
-    override fun scoreBlazeFace(rgba: ByteArray, width: Int, height: Int): Float {
-        val interp = blazeInterpreter ?: return 0f
-        if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return 0f
+    override fun detectBlazeFace(rgba: ByteArray, width: Int, height: Int): BlazeFaceDetection {
+        val interp = blazeInterpreter ?: return BlazeFaceDetection(0f, null)
+        if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return BlazeFaceDetection(0f, null)
 
         synchronized(runLock) {
             val side = max(width, height)
@@ -184,12 +185,64 @@ class LiteRtAnatomyVerifier(
             interp.runForMultipleInputsOutputs(blazeInputsArray, blazeOutputsMap)
 
             var maxLogit = -80f
+            var bestIdx = -1
             val scores = blazeScoresOut[0]
             for (i in 0 until blazeNumAnchors) {
                 val v = scores[i][0]
-                if (v > maxLogit) maxLogit = v
+                if (v > maxLogit) {
+                    maxLogit = v
+                    bestIdx = i
+                }
             }
-            return CoordinateMapper.sigmoid(maxLogit)
+            val score = CoordinateMapper.sigmoid(maxLogit)
+            if (bestIdx < 0 || score < 0.35f || blazeNumAnchors != 896) {
+                return BlazeFaceDetection(score, null)
+            }
+
+            // Decode MediaPipe BlazeFace Short-Range 896 SSD anchor (512 stride-8 + 384 stride-16)
+            val anchorX: Float
+            val anchorY: Float
+            if (bestIdx < 512) {
+                val cell = bestIdx / 2
+                anchorX = ((cell % 16) + 0.5f) / 16f
+                anchorY = ((cell / 16) + 0.5f) / 16f
+            } else {
+                val rel = bestIdx - 512
+                val cell = rel / 6
+                anchorX = ((cell % 8) + 0.5f) / 8f
+                anchorY = ((cell / 8) + 0.5f) / 8f
+            }
+
+            val reg = blazeRegOut[0][bestIdx]
+            val invSize = 1f / BLAZE_SIZE.toFloat()
+            fun toPxX(normX: Float): Float = normX * side - padX
+            fun toPxY(normY: Float): Float = normY * side - padY
+
+            val cx = toPxX(anchorX + reg[0] * invSize)
+            val cy = toPxY(anchorY + reg[1] * invSize)
+            val bw = (reg[2] * invSize * side).coerceIn(12f, side * 1.4f)
+            val bh = (reg[3] * invSize * side).coerceIn(12f, side * 1.4f)
+
+            val rEye = Point2D(toPxX(anchorX + reg[4] * invSize), toPxY(anchorY + reg[5] * invSize))
+            val lEye = Point2D(toPxX(anchorX + reg[6] * invSize), toPxY(anchorY + reg[7] * invSize))
+            val nose = Point2D(toPxX(anchorX + reg[8] * invSize), toPxY(anchorY + reg[9] * invSize))
+            val mouthX = toPxX(anchorX + reg[10] * invSize)
+            val mouthY = toPxY(anchorY + reg[11] * invSize)
+            val mouthHalf = bw * 0.14f
+
+            val det = FaceDetection(
+                x = cx - bw * 0.5f,
+                y = cy - bh * 0.5f,
+                width = bw,
+                height = bh,
+                score = score,
+                rightEye = rEye,
+                leftEye = lEye,
+                nose = nose,
+                rightMouth = Point2D(mouthX - mouthHalf, mouthY),
+                leftMouth = Point2D(mouthX + mouthHalf, mouthY)
+            )
+            return BlazeFaceDetection(score, det)
         }
     }
 
@@ -283,11 +336,20 @@ class LiteRtAnatomyVerifier(
             val eyeMidY = (rightEyeOuter.y + leftEyeOuter.y) * 0.5f
             val lipMidY = (upperLip.y + lowerLip.y) * 0.5f
 
-            val anatomyValid = forehead.y < eyeMidY &&
-                eyeMidY < noseTip.y &&
-                noseTip.y < lipMidY &&
-                lipMidY < chin.y &&
-                (chin.y - forehead.y) >= min(faceBox.width, faceBox.height) * 0.45f
+            // Partial-face friendly monotonic vertical polarity check:
+            // At least 3 of 4 vertical anatomical intervals (forehead<eyes, eyes<nose, nose<lips,
+            // lips<chin) must hold AND overall top-to-bottom polarity must never be inverted.
+            // Works cleanly even when chin/mouth OR forehead is cropped off-frame!
+            var orderedPairs = 0
+            if (forehead.y < eyeMidY) orderedPairs++
+            if (eyeMidY < noseTip.y) orderedPairs++
+            if (noseTip.y < lipMidY) orderedPairs++
+            if (lipMidY < chin.y) orderedPairs++
+
+            val corePolarityOk = (forehead.y < noseTip.y) || (eyeMidY < lipMidY)
+            val anatomyValid = orderedPairs >= 3 &&
+                corePolarityOk &&
+                (chin.y - forehead.y) >= min(faceBox.width, faceBox.height) * 0.35f
 
             val eyeRoll = Math.toDegrees(
                 atan2(

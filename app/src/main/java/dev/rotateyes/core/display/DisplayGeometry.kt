@@ -3,7 +3,9 @@ package dev.rotateyes.core.display
 import dev.rotateyes.core.camera.FoldableCameraSelector
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.LauncherRotationPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.ScreenOrientation
 
 /**
@@ -109,19 +111,28 @@ data class DisplayGeometry(
 }
 
 enum class WindowCategory {
-    HOME_OR_RECENTS,
+    /** System Home launcher desktop workspace (outer screen desktop must NEVER corrupt into landscape). */
+    HOME_DESKTOP,
+
+    /** System Recents / Overview multitasking switcher (must stay animation-coherent with prior app). */
+    RECENTS_OVERVIEW,
+
+    /** Regular foreground app window. */
     NORMAL_APP,
-    IGNORE
+
+    /** Transient overlays, IME keyboard, volume slider, notification shade, toasts. */
+    IGNORE;
+
+    fun isHomeOrRecents(): Boolean = this == HOME_DESKTOP || this == RECENTS_OVERVIEW
 }
 
 /**
- * Pure-Kotlin launcher / recents foreground window classifier and protection policy helper.
+ * Pure-Kotlin foreground window classifier and Inner/Outer Desktop & Recents policy resolver.
  */
 object LauncherGuardPolicy {
 
     /**
-     * Decides whether Home Screen / Recents multitasking should be protected from sideways/upside-down
-     * forced rotation under the user's [policy] and current [foldProfile].
+     * Backward-compatible helper for legacy policy checks.
      */
     fun shouldGuardLauncher(
         policy: LauncherRotationPolicy,
@@ -133,8 +144,9 @@ object LauncherGuardPolicy {
     }
 
     /**
-     * Classifies an Android Accessibility window event using ONLY package name, class name,
-     * and optional system event announcement text (zero screen view-tree reading).
+     * Classifies an Android Accessibility window event into [WindowCategory.HOME_DESKTOP],
+     * [WindowCategory.RECENTS_OVERVIEW], [WindowCategory.NORMAL_APP], or [WindowCategory.IGNORE]
+     * using ONLY package name, class name, and optional system announcement text (zero view-tree access).
      */
     fun classifyWindow(
         packageName: String?,
@@ -163,43 +175,46 @@ object LauncherGuardPolicy {
             return WindowCategory.IGNORE
         }
 
-        // Default system Home launcher (on HyperOS/MIUI `com.miui.home` hosts BOTH Home and Recents;
-        // check BEFORE PopupWindow filtering because OEM Recents overlays sometimes use PopupWindow/FrameLayout)
+        val isExplicitRecentsClass = clsLower.contains("recents") ||
+            clsLower.contains("overview") ||
+            clsLower.contains("taskstack") ||
+            clsLower.contains("taskview")
+        val isRecentsHintText = hintLower.contains("最近任务") ||
+            hintLower.contains("多任务") ||
+            hintLower.contains("recents") ||
+            hintLower.contains("overview")
+
+        // 1. Default system Home launcher (on HyperOS/MIUI `com.miui.home` hosts BOTH Home and Recents)
         if (pkg in homePackages) {
             if (clsLower.contains("toast") || clsLower.contains("volume")) {
                 return WindowCategory.IGNORE
             }
-            return WindowCategory.HOME_OR_RECENTS
+            if (isExplicitRecentsClass || isRecentsHintText) {
+                return WindowCategory.RECENTS_OVERVIEW
+            }
+            return WindowCategory.HOME_DESKTOP
         }
 
-        // SystemUI: ignore status bar / notification shade / quick settings, EXCEPT Recents / Overview
+        // 2. SystemUI: ignore status bar / notification shade / quick settings, EXCEPT Recents / Overview
         if (pkg == "com.android.systemui") {
-            val isRecentsHint = clsLower.contains("recents") ||
-                clsLower.contains("overview") ||
-                clsLower.contains("taskstack") ||
-                clsLower.contains("taskview") ||
-                hintLower.contains("最近任务") ||
-                hintLower.contains("多任务") ||
-                hintLower.contains("recents") ||
-                hintLower.contains("overview")
-            return if (isRecentsHint) {
-                WindowCategory.HOME_OR_RECENTS
+            return if (isExplicitRecentsClass || isRecentsHintText) {
+                WindowCategory.RECENTS_OVERVIEW
             } else {
                 WindowCategory.IGNORE
             }
         }
 
-        // Explicit OEM standalone Recents / Overview activities outside default Home package
+        // 3. Explicit OEM standalone Recents / Overview activities outside default Home package
         if (clsLower.contains("recentsactivity") ||
             clsLower.contains("recentsview") ||
             clsLower.contains("fallbackrecents") ||
             clsLower.contains("overviewactivity") ||
             clsLower.contains("taskstackview")
         ) {
-            return WindowCategory.HOME_OR_RECENTS
+            return WindowCategory.RECENTS_OVERVIEW
         }
 
-        // Ignore transient overlays, volume sliders, toasts, and framework chooser dialogs
+        // 4. Ignore transient overlays, volume sliders, toasts, and framework chooser dialogs
         if (clsLower.contains("toast") ||
             clsLower.contains("volume") ||
             clsLower.contains("popupwindow") ||
@@ -213,16 +228,17 @@ object LauncherGuardPolicy {
     }
 
     /**
-     * Resolves the effective rotation override for the active foreground window by combining
-     * explicit per-app custom rules with the global Launcher/Recents protection policy.
-     *
-     * Explicit per-app rules always take precedence over default Launcher protection;
-     * [AppRotationRule.DEFAULT] defers to the global AI switch (with Launcher protection when on Home/Recents).
+     * Resolves the effective rotation override for the active foreground window by combining:
+     * 1. Explicit per-app custom rules (highest precedence),
+     * 2. Separated [InnerLauncherPolicy] (unfolded large screen >=600dp) vs
+     *    [OuterLauncherRecentsPolicy] (folded cover screen / slab phone),
+     * 3. Distinct handling for [WindowCategory.HOME_DESKTOP] vs [WindowCategory.RECENTS_OVERVIEW].
      */
     fun resolveForegroundOverride(
         rule: AppRotationRule,
-        isHomeOrRecents: Boolean,
-        launcherPolicy: LauncherRotationPolicy,
+        windowCategory: WindowCategory,
+        outerPolicy: OuterLauncherRecentsPolicy,
+        innerPolicy: InnerLauncherPolicy,
         foldProfile: DisplayFoldProfile
     ): EffectiveForegroundOverride {
         return when (rule) {
@@ -235,10 +251,29 @@ object LauncherGuardPolicy {
             AppRotationRule.FORCE_REVERSE_PORTRAIT -> EffectiveForegroundOverride.ForceFixed(ScreenOrientation.REVERSE_PORTRAIT)
             AppRotationRule.FORCE_LANDSCAPE_RIGHT -> EffectiveForegroundOverride.ForceFixed(ScreenOrientation.REVERSE_LANDSCAPE)
             AppRotationRule.DEFAULT -> {
-                if (isHomeOrRecents && shouldGuardLauncher(launcherPolicy, foldProfile)) {
-                    EffectiveForegroundOverride.LauncherNaturalLock
-                } else {
+                if (!windowCategory.isHomeOrRecents()) {
                     EffectiveForegroundOverride.None
+                } else if (foldProfile == DisplayFoldProfile.INNER_UNFOLDED) {
+                    when (innerPolicy) {
+                        InnerLauncherPolicy.ALLOW_ROTATE -> EffectiveForegroundOverride.None
+                        InnerLauncherPolicy.LOCK_NATURAL -> EffectiveForegroundOverride.LauncherNaturalLock
+                    }
+                } else {
+                    when (outerPolicy) {
+                        OuterLauncherRecentsPolicy.COHERENT_NATIVE ->
+                            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly
+                        OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY -> {
+                            if (windowCategory == WindowCategory.HOME_DESKTOP) {
+                                EffectiveForegroundOverride.LauncherNaturalLock
+                            } else {
+                                EffectiveForegroundOverride.LauncherWithdrawOverlayOnly
+                            }
+                        }
+                        OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS ->
+                            EffectiveForegroundOverride.LauncherNaturalLock
+                        OuterLauncherRecentsPolicy.NO_PROTECTION ->
+                            EffectiveForegroundOverride.None
+                    }
                 }
             }
         }
@@ -249,7 +284,14 @@ sealed class EffectiveForegroundOverride {
     /** No custom override; let Rotateyes AI (when running) or native OS (when stopped) govern. */
     data object None : EffectiveForegroundOverride()
 
-    /** Guard portrait-only Home/Recents by withdrawing overlay & holding natural 0°. */
+    /**
+     * Withdraws any Layer-1 overlay immediately while keeping `USER_ROTATION` coherent with the
+     * previous foreground app so native Recents (landscape/portrait) and native outer-screen
+     * "Landscape App -> Portrait Home" reverse animations stay 100% glitch-free.
+     */
+    data object LauncherWithdrawOverlayOnly : EffectiveForegroundOverride()
+
+    /** Withdraws any Layer-1 overlay AND forces `USER_ROTATION = 0 / AUTO = 0` upright natural 0°. */
     data object LauncherNaturalLock : EffectiveForegroundOverride()
 
     /** Whitelist skip: yield completely to Android's native auto-rotate / lock toggle. */
@@ -264,14 +306,17 @@ sealed class EffectiveForegroundOverride {
     /** Force a specific orientation (0°/90°/180°/270°) regardless of face AI or gyroscope. */
     data class ForceFixed(val orientation: ScreenOrientation) : EffectiveForegroundOverride()
 
+    fun isLauncherGuard(): Boolean = this == LauncherNaturalLock || this == LauncherWithdrawOverlayOnly
+
     fun suspendsFaceProbes(): Boolean = when (this) {
-        None, LauncherNaturalLock -> false
+        None, LauncherNaturalLock, LauncherWithdrawOverlayOnly -> false
         SystemNative, ForceSystemAutoRotate, LockCurrent, is ForceFixed -> true
     }
 
     fun shortLabelZh(): String = when (this) {
         None -> ""
-        LauncherNaturalLock -> "桌面防乱序"
+        LauncherWithdrawOverlayOnly -> "桌面/多任务连贯保护"
+        LauncherNaturalLock -> "桌面防乱序(锁0°)"
         SystemNative -> "应用白名单(听系统)"
         ForceSystemAutoRotate -> "应用规则(听陀螺仪)"
         LockCurrent -> "应用规则(纯锁定)"

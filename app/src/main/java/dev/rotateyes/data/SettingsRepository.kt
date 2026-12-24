@@ -13,7 +13,10 @@ import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.LauncherRotationPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
+import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.RotationMode
 import dev.rotateyes.core.model.SensitivityProfile
 import kotlinx.coroutines.flow.Flow
@@ -24,7 +27,9 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
-        val ROTATION_MODE = stringPreferencesKey("rotation_mode")
+        val OUTER_ROTATION_ENGINE_V5 = stringPreferencesKey("outer_rotation_engine_v5")
+        val OUTER_LAUNCHER_POLICY_V5 = stringPreferencesKey("outer_launcher_policy_v5")
+        val INNER_LAUNCHER_POLICY_V5 = stringPreferencesKey("inner_launcher_policy_v5")
         val SENSITIVITY_PROFILE = stringPreferencesKey("sensitivity_profile_v4")
         val CAMERA_BUSY_POLICY = stringPreferencesKey("camera_busy_policy_v4")
         val FALLBACK_POLICY_V4 = stringPreferencesKey("fallback_policy_v4")
@@ -46,10 +51,27 @@ class SettingsRepository(private val context: Context) {
             ?.let { runCatching { SensitivityProfile.valueOf(it) }.getOrNull() }
             ?: SensitivityProfile.BALANCED
 
+        val outerEngine = prefs[Keys.OUTER_ROTATION_ENGINE_V5]
+            ?.let { runCatching { OuterRotationEngine.valueOf(it) }.getOrNull() }
+            ?: OuterRotationEngine.SYSTEM_COHERENT
+
+        val outerLauncher = prefs[Keys.OUTER_LAUNCHER_POLICY_V5]
+            ?.let { runCatching { OuterLauncherRecentsPolicy.valueOf(it) }.getOrNull() }
+            ?: OuterLauncherRecentsPolicy.COHERENT_NATIVE
+
+        val innerLauncher = prefs[Keys.INNER_LAUNCHER_POLICY_V5]
+            ?.let { runCatching { InnerLauncherPolicy.valueOf(it) }.getOrNull() }
+            ?: InnerLauncherPolicy.ALLOW_ROTATE
+
         AppSettings(
-            rotationMode = prefs[Keys.ROTATION_MODE]
-                ?.let { runCatching { RotationMode.valueOf(it) }.getOrNull() }
-                ?: RotationMode.SYSTEM_SETTINGS,
+            outerRotationEngine = outerEngine,
+            outerLauncherPolicy = outerLauncher,
+            innerLauncherPolicy = innerLauncher,
+            rotationMode = if (outerEngine == OuterRotationEngine.OVERLAY_APP_ONLY) {
+                RotationMode.OVERLAY_FORCE
+            } else {
+                RotationMode.SYSTEM_SETTINGS
+            },
             sensitivityProfile = profile,
             cameraBusyPolicy = prefs[Keys.CAMERA_BUSY_POLICY]
                 ?.let { runCatching { CameraBusyPolicy.valueOf(it) }.getOrNull() }
@@ -79,8 +101,25 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    suspend fun setOuterRotationEngine(engine: OuterRotationEngine) {
+        context.settingsDataStore.edit { it[Keys.OUTER_ROTATION_ENGINE_V5] = engine.name }
+    }
+
+    suspend fun setOuterLauncherPolicy(policy: OuterLauncherRecentsPolicy) {
+        context.settingsDataStore.edit { it[Keys.OUTER_LAUNCHER_POLICY_V5] = policy.name }
+    }
+
+    suspend fun setInnerLauncherPolicy(policy: InnerLauncherPolicy) {
+        context.settingsDataStore.edit { it[Keys.INNER_LAUNCHER_POLICY_V5] = policy.name }
+    }
+
     suspend fun setRotationMode(mode: RotationMode) {
-        context.settingsDataStore.edit { it[Keys.ROTATION_MODE] = mode.name }
+        val engine = if (mode == RotationMode.OVERLAY_FORCE) {
+            OuterRotationEngine.OVERLAY_APP_ONLY
+        } else {
+            OuterRotationEngine.SYSTEM_COHERENT
+        }
+        setOuterRotationEngine(engine)
     }
 
     suspend fun setSensitivityProfile(profile: SensitivityProfile) {

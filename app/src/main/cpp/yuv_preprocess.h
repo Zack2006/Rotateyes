@@ -34,12 +34,13 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int cwRotateDeg,
     int maxLongEdge,
     bool enhanceLowLight,
-    bool emitRgba
+    bool emitRgba,
+    bool expandPartialFaceCanvas = false
 );
 
 /**
  * Applies adaptive low-light percentile stretch + gamma lift in-place on packed BGR pixels.
  */
-void applyLowLightBoostBgr(uint8_t* bgr, int width, int height);
+void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive = false);
 
 } // namespace rotateyes
