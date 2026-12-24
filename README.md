@@ -1,71 +1,99 @@
 # Rotateyes
 
-> [!WARNING]
-> **早期开发中（WIP / Experimental Prototype）**
-> 本项目目前处于 **V0.4 早期原型验证阶段**，尚未完成多机型与国产 ROM 真机适配，API、权限策略与识别参数随时可能发生破坏性调整，暂未发布正式版 Release，**不建议普通用户用于日常主力机**。
+> [!NOTE]
+> **当前版本：V0.6.3（公开测试 / 持续迭代中）**
+> 本项目已在小米 18 Fold（澎湃 OS / Android 17）等真机上跑通核心链路，目前仍在持续打磨多机型与国产 ROM 兼容性。不提供应用商店上架版本，建议仅通过自行编译或测试 APK 体验。
 
-**100% 离线、零联网权限**的开源 Android 智能人脸朝向自动旋转工具。
+**100% 本地离线、零联网权限、零存储权限**的开源 Android 智能人脸朝向自动旋转工具。
 
-## 核心特点
+无需持续开启摄像头（日常 0 相机占用、不亮小绿点），仅在传感器感知到机身姿态切换并停稳后，瞬时抓拍 1 帧低分图做端侧三模型离线推理，判断你双眼/面部的真实朝向并无缝接管屏幕方向。
 
-- **零网络与零存储权限（可审计）**：`AndroidManifest.xml` 中显式移除 `INTERNET` 与 `ACCESS_NETWORK_STATE`。所有相机帧仅驻留运行内存（RAM），推理完毕即刻释放；真机诊断预览帧在切离页面、退后台或点击销毁时执行 `ByteArray.fill(0)` 覆写清零，绝不落盘。
-- **黑灯/低置信度自动交还系统原生决定（默认）**：
-  - 暗光下自动动态重分配模型权重（BlazeFace 失效时不拖累 YuNet + FaceMesh），兼顾最低屏幕亮度下的可用率；
-  - 若环境极暗或置信度仍不足，立即交还系统原生旋转控制（自动还原用户原本的系统自动旋转或方向锁，绝不强行干涉）。
-- **折叠屏内外屏与 Android 16/17 大屏全链路适配**：
-  - 动态枚举全部 `LENS_FACING_FRONT` 前置摄像头，自动识别「展开内屏 / 外屏直板」与「自然横屏 / 自然竖屏」（如小米 18 Fold 展开 2364×1672 自然横屏大屏）；
-  - 针对 Android 12L–17 大屏（`sw ≥ 600dp`）系统默认忽略悬浮窗方向请求（`ignore-orientation-request`）的问题，强力悬浮窗模式在展开内屏自动桥接 `USER_ROTATION` 通道，并针对 `DEVICE_STATE_ROTATION_LOCK` 姿态切换与 `ACCELEROMETER_ROTATION 1→0` 异步竞态做了状态重同步与确认校验。
-- **桌面与多任务防乱序保护（智能遵循系统桌面规则）**：
-  - 提供「智能遵循系统（小屏/外屏保护防错乱、展开大屏可转）」「始终禁止桌面旋转」「允许桌面跟随旋转」三档策略；
-  - 配合可选超轻量无障碍服务（`canRetrieveWindowContent="false"`，零读取屏幕内容，仅响应窗口包名切换），退回桌面或多任务瞬间自动撤下横屏强锁，彻底杜绝不支持横屏多任务的系统桌面横竖错乱，点开任意 App 后 10ms 零延迟恢复方向（0 相机唤醒）。
-- **按应用自定义方向 & 白名单（支持独立无相机小工具模式）**：
-  - 在「应用规则」页可为任意 App 单独设置：**默认（跟随总开关） / 听本软件人脸 / 听系统原生（白名单） / 强制听陀螺仪 / 纯锁定当前方向 / 固定上下左右四向（0°/90°/180°/270°）**；
-  - 即使关闭智能人脸旋转总开关，自定义固定方向/陀螺仪/纯锁定规则仍可作为零相机占用的独立方向小工具生效，退出目标应用自动还原原系统设置。
-- **5 档「灵敏度 / 功耗」可调档位 + 3D 姿态停稳引擎（日常 0 相机轮询）**：
-  - 融合低功耗 Sensor Hub 的 `TYPE_GRAVITY` 与 `TYPE_GAME_ROTATION_VECTOR` 四元数，提供从 **1档·极简省电**（`0.85s` 停稳 / `3.5s` 冷却 / `≥52°` 大转角单次触发）到 **3档·智能均衡（默认）** 再到 **5档·极速高频**（`0.14s` 停稳 / `0.45s` 冷却 / `≥16°` 微调即检）的五档精细调校，兼容单手竖持微晃，告别躺下抢拍与竖屏久等。
-  - 大角度躺下/翻身后自动做稳态二次复核；仰面平躺举手机旋转 90° 亦可识别；正面平放桌面自动忽略。
-- **自拍 / 刷脸支付 / 视频通话实时避让**：通过 `AvailabilityCallback`（隔离自身抓拍窗口防误判）实时感知外部应用占用前摄，默认立刻退让并交还系统原生方向控制（也可切换为「保持最后一次识别方向」），前摄释放后自动静待 `0.45s` 复核接回。
-- **控制中心总开关（支持长按直达 App）、可选常驻状态通知 & 国产系统保活引导**：
-  - 支持 Android 13+ 一键将 **「智能旋转」** 快捷开关添加到系统控制中心，**长按磁贴直达 Rotateyes 主界面**（`QS_TILE_PREFERENCES`）；
-  - 新手引导内置「忽略电池优化」与「直达小米澎湃 OS 等国产系统后台自启动设置」快捷入口；
-  - 可选开启 **常驻实时状态通知** 与 **在后台多任务列表中隐藏任务卡片**（`setExcludeFromRecents`）。
-- **三模型四向防 180° 倒置离线视觉引擎**：
-  - **ncnn ARMv8.2 FP16 + YuNet（5 点关键点）** + **LiteRT BlazeFace（6 点含双耳）** + **LiteRT FaceMesh（478 点额头/眉眼/鼻/嘴唇/下巴/双耳解剖校验）**。
-- **双模式全局方向控制**：默认温和模式（`WRITE_SETTINGS`），可选强力悬浮窗模式（`SYSTEM_ALERT_WINDOW`，大屏自动桥接 `USER_ROTATION`）。
-- **内置真机诊断页**：支持一键实测 `0°/90°/180°/270°` 旋转通道并回读实时 `Display.rotation` / `AUTO_ROTATE` / `USER_ROTATION`；一键抓拍展示四方向三模型对比得分表，并在内存帧上叠加**额头-下巴正立轴、双耳廓、嘴唇、双眼连线**。
+---
+
+## 核心特性
+
+### 隐私与低功耗架构
+- **零网络、零存储、零读取应用列表权限（可审计）**：`AndroidManifest.xml` 显式移除 `INTERNET` 与 `ACCESS_NETWORK_STATE`，不申请存储与 `QUERY_ALL_PACKAGES`。所有图像帧仅驻留运行内存（RAM），推理完立刻销毁；诊断页预览帧在切离页面、退后台、再次抓拍或点击销毁时执行 `ByteArray.fill(0)` 覆写清零。
+- **传感器驱动瞬时抓拍 + 5 档灵敏度**：日常完全静默在低功耗 Sensor Hub 上，融合 `TYPE_GRAVITY`、`TYPE_GAME_ROTATION_VECTOR` 四元数与 20 Hz 硬件 `TYPE_GYROSCOPE`，提供 **1 档（极简省电）~ 5 档（极速高频）**（默认 **3 档·智能均衡**），支持单手竖持微晃防卡死、大角度躺下后稳态二次复核。
+- **桌面平放 & 仰躺水平旋转**：融合四元数与硬件陀螺仪重力轴偏航积分（带 `4.5°/s` 死区过滤静止零漂），手机平放桌面或仰面举持原地旋转 90° 无需抬起机身即可触发识别。
+- **息屏唤醒与长时静置防假死**：5 路独立唤醒恢复（`ACTION_SCREEN_ON` + 解锁观测器、`ACTION_USER_PRESENT`、`DisplayListener`、界面恢复与无障碍事件）配合仅亮屏期运行的 3.5 秒传感器活性自愈看门狗（息屏 0 唤醒）及探测硬超时保护，避免息屏久置或快速指纹/人脸解锁后监听停摆。
+
+### 视觉识别与系统级连贯适配
+- **三模型四向防 180° 倒置 + 半脸/暗光恢复**：
+  - 端侧原生运行 **ncnn ARMv8.2 FP16 YuNet（5 点）** + **LiteRT BlazeFace（6 点）** + **LiteRT FaceMesh（478 点额头/眼/鼻/唇/下巴/双耳解剖校验）**，全 4 方向（`0°/90°/180°/270°`）联合仲裁，大幅降低 180° 上下认反。
+  - **暗光自适应增强（Pass 2）** 与 **半脸/边缘残缺镜像补全（Pass 3）**：支持低屏亮卧床环境，仅露出半边脸或部分五官（额头+眼睛、眼+鼻、鼻+嘴）仍可判断正反。
+  - **极暗/低置信与外部占用自动退让**：黑灯无法识别，或自拍、刷脸支付、视频通话占用前摄时，默认立即交还系统原生旋转控制（零干涉），前摄释放后自动复核接回。
+- **视频自动全屏协同（同向原生放行）**：当视觉确认人脸与重力同向（如正常坐姿横持/竖持）时自动放行系统原生自动旋转（`ACCELEROMETER_ROTATION=1`），让 B站、YouTube 等视频 App 顺畅自动全屏/退全屏，同时不影响微信/QQ 等竖屏主界面点开图片自动横屏；一旦检测到机身倾斜 `≥ 26°` 或放平，在系统陀螺仪反应前抢先预锁防侧躺闪屏。
+- **桌面与多任务连贯防错乱**：默认使用「系统原生连贯通道（`USER_ROTATION`，零悬浮窗）」，外屏桌面绝不横屏重叠，横屏应用切多任务与回桌面动画连贯自然；进阶可选「仅普通应用内悬浮窗强锁」。
+- **折叠屏 & 多形态自适应**：
+  - 零权限自动识别 **直板手机 / 折叠屏 / 平板**——直板机自动隐藏全部折叠屏内外屏选项，界面清爽无多余入口。
+  - 折叠屏支持动态多前摄枚举与自动记忆、三层折展状态重校准（硬件 `TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`）、展开大屏（`sw ≥ 600dp`）自然横屏适配与按屏幕宽高比自动切换侧边栏（`NavigationRail`）/ 底部栏（`NavigationBar`）。
+
+### 按应用自定义规则 & 独立小工具
+- 在「应用规则」页可为任意已安装应用设置 **9 种规则**：
+  - 智能控制：`默认（跟随总开关）`、`听 Rotateyes`
+  - 白名单与锁定：`听系统原生（白名单）`、`强制听陀螺仪`、`纯锁定当前方向`
+  - 固定方向（配 4 张摄像头开孔朝向示意图）：`固定竖屏 0°`、`固定左横屏 90°`、`固定倒置 180°`、`固定右横屏 270°`
+- **关闭智能旋转总开关时仍可作为零相机独立方向工具生效**，退出目标应用自动还原。
+- 折叠屏额外支持 **方案 A 生效范围**（`内外屏通用 / 仅外屏生效 / 仅内屏生效`），并在宽屏自然横屏内屏上自动映射语义横/竖屏方向。
+
+### 系统集成与真机诊断
+- **控制中心快捷开关**：Android 13+ 一键添加「智能旋转」磁贴，**长按磁贴直达应用主界面**。
+- **可选状态通知、隐藏后台卡片 & 国产系统保活**：默认极简静默占位（可按需开启实时状态通知）、支持后台多任务隐藏卡片，内置「忽略电池优化」与「直达澎湃 OS 等系统自启动设置」快捷入口。
+- **真机诊断页**：支持实时查看设备形态、姿态传感器状态（四元数 / 陀螺仪 / 平放与转角）、`Display.rotation` 与系统旋转状态，一键直测 `0°/90°/180°/270°` 通道，一键抓拍查看四向三模型得分表与内存叠加标注图。
+
+---
 
 ## 权限说明
 
 | 权限 / 能力 | 用途 | 是否必需 |
 | :--- | :--- | :--- |
-| `CAMERA` | 姿态变化防抖后瞬时抓拍 1 帧低分图并立刻释放 | 必需 |
-| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Android 14+ 后台按需调用前摄的前台服务声明（待机不亮小绿点） | 必需 |
-| `WRITE_SETTINGS` | 温和模式及折叠屏展开大屏（`≥600dp`）写入系统 `USER_ROTATION` | 温和模式 & 折叠屏必需 |
-| `SYSTEM_ALERT_WINDOW` | 强力模式在小屏挂载 0×0 透明方向悬浮窗 | 仅强力模式可选 |
-| `BIND_ACCESSIBILITY_SERVICE`（可选，零内容读取） | 仅感知前台应用/桌面包名以实现桌面防乱序与按应用自定义规则 | 可选推荐 |
-| `POST_NOTIFICATIONS` | 常驻状态通知、一键校准、系统回收后点击恢复提醒 | 可选 |
-| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 减少国产 ROM 后台杀进程概率 | 推荐 |
+| `CAMERA` | 姿态变化停稳后瞬时抓拍 1 帧低分图并立即关闭 | 必需 |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Android 14+ 后台按需调用前摄的前台服务声明（待机 0 相机占用） | 必需 |
+| `WRITE_SETTINGS` | 默认系统原生连贯通道及展开大屏写入 `USER_ROTATION` | 必需 |
+| `SYSTEM_ALERT_WINDOW` | 进阶应用内悬浮窗强锁、强锁游戏固定左右横屏 | 可选 |
+| `BIND_ACCESSIBILITY_SERVICE`（`canRetrieveWindowContent="false"`） | 仅感知前台包名与桌面/多任务切换，零读取屏幕内容 | 可选推荐 |
+| `POST_NOTIFICATIONS` | 可选实时状态通知与异常恢复提醒 | 可选 |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 减少国产系统息屏或后台杀进程概率 | 推荐 |
+
+---
+
+## 版本演进
+
+- **V0.6.3**：根治息屏/久置假死（5 路唤醒恢复 + 亮屏期传感器活性看门狗 + Camera2 超时防泄漏 + 探测硬超时）；新增硬件陀螺仪偏航融合修复桌面平放旋转；诊断页新增实时姿态传感器状态；全面精简应用内文案。
+- **V0.6.2**：按应用规则支持折叠屏「内外屏通用 / 仅外屏 / 仅内屏」生效范围与宽屏语义方向映射；零权限硬件形态自动识别，直板机自动隐藏折叠屏专属项。
+- **V0.6.1**：折叠屏导航栏按屏幕宽高比动态切换侧边/底部；首版桌面平放水平旋转识别与视频同向放行统一兼容。
+- **V0.6.0**：同向原生自动旋转放行（视频自动全屏协同 + 20 Hz 早期倾角预锁）；应用规则原子保存与四向手机开孔示意图；Material 3 折叠屏侧边栏。
+- **V0.5.0**：内外屏分层桌面/多任务连贯架构；Pass 3 半脸/局部边缘镜像补全视觉恢复。
+- **V0.4.x**：折叠屏多前摄动态切换与大屏 `USER_ROTATION` 桥接、三层折展重校准、5 档灵敏度、前摄占用避让、黑灯交还系统、按应用自定义规则（独立无相机模式）、控制中心磁贴长按直达、新图标。
+- **V0.1.0 – V0.3.0**：纯离线单次抓拍 MVP、ncnn YuNet + LiteRT BlazeFace + 478 点 FaceMesh 三模型四向防倒置引擎、3D 姿态停稳状态机。
+
+---
 
 ## 构建与验证
+
+环境要求：Android SDK 35、NDK 27、CMake 3.22.1、JDK 17、Gradle 8.8。
 
 ```bash
 # 1. 下载 Tencent ncnn Android 预编译库（只需执行一次）
 ./scripts/fetch_ncnn.sh
 
-# 2. 运行核心数学、防 180° 仲裁与状态机 JVM 单元测试
+# 2. 运行全部 85 项核心数学、姿态融合、防倒置仲裁、规则与状态机 JVM 单元测试
 gradle testDebugUnitTest
 
-# 3. 编译 Debug & Release APK（需要 Android SDK 35 + NDK 27 + CMake 3.22.1）
-gradle assembleDebug assembleRelease
+# 3. 编译 Release APK（支持 16 KB 页对齐，含 R8 压缩）
+gradle assembleRelease
 
-# 4. 校验产物零网络权限
+# 4. 审计产物权限（确认零 INTERNET / ACCESS_NETWORK_STATE / 存储权限）
 aapt2 dump permissions app/build/outputs/apk/release/app-release.apk
 ```
 
+---
+
 ## 架构文档与开源致谢
 
-- 完整技术架构、坐标系数学推导与状态机设计见 [`docs/architecture_design.md`](docs/architecture_design.md)。
-- 端侧人脸检测主模型基于 [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)（MIT License），经 PNNX 转换为动态分辨率 FP16 格式。
-- 端侧正反解剖校验模型基于 [Google MediaPipe BlazeFace Short-Range & FaceMesh (478-pt)](https://github.com/google-ai-edge/mediapipe)（Apache-2.0 License），通过独立离线 [Google LiteRT](https://ai.google.dev/edge/litert) 运行，不依赖 Google Play Services。
-- 端侧高性能原生推理运行时基于 [Tencent ncnn](https://github.com/Tencent/ncnn)（BSD-3-Clause License）。
-
+- 技术架构、坐标系换算与状态机设计见 [`docs/architecture_design.md`](docs/architecture_design.md)。
+- 端侧主检测模型基于 [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)（MIT License），经 PNNX 转换为动态分辨率 FP16 格式。
+- 端侧正反解剖校验模型基于 [Google MediaPipe BlazeFace Short-Range & FaceMesh (478-pt)](https://github.com/google-ai-edge/mediapipe)（Apache-2.0 License），运行于独立离线 [Google LiteRT](https://ai.google.dev/edge/litert)（零 GMS 依赖）。
+- 端侧原生推理运行时基于 [Tencent ncnn](https://github.com/Tencent/ncnn)（BSD-3-Clause License）。
+- 本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源。
