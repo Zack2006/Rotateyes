@@ -1,0 +1,120 @@
+package dev.rotateyes.rotation
+
+import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.ScreenOrientation.LANDSCAPE
+import dev.rotateyes.core.model.ScreenOrientation.PORTRAIT
+import dev.rotateyes.core.model.ScreenOrientation.REVERSE_LANDSCAPE
+import org.junit.Assert.*
+import org.junit.Test
+
+class SystemSettingsRotationControllerTest {
+    private class Store : RotationSettings {
+        var auto = 0
+        var rotation: Int? = 3
+        var permission = true
+        var rejectNextAuto = false
+        val writes = mutableListOf<String>()
+        var pending: Runnable? = null
+        override fun canWrite() = permission
+        override fun read() = SystemRotationSnapshot(permission, auto, rotation)
+        override fun writeAuto(value: Int): Boolean {
+            if (rejectNextAuto) {
+                rejectNextAuto = false
+                return false
+            }
+            writes += "auto=$value"
+            auto = value
+            return true
+        }
+        override fun writeRotation(value: Int): Boolean {
+            writes += "rotation=$value"
+            rotation = value
+            return true
+        }
+        override fun schedule(delayMs: Long, task: Runnable) {
+            check(pending == null)
+            pending = task
+        }
+        override fun cancel(task: Runnable) {
+            if (pending === task) pending = null
+        }
+    }
+
+    private val store = Store()
+    private val controller = SystemSettingsRotationController(store)
+
+    @Test fun yieldRestoresOriginalDirectionAndSwitchAcrossModesExactlyOnce() {
+        val original = store.read()
+        controller.applyOrientation(LANDSCAPE)
+        controller.forceSystemAutoRotate()
+        controller.enableGravityAlignedPassThrough(PORTRAIT)
+        controller.suspendForLauncher(true, null)
+        controller.yieldToSystem()
+        assertNull(store.pending)
+        assertEquals(original, store.read())
+        store.writes.clear()
+        controller.release()
+        assertTrue(store.writes.isEmpty())
+    }
+
+    @Test fun repeatedTargetsDoNotRewriteAStableLock() {
+        repeat(100) { controller.applyOrientation(LANDSCAPE) }
+        assertEquals(listOf("rotation=1"), store.writes)
+        assertFalse(controller.needsReassert(LANDSCAPE))
+    }
+
+    @Test fun delayedVerificationSurvivesDuplicateEventsAndUsesLatestDirection() {
+        store.auto = 1
+        controller.applyOrientation(PORTRAIT)
+        controller.applyOrientation(PORTRAIT)
+        controller.applyOrientation(LANDSCAPE)
+        store.rotation = 3 // OEM overwrote the target during AUTO 1 -> 0.
+        store.pending!!.run()
+        assertEquals(1, store.rotation)
+        controller.release()
+        assertEquals(1, store.auto)
+        assertEquals(3, store.rotation)
+    }
+
+    @Test fun foldDropsPendingWritesAndPreviousPanelSnapshot() {
+        store.auto = 1
+        controller.applyOrientation(LANDSCAPE)
+        controller.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED)
+        assertNull(store.pending)
+        store.rotation = 2
+        controller.applyOrientation(REVERSE_LANDSCAPE)
+        controller.release()
+        assertEquals(0, store.auto)
+        assertEquals(2, store.rotation)
+    }
+
+    @Test fun autoTransitionFailureRollsBackTheFirstWrite() {
+        store.auto = 1
+        store.rejectNextAuto = true
+        val before = store.read()
+        controller.applyOrientation(PORTRAIT)
+        assertEquals(before, store.read())
+        assertNull(store.pending)
+        assertTrue(controller.needsReassert(PORTRAIT))
+    }
+
+    @Test fun missingSnapshotOrPermissionPreventsWrites() {
+        store.rotation = null
+        controller.applyOrientation(PORTRAIT)
+        store.rotation = 1
+        store.permission = false
+        controller.forceSystemAutoRotate()
+        controller.release()
+        assertTrue(store.writes.isEmpty())
+    }
+
+    @Test fun reassertPulsesOnlyOncePerBlockedTarget() {
+        controller.applyOrientation(LANDSCAPE)
+        store.writes.clear()
+        repeat(5) {
+            controller.reapplyOrientation(PORTRAIT, LANDSCAPE)
+            controller.applyOrientation(LANDSCAPE)
+        }
+        assertEquals(listOf("rotation=0", "rotation=1"), store.writes)
+    }
+}

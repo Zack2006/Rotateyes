@@ -20,9 +20,9 @@
     <!-- Optional force-lock overlay control (only active when user enables Force Mode) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
-    <!-- Optional battery optimization exemption for background sensor monitoring -->
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-
+    <!-- CAMERA otherwise implies a required rear camera and autofocus on Play. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature
         android:name="android.hardware.camera.front"
         android:required="true" />
@@ -45,6 +45,8 @@
     <application
         android:name=".app.RotateyesApplication"
         android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -94,7 +96,7 @@
                 android:value="true" />
         </service>
 
-        <!-- Optional lightweight Launcher/Recents guard (package/class only, canRetrieveWindowContent=false) -->
+        <!-- Optional lightweight Launcher/Recents guard (no view tree, local launcher/SystemUI hints) -->
         <service
             android:name=".service.LauncherGuardAccessibilityService"
             android:exported="false"

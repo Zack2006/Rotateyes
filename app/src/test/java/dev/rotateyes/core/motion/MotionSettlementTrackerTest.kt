@@ -52,6 +52,37 @@ class MotionSettlementTrackerTest {
     }
 
     @Test
+    fun staleOrInvalidSamples_cannotPoisonGravityOrPreventNextSettlement() {
+        val tracker = MotionSettlementTracker()
+        fun feed(sample: PoseSample) =
+            tracker.onSample(sample, ScreenOrientation.PORTRAIT, false, 55f)
+        val initial = sampleForTiltZ(100L, 0f, withQuat = false)
+        feed(initial)
+        assertNull(feed(sampleForTiltZ(90L, 90f)))
+        assertNull(feed(initial.copy(timestampMs = 150L, gx = Float.NaN)))
+        assertNull(feed(initial.copy(timestampMs = 200L, gz = Float.POSITIVE_INFINITY)))
+        assertEquals(ScreenOrientation.PORTRAIT, tracker.currentProposedOrientation)
+        val settled = (1..30).mapNotNull {
+            feed(sampleForTiltZ(100L + it * 50L, 90f, withQuat = false))
+        }.filterIsInstance<MotionEvent.Settled>().single()
+        assertEquals(ScreenOrientation.LANDSCAPE, settled.proposedGravity)
+        assertEquals(90f, settled.delta3DDeg, 1f)
+    }
+
+    @Test
+    fun frozenRotationVector_doesNotHideGravityOnlyPitchChange() {
+        val tracker = MotionSettlementTracker()
+        val events = (0..35).mapNotNull {
+            val sample = sampleForTiltZ(50L * it, 0f, pitchDeg = if (it == 0) 0f else 50f, withQuat = false)
+            tracker.onSample(sample.copy(hasQuaternion = true), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+        val settled = events.filterIsInstance<MotionEvent.Settled>().single()
+        assertFalse(settled.gravityBucketChanged)
+        assertEquals(50f, settled.delta3DDeg, 1f)
+        assertEquals(50f, settled.pitchDeltaDeg, 1f)
+    }
+
+    @Test
     fun continuousLieDownMotion_holdsOffUntilTrulyStill() {
         val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 450L) }
         var t = 0L

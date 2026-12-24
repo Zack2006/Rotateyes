@@ -50,7 +50,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.rotateyes.BuildConfig
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.FaceDetection
@@ -75,14 +77,13 @@ fun DebugDiagnosticScreen(
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastWindowDiag by LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle()
-    val busy = state == ServiceState.CAPTURING || state == ServiceState.INFERRING
+    val capturingDebug by container.stateMachine.isDebugCaptureRunning.collectAsStateWithLifecycle()
+    val busy = capturingDebug || state == ServiceState.CAPTURING || state == ServiceState.INFERRING
     val scope = rememberCoroutineScope()
 
     var diagRefreshTick by remember { mutableIntStateOf(0) }
 
-    val frontCameras = remember(lastReport?.timestampMs, diagRefreshTick) {
-        container.cameraAvailabilityTracker.listFrontCameras()
-    }
+    val frontCameras = rememberFrontCameras(container, cameraGranted, lastReport?.timestampMs to diagRefreshTick)
     val displayGeo = remember(lastReport?.timestampMs, diagRefreshTick) {
         container.currentDisplayGeometry()
     }
@@ -113,14 +114,14 @@ fun DebugDiagnosticScreen(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
                 .widthIn(max = 800.dp)
+                .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "真机诊断（V0.6.3）",
+                text = "真机诊断（V${BuildConfig.VERSION_NAME}）",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -146,7 +147,7 @@ fun DebugDiagnosticScreen(
                         )
                     }
                     Text(
-                        text = "预览帧绝不写入存储或相册；切换页面、退至后台、再次抓拍或点击销毁时立即 ByteArray.fill(0) 清零。",
+                        text = "预览仅在本页显示，禁止截屏。离开页面、退至后台、重新抓拍或点击销毁时清除预览。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
@@ -195,7 +196,7 @@ fun DebugDiagnosticScreen(
                         "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
                     )
                     MetricLine("接管通道", backendLabel)
-                    MetricLine("同向放行", if (passThroughActive) "放行中（AUTO=1）" else "人脸锁向（AUTO=0）")
+                    MetricLine("同向放行", if (passThroughActive) "放行中" else "未放行")
                     MetricLine("窗口无障碍", if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启")
 
                 Spacer(modifier = Modifier.height(2.dp))
@@ -277,7 +278,10 @@ fun DebugDiagnosticScreen(
             }
         } else {
             Button(
-                onClick = { container.runDebugCapture() },
+                onClick = {
+                    container.stateMachine.clearDebugPreview()
+                    container.runDebugCapture()
+                },
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -299,10 +303,15 @@ fun DebugDiagnosticScreen(
             }
 
             if (rgba != null && imgW > 0 && imgH > 0 && rgba.size == imgW * imgH * 4) {
-                val bitmap = remember(report.timestampMs, imgW, imgH) {
+                val bitmap = remember(rgba, imgW, imgH) {
                     Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).apply {
                         copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
                     }
+                }
+                // Compose keeps its own ARGB copy. Clearing the report byte array alone
+                // leaves this bitmap alive while lifecycle-aware collection is stopped.
+                LifecycleStartEffect(bitmap) {
+                    onStopOrDispose { bitmap.eraseColor(android.graphics.Color.TRANSPARENT) }
                 }
                 val detection: FaceDetection? = when (val o = report.outcome) {
                     is ProbeOutcome.FaceMatched -> o.detection

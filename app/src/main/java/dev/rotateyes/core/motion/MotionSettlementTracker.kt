@@ -1,6 +1,7 @@
 package dev.rotateyes.core.motion
 
 import dev.rotateyes.core.math.CoordinateMapper
+import dev.rotateyes.core.math.GravityReading
 import dev.rotateyes.core.model.ScreenOrientation
 import kotlin.math.PI
 import kotlin.math.abs
@@ -182,9 +183,6 @@ class MotionSettlementTracker(
         allowReversePortrait: Boolean,
         gravitySwitchThresholdDeg: Float
     ): MotionEvent? {
-        val cfg = configProvider()
-        val rawNorm = normalizeSample(sample) ?: return null
-
         val gravityReading = CoordinateMapper.computeGravityOrientation(
             gx = sample.gx,
             gy = sample.gy,
@@ -193,10 +191,19 @@ class MotionSettlementTracker(
             allowReversePortrait = allowReversePortrait,
             switchThresholdDeg = gravitySwitchThresholdDeg
         )
+        return onSample(sample, gravityReading)
+    }
+
+    /** The sensor monitor has already computed this sample's reading for early tilt pre-lock. */
+    internal fun onSample(sample: PoseSample, gravityReading: GravityReading): MotionEvent? {
+        val prev = smoothedPose
+        // Do not let invalid samples poison the filter or overwrite the anchor's gravity bucket.
+        if (prev != null && sample.timestampMs <= prevTimestampMs) return null
+        val rawNorm = normalizeSample(sample) ?: return null
+        val cfg = configProvider()
         val currentBucket = gravityReading.proposedOrientation
         latestGravityBucket = currentBucket
 
-        val prev = smoothedPose
         if (prev == null) {
             smoothedPose = rawNorm
             latestSmoothedPose = rawNorm
@@ -216,8 +223,6 @@ class MotionSettlementTracker(
             return null
         }
 
-        // Ignore out-of-order timestamps
-        if (sample.timestampMs <= prevTimestampMs) return null
         val dtMs = sample.timestampMs - prevTimestampMs
         prevTimestampMs = sample.timestampMs
 
@@ -238,8 +243,9 @@ class MotionSettlementTracker(
             quietStartMs = sample.timestampMs
         }
         if (!anchor.hasQuaternion && next.hasQuaternion) {
-            anchor = next
-            anchorPose = next
+            // Preserve gravity/pitch displacement accumulated while the quaternion warmed up.
+            anchor = anchor.copy(qx = next.qx, qy = next.qy, qz = next.qz, qw = next.qw, hasQuaternion = true)
+            anchorPose = anchor
         }
         if (!qStart.hasQuaternion && next.hasQuaternion) {
             qStart = next
@@ -411,7 +417,7 @@ class MotionSettlementTracker(
 
     private fun normalizeSample(sample: PoseSample): SmoothedPose? {
         val gMag = sqrt(sample.gx * sample.gx + sample.gy * sample.gy + sample.gz * sample.gz)
-        if (gMag < 1e-3f) return null
+        if (!gMag.isFinite() || gMag < 1e-3f) return null
         val ugx = sample.gx / gMag
         val ugy = sample.gy / gMag
         val ugz = (sample.gz / gMag).coerceIn(-1f, 1f)
@@ -429,7 +435,7 @@ class MotionSettlementTracker(
                     sample.qz * sample.qz +
                     sample.qw * sample.qw
             )
-            if (qMag > 1e-4f) {
+            if (qMag.isFinite() && qMag > 1e-4f) {
                 qx = sample.qx / qMag
                 qy = sample.qy / qMag
                 qz = sample.qz / qMag
@@ -499,13 +505,14 @@ class MotionSettlementTracker(
     }
 
     private fun angularDistance3DDeg(a: SmoothedPose, b: SmoothedPose): Float {
-        return if (a.hasQuaternion && b.hasQuaternion) {
-            val dot = abs(a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw).coerceIn(0f, 1f)
-            (2.0 * acos(dot.toDouble()) * 180.0 / PI).toFloat()
-        } else {
-            val dot = (a.ugx * b.ugx + a.ugy * b.ugy + a.ugz * b.ugz).coerceIn(-1f, 1f)
-            (acos(dot.toDouble()) * 180.0 / PI).toFloat()
+        // Rotation cannot be smaller than the change of gravity direction. A delayed or frozen
+        // virtual rotation vector must not suppress a physical tilt. Compare cosines before acos.
+        var cosAngle = a.ugx * b.ugx + a.ugy * b.ugy + a.ugz * b.ugz
+        if (a.hasQuaternion && b.hasQuaternion) {
+            val dot = a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw
+            cosAngle = minOf(cosAngle, 2f * dot * dot - 1f)
         }
+        return (acos(cosAngle.coerceIn(-1f, 1f).toDouble()) * RAD_TO_DEG).toFloat()
     }
 
     companion object {

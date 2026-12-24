@@ -86,7 +86,7 @@ namespace {
 void expandCanvasForPartialFaces(PreprocessedFrame& frame) {
     const int srcW = frame.dstWidth;
     const int srcH = frame.dstHeight;
-    if (srcW < 8 || srcH < 8 || frame.bgr.size() < static_cast<size_t>(srcW) * srcH * 3) {
+    if (srcW < 17 || srcH < 12 || frame.bgr.size() < static_cast<size_t>(srcW) * srcH * 3) {
         return;
     }
 
@@ -152,6 +152,15 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         return out;
     }
 
+    // Android permits row padding and a short final row (only the last sample must exist).
+    // Validate once in 64 bits before computing offsets, including on armeabi-v7a.
+    if (yRowStride < srcWidth || uvRowStride <= 0 || uvPixelStride <= 0) return out;
+    const uint64_t chromaBytes = static_cast<uint64_t>((srcWidth - 1) / 2) * uvPixelStride + 1;
+    const uint64_t yRequired = static_cast<uint64_t>(srcHeight - 1) * yRowStride + srcWidth;
+    const uint64_t uvRequired = static_cast<uint64_t>((srcHeight - 1) / 2) * uvRowStride + chromaBytes;
+    if (chromaBytes > static_cast<uint64_t>(uvRowStride) || yRequired > ySize ||
+        uvRequired > uSize || uvRequired > vSize) return out;
+
     const int rot = normalizeRotation(cwRotateDeg);
     const int rotSrcW = (rot == 90 || rot == 270) ? srcHeight : srcWidth;
     const int rotSrcH = (rot == 90 || rot == 270) ? srcWidth : srcHeight;
@@ -159,6 +168,8 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int dstW = rotSrcW;
     int dstH = rotSrcH;
     const int longEdge = std::max(rotSrcW, rotSrcH);
+    // This is a low-resolution inference path (normally <= 256px), including canvas growth.
+    if (longEdge > 4096 && (maxLongEdge <= 32 || maxLongEdge > 4096)) return out;
     if (maxLongEdge > 32 && longEdge > maxLongEdge) {
         const float scale = static_cast<float>(maxLongEdge) / static_cast<float>(longEdge);
         dstW = std::max(32, static_cast<int>(std::lround(rotSrcW * scale)) & ~1);
@@ -173,41 +184,30 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     const float scaleX = static_cast<float>(rotSrcW) / static_cast<float>(dstW);
     const float scaleY = static_cast<float>(rotSrcH) / static_cast<float>(dstH);
 
+    // Rotation by a multiple of 90° is separable: each destination axis contributes
+    // independent Y/UV byte offsets. Hoist resampling and rotation out of the pixel loop.
+    struct Offsets { size_t y; size_t uv; };
+    const auto sample = [=](int coord, int extent, float scale, bool reverse, bool row) {
+        const int pos = std::min(extent - 1, static_cast<int>((coord + 0.5f) * scale));
+        const size_t src = static_cast<size_t>(reverse ? extent - 1 - pos : pos);
+        return Offsets{src * (row ? yRowStride : 1), (src >> 1) * (row ? uvRowStride : uvPixelStride)};
+    };
+    const bool transposed = rot == 90 || rot == 270;
+    std::vector<Offsets> columns(dstW);
+    for (int dx = 0; dx < dstW; ++dx) {
+        columns[dx] = sample(dx, rotSrcW, scaleX, rot == 90 || rot == 180, transposed);
+    }
+
     for (int dy = 0; dy < dstH; ++dy) {
-        const int ry = std::min(rotSrcH - 1, static_cast<int>((dy + 0.5f) * scaleY));
+        const auto base = sample(dy, rotSrcH, scaleY, rot == 180 || rot == 270, !transposed);
         uint8_t* dstRow = out.bgr.data() + static_cast<size_t>(dy) * dstW * 3;
 
         for (int dx = 0; dx < dstW; ++dx) {
-            const int rx = std::min(rotSrcW - 1, static_cast<int>((dx + 0.5f) * scaleX));
-
-            int sx = rx;
-            int sy = ry;
-            switch (rot) {
-                case 90:
-                    sx = ry;
-                    sy = srcHeight - 1 - rx;
-                    break;
-                case 180:
-                    sx = srcWidth - 1 - rx;
-                    sy = srcHeight - 1 - ry;
-                    break;
-                case 270:
-                    sx = srcWidth - 1 - ry;
-                    sy = rx;
-                    break;
-                default:
-                    break;
-            }
-
-            sx = std::clamp(sx, 0, srcWidth - 1);
-            sy = std::clamp(sy, 0, srcHeight - 1);
-
-            const size_t yIdx = static_cast<size_t>(sy) * yRowStride + sx;
-            const size_t uvIdx = static_cast<size_t>(sy >> 1) * uvRowStride + static_cast<size_t>(sx >> 1) * uvPixelStride;
-
-            const int yVal = (yIdx < ySize) ? static_cast<int>(yPlane[yIdx]) : 0;
-            const int uVal = (uvIdx < uSize) ? static_cast<int>(uPlane[uvIdx]) - 128 : 0;
-            const int vVal = (uvIdx < vSize) ? static_cast<int>(vPlane[uvIdx]) - 128 : 0;
+            const size_t yIdx = base.y + columns[dx].y;
+            const size_t uvIdx = base.uv + columns[dx].uv;
+            const int yVal = yPlane[yIdx];
+            const int uVal = static_cast<int>(uPlane[uvIdx]) - 128;
+            const int vVal = static_cast<int>(vPlane[uvIdx]) - 128;
 
             lumaSum += static_cast<uint64_t>(yVal);
 

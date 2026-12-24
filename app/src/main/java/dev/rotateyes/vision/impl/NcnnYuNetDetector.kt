@@ -7,8 +7,6 @@ import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.vision.DetectorFrameResult
 import dev.rotateyes.vision.FaceOrientationDetector
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -24,27 +22,34 @@ class NcnnYuNetDetector(
 
     override val engineName: String = "ncnn FP16 (大核) + YuNet"
 
-    private val initMutex = Mutex()
-
     @Volatile
     private var nativeHandle: Long = 0L
 
-    override suspend fun initialize(): Boolean = initMutex.withLock {
-        if (nativeHandle != 0L) return true
-        withContext(Dispatchers.IO) {
-            val handle = NcnnYuNetNative.nativeInit(
-                assetManager = context.assets,
-                paramAssetPath = paramAssetPath,
-                binAssetPath = binAssetPath,
-                numThreads = numThreads
-            )
-            nativeHandle = handle
-            handle != 0L
+    override suspend fun initialize(): Boolean {
+        if (isInitialized()) return true
+        return withContext(Dispatchers.IO) {
+            synchronized(this@NcnnYuNetDetector) {
+                if (!isInitialized()) {
+                    nativeHandle = try {
+                        NcnnYuNetNative.nativeInit(
+                            assetManager = context.assets,
+                            paramAssetPath = paramAssetPath,
+                            binAssetPath = binAssetPath,
+                            numThreads = numThreads
+                        )
+                    } catch (_: LinkageError) {
+                        0L
+                    }
+                }
+                isInitialized()
+            }
         }
     }
 
     override fun isInitialized(): Boolean = nativeHandle != 0L
 
+    // A volatile pointer alone does not prevent nativeRelease during nativeDetectYuv.
+    @Synchronized
     override fun detectFromYuv(
         frame: CapturedYuvFrame,
         cwRotateDeg: Int,
@@ -83,7 +88,7 @@ class NcnnYuNetDetector(
             enhanceLowLight = enhanceLowLight,
             returnPreviewRgba = returnPreviewRgba,
             expandPartialFaceCanvas = expandPartialFaceCanvas
-        ) ?: return DetectorFrameResult(emptyList(), 0, 0, 0f, null)
+        ) ?: throw IllegalStateException("前摄图像无效或预处理失败")
 
         val flat = raw.detectionsFlat
         val count = flat.size / 15
@@ -115,6 +120,7 @@ class NcnnYuNetDetector(
         )
     }
 
+    @Synchronized
     override fun close() {
         val handle = nativeHandle
         nativeHandle = 0L

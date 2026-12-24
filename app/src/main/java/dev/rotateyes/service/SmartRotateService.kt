@@ -1,5 +1,6 @@
 package dev.rotateyes.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,18 +9,22 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.service.quicksettings.TileService
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
@@ -32,6 +37,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -60,6 +68,7 @@ class SmartRotateService : Service() {
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
     private var interactiveWatchdogJob: kotlinx.coroutines.Job? = null
     private var startedForeground = false
+    private lateinit var displayGeometry: DisplayGeometry
     private var lastFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
     private var lastNaturalWidthPx: Int = 0
     private var lastNaturalHeightPx: Int = 0
@@ -95,6 +104,9 @@ class SmartRotateService : Service() {
                         proposedGravity = gravityMonitor?.latestProposedOrientation,
                         bypassCooldown = true
                     )
+                } else {
+                    // A stale notification action must not leave a new background service alive.
+                    stopSelf(startId)
                 }
                 return START_NOT_STICKY
             }
@@ -109,7 +121,15 @@ class SmartRotateService : Service() {
                 return START_NOT_STICKY
             }
             startedForeground = true
-            startMonitoringPipeline()
+            try {
+                startMonitoringPipeline()
+            } catch (error: RuntimeException) {
+                android.util.Log.e("SmartRotateService", "Monitoring setup failed", error)
+                stopMonitoringPipeline()
+                container.stateMachine.markDegraded()
+                postRecoveryNotification()
+                stopSelf(startId)
+            }
         } else {
             ensureActiveAndHealthy()
         }
@@ -120,13 +140,8 @@ class SmartRotateService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        cleanupMonitors()
+        stopMonitoringPipeline()
         serviceScope.cancel()
-        if (startedForeground) {
-            container.releaseRotationController()
-            container.stateMachine.stop()
-            startedForeground = false
-        }
         requestTileRefresh()
         super.onDestroy()
     }
@@ -137,18 +152,16 @@ class SmartRotateService : Service() {
                 state = ServiceState.IDLE_MONITORING,
                 report = container.stateMachine.lastReport.value
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                } else {
-                    0
-                }
-                ServiceCompat.startForeground(this, NOTIF_ID_SERVICE, notif, fgsType)
+            // The camera foreground-service type is required for background camera access
+            // starting on Android 11, including API 30-33.
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             } else {
-                startForeground(NOTIF_ID_SERVICE, notif)
+                0
             }
+            ServiceCompat.startForeground(this, NOTIF_ID_SERVICE, notif, fgsType)
             true
-        } catch (_: Throwable) {
+        } catch (_: RuntimeException) {
             false
         }
     }
@@ -157,12 +170,10 @@ class SmartRotateService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID_RECOVERY)
 
-        serviceScope.launch {
-            container.faceDetector.initialize()
-            container.anatomyVerifier.initialize()
-        }
-
+        // The probe pipeline initializes both models on demand. Avoid an unobserved second
+        // initialization job when the current app suspends all probes or the screen is locked.
         val initialGeometry = container.currentDisplayGeometry()
+        displayGeometry = initialGeometry
         val initialOrientation = initialGeometry.currentOrientation
         lastFoldProfile = initialGeometry.foldProfile
         lastNaturalWidthPx = initialGeometry.naturalWidthPx
@@ -176,7 +187,7 @@ class SmartRotateService : Service() {
             )
         }
         container.cameraAvailabilityTracker.start()
-        container.attachRotationController(initialOrientation)
+        container.attachRotationController(initialGeometry)
         container.stateMachine.start(
             initialOrientation = initialOrientation,
             initialFoldProfile = initialGeometry.foldProfile,
@@ -187,20 +198,11 @@ class SmartRotateService : Service() {
             context = this,
             currentOrientationProvider = { container.stateMachine.currentOrientation.value },
             allowReversePortraitProvider = {
-                container.currentDisplayGeometry()
-                    .shouldAllowRotation180(container.settings.value.allowReversePortrait)
+                displayGeometry.shouldAllowRotation180(container.settings.value.allowReversePortrait)
             },
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
             settlementConfigProvider = {
-                val p = container.settings.value.sensitivityProfile
-                SettlementConfig(
-                    stillnessWindowMs = p.stillnessWindowMs,
-                    movingSpeedThresholdDegPerSec = p.movingSpeedThresholdDegPerSec,
-                    quietDriftThresholdDeg = p.quietDriftThresholdDeg,
-                    maxMotionHoldMs = p.maxMotionHoldMs,
-                    settleTrigger3DDeg = p.postureShiftTriggerDeg,
-                    peakExcursionTriggerDeg = p.peakExcursionTriggerDeg
-                )
+                SETTLEMENT_CONFIGS.getValue(container.settings.value.sensitivityProfile)
             },
             onLiveGravitySample = { tiltDeg, isFlat, proposedGravity ->
                 container.stateMachine.onLiveGravitySample(
@@ -215,7 +217,11 @@ class SmartRotateService : Service() {
         container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
         container.onInteractiveResumeRequest = { ensureActiveAndHealthy() }
         container.liveSensorDiagnosticProvider = { gravityMonitor?.diagnosticSummary() ?: "服务未启动" }
-        gMon.start()
+        if (powerManager.isInteractive && !keyguardManager.isKeyguardLocked) {
+            gMon.start()
+        } else {
+            container.stateMachine.onScreenOff()
+        }
 
         // Hardware on-change hinge sensor (API 30+ TYPE_HINGE_ANGLE, 0 polling): guarantees fold/unfold
         // recalibration even if user's wrist posture doesn't rotate or DisplayListener lags behind.
@@ -233,7 +239,7 @@ class SmartRotateService : Service() {
         // orientation (preventing first App launch from flashing to Landscape via ACCELEROMETER_ROTATION=1).
         serviceScope.launch {
             kotlinx.coroutines.delay(STARTUP_CALIBRATION_DELAY_MS)
-            if (!startedForeground) return@launch
+            if (!startedForeground || container.stateMachine.state.value != ServiceState.IDLE_MONITORING) return@launch
             if (container.stateMachine.activeForegroundOverride.value.suspendsFaceProbes()) return@launch
             container.stateMachine.triggerManualProbe(
                 reason = TriggerReason.SERVICE_STARTED,
@@ -268,7 +274,6 @@ class SmartRotateService : Service() {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
                     if (powerManager.isInteractive) {
                         screenStateMonitor?.nudgeUnlockWatch()
-                        ensureActiveAndHealthy()
                     }
                     val triggeredFold = checkForFoldTransition(forcedByHinge = false)
                     if (!triggeredFold) {
@@ -284,59 +289,37 @@ class SmartRotateService : Service() {
             startInteractiveWatchdog()
         }
 
-        // Immediately switch between minimal silent placeholder and detailed live status when user toggles setting
+        val fsm = container.stateMachine
+        // Intermediate CAPTURING / INFERRING / COOLDOWN states don't change the tile label.
         serviceScope.launch {
-            container.settings
-                .map { it.statusNotificationEnabled }
-                .distinctUntilChanged()
-                .collect {
-                    if (startedForeground) {
-                        val notif = buildCurrentNotification(
-                            state = container.stateMachine.state.value,
-                            report = container.stateMachine.lastReport.value
-                        )
-                        nm.notify(NOTIF_ID_SERVICE, notif)
-                    }
-                }
+            combine(
+                fsm.currentOrientation, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
+                fsm.activeForegroundOverride
+            ) { orientation, yielded, passThrough, rule ->
+                rule.controlLabel(orientation, displayGeometry.isNaturalLandscape, yielded, passThrough)
+            }.distinctUntilChanged().collect { requestTileRefresh() }
         }
 
-        // Update Quick Settings tile always; only push live status notification when opted in
         serviceScope.launch {
-            container.stateMachine.state.collect { state ->
-                if (startedForeground && container.settings.value.statusNotificationEnabled) {
-                    nm.notify(
-                        NOTIF_ID_SERVICE,
-                        buildStatusNotification(state, container.stateMachine.lastReport.value)
-                    )
+            var detailed = container.settings.value.statusNotificationEnabled
+            container.settings.map { it.statusNotificationEnabled }.distinctUntilChanged().collectLatest { enabled ->
+                if (!enabled) {
+                    if (detailed) nm.notify(NOTIF_ID_SERVICE, buildMinimalNotification())
+                    detailed = false
+                    return@collectLatest
                 }
-                requestTileRefresh()
-            }
-        }
-        serviceScope.launch {
-            container.stateMachine.isYieldedToSystem.collect {
-                if (startedForeground && container.settings.value.statusNotificationEnabled) {
-                    nm.notify(
-                        NOTIF_ID_SERVICE,
-                        buildStatusNotification(
-                            container.stateMachine.state.value,
-                            container.stateMachine.lastReport.value
-                        )
-                    )
-                }
-                requestTileRefresh()
-            }
-        }
-        serviceScope.launch {
-            container.stateMachine.lastReport.collect { report ->
-                if (report != null && startedForeground && container.settings.value.statusNotificationEnabled) {
-                    nm.notify(
-                        NOTIF_ID_SERVICE,
-                        buildStatusNotification(container.stateMachine.state.value, report)
-                    )
+                detailed = true
+                // Coalesce simultaneous FSM changes. Only observe reports while opted in.
+                combine(
+                    fsm.state, fsm.lastReport, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
+                    fsm.activeForegroundOverride, fsm.currentOrientation
+                ) { Unit }.collect {
+                    if (startedForeground) {
+                        nm.notify(NOTIF_ID_SERVICE, buildStatusNotification(fsm.state.value, fsm.lastReport.value))
+                    }
                 }
             }
         }
-        requestTileRefresh()
     }
 
     /**
@@ -400,6 +383,7 @@ class SmartRotateService : Service() {
     private fun checkForFoldTransition(forcedByHinge: Boolean): Boolean {
         if (!startedForeground) return false
         val liveGeo = container.currentDisplayGeometry()
+        displayGeometry = liveGeo
         val profileChanged = liveGeo.foldProfile != lastFoldProfile
         val naturalPanelSwapped = lastNaturalWidthPx > 0 && lastNaturalHeightPx > 0 && (
             abs(liveGeo.naturalWidthPx - lastNaturalWidthPx) > PANEL_SWAP_DELTA_PX ||
@@ -421,7 +405,12 @@ class SmartRotateService : Service() {
         }
         lastFoldTriggerAtMs = nowMs
 
-        container.onFoldProfileChanged(liveGeo.foldProfile)
+        // A hinge-only hint can arrive before the actual panel swap. Keep the original
+        // rotation snapshot until a different profile is truly active.
+        if (profileChanged) {
+            container.onFoldProfileChanged(liveGeo.foldProfile)
+            requestTileRefresh()
+        }
         container.stateMachine.onFoldProfileChanged(
             newProfile = liveGeo.foldProfile,
             liveOrientation = liveGeo.currentOrientation,
@@ -432,16 +421,16 @@ class SmartRotateService : Service() {
     }
 
     private fun shutdownService() {
-        cleanupMonitors()
-        container.releaseRotationController()
-        container.stateMachine.stop()
-        startedForeground = false
+        stopMonitoringPipeline()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         requestTileRefresh()
         stopSelf()
     }
 
-    private fun cleanupMonitors() {
+    private fun stopMonitoringPipeline() {
+        if (!startedForeground) return
+        startedForeground = false
+        serviceScope.coroutineContext.cancelChildren()
         stopInteractiveWatchdog()
         container.onInteractiveResumeRequest = null
         container.liveSensorDiagnosticProvider = null
@@ -459,6 +448,8 @@ class SmartRotateService : Service() {
         screenStateMonitor?.stop()
         screenStateMonitor = null
         container.cameraAvailabilityTracker.stop()
+        container.stateMachine.stop()
+        container.releaseRotationController()
     }
 
     private fun buildCurrentNotification(state: ServiceState, report: ProbeReport?): Notification {
@@ -512,20 +503,15 @@ class SmartRotateService : Service() {
         val passThrough = container.stateMachine.isGravityPassThroughActive.value
         val activeOverride = container.stateMachine.activeForegroundOverride.value
         val liveGeo = container.currentDisplayGeometry()
-        val orientShort = container.stateMachine.currentOrientation.value.shortLabelForDisplay(liveGeo.isNaturalLandscape)
-        val modeTag = when {
-            activeOverride != dev.rotateyes.core.display.EffectiveForegroundOverride.None ->
-                activeOverride.shortLabelZh()
-            yielded -> "系统接管"
-            passThrough -> "$orientShort·同向放行"
-            else -> orientShort
-        }
+        val modeTag = activeOverride.controlLabel(
+            container.stateMachine.currentOrientation.value, liveGeo.isNaturalLandscape, yielded, passThrough
+        )
         val summaryLine = report?.decisionSummary ?: state.labelZh
 
         val bigText = buildString {
             append("状态：${state.labelZh}")
             if (activeOverride != dev.rotateyes.core.display.EffectiveForegroundOverride.None) {
-                append("（当前规则：${activeOverride.shortLabelZh()}）")
+                append("（当前规则：${activeOverride.shortLabelZh(liveGeo.isNaturalLandscape)}）")
             } else if (yielded) {
                 append("（低置信/暗光，已交还系统原生决定）")
             } else if (passThrough) {
@@ -641,14 +627,45 @@ class SmartRotateService : Service() {
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 3_500L
 
-        fun startFromForeground(context: Context) {
+        private val SETTLEMENT_CONFIGS = SensitivityProfile.entries.associateWith { profile ->
+            SettlementConfig(
+                stillnessWindowMs = profile.stillnessWindowMs,
+                movingSpeedThresholdDegPerSec = profile.movingSpeedThresholdDegPerSec,
+                quietDriftThresholdDeg = profile.quietDriftThresholdDeg,
+                maxMotionHoldMs = profile.maxMotionHoldMs,
+                settleTrigger3DDeg = profile.postureShiftTriggerDeg,
+                peakExcursionTriggerDeg = profile.peakExcursionTriggerDeg
+            )
+        }
+
+        fun startFromForeground(context: Context): Boolean {
+            val container = (context.applicationContext as RotateyesApplication).container
+            if (!container.hasLoadedSettings) {
+                Toast.makeText(context, "设置尚未读取完成，请稍后重试", Toast.LENGTH_SHORT).show()
+                return false
+            }
+            val hasCamera = context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            val canRotate = container.settings.value.outerRotationEngine.hasRotationPermission(
+                container.currentDisplayGeometry().isLargeScreen,
+                container.systemSettingsController.hasPermission(),
+                container.overlayController.hasPermission()
+            )
+            if (!hasCamera || !canRotate) {
+                Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
+                return false
+            }
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)
-            context.startForegroundService(intent)
+            return try {
+                context.startForegroundService(intent)
+                true
+            } catch (_: RuntimeException) {
+                Toast.makeText(context, "系统限制了服务启动，请在前台重新开启", Toast.LENGTH_LONG).show()
+                false
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            context.stopService(Intent(context, SmartRotateService::class.java))
         }
     }
 }

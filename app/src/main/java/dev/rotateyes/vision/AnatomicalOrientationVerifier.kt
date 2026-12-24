@@ -26,6 +26,9 @@ interface AnatomicalOrientationVerifier : Closeable {
     suspend fun initialize(): Boolean
     fun isInitialized(): Boolean
 
+    /** Clear app-owned input tensors once all orientations of the current frame are evaluated. */
+    fun clearFrameBuffers() {}
+
     /**
      * Evaluates the full rotated RGBA frame with BlazeFace Short-Range (square letterboxed to 128x128)
      * and returns the peak upright face probability in [0, 1] plus its decoded bounding box/keypoints.

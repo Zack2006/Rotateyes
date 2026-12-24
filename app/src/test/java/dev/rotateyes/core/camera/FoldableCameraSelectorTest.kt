@@ -110,4 +110,25 @@ class FoldableCameraSelectorTest {
         )
         assertEquals(listOf("0_front", "2_front"), rankedOuter.map { it.id })
     }
+
+    @Test
+    fun rankingAndPreconditionsAgreeWhenPinnedCameraIsBusyOrMissing() {
+        val cameras = listOf(
+            FrontCameraInfo(id = "1", sensorOrientationDeg = 270, isAvailable = false),
+            FrontCameraInfo(id = "3", sensorOrientationDeg = 90, isAvailable = true)
+        )
+        fun checkPin(pin: String, expected: List<String>) {
+            assertEquals(expected.isNotEmpty(), FoldableCameraSelector.hasAvailableCamera(cameras, pin))
+            assertEquals(
+                expected,
+                FoldableCameraSelector.rankFrontCameraCandidates(
+                    cameras, DisplayFoldProfile.OUTER_OR_SLAB, userPinnedId = pin
+                ).map { it.id }
+            )
+        }
+        checkPin("1", emptyList())
+        checkPin("3", listOf("3"))
+        checkPin("", listOf("3"))
+        checkPin("removed", listOf("3"))
+    }
 }

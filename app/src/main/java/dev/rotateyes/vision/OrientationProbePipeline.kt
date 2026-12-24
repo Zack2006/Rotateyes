@@ -18,6 +18,8 @@ import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.TriggerReason
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -37,7 +39,13 @@ class OrientationProbePipeline(
     private val anatomyVerifier: AnatomicalOrientationVerifier? = null
 ) : ProbeExecutor {
 
-    override suspend fun execute(request: ProbeRequest): ProbeExecutionResult {
+    override suspend fun execute(request: ProbeRequest): ProbeExecutionResult = ProbeImages().use { images ->
+        val result = runProbe(request, images)
+        images.transfer(result.debugRgbaBytes)
+        result
+    }
+
+    private suspend fun runProbe(request: ProbeRequest, images: ProbeImages): ProbeExecutionResult {
         if (!detector.isInitialized()) {
             val ok = detector.initialize()
             if (!ok) {
@@ -57,7 +65,9 @@ class OrientationProbePipeline(
         } ?: false
 
         val displayProfile = cameraTracker.currentDisplayProfile()
-        val rankedCameras = cameraTracker.getRankedFrontCameras(request.settings, displayProfile)
+        val rankedCameras = withContext(Dispatchers.IO) {
+            cameraTracker.getRankedFrontCameras(request.settings, displayProfile)
+        }
         if (rankedCameras.isEmpty()) {
             return ProbeExecutionResult(
                 sensorOrientationDeg = -1,
@@ -75,7 +85,7 @@ class OrientationProbePipeline(
             DisplayFoldProfile.INNER_UNFOLDED -> request.settings.preferredInnerCameraId
             DisplayFoldProfile.OUTER_OR_SLAB -> request.settings.preferredOuterCameraId
         }
-        val maxCamerasToTry = if (pinnedId.isNotBlank()) 1 else minOf(2, rankedCameras.size)
+        val maxCamerasToTry = if (rankedCameras.first().id == pinnedId) 1 else minOf(2, rankedCameras.size)
 
         var firstResult: ProbeExecutionResult? = null
         var lastError: Throwable? = null
@@ -96,12 +106,18 @@ class OrientationProbePipeline(
                 cameraTracker.markSelfCaptureEnded()
             }
 
-            val result = evaluateCapturedFrame(
-                frame = frame,
-                request = request,
-                verifierReady = verifierReady,
-                displayProfile = displayProfile
-            )
+            val result = try {
+                withContext(Dispatchers.Default) {
+                    try {
+                        evaluateCapturedFrame(frame, request, verifierReady, displayProfile, images)
+                    } finally {
+                        if (verifierReady) anatomyVerifier?.clearFrameBuffers()
+                    }
+                }
+            } finally {
+                // Also runs if cancellation wins before the inference dispatcher starts.
+                frame.clear()
+            }
 
             val sawDefiniteFace = result.outcome is ProbeOutcome.FaceMatched ||
                 result.outcome is ProbeOutcome.InRollDeadzone ||
@@ -142,8 +158,13 @@ class OrientationProbePipeline(
         frame: CapturedYuvFrame,
         request: ProbeRequest,
         verifierReady: Boolean,
-        displayProfile: DisplayFoldProfile
-    ): ProbeExecutionResult = withContext(Dispatchers.Default) {
+        displayProfile: DisplayFoldProfile,
+        images: ProbeImages
+    ): ProbeExecutionResult {
+        val context = currentCoroutineContext()
+        val allow180 = cameraTracker.currentDisplayGeometry().shouldAllowRotation180(
+            request.settings.allowReversePortrait
+        )
         val inferStartMs = SystemClock.elapsedRealtime()
         val orientations = CoordinateMapper.buildAllFourOrientations(
             proposedGravity = request.proposedGravityOrientation,
@@ -161,6 +182,7 @@ class OrientationProbePipeline(
 
             // Step A: Ultra-fast 4-way ncnn FP16 YuNet scan (~4-5ms per orientation)
             for (orientation in orientations) {
+                context.ensureActive()
                 val cwRotate = CoordinateMapper.frontCameraCwRotationDeg(
                     sensorOrientationDeg = frame.sensorOrientationDeg,
                     candidateDisplayOrientation = orientation
@@ -180,6 +202,7 @@ class OrientationProbePipeline(
                     returnPreviewRgba = needRgba,
                     expandPartialFaceCanvas = partialFaceExpand
                 )
+                images.track(yunetRes.previewRgba)
                 totalPasses++
                 meanLuma = yunetRes.meanLuma
 
@@ -229,6 +252,7 @@ class OrientationProbePipeline(
 
             if (verifierReady) {
                 for (ori in blazeTargets) {
+                    context.ensureActive()
                     val probe = perOrientation[ori] ?: continue
                     val rgba = probe.rgba ?: continue
                     val blazeRes = anatomyVerifier!!.detectBlazeFace(rgba, probe.width, probe.height)
@@ -275,6 +299,7 @@ class OrientationProbePipeline(
             }
 
             val candidates = orientations.map { ori ->
+                context.ensureActive()
                 val probe = perOrientation.getValue(ori)
                 val meshBox = meshBoxes[ori]
                 val meshRes = if (verifierReady && meshBox != null && probe.rgba != null) {
@@ -342,12 +367,10 @@ class OrientationProbePipeline(
             }
 
             val isDark = meanLuma < LOW_LIGHT_LUMA_THRESHOLD
-            val geometry = cameraTracker.currentDisplayGeometry()
-            val effectiveAllow180 = geometry.shouldAllowRotation180(request.settings.allowReversePortrait)
             val (winner, outcome) = CoordinateMapper.arbitrateFourWay(
                 candidates = candidates,
                 currentOrientation = request.currentOrientation,
-                allowReversePortrait = effectiveAllow180,
+                allowReversePortrait = allow180,
                 isDarkFrame = isDark,
                 hasAnatomyVerifier = verifierReady,
                 partialFaceMode = partialFaceExpand
@@ -362,6 +385,9 @@ class OrientationProbePipeline(
                 null
             }
 
+            for (probe in perOrientation.values) {
+                if (probe !== displayProbe) images.discard(probe.rgba)
+            }
             return PassEvaluation(
                 meanLuma = meanLuma,
                 isDark = isDark,
@@ -369,8 +395,7 @@ class OrientationProbePipeline(
                 scoreCards = candidates.map { it.scoreCard }.sortedBy { it.orientation.degrees },
                 debugRgba = displayProbe?.rgba,
                 debugWidth = displayProbe?.width ?: 0,
-                debugHeight = displayProbe?.height ?: 0,
-                usedPartialFaceExpansion = partialFaceExpand
+                debugHeight = displayProbe?.height ?: 0
             )
         }
 
@@ -388,6 +413,7 @@ class OrientationProbePipeline(
             val boosted = evaluatePass(enhanceLowLight = true, partialFaceExpand = false)
             if (boosted.outcome is ProbeOutcome.FaceMatched ||
                 boosted.outcome is ProbeOutcome.InRollDeadzone ||
+                boosted.outcome is ProbeOutcome.DisallowedOrientation ||
                 eval.outcome is ProbeOutcome.NoFaceFound
             ) {
                 eval = boosted
@@ -414,7 +440,7 @@ class OrientationProbePipeline(
         }
 
         val inferMs = SystemClock.elapsedRealtime() - inferStartMs
-        ProbeExecutionResult(
+        return ProbeExecutionResult(
             sensorOrientationDeg = frame.sensorOrientationDeg,
             captureMs = frame.captureDurationMs,
             inferMs = inferMs,
@@ -451,11 +477,32 @@ class OrientationProbePipeline(
         val scoreCards: List<OrientationScoreCard>,
         val debugRgba: ByteArray?,
         val debugWidth: Int,
-        val debugHeight: Int,
-        val usedPartialFaceExpansion: Boolean
+        val debugHeight: Int
     )
 
     companion object {
         const val LOW_LIGHT_LUMA_THRESHOLD = 55f
+    }
+}
+
+/** Own all RGBA copies until the selected debug preview is handed over to the state machine. */
+internal class ProbeImages : AutoCloseable {
+    private val owned = mutableSetOf<ByteArray>()
+
+    fun track(bytes: ByteArray?) {
+        if (bytes != null) owned.add(bytes)
+    }
+
+    fun discard(bytes: ByteArray?) {
+        if (bytes != null && owned.remove(bytes)) bytes.fill(0)
+    }
+
+    fun transfer(preview: ByteArray?) {
+        if (preview != null) owned.remove(preview)
+    }
+
+    override fun close() {
+        for (bytes in owned) bytes.fill(0)
+        owned.clear()
     }
 }

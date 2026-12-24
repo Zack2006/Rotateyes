@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -45,17 +49,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.display.AdaptiveNavigationPolicy
-import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DeviceFormFactor
@@ -69,7 +77,8 @@ import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.service.LauncherGuardAccessibilityService
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.round
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,10 +100,12 @@ fun RotateyesAppScaffold(
     onOpenAppDetails: () -> Unit
 ) {
     val settings by container.settings.collectAsStateWithLifecycle()
+    val readFailed by container.settingsRepository.readFailed.collectAsStateWithLifecycle()
+    val tabState = rememberSaveableStateHolder()
     val customRuleCount = settings.perAppRules.size
     val rulesLabel = if (customRuleCount > 0) "应用规则($customRuleCount)" else "应用规则"
 
-    val contentBody: @Composable (Modifier) -> Unit = { contentModifier ->
+    val tabContent: @Composable (Modifier) -> Unit = { contentModifier ->
         when (selectedTab) {
             0 -> MainControlScreen(
                 modifier = contentModifier,
@@ -128,6 +139,10 @@ fun RotateyesAppScaffold(
         }
     }
 
+    val contentBody: @Composable (Modifier) -> Unit = { modifier ->
+        tabState.SaveableStateProvider(selectedTab) { tabContent(modifier) }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         // Aspect-ratio-aware foldable & large-screen navigation:
         // - Horizontal / Landscape wide screen (e.g. 860x608dp) or nearly-square big foldable -> Left NavigationRail
@@ -136,7 +151,8 @@ fun RotateyesAppScaffold(
             widthDp = maxWidth.value,
             heightDp = maxHeight.value
         )
-        val topBarSubtitle = "本地离线人脸旋转 · 零联网权限"
+        val topBarSubtitle = if (readFailed) "设置读取失败，正在重试" else "本地离线人脸旋转 · 零联网权限"
+        val subtitleColor = if (readFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
 
         if (useNavigationRail) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -177,7 +193,7 @@ fun RotateyesAppScaffold(
                                     Text(
                                         text = topBarSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = subtitleColor
                                     )
                                 }
                             }
@@ -201,7 +217,7 @@ fun RotateyesAppScaffold(
                                 Text(
                                     text = topBarSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = subtitleColor
                                 )
                             }
                         }
@@ -240,6 +256,22 @@ fun RotateyesAppScaffold(
     }
 }
 
+// Camera2 metadata may require several binder calls. Query off the UI thread, and
+// refresh on a hardware/permission change or explicit diagnostic refresh, not every FSM state.
+@Composable
+internal fun rememberFrontCameras(
+    container: AppContainer,
+    cameraGranted: Boolean,
+    refreshKey: Any?
+): List<FrontCameraInfo> {
+    var cameras by remember(container, cameraGranted) { mutableStateOf(emptyList<FrontCameraInfo>()) }
+    LaunchedEffect(container, cameraGranted, refreshKey) {
+        cameras = withContext(Dispatchers.IO) { container.cameraAvailabilityTracker.listFrontCameras() }
+    }
+    return cameras
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainControlScreen(
     modifier: Modifier,
@@ -264,17 +296,14 @@ private fun MainControlScreen(
     val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
 
     val accessibilityEnabled = permissions.accessibilityGuardEnabled || accessibilityLive
 
-    val frontCameras = remember(serviceState, lastReport?.timestampMs) {
-        container.cameraAvailabilityTracker.listFrontCameras()
-    }
-    val displayGeometry = remember(serviceState, lastReport?.timestampMs, currentOrientation) {
+    val displayGeometry = remember(LocalConfiguration.current, currentOrientation) {
         container.currentDisplayGeometry()
     }
     val displayProfile = displayGeometry.foldProfile
+    val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, displayProfile)
     val formFactor = remember(displayGeometry) {
         container.currentDeviceFormFactor(displayGeometry)
     }
@@ -282,10 +311,9 @@ private fun MainControlScreen(
     val isTablet = formFactor == DeviceFormFactor.TABLET
 
     val isRunning = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
-    val rotationPermReady = when (settings.outerRotationEngine) {
-        OuterRotationEngine.SYSTEM_COHERENT -> permissions.writeSettingsGranted
-        OuterRotationEngine.OVERLAY_APP_ONLY -> permissions.overlayGranted || (displayGeometry.isLargeScreen && permissions.writeSettingsGranted)
-    }
+    val rotationPermReady = settings.outerRotationEngine.hasRotationPermission(
+        displayGeometry.isLargeScreen, permissions.writeSettingsGranted, permissions.overlayGranted
+    )
     val canStart = permissions.cameraGranted && rotationPermReady
 
     Box(
@@ -294,8 +322,8 @@ private fun MainControlScreen(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
                 .widthIn(max = 800.dp)
+                .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -324,14 +352,10 @@ private fun MainControlScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Spacer(modifier = Modifier.height(3.dp))
-                            val orientLabel = currentOrientation.shortLabelForDisplay(displayGeometry.isNaturalLandscape)
-                            val controlStatus = when {
-                                isRunning && activeOverride != EffectiveForegroundOverride.None ->
-                                    activeOverride.shortLabelZh()
-                                isRunning && isYielded -> "系统接管"
-                                isRunning && isPassThroughActive -> "$orientLabel · 原生放行"
-                                else -> orientLabel
-                            }
+                            val shownOrientation = if (isRunning) currentOrientation else displayGeometry.currentOrientation
+                            val controlStatus = activeOverride.controlLabel(
+                                shownOrientation, displayGeometry.isNaturalLandscape, isYielded, isPassThroughActive
+                            )
                             val screenPrefix = if (isFoldable) "${displayProfile.labelZh} · " else ""
                             Text(
                                 text = "${screenPrefix}${serviceState.labelZh} · $controlStatus",
@@ -345,17 +369,18 @@ private fun MainControlScreen(
                         )
                     }
 
-                    if (!canStart && !isRunning) {
+                    if (!canStart) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "请先在下方授予相机与旋转权限",
+                            text = if (isRunning) "当前模式缺少权限，请补充授权或切换旋转通道"
+                                else "请先在下方授予相机与旋转权限",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -406,6 +431,7 @@ private fun MainControlScreen(
                 accessibilityEnabled = accessibilityEnabled,
                 isFoldable = isFoldable,
                 isTablet = isTablet,
+                isLargeScreen = displayGeometry.isLargeScreen,
                 onRequestCamera = onRequestCamera,
                 onRequestNotifications = onRequestNotifications,
                 onRequestWriteSettings = onRequestWriteSettings,
@@ -438,23 +464,12 @@ private fun MainControlScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                         InnerLauncherPolicy.entries.forEach { innerPolicy ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = settings.innerLauncherPolicy == innerPolicy,
-                                    onClick = { scope.launch { container.settingsRepository.setInnerLauncherPolicy(innerPolicy) } }
-                                )
-                                Column(modifier = Modifier.padding(start = 6.dp)) {
-                                    Text(innerPolicy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        innerPolicy.descZh,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
+                            PolicyOption(
+                                label = innerPolicy.labelZh,
+                                description = innerPolicy.descZh,
+                                selected = settings.innerLauncherPolicy == innerPolicy,
+                                onSelect = { container.saveSetting { setInnerLauncherPolicy(innerPolicy) } }
+                            )
                         }
                         HorizontalDivider()
                     }
@@ -468,27 +483,17 @@ private fun MainControlScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                         OuterRotationEngine.entries.forEach { engine ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = settings.outerRotationEngine == engine,
-                                    onClick = { scope.launch { container.settingsRepository.setOuterRotationEngine(engine) } }
-                                )
-                                Column(modifier = Modifier.padding(start = 6.dp)) {
-                                    Text(engine.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        engine.descZh,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
+                            PolicyOption(
+                                label = engine.labelZh,
+                                description = engine.descZh,
+                                selected = settings.outerRotationEngine == engine,
+                                onSelect = { container.saveSetting { setOuterRotationEngine(engine) } }
+                            )
                         }
                         if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
                             Text(
-                                text = "建议同时授予「修改系统设置」以保证过渡连贯",
+                                text = if (displayGeometry.isLargeScreen) "当前大屏需要「修改系统设置」权限"
+                                    else "建议同时授予「修改系统设置」以保证过渡连贯",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error
                             )
@@ -535,23 +540,12 @@ private fun MainControlScreen(
                             }
                         }
                         OuterLauncherRecentsPolicy.entries.forEach { policy ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = settings.outerLauncherPolicy == policy,
-                                    onClick = { scope.launch { container.settingsRepository.setOuterLauncherPolicy(policy) } }
-                                )
-                                Column(modifier = Modifier.padding(start = 6.dp)) {
-                                    Text(policy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        policy.descZh,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
+                            PolicyOption(
+                                label = policy.labelZh,
+                                description = policy.descZh,
+                                selected = settings.outerLauncherPolicy == policy,
+                                onSelect = { container.saveSetting { setOuterLauncherPolicy(policy) } }
+                            )
                         }
 
                         HorizontalDivider()
@@ -562,7 +556,7 @@ private fun MainControlScreen(
                         subtitle = "人脸与重力同向时放行原生旋转，支持 B站等横屏自动全屏；倾斜即预锁防误转",
                         checked = settings.gravityAlignedPassThroughEnabled,
                         onCheckedChange = { enabled ->
-                            scope.launch { container.settingsRepository.setGravityAlignedPassThroughEnabled(enabled) }
+                            container.saveSetting { setGravityAlignedPassThroughEnabled(enabled) }
                         }
                     )
                 }
@@ -573,7 +567,8 @@ private fun MainControlScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("灵敏度与避让", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
-                    val profile = settings.sensitivityProfile
+                    var draftProfile by remember { mutableStateOf<SensitivityProfile?>(null) }
+                    val profile = draftProfile ?: settings.sensitivityProfile
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -600,9 +595,13 @@ private fun MainControlScreen(
                         Slider(
                             value = profile.level.toFloat(),
                             onValueChange = { raw ->
-                                val target = SensitivityProfile.fromLevel(round(raw).toInt())
-                                if (target != profile) {
-                                    scope.launch { container.settingsRepository.setSensitivityProfile(target) }
+                                draftProfile = SensitivityProfile.fromLevel(round(raw).toInt())
+                            },
+                            onValueChangeFinished = {
+                                val target = draftProfile
+                                draftProfile = null
+                                if (target != null && target != settings.sensitivityProfile) {
+                                    container.saveSetting { setSensitivityProfile(target) }
                                 }
                             },
                             valueRange = 1f..5f,
@@ -617,7 +616,7 @@ private fun MainControlScreen(
                                 val selected = tier == profile
                                 if (selected) {
                                     FilledTonalButton(
-                                        onClick = { scope.launch { container.settingsRepository.setSensitivityProfile(tier) } },
+                                        onClick = { container.saveSetting { setSensitivityProfile(tier) } },
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
                                     ) {
@@ -625,7 +624,7 @@ private fun MainControlScreen(
                                     }
                                 } else {
                                     OutlinedButton(
-                                        onClick = { scope.launch { container.settingsRepository.setSensitivityProfile(tier) } },
+                                        onClick = { container.saveSetting { setSensitivityProfile(tier) } },
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
                                     ) {
@@ -645,23 +644,12 @@ private fun MainControlScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     CameraBusyPolicy.entries.forEach { busyPolicy ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = settings.cameraBusyPolicy == busyPolicy,
-                                onClick = { scope.launch { container.settingsRepository.setCameraBusyPolicy(busyPolicy) } }
-                            )
-                            Column(modifier = Modifier.padding(start = 6.dp)) {
-                                Text(busyPolicy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                Text(
-                                    busyPolicy.descZh,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        PolicyOption(
+                            label = busyPolicy.labelZh,
+                            description = busyPolicy.descZh,
+                            selected = settings.cameraBusyPolicy == busyPolicy,
+                            onSelect = { container.saveSetting { setCameraBusyPolicy(busyPolicy) } }
+                        )
                     }
 
                     HorizontalDivider()
@@ -673,23 +661,12 @@ private fun MainControlScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     FallbackPolicy.entries.forEach { policy ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = settings.fallbackPolicy == policy,
-                                onClick = { scope.launch { container.settingsRepository.setFallbackPolicy(policy) } }
-                            )
-                            Column(modifier = Modifier.padding(start = 6.dp)) {
-                                Text(policy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                Text(
-                                    policy.descZh,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        PolicyOption(
+                            label = policy.labelZh,
+                            description = policy.descZh,
+                            selected = settings.fallbackPolicy == policy,
+                            onSelect = { container.saveSetting { setFallbackPolicy(policy) } }
+                        )
                     }
                 }
             }
@@ -710,22 +687,23 @@ private fun MainControlScreen(
                         } else {
                             "1档省电模式下自动关闭"
                         },
+                        enabled = settings.sensitivityProfile.allowConfirmRecheck,
                         checked = settings.postSettleRecheckEnabled && settings.sensitivityProfile.allowConfirmRecheck,
-                        onCheckedChange = { scope.launch { container.settingsRepository.setPostSettleRecheckEnabled(it) } }
+                        onCheckedChange = { container.saveSetting { setPostSettleRecheckEnabled(it) } }
                     )
 
                     SettingToggleRow(
                         title = "暗光提亮增强",
                         subtitle = "低亮度环境自动增亮补检",
                         checked = settings.lowLightBoostEnabled,
-                        onCheckedChange = { scope.launch { container.settingsRepository.setLowLightBoostEnabled(it) } }
+                        onCheckedChange = { container.saveSetting { setLowLightBoostEnabled(it) } }
                     )
 
                     SettingToggleRow(
                         title = "解锁自动校准",
                         subtitle = "亮屏解锁后自动校验一次方向",
                         checked = settings.recheckOnUnlock,
-                        onCheckedChange = { scope.launch { container.settingsRepository.setRecheckOnUnlock(it) } }
+                        onCheckedChange = { container.saveSetting { setRecheckOnUnlock(it) } }
                     )
 
                     if (!isTablet) {
@@ -733,7 +711,7 @@ private fun MainControlScreen(
                             title = if (isFoldable) "允许外屏 180° 倒置" else "允许 180° 倒置",
                             subtitle = if (isFoldable) "内屏已自动支持四向旋转" else "允许手机倒拿时上下翻转",
                             checked = settings.allowReversePortrait,
-                            onCheckedChange = { scope.launch { container.settingsRepository.setAllowReversePortrait(it) } }
+                            onCheckedChange = { container.saveSetting { setAllowReversePortrait(it) } }
                         )
                     }
 
@@ -741,10 +719,14 @@ private fun MainControlScreen(
 
                     SettingToggleRow(
                         title = "实时状态通知",
-                        subtitle = "在通知栏显示实时判定与快捷校准按钮",
+                        subtitle = if (settings.statusNotificationEnabled && !permissions.notificationsGranted) {
+                            "通知权限尚未授予，请在权限清单中开启"
+                        } else {
+                            "在通知栏显示实时判定与快捷校准按钮"
+                        },
                         checked = settings.statusNotificationEnabled,
                         onCheckedChange = { enabled ->
-                            scope.launch { container.settingsRepository.setStatusNotificationEnabled(enabled) }
+                            container.saveSetting { setStatusNotificationEnabled(enabled) }
                             if (enabled && !permissions.notificationsGranted) {
                                 onRequestNotifications()
                             }
@@ -756,19 +738,21 @@ private fun MainControlScreen(
                         subtitle = "退回桌面后不在最近任务中显示本应用",
                         checked = settings.excludeFromRecentsEnabled,
                         onCheckedChange = { enabled ->
-                            scope.launch { container.settingsRepository.setExcludeFromRecentsEnabled(enabled) }
+                            container.saveSetting { setExcludeFromRecentsEnabled(enabled) }
                         }
                     )
 
-                    if (isFoldable || frontCameras.size >= 2) {
+                    val hasCameraPreference = settings.preferredInnerCameraId.isNotBlank() ||
+                        settings.preferredOuterCameraId.isNotBlank()
+                    if (isFoldable || frontCameras.size >= 2 || hasCameraPreference) {
                         HorizontalDivider()
                         FoldableCameraSection(
                             frontCameras = frontCameras,
                             currentProfile = displayProfile,
                             isFoldable = isFoldable,
                             settings = settings,
-                            onSelectOuter = { id -> scope.launch { container.settingsRepository.setPreferredOuterCameraId(id) } },
-                            onSelectInner = { id -> scope.launch { container.settingsRepository.setPreferredInnerCameraId(id) } }
+                            onSelectOuter = { id -> container.saveSetting { setPreferredOuterCameraId(id) } },
+                            onSelectInner = { id -> container.saveSetting { setPreferredInnerCameraId(id) } }
                         )
                     }
                 }
@@ -806,27 +790,27 @@ private fun FoldableCameraSection(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        if (frontCameras.size >= 2) {
-            if (isFoldable) {
-                Text("展开内屏前摄", style = MaterialTheme.typography.labelMedium)
-                CameraChoiceRow(
-                    cameras = frontCameras,
-                    selectedId = settings.preferredInnerCameraId,
-                    onSelect = onSelectInner
-                )
-                Text("折叠外屏前摄", style = MaterialTheme.typography.labelMedium)
-                CameraChoiceRow(
-                    cameras = frontCameras,
-                    selectedId = settings.preferredOuterCameraId,
-                    onSelect = onSelectOuter
-                )
-            } else {
-                CameraChoiceRow(
-                    cameras = frontCameras,
-                    selectedId = settings.preferredOuterCameraId,
-                    onSelect = onSelectOuter
-                )
-            }
+        // Tablets also use INNER_UNFOLDED in the camera selector. Show its actual
+        // preference, and keep the reset button available if the pinned lens disappears.
+        if ((isFoldable || currentProfile == DisplayFoldProfile.INNER_UNFOLDED) &&
+            (frontCameras.size >= 2 || settings.preferredInnerCameraId.isNotBlank())
+        ) {
+            if (isFoldable) Text("展开内屏前摄", style = MaterialTheme.typography.labelMedium)
+            CameraChoiceRow(
+                cameras = frontCameras,
+                selectedId = settings.preferredInnerCameraId,
+                onSelect = onSelectInner
+            )
+        }
+        if ((isFoldable || currentProfile == DisplayFoldProfile.OUTER_OR_SLAB) &&
+            (frontCameras.size >= 2 || settings.preferredOuterCameraId.isNotBlank())
+        ) {
+            if (isFoldable) Text("折叠外屏前摄", style = MaterialTheme.typography.labelMedium)
+            CameraChoiceRow(
+                cameras = frontCameras,
+                selectedId = settings.preferredOuterCameraId,
+                onSelect = onSelectOuter
+            )
         }
     }
 }
@@ -837,6 +821,9 @@ private fun CameraChoiceRow(
     selectedId: String,
     onSelect: (String) -> Unit
 ) {
+    if (selectedId.isNotBlank() && cameras.none { it.id == selectedId }) {
+        Text("未找到前摄 #$selectedId，暂时自动选择", style = MaterialTheme.typography.bodySmall)
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -869,6 +856,7 @@ private fun PermissionsCard(
     accessibilityEnabled: Boolean,
     isFoldable: Boolean,
     isTablet: Boolean,
+    isLargeScreen: Boolean,
     onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
@@ -889,8 +877,9 @@ private fun PermissionsCard(
                 onGrant = onRequestCamera
             )
 
+            val usesOverlay = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY
             PermissionRow(
-                title = "修改系统设置（必需）",
+                title = if (!usesOverlay || isLargeScreen) "修改系统设置（必需）" else "修改系统设置（推荐）",
                 subtitle = "控制系统屏幕方向，零悬浮窗防重叠",
                 granted = permissions.writeSettingsGranted,
                 onGrant = onRequestWriteSettings
@@ -899,7 +888,7 @@ private fun PermissionsCard(
             if (!isTablet) {
                 PermissionRow(
                     title = "悬浮窗权限" +
-                        if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) "（当前模式必需）" else "（可选）",
+                        if (usesOverlay) (if (isFoldable) "（外屏必需）" else "（当前模式必需）") else "（可选）",
                     subtitle = "用于强锁固定方向游戏，回桌面自动撤除",
                     granted = permissions.overlayGranted,
                     onGrant = onRequestOverlay
@@ -914,8 +903,8 @@ private fun PermissionsCard(
             )
 
             PermissionRow(
-                title = "忽略电池优化（推荐）",
-                subtitle = "防止息屏或后台时被系统回收服务",
+                title = "忽略电池优化（可选）",
+                subtitle = "若后台服务经常中断，可在「所有应用」中找到 Rotateyes，选择不优化",
                 granted = permissions.ignoringBatteryOptimizations,
                 onGrant = onRequestBatteryExemption
             )
@@ -930,7 +919,7 @@ private fun PermissionsCard(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 PermissionRow(
                     title = "窗口感知无障碍（推荐）",
-                    subtitle = "仅识别应用包名与桌面，不读取屏幕内容",
+                    subtitle = "在本机根据包名和窗口事件区分应用、桌面与多任务",
                     granted = accessibilityEnabled,
                     onGrant = onRequestAccessibilityGuard,
                     actionLabel = "去开启"
@@ -1042,14 +1031,44 @@ private fun PermissionRow(
 }
 
 @Composable
+private fun PolicyOption(
+    label: String,
+    description: String,
+    selected: Boolean,
+    onSelect: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onSelect)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Column(modifier = Modifier.padding(start = 12.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
 private fun SettingToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().toggleable(
+            value = checked,
+            enabled = enabled,
+            role = Role.Switch,
+            onValueChange = onCheckedChange
+        ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1061,6 +1080,6 @@ private fun SettingToggleRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = null)
     }
 }

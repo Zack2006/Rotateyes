@@ -9,8 +9,6 @@ import dev.rotateyes.vision.AnatomicalOrientationVerifier
 import dev.rotateyes.vision.BlazeFaceDetection
 import dev.rotateyes.vision.MeshVerificationResult
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -29,7 +27,7 @@ import kotlin.math.min
  * - face_landmarks_detector.tflite (2.5 MB): 256x256 478-pt 3D FaceMesh (forehead, eyes, nose, lips, chin, ears)
  *
  * Hot-path efficiency design:
- * - Zero per-frame heap allocations (pre-allocated FloatArrays, FloatBuffers, index LUTs, output maps).
+ * - Lazily allocated reusable staging arrays, FloatBuffers, index LUTs, and output maps.
  * - Precomputed 256-entry normalization LUTs + bulk FloatBuffer.put() instead of 196k per-pixel putFloat().
  * - mmap zero-copy model loading from uncompressed APK assets.
  */
@@ -40,7 +38,6 @@ class LiteRtAnatomyVerifier(
     private val numThreads: Int = 2
 ) : AnatomicalOrientationVerifier {
 
-    private val initMutex = Mutex()
     private val runLock = Any()
 
     @Volatile
@@ -54,21 +51,32 @@ class LiteRtAnatomyVerifier(
     private var meshLandmarksOutputIdx: Int = 0
     private var meshFlagOutputIdx: Int = 1
 
-    // Pre-allocated direct buffers, staging FloatArrays, coordinate LUTs, and output maps -> 0 GC churn
-    private val blazeInputByteBuf: ByteBuffer =
-        ByteBuffer.allocateDirect(BLAZE_SIZE * BLAZE_SIZE * 3 * 4).order(ByteOrder.nativeOrder())
-    private val blazeInputFloatBuf: FloatBuffer = blazeInputByteBuf.asFloatBuffer()
-    private val blazeStaging = FloatArray(BLAZE_SIZE * BLAZE_SIZE * 3)
-    private val blazeSxLut = IntArray(BLAZE_SIZE)
+    // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode.
+    private class ImageInput(size: Int) {
+        val staging = FloatArray(size * size * 3)
+        val columns = IntArray(size)
+        private val bytes = ByteBuffer.allocateDirect(staging.size * 4).order(ByteOrder.nativeOrder())
+        private val floats: FloatBuffer = bytes.asFloatBuffer()
+        private val inputs = arrayOf<Any>(bytes)
 
-    private val meshInputByteBuf: ByteBuffer =
-        ByteBuffer.allocateDirect(MESH_SIZE * MESH_SIZE * 3 * 4).order(ByteOrder.nativeOrder())
-    private val meshInputFloatBuf: FloatBuffer = meshInputByteBuf.asFloatBuffer()
-    private val meshStaging = FloatArray(MESH_SIZE * MESH_SIZE * 3)
-    private val meshSxLut = IntArray(MESH_SIZE)
+        fun run(interpreter: Interpreter, outputs: Map<Int, Any>) {
+            floats.rewind()
+            floats.put(staging)
+            bytes.rewind()
+            interpreter.runForMultipleInputsOutputs(inputs, outputs)
+        }
 
-    private var blazeScoresOut: Array<Array<FloatArray>> = Array(1) { Array(896) { FloatArray(1) } }
-    private var blazeRegOut: Array<Array<FloatArray>> = Array(1) { Array(896) { FloatArray(16) } }
+        fun clear() {
+            staging.fill(0f)
+            floats.rewind()
+            floats.put(staging)
+        }
+    }
+
+    private val blazeInput = lazy { ImageInput(BLAZE_SIZE) }
+    private val meshInput = lazy { ImageInput(MESH_SIZE) }
+    private lateinit var blazeScoresOut: Array<Array<FloatArray>>
+    private lateinit var blazeRegOut: Array<Array<FloatArray>>
     private val blazeOutputsMap = HashMap<Int, Any>(2)
 
     private val meshPtsOut: Array<Array<Array<FloatArray>>> = Array(1) { Array(1) { Array(1) { FloatArray(478 * 3) } } }
@@ -76,69 +84,76 @@ class LiteRtAnatomyVerifier(
     private val meshAuxOut: Array<FloatArray> = Array(1) { FloatArray(1) }
     private val meshOutputsMap = HashMap<Int, Any>(4)
 
-    private val blazeInputsArray = arrayOf<Any>(blazeInputByteBuf)
-    private val meshInputsArray = arrayOf<Any>(meshInputByteBuf)
+    override suspend fun initialize(): Boolean {
+        if (isInitialized()) return true
+        return withContext(Dispatchers.IO) {
+            synchronized(runLock) { isInitialized() || loadModels() }
+        }
+    }
 
-    override suspend fun initialize(): Boolean = initMutex.withLock {
-        if (blazeInterpreter != null && meshInterpreter != null) return true
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val opts = Interpreter.Options().apply {
-                    setNumThreads(numThreads)
-                    setUseXNNPACK(true)
-                }
-                val blaze = Interpreter(loadMappedAsset(blazeAssetPath), opts)
-                val mesh = Interpreter(loadMappedAsset(meshAssetPath), opts)
-
-                for (i in 0 until blaze.outputTensorCount) {
-                    val shape = blaze.getOutputTensor(i).shape()
-                    if (shape.size == 3 && shape[2] == 1) {
-                        blazeScoreOutputIdx = i
-                        blazeNumAnchors = shape[1]
-                        blazeScoresOut = Array(1) { Array(blazeNumAnchors) { FloatArray(1) } }
-                    } else if (shape.size == 3 && shape[2] == 16) {
-                        blazeRegOut = Array(1) { Array(shape[1]) { FloatArray(16) } }
-                    }
-                }
-                blazeOutputsMap.clear()
-                blazeOutputsMap[blazeScoreOutputIdx] = blazeScoresOut
-                blazeOutputsMap[if (blazeScoreOutputIdx == 0) 1 else 0] = blazeRegOut
-
-                for (i in 0 until mesh.outputTensorCount) {
-                    val shape = mesh.getOutputTensor(i).shape()
-                    val elems = shape.fold(1) { acc, v -> acc * v }
-                    if (elems == 478 * 3) {
-                        meshLandmarksOutputIdx = i
-                    } else if (elems == 1 && shape.size == 4) {
-                        meshFlagOutputIdx = i
-                    }
-                }
-                meshOutputsMap.clear()
-                for (i in 0 until mesh.outputTensorCount) {
-                    meshOutputsMap[i] = when (i) {
-                        meshLandmarksOutputIdx -> meshPtsOut
-                        meshFlagOutputIdx -> meshFlagOut
-                        else -> meshAuxOut
-                    }
-                }
-
-                blazeInterpreter = blaze
-                meshInterpreter = mesh
-                true
-            }.getOrElse {
-                close()
-                false
+    private fun loadModels(): Boolean {
+        var blaze: Interpreter? = null
+        var mesh: Interpreter? = null
+        try {
+            val opts = Interpreter.Options().apply {
+                setNumThreads(numThreads)
+                setUseXNNPACK(true)
             }
+            blaze = Interpreter(loadMappedAsset(blazeAssetPath), opts)
+            mesh = Interpreter(loadMappedAsset(meshAssetPath), opts)
+
+            for (i in 0 until blaze.outputTensorCount) {
+                val shape = blaze.getOutputTensor(i).shape()
+                if (shape.size == 3 && shape[2] == 1) {
+                    blazeScoreOutputIdx = i
+                    blazeNumAnchors = shape[1]
+                    blazeScoresOut = Array(1) { Array(blazeNumAnchors) { FloatArray(1) } }
+                } else if (shape.size == 3 && shape[2] == 16) {
+                    blazeRegOut = Array(1) { Array(shape[1]) { FloatArray(16) } }
+                }
+            }
+            blazeOutputsMap.clear()
+            blazeOutputsMap[blazeScoreOutputIdx] = blazeScoresOut
+            blazeOutputsMap[if (blazeScoreOutputIdx == 0) 1 else 0] = blazeRegOut
+
+            for (i in 0 until mesh.outputTensorCount) {
+                val shape = mesh.getOutputTensor(i).shape()
+                val elems = shape.fold(1) { acc, v -> acc * v }
+                if (elems == 478 * 3) {
+                    meshLandmarksOutputIdx = i
+                } else if (elems == 1 && shape.size == 4) {
+                    meshFlagOutputIdx = i
+                }
+            }
+            meshOutputsMap.clear()
+            for (i in 0 until mesh.outputTensorCount) {
+                meshOutputsMap[i] = when (i) {
+                    meshLandmarksOutputIdx -> meshPtsOut
+                    meshFlagOutputIdx -> meshFlagOut
+                    else -> meshAuxOut
+                }
+            }
+
+            blazeInterpreter = blaze
+            meshInterpreter = mesh
+            return true
+        } catch (error: Throwable) {
+            runCatching { blaze?.close() }
+            runCatching { mesh?.close() }
+            if (error !is Exception && error !is LinkageError) throw error
+            return false
         }
     }
 
     override fun isInitialized(): Boolean = blazeInterpreter != null && meshInterpreter != null
 
     override fun detectBlazeFace(rgba: ByteArray, width: Int, height: Int): BlazeFaceDetection {
-        val interp = blazeInterpreter ?: return BlazeFaceDetection(0f, null)
-        if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return BlazeFaceDetection(0f, null)
+        if (width <= 0 || height <= 0 || width.toLong() * height > rgba.size / 4) return BlazeFaceDetection(0f, null)
 
         synchronized(runLock) {
+            val interp = blazeInterpreter ?: return BlazeFaceDetection(0f, null)
+            val input = blazeInput.value
+            val blazeSxLut = input.columns
             val side = max(width, height)
             val padX = (side - width) * 0.5f
             val padY = (side - height) * 0.5f
@@ -150,7 +165,7 @@ class LiteRtAnatomyVerifier(
                 blazeSxLut[dx] = if (sx in 0 until width) sx * 4 else -1
             }
 
-            val dst = blazeStaging
+            val dst = input.staging
             val lut = BLAZE_NORM_LUT
             var outIdx = 0
             for (dy in 0 until BLAZE_SIZE) {
@@ -178,11 +193,7 @@ class LiteRtAnatomyVerifier(
                 }
             }
 
-            blazeInputFloatBuf.rewind()
-            blazeInputFloatBuf.put(dst)
-            blazeInputByteBuf.rewind()
-
-            interp.runForMultipleInputsOutputs(blazeInputsArray, blazeOutputsMap)
+            input.run(interp, blazeOutputsMap)
 
             var maxLogit = -80f
             var bestIdx = -1
@@ -252,18 +263,14 @@ class LiteRtAnatomyVerifier(
         height: Int,
         faceBox: FaceDetection
     ): MeshVerificationResult {
-        val interp = meshInterpreter ?: return MeshVerificationResult(
-            faceFlagLogit = -50f,
-            faceFlagProb = 0f,
-            anatomyOrderValid = false,
-            meshRollDeg = null,
-            anatomy = null
-        )
-        if (width <= 0 || height <= 0 || rgba.size < width * height * 4) {
+        if (width <= 0 || height <= 0 || width.toLong() * height > rgba.size / 4) {
             return MeshVerificationResult(-50f, 0f, false, null, null)
         }
 
         synchronized(runLock) {
+            val interp = meshInterpreter ?: return MeshVerificationResult(-50f, 0f, false, null, null)
+            val input = meshInput.value
+            val meshSxLut = input.columns
             val cx = faceBox.centerX
             val cy = faceBox.centerY
             val cropSide = max(faceBox.width, faceBox.height).coerceAtLeast(16f) * 1.45f
@@ -276,7 +283,7 @@ class LiteRtAnatomyVerifier(
                 meshSxLut[dx] = if (sx in 0 until width) sx * 4 else -1
             }
 
-            val dst = meshStaging
+            val dst = input.staging
             val lut = UNIT_NORM_LUT
             var outIdx = 0
             for (dy in 0 until MESH_SIZE) {
@@ -304,11 +311,7 @@ class LiteRtAnatomyVerifier(
                 }
             }
 
-            meshInputFloatBuf.rewind()
-            meshInputFloatBuf.put(dst)
-            meshInputByteBuf.rewind()
-
-            interp.runForMultipleInputsOutputs(meshInputsArray, meshOutputsMap)
+            input.run(interp, meshOutputsMap)
 
             val logit = meshFlagOut[0][0][0][0]
             val prob = CoordinateMapper.meshLogitToProb(logit)
@@ -378,8 +381,16 @@ class LiteRtAnatomyVerifier(
         }
     }
 
+    override fun clearFrameBuffers() {
+        synchronized(runLock) {
+            if (blazeInput.isInitialized()) blazeInput.value.clear()
+            if (meshInput.isInitialized()) meshInput.value.clear()
+        }
+    }
+
     override fun close() {
         synchronized(runLock) {
+            clearFrameBuffers()
             runCatching { blazeInterpreter?.close() }
             runCatching { meshInterpreter?.close() }
             blazeInterpreter = null

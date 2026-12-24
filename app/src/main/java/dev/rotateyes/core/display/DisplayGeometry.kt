@@ -380,14 +380,27 @@ sealed class EffectiveForegroundOverride {
         SystemNative, ForceSystemAutoRotate, LockCurrent, is ForceFixed -> true
     }
 
-    fun shortLabelZh(): String = when (this) {
+    /** One source for the dashboard, notification and Quick Settings tile. */
+    fun controlLabel(
+        orientation: ScreenOrientation,
+        isNaturalLandscape: Boolean,
+        yielded: Boolean,
+        passThrough: Boolean
+    ): String = when {
+        this != None -> shortLabelZh(isNaturalLandscape)
+        yielded -> "系统接管"
+        passThrough -> "${orientation.shortLabelForDisplay(isNaturalLandscape)} · 原生放行"
+        else -> orientation.shortLabelForDisplay(isNaturalLandscape)
+    }
+
+    fun shortLabelZh(isNaturalLandscape: Boolean = false): String = when (this) {
         None -> ""
         LauncherWithdrawOverlayOnly -> "桌面/多任务连贯保护"
         LauncherNaturalLock -> "桌面防乱序(锁0°)"
         SystemNative -> "应用白名单(听系统)"
         ForceSystemAutoRotate -> "应用规则(听陀螺仪)"
         LockCurrent -> "应用规则(纯锁定)"
-        is ForceFixed -> "应用规则(${orientation.shortLabel})"
+        is ForceFixed -> "应用规则(${orientation.shortLabelForDisplay(isNaturalLandscape)})"
     }
 }
 
@@ -433,14 +446,20 @@ object PerAppRuleCodec {
             val pkg = line.substring(0, eqIdx).trim()
             val rhs = line.substring(eqIdx + 1).trim()
             val atIdx = rhs.indexOf('@')
-            val ruleName = if (atIdx > 0) rhs.substring(0, atIdx).trim() else rhs
-            val scopeName = if (atIdx > 0 && atIdx < rhs.length - 1) rhs.substring(atIdx + 1).trim() else null
-            val rule = AppRotationRule.fromNameOrDefault(ruleName)
-            val scope = RuleScreenScope.fromNameOrBoth(scopeName)
+            val rule = AppRotationRule.fromNameOrDefault(rhs.substringBefore('@').trim())
+            // Only a legacy unscoped line implies BOTH. Never widen an unknown explicit scope.
+            val scope = if (atIdx < 0) {
+                RuleScreenScope.BOTH
+            } else {
+                val name = rhs.substring(atIdx + 1).trim()
+                RuleScreenScope.entries.firstOrNull { it.name == name } ?: continue
+            }
             if (pkg.isNotEmpty() && rule != AppRotationRule.DEFAULT) {
                 rules[pkg] = rule
                 if (scope != RuleScreenScope.BOTH) {
                     scopes[pkg] = scope
+                } else {
+                    scopes.remove(pkg)
                 }
             }
         }

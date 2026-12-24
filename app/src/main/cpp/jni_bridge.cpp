@@ -5,7 +5,7 @@
 #include "yuv_preprocess.h"
 #include "yunet_ncnn.h"
 
-#include <cstring>
+#include <new>
 #include <vector>
 
 namespace {
@@ -23,6 +23,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeInit(
     jstring binAssetPath,
     jint numThreads
 ) {
+    if (!assetManagerObj || !paramAssetPath || !binAssetPath) return 0;
     AAssetManager* mgr = AAssetManager_fromJava(env, assetManagerObj);
     if (!mgr) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "AAssetManager_fromJava returned null");
@@ -30,10 +31,15 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeInit(
     }
 
     const char* paramStr = env->GetStringUTFChars(paramAssetPath, nullptr);
+    if (!paramStr) return 0;
     const char* binStr = env->GetStringUTFChars(binAssetPath, nullptr);
+    if (!binStr) {
+        env->ReleaseStringUTFChars(paramAssetPath, paramStr);
+        return 0;
+    }
 
-    auto* engine = new rotateyes::YuNetNcnnEngine();
-    const bool ok = engine->loadFromAssets(mgr, paramStr, binStr, static_cast<int>(numThreads));
+    auto* engine = new (std::nothrow) rotateyes::YuNetNcnnEngine();
+    const bool ok = engine && engine->loadFromAssets(mgr, paramStr, binStr, static_cast<int>(numThreads));
 
     env->ReleaseStringUTFChars(paramAssetPath, paramStr);
     env->ReleaseStringUTFChars(binAssetPath, binStr);
@@ -81,8 +87,18 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     const jsize vLen = env->GetArrayLength(vPlaneArr);
 
     jbyte* yBytes = env->GetByteArrayElements(yPlaneArr, nullptr);
+    if (!yBytes) return nullptr;
     jbyte* uBytes = env->GetByteArrayElements(uPlaneArr, nullptr);
+    if (!uBytes) {
+        env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);
+        return nullptr;
+    }
     jbyte* vBytes = env->GetByteArrayElements(vPlaneArr, nullptr);
+    if (!vBytes) {
+        env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);
+        env->ReleaseByteArrayElements(uPlaneArr, uBytes, JNI_ABORT);
+        return nullptr;
+    }
 
     rotateyes::PreprocessedFrame pre = rotateyes::preprocessYuvToRotatedBgr(
         reinterpret_cast<const uint8_t*>(yBytes), static_cast<size_t>(yLen),
@@ -130,19 +146,23 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     }
 
     jfloatArray flatArr = env->NewFloatArray(static_cast<jsize>(flat.size()));
+    if (!flatArr) return nullptr;
     if (!flat.empty()) {
         env->SetFloatArrayRegion(flatArr, 0, static_cast<jsize>(flat.size()), flat.data());
+        if (env->ExceptionCheck()) return nullptr;
     }
 
     jbyteArray previewArr = nullptr;
     if (returnPreviewRgba == JNI_TRUE && !pre.rgba.empty()) {
         previewArr = env->NewByteArray(static_cast<jsize>(pre.rgba.size()));
+        if (!previewArr) return nullptr;
         env->SetByteArrayRegion(
             previewArr,
             0,
             static_cast<jsize>(pre.rgba.size()),
             reinterpret_cast<const jbyte*>(pre.rgba.data())
         );
+        if (env->ExceptionCheck()) return nullptr;
     }
 
     jclass outputCls = env->FindClass("dev/rotateyes/vision/impl/NativeProbeOutput");

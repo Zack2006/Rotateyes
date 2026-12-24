@@ -18,13 +18,32 @@ import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.RotationMode
+import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.SensitivityProfile
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
+import java.io.IOException
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "rotateyes_settings")
 
-class SettingsRepository(private val context: Context) {
+// A previous build may have written the same preference name with a different type.
+// Read mismatched fields as unset, without discarding the rest of the saved preferences.
+private inline fun <reified T> Preferences.read(key: Preferences.Key<T>): T? {
+    val value: Any? = this[key]
+    return value as? T
+}
+
+private inline fun <reified T : Enum<T>> Preferences.readEnum(key: Preferences.Key<String>, default: T): T {
+    val name = read(key) ?: return default
+    return enumValues<T>().firstOrNull { it.name == name } ?: default
+}
+
+class SettingsRepository internal constructor(private val store: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.settingsDataStore)
 
     private object Keys {
         val OUTER_ROTATION_ENGINE_V5 = stringPreferencesKey("outer_rotation_engine_v5")
@@ -47,75 +66,59 @@ class SettingsRepository(private val context: Context) {
         val GRAVITY_THRESHOLD_DEG = floatPreferencesKey("gravity_threshold_deg")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
-        val profile = prefs[Keys.SENSITIVITY_PROFILE]
-            ?.let { runCatching { SensitivityProfile.valueOf(it) }.getOrNull() }
-            ?: SensitivityProfile.BALANCED
+    private val readFailure = MutableStateFlow(false)
+    val readFailed = readFailure.asStateFlow()
 
-        val outerEngine = prefs[Keys.OUTER_ROTATION_ENGINE_V5]
-            ?.let { runCatching { OuterRotationEngine.valueOf(it) }.getOrNull() }
-            ?: OuterRotationEngine.SYSTEM_COHERENT
+    private val defaults = AppSettings()
 
-        val outerLauncher = prefs[Keys.OUTER_LAUNCHER_POLICY_V5]
-            ?.let { runCatching { OuterLauncherRecentsPolicy.valueOf(it) }.getOrNull() }
-            ?: OuterLauncherRecentsPolicy.COHERENT_NATIVE
-
-        val innerLauncher = prefs[Keys.INNER_LAUNCHER_POLICY_V5]
-            ?.let { runCatching { InnerLauncherPolicy.valueOf(it) }.getOrNull() }
-            ?: InnerLauncherPolicy.ALLOW_ROTATE
-
-        val (decodedRules, decodedScopes) = PerAppRuleCodec.decodeWithScopes(prefs[Keys.PER_APP_RULES])
-
-        AppSettings(
-            outerRotationEngine = outerEngine,
-            outerLauncherPolicy = outerLauncher,
-            innerLauncherPolicy = innerLauncher,
-            rotationMode = if (outerEngine == OuterRotationEngine.OVERLAY_APP_ONLY) {
-                RotationMode.OVERLAY_FORCE
-            } else {
-                RotationMode.SYSTEM_SETTINGS
-            },
-            sensitivityProfile = profile,
-            cameraBusyPolicy = prefs[Keys.CAMERA_BUSY_POLICY]
-                ?.let { runCatching { CameraBusyPolicy.valueOf(it) }.getOrNull() }
-                ?: CameraBusyPolicy.YIELD_TO_SYSTEM,
-            fallbackPolicy = prefs[Keys.FALLBACK_POLICY_V4]
-                ?.let { runCatching { FallbackPolicy.valueOf(it) }.getOrNull() }
-                ?: FallbackPolicy.YIELD_TO_SYSTEM,
-            launcherRotationPolicy = prefs[Keys.LAUNCHER_ROTATION_POLICY]
-                ?.let { runCatching { LauncherRotationPolicy.valueOf(it) }.getOrNull() }
-                ?: LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
-            perAppRules = decodedRules,
-            perAppRuleScopes = decodedScopes,
-            gravityAlignedPassThroughEnabled = prefs[Keys.GRAVITY_ALIGNED_PASS_THROUGH] ?: true,
-            allowReversePortrait = prefs[Keys.ALLOW_REVERSE_PORTRAIT] ?: false,
-            recheckOnUnlock = prefs[Keys.RECHECK_ON_UNLOCK] ?: true,
-            lowLightBoostEnabled = prefs[Keys.LOW_LIGHT_BOOST] ?: true,
-            postSettleRecheckEnabled = prefs[Keys.POST_SETTLE_RECHECK] ?: true,
-            statusNotificationEnabled = prefs[Keys.STATUS_NOTIFICATION_ENABLED] ?: false,
-            excludeFromRecentsEnabled = prefs[Keys.EXCLUDE_FROM_RECENTS] ?: false,
-            preferredOuterCameraId = prefs[Keys.PREFERRED_OUTER_CAMERA_ID] ?: "",
-            preferredInnerCameraId = prefs[Keys.PREFERRED_INNER_CAMERA_ID] ?: "",
-            debounceMs = profile.stillnessWindowMs,
-            cooldownMs = profile.cooldownMs,
-            settleConfirmDelayMs = profile.settleConfirmDelayMs,
-            settleRetryDelayMs = profile.settleRetryDelayMs,
-            settleSecondRetryDelayMs = profile.settleSecondRetryDelayMs,
-            postureShiftTriggerDeg = profile.postureShiftTriggerDeg,
-            gravitySwitchThresholdDeg = prefs[Keys.GRAVITY_THRESHOLD_DEG] ?: 55f
-        )
-    }
+    // Keep the last good snapshot while storage is unavailable. Emitting empty preferences
+    // here would silently remove active rules, and a one-shot catch would stop future updates.
+    val settingsFlow: Flow<AppSettings> = store.data
+        .retryWhen { cause, attempt ->
+            if (cause !is IOException) return@retryWhen false
+            readFailure.value = true
+            delay(500L shl attempt.coerceAtMost(6).toInt())
+            true
+        }
+        .map { prefs ->
+            val (rules, scopes) = PerAppRuleCodec.decodeWithScopes(prefs.read(Keys.PER_APP_RULES))
+            val settings = AppSettings(
+                outerRotationEngine = prefs.readEnum(Keys.OUTER_ROTATION_ENGINE_V5, defaults.outerRotationEngine),
+                outerLauncherPolicy = prefs.readEnum(Keys.OUTER_LAUNCHER_POLICY_V5, defaults.outerLauncherPolicy),
+                innerLauncherPolicy = prefs.readEnum(Keys.INNER_LAUNCHER_POLICY_V5, defaults.innerLauncherPolicy),
+                sensitivityProfile = prefs.readEnum(Keys.SENSITIVITY_PROFILE, defaults.sensitivityProfile),
+                cameraBusyPolicy = prefs.readEnum(Keys.CAMERA_BUSY_POLICY, defaults.cameraBusyPolicy),
+                fallbackPolicy = prefs.readEnum(Keys.FALLBACK_POLICY_V4, defaults.fallbackPolicy),
+                launcherRotationPolicy = prefs.readEnum(Keys.LAUNCHER_ROTATION_POLICY, defaults.launcherRotationPolicy),
+                perAppRules = rules,
+                perAppRuleScopes = scopes,
+                gravityAlignedPassThroughEnabled = prefs.read(Keys.GRAVITY_ALIGNED_PASS_THROUGH)
+                    ?: defaults.gravityAlignedPassThroughEnabled,
+                allowReversePortrait = prefs.read(Keys.ALLOW_REVERSE_PORTRAIT) ?: defaults.allowReversePortrait,
+                recheckOnUnlock = prefs.read(Keys.RECHECK_ON_UNLOCK) ?: defaults.recheckOnUnlock,
+                lowLightBoostEnabled = prefs.read(Keys.LOW_LIGHT_BOOST) ?: defaults.lowLightBoostEnabled,
+                postSettleRecheckEnabled = prefs.read(Keys.POST_SETTLE_RECHECK) ?: defaults.postSettleRecheckEnabled,
+                statusNotificationEnabled = prefs.read(Keys.STATUS_NOTIFICATION_ENABLED) ?: defaults.statusNotificationEnabled,
+                excludeFromRecentsEnabled = prefs.read(Keys.EXCLUDE_FROM_RECENTS) ?: defaults.excludeFromRecentsEnabled,
+                preferredOuterCameraId = prefs.read(Keys.PREFERRED_OUTER_CAMERA_ID).orEmpty(),
+                preferredInnerCameraId = prefs.read(Keys.PREFERRED_INNER_CAMERA_ID).orEmpty(),
+                gravitySwitchThresholdDeg = prefs.read(Keys.GRAVITY_THRESHOLD_DEG)?.takeIf { it in 0f..90f }
+                    ?: defaults.gravitySwitchThresholdDeg
+            )
+            readFailure.value = false
+            settings
+        }
 
     suspend fun setOuterRotationEngine(engine: OuterRotationEngine) {
-        context.settingsDataStore.edit { it[Keys.OUTER_ROTATION_ENGINE_V5] = engine.name }
+        store.edit { it[Keys.OUTER_ROTATION_ENGINE_V5] = engine.name }
     }
 
     suspend fun setOuterLauncherPolicy(policy: OuterLauncherRecentsPolicy) {
-        context.settingsDataStore.edit { it[Keys.OUTER_LAUNCHER_POLICY_V5] = policy.name }
+        store.edit { it[Keys.OUTER_LAUNCHER_POLICY_V5] = policy.name }
     }
 
     suspend fun setInnerLauncherPolicy(policy: InnerLauncherPolicy) {
-        context.settingsDataStore.edit { it[Keys.INNER_LAUNCHER_POLICY_V5] = policy.name }
+        store.edit { it[Keys.INNER_LAUNCHER_POLICY_V5] = policy.name }
     }
 
     suspend fun setRotationMode(mode: RotationMode) {
@@ -128,28 +131,28 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setSensitivityProfile(profile: SensitivityProfile) {
-        context.settingsDataStore.edit { it[Keys.SENSITIVITY_PROFILE] = profile.name }
+        store.edit { it[Keys.SENSITIVITY_PROFILE] = profile.name }
     }
 
     suspend fun setCameraBusyPolicy(policy: CameraBusyPolicy) {
-        context.settingsDataStore.edit { it[Keys.CAMERA_BUSY_POLICY] = policy.name }
+        store.edit { it[Keys.CAMERA_BUSY_POLICY] = policy.name }
     }
 
     suspend fun setFallbackPolicy(policy: FallbackPolicy) {
-        context.settingsDataStore.edit { it[Keys.FALLBACK_POLICY_V4] = policy.name }
+        store.edit { it[Keys.FALLBACK_POLICY_V4] = policy.name }
     }
 
     suspend fun setLauncherRotationPolicy(policy: LauncherRotationPolicy) {
-        context.settingsDataStore.edit { it[Keys.LAUNCHER_ROTATION_POLICY] = policy.name }
+        store.edit { it[Keys.LAUNCHER_ROTATION_POLICY] = policy.name }
     }
 
     suspend fun setPerAppRule(
         packageName: String,
         rule: AppRotationRule,
-        scope: dev.rotateyes.core.model.RuleScreenScope = dev.rotateyes.core.model.RuleScreenScope.BOTH
+        scope: RuleScreenScope = RuleScreenScope.BOTH
     ) {
-        context.settingsDataStore.edit { prefs ->
-            val (existingRules, existingScopes) = PerAppRuleCodec.decodeWithScopes(prefs[Keys.PER_APP_RULES])
+        store.edit { prefs ->
+            val (existingRules, existingScopes) = PerAppRuleCodec.decodeWithScopes(prefs.read(Keys.PER_APP_RULES))
             val rulesMap = existingRules.toMutableMap()
             val scopesMap = existingScopes.toMutableMap()
             if (rule == AppRotationRule.DEFAULT) {
@@ -157,7 +160,7 @@ class SettingsRepository(private val context: Context) {
                 scopesMap.remove(packageName)
             } else {
                 rulesMap[packageName] = rule
-                if (scope == dev.rotateyes.core.model.RuleScreenScope.BOTH) {
+                if (scope == RuleScreenScope.BOTH) {
                     scopesMap.remove(packageName)
                 } else {
                     scopesMap[packageName] = scope
@@ -168,44 +171,44 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun clearAllPerAppRules() {
-        context.settingsDataStore.edit { prefs ->
+        store.edit { prefs ->
             prefs[Keys.PER_APP_RULES] = ""
         }
     }
 
     suspend fun setGravityAlignedPassThroughEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.GRAVITY_ALIGNED_PASS_THROUGH] = enabled }
+        store.edit { it[Keys.GRAVITY_ALIGNED_PASS_THROUGH] = enabled }
     }
 
     suspend fun setAllowReversePortrait(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.ALLOW_REVERSE_PORTRAIT] = enabled }
+        store.edit { it[Keys.ALLOW_REVERSE_PORTRAIT] = enabled }
     }
 
     suspend fun setRecheckOnUnlock(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.RECHECK_ON_UNLOCK] = enabled }
+        store.edit { it[Keys.RECHECK_ON_UNLOCK] = enabled }
     }
 
     suspend fun setLowLightBoostEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.LOW_LIGHT_BOOST] = enabled }
+        store.edit { it[Keys.LOW_LIGHT_BOOST] = enabled }
     }
 
     suspend fun setPostSettleRecheckEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.POST_SETTLE_RECHECK] = enabled }
+        store.edit { it[Keys.POST_SETTLE_RECHECK] = enabled }
     }
 
     suspend fun setStatusNotificationEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.STATUS_NOTIFICATION_ENABLED] = enabled }
+        store.edit { it[Keys.STATUS_NOTIFICATION_ENABLED] = enabled }
     }
 
     suspend fun setExcludeFromRecentsEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.EXCLUDE_FROM_RECENTS] = enabled }
+        store.edit { it[Keys.EXCLUDE_FROM_RECENTS] = enabled }
     }
 
     suspend fun setPreferredOuterCameraId(cameraId: String) {
-        context.settingsDataStore.edit { it[Keys.PREFERRED_OUTER_CAMERA_ID] = cameraId }
+        store.edit { it[Keys.PREFERRED_OUTER_CAMERA_ID] = cameraId }
     }
 
     suspend fun setPreferredInnerCameraId(cameraId: String) {
-        context.settingsDataStore.edit { it[Keys.PREFERRED_INNER_CAMERA_ID] = cameraId }
+        store.edit { it[Keys.PREFERRED_INNER_CAMERA_ID] = cameraId }
     }
 }

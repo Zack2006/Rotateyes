@@ -25,15 +25,9 @@ import dev.rotateyes.core.model.ScreenOrientation
  *    Whenever the active screen is large/unfolded and [systemSettingsFallback] has `WRITE_SETTINGS`
  *    permission, this controller automatically withdraws the overlay and delegates cleanly to
  *    [systemSettingsFallback] (`USER_ROTATION`).
- * 2. **Zero-Flash Overlap Handoff (Launcher/Recents <-> App)**:
- *    - On [suspendForLauncher], engages `USER_ROTATION = 0 / AUTO = 0` FIRST before removing the
- *      overlay so Android's gyroscope never sneaks in a landscape frame on Home or during the
- *      first frame of launching an app from Home/Recents.
- *    - On [applyOrientation] returning from [suspendForLauncher] to small-screen overlay mode,
- *      attaches the overlay FIRST and only yields [systemSettingsFallback] after a brief 200ms
- *      overlap window once WindowManager has firmly committed the overlay orientation.
- * 3. **Natural-Landscape Mapping & Display-Bound WindowContext**:
- *    Uses [DisplayGeometry.toActivityOrientation] and API 30+ `createWindowContext(defaultDisplay, ...)`.
+ * 2. On small screens keep USER_ROTATION synchronized when allowed. Drop the window on
+ *    Home/Recents or native pass-through without restoring the snapshot prematurely.
+ * 3. Use a display-bound window context on API 30+ and map natural-landscape directions.
  */
 class OverlayRotationController(
     private val context: Context,
@@ -47,15 +41,11 @@ class OverlayRotationController(
     private var activeWindowContext: Context? = null
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var usingLargeScreenBridge = false
-    private var attached = false
-    private var pendingBridgeRelease: Runnable? = null
+    private var usingSystemSettings = false
 
     override fun hasPermission(): Boolean = Settings.canDrawOverlays(context)
 
     override fun attach(initialOrientation: ScreenOrientation) {
-        if (!hasPermission()) return
-        attached = true
         if (systemSettingsFallback.hasPermission()) {
             systemSettingsFallback.attach(initialOrientation)
         }
@@ -71,61 +61,53 @@ class OverlayRotationController(
         if (shouldBridgeToSystemSettings(geometry) ||
             (desiredOrientation == ScreenOrientation.PORTRAIT && systemSettingsFallback.hasPermission())
         ) {
-            return !usingLargeScreenBridge || systemSettingsFallback.needsReassert(desiredOrientation)
+            return !usingSystemSettings || systemSettingsFallback.needsReassert(desiredOrientation)
         }
         if (!hasPermission()) return false
         val expectedActivityOrient = geometry.toActivityOrientation(desiredOrientation)
-        return overlayView == null || layoutParams?.screenOrientation != expectedActivityOrient
+        return overlayView?.isAttachedToWindow != true || layoutParams?.screenOrientation != expectedActivityOrient ||
+            (usingSystemSettings && systemSettingsFallback.needsReassert(desiredOrientation))
     }
 
-    override fun applyOrientation(orientation: ScreenOrientation) {
-        cancelPendingBridgeRelease()
+    override fun applyOrientation(orientation: ScreenOrientation) =
+        applyTarget(orientation, forceFixed = false)
+
+    override fun applyForceFixedOrientation(orientation: ScreenOrientation) =
+        applyTarget(orientation, forceFixed = true)
+
+    private fun applyTarget(orientation: ScreenOrientation, forceFixed: Boolean) {
         val geometry = displayGeometryReader.read()
-
-        // 1. Unfolded large screen (>=600dp): ALWAYS use USER_ROTATION (0 overlay).
-        // 2. Outer/slab screen when desired orientation is natural PORTRAIT (0°) and WRITE_SETTINGS
-        //    is granted: ALSO use pure USER_ROTATION=0 / AUTO=0 with ZERO Layer-1 overlay so Home,
-        //    Recents, and app-launch animations remain 100% native and glitch-free!
-        if (shouldBridgeToSystemSettings(geometry) ||
-            (orientation == ScreenOrientation.PORTRAIT && systemSettingsFallback.hasPermission())
-        ) {
-            usingLargeScreenBridge = true
-            systemSettingsFallback.applyOrientation(orientation)
-            removeOverlayOnly()
-            return
-        }
-
-        if (!hasPermission()) {
-            if (usingLargeScreenBridge) {
-                usingLargeScreenBridge = false
-                systemSettingsFallback.yieldToSystem()
-            }
-            return
-        }
-
-        // Outer/slab screen forcing a non-portrait orientation (90°/180°/270°) inside a NORMAL_APP:
-        // Also keep SystemSettings synced to the same orientation (when permitted) so that the moment
-        // the overlay is withdrawn on Recents/Home, Android stays 100% coherent with 0 AUTO=1 flash!
-        val syncedSystemSettings = systemSettingsFallback.hasPermission()
-        if (syncedSystemSettings) {
-            usingLargeScreenBridge = true
+        val canWrite = systemSettingsFallback.hasPermission()
+        val useOverlay = hasPermission() && !geometry.isLargeScreen &&
+            (geometry.foldProfile != DisplayFoldProfile.INNER_UNFOLDED || !canWrite) &&
+            (forceFixed || orientation != ScreenOrientation.PORTRAIT || !canWrite)
+        if (canWrite) {
+            usingSystemSettings = true
             systemSettingsFallback.applyOrientation(orientation)
         }
+        // Explicit fixed directions may also need a portrait overlay for manifest-locked games.
+        if (useOverlay) showOverlay(geometry.toActivityOrientation(orientation))
+        else removeOverlayOnly()
+    }
 
-        val targetActivityOrient = geometry.toActivityOrientation(orientation)
-        runOnMain {
-            val view = overlayView
-            val params = layoutParams
-            val wm = activeWindowManager
-            if (view == null || params == null || wm == null) {
-                attachOverlayOnMain(targetActivityOrient)
-            } else if (params.screenOrientation != targetActivityOrient) {
-                params.screenOrientation = targetActivityOrient
-                runCatching { wm.updateViewLayout(view, params) }
-                    .onFailure {
-                        removeOverlayOnMain()
-                        attachOverlayOnMain(targetActivityOrient)
-                    }
+    private fun showOverlay(target: Int, reassert: Boolean = false) = runOnMain {
+        val view = overlayView
+        val params = layoutParams
+        val wm = activeWindowManager
+        if (view == null || params == null || wm == null || !view.isAttachedToWindow) {
+            removeOverlayOnMain()
+            attachOverlayOnMain(target)
+        } else if (reassert || params.screenOrientation != target) {
+            runCatching {
+                if (reassert) {
+                    params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    wm.updateViewLayout(view, params)
+                }
+                params.screenOrientation = target
+                wm.updateViewLayout(view, params)
+            }.onFailure {
+                removeOverlayOnMain()
+                attachOverlayOnMain(target)
             }
         }
     }
@@ -134,36 +116,19 @@ class OverlayRotationController(
         actualCurrentOrientation: ScreenOrientation,
         desiredOrientation: ScreenOrientation
     ) {
-        cancelPendingBridgeRelease()
         val geometry = displayGeometryReader.read()
-        if (shouldBridgeToSystemSettings(geometry) ||
-            (desiredOrientation == ScreenOrientation.PORTRAIT && systemSettingsFallback.hasPermission())
-        ) {
-            usingLargeScreenBridge = true
+        val canWrite = systemSettingsFallback.hasPermission()
+        if (canWrite) {
+            usingSystemSettings = true
             systemSettingsFallback.reapplyOrientation(actualCurrentOrientation, desiredOrientation)
-            removeOverlayOnly()
-            return
         }
-
-        if (!hasPermission()) return
-        val targetActivityOrient = geometry.toActivityOrientation(desiredOrientation)
-        runOnMain {
-            val view = overlayView
-            val params = layoutParams
-            val wm = activeWindowManager
-            if (view == null || params == null || wm == null) {
-                attachOverlayOnMain(targetActivityOrient)
-                return@runOnMain
-            }
-            runCatching {
-                params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                wm.updateViewLayout(view, params)
-                params.screenOrientation = targetActivityOrient
-                wm.updateViewLayout(view, params)
-            }.onFailure {
-                removeOverlayOnMain()
-                attachOverlayOnMain(targetActivityOrient)
-            }
+        if (!hasPermission() || geometry.isLargeScreen ||
+            (canWrite && (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED ||
+                desiredOrientation == ScreenOrientation.PORTRAIT))
+        ) {
+            removeOverlayOnly()
+        } else {
+            showOverlay(geometry.toActivityOrientation(desiredOrientation), reassert = true)
         }
     }
 
@@ -171,71 +136,26 @@ class OverlayRotationController(
         lockNatural: Boolean,
         coherentOrientation: ScreenOrientation?
     ) {
-        cancelPendingBridgeRelease()
         // HARD INVARIANT: NEVER keep a Layer-1 TYPE_APPLICATION_OVERLAY on Home Desktop or Recents!
         // Always remove overlay immediately so com.miui.home never gets forced into corrupted Landscape
         // or icon overlap, while SystemSettings preserves either natural 0° or coherent Recents state.
         if (systemSettingsFallback.hasPermission()) {
-            usingLargeScreenBridge = true
+            usingSystemSettings = true
             systemSettingsFallback.suspendForLauncher(
                 lockNatural = lockNatural,
                 coherentOrientation = coherentOrientation
             )
-            removeOverlayOnly()
-        } else {
-            removeOverlayOnly()
         }
+        removeOverlayOnly()
     }
 
     override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
-        cancelPendingBridgeRelease()
         if (systemSettingsFallback.hasPermission()) {
-            usingLargeScreenBridge = true
+            usingSystemSettings = true
             removeOverlayOnly()
             systemSettingsFallback.enableGravityAlignedPassThrough(alignedOrientation)
         } else {
             applyOrientation(alignedOrientation)
-        }
-    }
-
-    override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
-        cancelPendingBridgeRelease()
-        val geometry = displayGeometryReader.read()
-        // On unfolded large screens (>=600dp), Android blocks overlay orientation; USER_ROTATION works natively.
-        if (shouldBridgeToSystemSettings(geometry)) {
-            usingLargeScreenBridge = true
-            systemSettingsFallback.applyOrientation(orientation)
-            removeOverlayOnly()
-            return
-        }
-        // On outer/slab screens (<600dp), explicit per-app ForceFixed rules MUST override games/apps
-        // declaring sensorLandscape or portrait — attach overlay even for PORTRAIT (0°) when permitted.
-        if (!hasPermission()) {
-            if (systemSettingsFallback.hasPermission()) {
-                usingLargeScreenBridge = true
-                systemSettingsFallback.applyOrientation(orientation)
-            }
-            return
-        }
-        if (systemSettingsFallback.hasPermission()) {
-            usingLargeScreenBridge = true
-            systemSettingsFallback.applyOrientation(orientation)
-        }
-        val targetActivityOrient = geometry.toActivityOrientation(orientation)
-        runOnMain {
-            val view = overlayView
-            val params = layoutParams
-            val wm = activeWindowManager
-            if (view == null || params == null || wm == null) {
-                attachOverlayOnMain(targetActivityOrient)
-            } else if (params.screenOrientation != targetActivityOrient) {
-                params.screenOrientation = targetActivityOrient
-                runCatching { wm.updateViewLayout(view, params) }
-                    .onFailure {
-                        removeOverlayOnMain()
-                        attachOverlayOnMain(targetActivityOrient)
-                    }
-            }
         }
     }
 
@@ -244,46 +164,38 @@ class OverlayRotationController(
      * [systemSettingsFallback] state owned by [SystemSettingsRotationController].
      */
     fun withdrawOverlayIfAttached() {
-        cancelPendingBridgeRelease()
         if (overlayView != null) {
             removeOverlayOnly()
         }
     }
 
     override fun forceSystemAutoRotate() {
-        cancelPendingBridgeRelease()
-        removeOverlayOnly()
         if (systemSettingsFallback.hasPermission()) {
-            usingLargeScreenBridge = true
+            usingSystemSettings = true
             systemSettingsFallback.forceSystemAutoRotate()
+            removeOverlayOnly()
         } else if (hasPermission()) {
-            runOnMain {
-                attachOverlayOnMain(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR)
-            }
+            showOverlay(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR)
         }
     }
 
     override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
-        cancelPendingBridgeRelease()
         removeOverlayOnly()
-        usingLargeScreenBridge = false
+        usingSystemSettings = false
         systemSettingsFallback.onFoldProfileChanged(newProfile)
     }
 
     override fun yieldToSystem() {
-        cancelPendingBridgeRelease()
         removeOverlayOnly()
-        if (usingLargeScreenBridge) {
-            usingLargeScreenBridge = false
+        if (usingSystemSettings) {
+            usingSystemSettings = false
             systemSettingsFallback.yieldToSystem()
         }
     }
 
     override fun release() {
-        cancelPendingBridgeRelease()
-        attached = false
         removeOverlayOnly()
-        usingLargeScreenBridge = false
+        usingSystemSettings = false
         systemSettingsFallback.release()
     }
 
@@ -328,10 +240,8 @@ class OverlayRotationController(
             val display = displayGeometryReader.defaultDisplay()
             if (display != null) {
                 val winCtx = runCatching {
-                    context.createWindowContext(
-                        display,
-                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                        null
+                    context.createDisplayContext(display).createWindowContext(
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null
                     )
                 }.getOrNull()
                 if (winCtx != null) {
@@ -362,20 +272,11 @@ class OverlayRotationController(
         }
     }
 
-    private fun cancelPendingBridgeRelease() {
-        pendingBridgeRelease?.let { mainHandler.removeCallbacks(it) }
-        pendingBridgeRelease = null
-    }
-
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
         } else {
             mainHandler.post(block)
         }
-    }
-
-    companion object {
-        private const val BRIDGE_OVERLAP_RELEASE_MS = 200L
     }
 }

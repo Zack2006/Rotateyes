@@ -1,45 +1,38 @@
 package dev.rotateyes.service
 
-import android.Manifest
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Bundle
-import androidx.core.content.ContextCompat
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.ui.MainActivity
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
-/**
- * Invisible zero-animation trampoline activity used on Android 14+ to satisfy the
- * "while-in-use" foreground requirement when starting FOREGROUND_SERVICE_TYPE_CAMERA
- * from Quick Settings Tile or Recovery Notification.
- */
-class ForegroundTrampolineActivity : Activity() {
+/** Start a while-in-use camera service only while this tile/recovery activity is visible. */
+class ForegroundTrampolineActivity : ComponentActivity() {
+    private var startJob: Job? = null
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        val container = (application as RotateyesApplication).container
-        val hasCamera = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        val hasRotationPerm = container.getControllerForMode(container.settings.value.rotationMode).hasPermission()
-
-        if (hasCamera && hasRotationPerm) {
-            SmartRotateService.startFromForeground(this)
-        } else {
-            // Missing required permission -> bring user to MainActivity permission setup
-            startActivity(
-                Intent(this, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            )
+    override fun onResume() {
+        super.onResume()
+        startJob = lifecycleScope.launch {
+            val container = (application as RotateyesApplication).container
+            val settings = container.awaitSettings()
+            if (settings == null || !SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)) {
+                startActivity(
+                    Intent(this@ForegroundTrampolineActivity, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                )
+            }
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
+    }
 
-        finish()
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
+    override fun onPause() {
+        startJob?.cancel()
+        super.onPause()
     }
 
     companion object {

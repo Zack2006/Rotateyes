@@ -3,18 +3,17 @@ package dev.rotateyes.camera
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
-import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.DisplayMetrics
-import android.view.Display
 import dev.rotateyes.core.camera.FoldableCameraSelector
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FrontCameraInfo
+import dev.rotateyes.rotation.DisplayGeometryReader
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -23,17 +22,28 @@ import java.util.concurrent.atomic.AtomicLong
  * (selfie camera, face payment / KYC liveness, WeChat/Zoom video calls) while cleanly filtering
  * out Rotateyes's own brief one-shot captures.
  */
-class CameraAvailabilityTracker(private val context: Context) {
+class CameraAvailabilityTracker(context: Context) {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    private val geometryReader = DisplayGeometryReader(context)
+
+    // Characteristics may change with posture (especially SENSOR_ORIENTATION on API 32+).
+    // Keep only the current profile's immutable metadata. Never cache availability or failed reads.
+    private class MetadataCache(val profile: DisplayFoldProfile) {
+        val byId = ConcurrentHashMap<String, Metadata>()
+    }
+
+    private class Metadata(val front: FrontCameraInfo?)
+
+    @Volatile
+    private var metadataCache: MetadataCache? = null
 
     private val availabilityById = ConcurrentHashMap<String, Boolean>()
     private val learnedWinnerByProfile = ConcurrentHashMap<DisplayFoldProfile, String>()
     private var registered = false
 
     // Isolate Rotateyes's own capture window so AvailabilityCallback never misclassifies it as external usage
-    private val selfCaptureActive = AtomicBoolean(false)
+    private val selfCaptureCount = AtomicInteger(0)
     private val selfCaptureEndedAtMs = AtomicLong(0L)
     private val externalBusyState = AtomicBoolean(false)
 
@@ -48,11 +58,13 @@ class CameraAvailabilityTracker(private val context: Context) {
 
     private val callback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
+            if (!registered) return
             availabilityById[cameraId] = true
             evaluateExternalBusyTransition()
         }
 
         override fun onCameraUnavailable(cameraId: String) {
+            if (!registered) return
             availabilityById[cameraId] = false
             evaluateExternalBusyTransition()
         }
@@ -60,8 +72,10 @@ class CameraAvailabilityTracker(private val context: Context) {
 
     fun start() {
         if (registered) return
+        metadataCache = null
         availabilityById.clear()
         externalBusyState.set(false)
+        selfCaptureEndedAtMs.set(0L)
         cameraManager.registerAvailabilityCallback(callback, mainHandler)
         registered = true
     }
@@ -69,9 +83,11 @@ class CameraAvailabilityTracker(private val context: Context) {
     fun stop() {
         pendingPostCaptureRecheck?.let { mainHandler.removeCallbacks(it) }
         pendingPostCaptureRecheck = null
+        settingsProvider = { AppSettings() }
         if (!registered) return
         runCatching { cameraManager.unregisterAvailabilityCallback(callback) }
         registered = false
+        metadataCache = null
         availabilityById.clear()
         externalBusyState.set(false)
     }
@@ -79,12 +95,12 @@ class CameraAvailabilityTracker(private val context: Context) {
     fun markSelfCaptureStarted() {
         pendingPostCaptureRecheck?.let { mainHandler.removeCallbacks(it) }
         pendingPostCaptureRecheck = null
-        selfCaptureActive.set(true)
+        selfCaptureCount.incrementAndGet()
     }
 
     fun markSelfCaptureEnded() {
         selfCaptureEndedAtMs.set(SystemClock.elapsedRealtime())
-        selfCaptureActive.set(false)
+        if (selfCaptureCount.decrementAndGet() != 0 || !registered) return
         // After the self-capture grace window expires, re-sync external busy state so a release event
         // that arrived during the grace window can NEVER leave externalBusyState stuck true!
         val recheck = Runnable {
@@ -96,7 +112,7 @@ class CameraAvailabilityTracker(private val context: Context) {
     }
 
     private fun isWithinSelfCaptureGraceWindow(): Boolean {
-        if (selfCaptureActive.get()) return true
+        if (selfCaptureCount.get() > 0) return true
         val endedAt = selfCaptureEndedAtMs.get()
         if (endedAt == 0L) return false
         return (SystemClock.elapsedRealtime() - endedAt) < SELF_CAPTURE_GRACE_MS
@@ -116,72 +132,50 @@ class CameraAvailabilityTracker(private val context: Context) {
     /**
      * Dynamically enumerates every openable front-facing camera currently exposed by Camera2.
      */
-    fun listFrontCameras(): List<FrontCameraInfo> {
+    fun listFrontCameras(): List<FrontCameraInfo> = listFrontCameras(currentDisplayProfile())
+
+    private fun listFrontCameras(profile: DisplayFoldProfile): List<FrontCameraInfo> {
+        val cache = metadataCache?.takeIf { it.profile == profile }
+            ?: MetadataCache(profile).also { metadataCache = it }
         return runCatching {
             cameraManager.cameraIdList.mapNotNull { id ->
-                val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
-                    ?: return@mapNotNull null
-                if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_FRONT) {
-                    return@mapNotNull null
-                }
-                val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
-                val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                FrontCameraInfo(
-                    id = id,
-                    sensorOrientationDeg = sensorOrient,
-                    isAvailable = availabilityById[id] ?: true,
-                    pixelArrayWidth = activeRect?.width() ?: 0,
-                    pixelArrayHeight = activeRect?.height() ?: 0
-                )
+                val info = runCatching {
+                    cache.byId.getOrPut(id) {
+                        val chars = cameraManager.getCameraCharacteristics(id)
+                        if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_FRONT) {
+                            return@getOrPut Metadata(null)
+                        }
+                        val rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                        Metadata(
+                            FrontCameraInfo(
+                                id = id,
+                                sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270,
+                                isAvailable = true,
+                                pixelArrayWidth = rect?.width() ?: 0,
+                                pixelArrayHeight = rect?.height() ?: 0
+                            )
+                        )
+                    }.front
+                }.getOrNull() ?: return@mapNotNull null
+                if (availabilityById[id] == false) info.copy(isAvailable = false) else info
             }
         }.getOrDefault(emptyList())
     }
 
-    @Suppress("DEPRECATION")
-    fun currentDisplayGeometry(): dev.rotateyes.core.display.DisplayGeometry {
-        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
-            ?: return dev.rotateyes.core.display.DisplayGeometry.fromMetrics(
-                1080,
-                2400,
-                2.75f,
-                android.view.Surface.ROTATION_0
-            )
-        val metrics = DisplayMetrics()
-        display.getRealMetrics(metrics)
-        return dev.rotateyes.core.display.DisplayGeometry.fromMetrics(
-            widthPx = metrics.widthPixels,
-            heightPx = metrics.heightPixels,
-            density = metrics.density,
-            surfaceRotation = display.rotation
-        )
-    }
+    fun currentDisplayGeometry() = geometryReader.read()
 
-    fun currentDisplayProfile(): DisplayFoldProfile = currentDisplayGeometry().foldProfile
+    fun currentDisplayProfile(): DisplayFoldProfile = geometryReader.currentFoldProfile()
 
     fun isFrontCameraAvailable(settings: AppSettings = AppSettings()): Boolean {
-        val fronts = listFrontCameras()
-        if (fronts.isEmpty()) return false
         val profile = currentDisplayProfile()
-        val pinned = pinnedIdFor(settings, profile)
-        if (pinned.isNotBlank()) {
-            val match = fronts.firstOrNull { it.id == pinned }
-            if (match != null) return match.isAvailable
-        }
-        val learned = learnedWinnerByProfile[profile]
-        if (learned != null) {
-            val match = fronts.firstOrNull { it.id == learned }
-            if (match != null && match.isAvailable) return true
-        }
-        // Fallback: on foldables, if the learned camera for a profile is temporarily marked
-        // unavailable during a panel swap while another front camera IS available, stay openable!
-        return fronts.any { it.isAvailable }
+        return FoldableCameraSelector.hasAvailableCamera(listFrontCameras(profile), pinnedIdFor(settings, profile))
     }
 
     fun getRankedFrontCameras(
         settings: AppSettings,
         profile: DisplayFoldProfile = currentDisplayProfile()
     ): List<FrontCameraInfo> {
-        val fronts = listFrontCameras()
+        val fronts = listFrontCameras(profile)
         val pinned = pinnedIdFor(settings, profile)
         val learned = learnedWinnerByProfile[profile]
         val oppositeProfile = if (profile == DisplayFoldProfile.INNER_UNFOLDED) {

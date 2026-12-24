@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,6 +25,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,6 +79,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        selectedTab = savedInstanceState?.getInt("selectedTab") ?: 0
         container = (application as RotateyesApplication).container
         refreshPermissions()
 
@@ -89,6 +92,15 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            // Prevent the system recents thumbnail and screen capture from persisting a face frame.
+            if (selectedTab == 1) {
+                DisposableEffect(window) {
+                    val secure = WindowManager.LayoutParams.FLAG_SECURE
+                    val alreadySecure = window.attributes.flags and secure != 0
+                    window.addFlags(secure)
+                    onDispose { if (!alreadySecure) window.clearFlags(secure) }
+                }
+            }
             RotateyesTheme {
                 RotateyesAppScaffold(
                     container = container,
@@ -97,6 +109,7 @@ class MainActivity : ComponentActivity() {
                     onSelectTab = { newTab ->
                         if (selectedTab == 1 && newTab != 1) {
                             container.stateMachine.clearDebugPreview()
+                            container.endDiagnosticSession()
                         }
                         selectedTab = newTab
                     },
@@ -116,30 +129,12 @@ class MainActivity : ComponentActivity() {
                             requestNotificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     },
-                    onRequestWriteSettings = {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                                Uri.parse("package:$packageName")
-                            )
-                        )
-                    },
-                    onRequestOverlay = {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:$packageName")
-                            )
-                        )
-                    },
+                    onRequestWriteSettings = { openPermissionSettings(Settings.ACTION_MANAGE_WRITE_SETTINGS) },
+                    onRequestOverlay = { openPermissionSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION) },
                     onRequestBatteryExemption = {
-                        @Suppress("BatteryLife")
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:$packageName")
-                            )
-                        )
+                        // Let users review the system list when they have background issues.
+                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        if (runCatching { startActivity(intent) }.isFailure) openAppDetailsSettings()
                     },
                     onRequestAutoStart = { openOemAutoStartSettings() },
                     onRequestAccessibilityGuard = { openAccessibilitySettings() },
@@ -156,9 +151,16 @@ class MainActivity : ComponentActivity() {
         applyExcludeFromRecents(container.settings.value.excludeFromRecentsEnabled)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("selectedTab", selectedTab)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onStop() {
         // Immediately scrub and drop any RAM-only diagnostic preview image when app goes to background
         container.stateMachine.clearDebugPreview()
+        // Applying a diagnostic orientation can itself recreate this Activity.
+        if (selectedTab == 1 && !isChangingConfigurations) container.endDiagnosticSession()
         super.onStop()
     }
 
@@ -261,6 +263,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openPermissionSettings(action: String) {
+        val intent = Intent(action, Uri.parse("package:$packageName"))
+        if (runCatching { startActivity(intent) }.isSuccess) return
+        // Some ROMs expose only the global permission management screen.
+        if (runCatching { startActivity(Intent(action)) }.isFailure) openAppDetailsSettings()
+    }
+
     private fun openAppDetailsSettings() {
         runCatching {
             startActivity(
@@ -269,6 +278,8 @@ class MainActivity : ComponentActivity() {
                     Uri.parse("package:$packageName")
                 )
             )
+        }.onFailure {
+            Toast.makeText(this, "请在系统设置中查找 Rotateyes 并手动授权", Toast.LENGTH_LONG).show()
         }
     }
 

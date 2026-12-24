@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -21,11 +22,11 @@ struct PreprocessedFrame {
  */
 PreprocessedFrame preprocessYuvToRotatedBgr(
     const uint8_t* yPlane,
-    size_t ySize,
+    std::size_t ySize,
     const uint8_t* uPlane,
-    size_t uSize,
+    std::size_t uSize,
     const uint8_t* vPlane,
-    size_t vSize,
+    std::size_t vSize,
     int srcWidth,
     int srcHeight,
     int yRowStride,

@@ -401,6 +401,23 @@ class DisplayGeometryTest {
     }
 
     @Test
+    fun perAppRuleCodec_doesNotWidenInvalidScopesOrCarryStaleScopesAcrossDuplicates() {
+        val (rules, scopes) = PerAppRuleCodec.decodeWithScopes(
+            """
+                a=FORCE_PORTRAIT@OUTER_ONLY
+                a=SYSTEM_NATIVE
+                b=FORCE_PORTRAIT@INNER_ONLY
+                b=LOCK_CURRENT@BOTH
+                c=LOCK_CURRENT@UNKNOWN
+                d=LOCK_CURRENT@
+                e=FORCE_LANDSCAPE_LEFT@INNER_ONLY@OUTER_ONLY
+            """.trimIndent()
+        )
+        assertEquals(mapOf("a" to AppRotationRule.SYSTEM_NATIVE, "b" to AppRotationRule.LOCK_CURRENT), rules)
+        assertTrue(scopes.isEmpty())
+    }
+
+    @Test
     fun launcherGuardPolicy_respectsSchemeARuleScreenScope() {
         // OUTER_ONLY rule applies on outer screen, falls back to DEFAULT (None) on unfolded inner screen
         assertEquals(
@@ -440,5 +457,13 @@ class DisplayGeometryTest {
                 isNaturalLandscape = true
             )
         )
+    }
+
+    @Test
+    fun fixedRuleStatusUsesPanelOrientationAndWinsOverStaleFaceStatus() {
+        val fixed = EffectiveForegroundOverride.ForceFixed(ScreenOrientation.PORTRAIT)
+        assertEquals("应用规则(横屏 0°)", fixed.controlLabel(ScreenOrientation.LANDSCAPE, true, true, true))
+        assertEquals("应用规则(竖屏 0°)", fixed.controlLabel(ScreenOrientation.LANDSCAPE, false, false, false))
+        assertEquals("系统接管", EffectiveForegroundOverride.None.controlLabel(ScreenOrientation.PORTRAIT, false, true, false))
     }
 }

@@ -258,7 +258,7 @@ object CoordinateMapper {
         flatZRatio: Float = 0.88f
     ): GravityReading {
         val mag = sqrt(gx * gx + gy * gy + gz * gz)
-        if (mag < 1e-3f) {
+        if (!mag.isFinite() || mag < 1e-3f) {
             return GravityReading(isFlat = true, continuousCcwDeg = null, proposedOrientation = null)
         }
         if (abs(gz) / mag > flatZRatio) {
@@ -277,24 +277,29 @@ object CoordinateMapper {
             )
         }
 
-        val allowed = buildList {
-            add(ScreenOrientation.PORTRAIT)
-            add(ScreenOrientation.LANDSCAPE)
-            add(ScreenOrientation.REVERSE_LANDSCAPE)
-            if (allowReversePortrait) add(ScreenOrientation.REVERSE_PORTRAIT)
-        }
-
         val maxSnapDist = (90f - switchThresholdDeg).coerceIn(15f, 45f)
-        val best = allowed.minBy { ScreenOrientation.angularDistance(alphaCcw, it.degrees.toFloat()) }
-        val bestDist = ScreenOrientation.angularDistance(alphaCcw, best.degrees.toFloat())
-
-        val proposed = if (bestDist <= maxSnapDist) best else currentOrientation
+        // Preserve tie ordering without allocating a candidate list on every sensor event.
+        var proposed = currentOrientation
+        var bestDist = Float.POSITIVE_INFINITY
+        for (candidate in GRAVITY_CANDIDATES) {
+            if (!allowReversePortrait && candidate == ScreenOrientation.REVERSE_PORTRAIT) continue
+            val distance = ScreenOrientation.angularDistance(alphaCcw, candidate.degrees.toFloat())
+            if (distance <= maxSnapDist && distance < bestDist) {
+                proposed = candidate
+                bestDist = distance
+            }
+        }
         return GravityReading(
             isFlat = false,
             continuousCcwDeg = alphaCcw,
             proposedOrientation = proposed
         )
     }
+
+    private val GRAVITY_CANDIDATES = arrayOf(
+        ScreenOrientation.PORTRAIT, ScreenOrientation.LANDSCAPE,
+        ScreenOrientation.REVERSE_LANDSCAPE, ScreenOrientation.REVERSE_PORTRAIT
+    )
 
     /**
      * Exact clockwise rotation angle to transform a raw unmirrored front-camera sensor frame

@@ -13,8 +13,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.6.3"
+        versionCode = 12
+        versionName = "0.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -45,8 +45,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign with debug key for V0.2 sideload testing when no release keystore is configured
-            signingConfig = signingConfigs.getByName("debug")
+            // Production builds stay unsigned until the release owner signs them.
+            // Explicit opt-in keeps the minified local sideload workflow available.
+            if (providers.gradleProperty("sideloadWithDebugKey").orNull == "true") {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"

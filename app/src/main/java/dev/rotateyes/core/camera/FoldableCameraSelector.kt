@@ -39,6 +39,15 @@ object FoldableCameraSelector {
         }
     }
 
+    /** A known, pinned but busy camera must not cause the other panel to be opened. */
+    fun hasAvailableCamera(cameras: List<FrontCameraInfo>, userPinnedId: String): Boolean {
+        if (userPinnedId.isNotBlank()) {
+            cameras.firstOrNull { it.id == userPinnedId }?.let { return it.isAvailable }
+        }
+        // A stored ID can disappear entirely on a different device or after a HAL update.
+        return cameras.any { it.isAvailable }
+    }
+
     /**
      * Ranks currently available front cameras for [profile] in order of probe priority:
      * 1. Explicit user-pinned camera ID (if configured and available)
@@ -56,8 +65,8 @@ object FoldableCameraSelector {
         learnedWinnerId: String? = null,
         knownOppositeWinnerId: String? = null
     ): List<FrontCameraInfo> {
+        if (!hasAvailableCamera(cameras, userPinnedId)) return emptyList()
         val available = cameras.filter { it.isAvailable }
-        if (available.isEmpty()) return emptyList()
         if (available.size == 1) return available
 
         val result = ArrayList<FrontCameraInfo>(available.size)

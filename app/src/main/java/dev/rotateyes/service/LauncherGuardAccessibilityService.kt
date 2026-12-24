@@ -18,14 +18,8 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * Optional ultra-lightweight foreground App & Launcher/Recents detector.
  *
- * Strict privacy & efficiency guarantees:
- * - `canRetrieveWindowContent="false"` enforced by Android OS: cannot read screen text,
- *   passwords, notifications, or any view tree.
- * - Listens ONLY to `TYPE_WINDOW_STATE_CHANGED` (0 polling, 0 background CPU while inside an app).
- * - Powers BOTH:
- *   1. Instant Home/Recents anti-glitch protection & <10ms app-open recovery;
- *   2. Per-app custom orientation rules & whitelist (works both alongside AI face rotation AND
- *      as a standalone 0-camera custom orientation utility when the AI switch is OFF).
+ * Does not request the view tree. Reads package and class names, and uses event hints
+ * only from the launcher and system UI to distinguish Recents. Never stores hint text.
  */
 class LauncherGuardAccessibilityService : AccessibilityService() {
 
@@ -51,31 +45,20 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        (application as? RotateyesApplication)?.container?.ensureInteractiveResumeIfNeeded()
         val type = event.eventType
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         if (pkg.isEmpty()) return
+        if (homePackages.isEmpty()) refreshHomePackages()
+        val systemWindow = pkg == "com.android.systemui" || pkg in homePackages
+        // Content/focus changes are high-volume. Filter them before reading any event
+        // text, allocating a class string or invoking the service health checks.
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !systemWindow) return
         val cls = event.className?.toString()
-
-        if (homePackages.isEmpty()) {
-            refreshHomePackages()
-        }
-
-        val hintText = if (pkg == "com.android.systemui" || pkg in homePackages || type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
-            buildString {
-                event.contentDescription?.let { append(it).append(' ') }
-                event.text?.forEach { append(it).append(' ') }
-            }.trim().takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
-
         // Fast-path filter: for non-window-state events, ONLY inspect explicit Home/Recents
         // transitions so normal in-app UI interactions incur near-zero CPU overhead and 0 false triggers.
         when (type) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Unit
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                if (pkg !in homePackages && pkg != "com.android.systemui") return
                 val clsLower = cls.orEmpty().lowercase()
                 val looksLikeRecentsOrHome = pkg in homePackages ||
                     clsLower.contains("recents") ||
@@ -87,7 +70,6 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 // Only catch QuickStep Recents overlays (e.g. HyperOS RecentsView / TaskStackView)
                 // that don't emit TYPE_WINDOW_STATE_CHANGED; ignore background home clock/widgets.
-                if (pkg !in homePackages && pkg != "com.android.systemui") return
                 val clsLower = cls.orEmpty().lowercase()
                 val isRecentsView = clsLower.contains("recents") ||
                     clsLower.contains("taskstack") ||
@@ -95,18 +77,19 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
                     clsLower.contains("overview")
                 if (!isRecentsView) return
             }
-            AccessibilityEvent.TYPE_ANNOUNCEMENT -> {
-                if (pkg !in homePackages && pkg != "com.android.systemui") return
-                val hintLower = hintText.orEmpty().lowercase()
-                val isRecentsOrHomeAnnouncement = hintLower.contains("最近任务") ||
-                    hintLower.contains("多任务") ||
-                    hintLower.contains("recents") ||
-                    hintLower.contains("overview") ||
-                    hintLower.contains("主屏幕") ||
-                    hintLower.contains("桌面")
-                if (!isRecentsOrHomeAnnouncement) return
-            }
+            AccessibilityEvent.TYPE_ANNOUNCEMENT -> Unit
             else -> return
+        }
+
+        val hintText = if (systemWindow) {
+            buildString {
+                event.contentDescription?.let { append(it).append(' ') }
+                event.text.forEach { append(it).append(' ') }
+            }
+        } else null
+        if (type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
+            val hint = hintText.orEmpty().lowercase()
+            if (HOME_OR_RECENTS_HINTS.none { hint.contains(it) }) return
         }
 
         val category = LauncherGuardPolicy.classifyWindow(
@@ -175,6 +158,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private val HOME_OR_RECENTS_HINTS = listOf("最近任务", "多任务", "recents", "overview", "主屏幕", "桌面")
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 

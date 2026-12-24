@@ -1,8 +1,11 @@
 package dev.rotateyes.core.fsm
 
+import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
@@ -10,6 +13,7 @@ import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.motion.MotionEvent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -25,8 +29,10 @@ class RotationStateMachineTest {
     private class FakePreconditions(
         var interactive: Boolean = true,
         var keyguardLocked: Boolean = false,
-        var cameraAvailable: Boolean = true
+        var cameraAvailable: Boolean = true,
+        var canWrite: Boolean = true
     ) : PreconditionChecker {
+        override fun canEnableSystemAutoRotate() = canWrite
         override fun isScreenInteractive(): Boolean = interactive
         override fun isKeyguardLocked(): Boolean = keyguardLocked
         override fun isFrontCameraAvailable(): Boolean = cameraAvailable
@@ -48,6 +54,191 @@ class RotationStateMachineTest {
         rightMouth = Point2D(85f, 110f),
         leftMouth = Point2D(115f, 110f)
     )
+
+    private fun matched(orientation: ScreenOrientation = ScreenOrientation.LANDSCAPE) =
+        ProbeExecutionResult(
+            sensorOrientationDeg = 270, captureMs = 100L, inferMs = 10L,
+            totalPasses = 4, meanLuma = 100f, usedLowLightBoost = false,
+            outcome = ProbeOutcome.FaceMatched(
+                orientation = orientation, detection = sampleFace(), residualRollDeg = 1f,
+                probePassIndex = 0, rotatedWidth = 240, rotatedHeight = 180, cwRotateDeg = 0
+            )
+        )
+
+    @Test
+    fun screenOff_cancelsInFlightCaptureAndDoesNotReviveMonitoring() = runTest {
+        var cancelled = false
+        val applied = mutableListOf<ScreenOrientation>()
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(this, {
+            try {
+                delay(1_000L)
+                matched()
+            } finally {
+                cancelled = true
+            }
+        }, applier(onApply = { applied += it }), pre)
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        assertEquals(ServiceState.CAPTURING, fsm.state.value)
+
+        pre.interactive = false
+        fsm.onScreenOff()
+        runCurrent()
+        assertTrue(cancelled)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(5_000L)
+        assertEquals(ServiceState.PAUSED_SCREEN_OFF, fsm.state.value)
+        assertTrue(applied.isEmpty())
+        assertNull(fsm.lastReport.value)
+
+        pre.interactive = true
+        fsm.onScreenUnlocked()
+        advanceTimeBy(1_001L)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), applied)
+    }
+
+    @Test
+    fun debugCaptureWhileInactive_preservesStateAndScrubsPreviewClearedMidCapture() = runTest {
+        val pixels = ByteArray(16) { 42 }
+        val fsm = RotationStateMachine(this, {
+            delay(100L)
+            matched().copy(debugRgbaBytes = pixels, debugWidth = 2, debugHeight = 2)
+        }, applier(), FakePreconditions())
+        fsm.markDegraded()
+        fsm.triggerManualProbe(TriggerReason.MANUAL_DEBUG, includeDebugImage = true)
+        runCurrent()
+        assertTrue(fsm.isDebugCaptureRunning.value)
+        assertEquals(ServiceState.DEGRADED, fsm.state.value)
+        fsm.clearDebugPreview()
+        advanceTimeBy(101L)
+        assertFalse(fsm.isDebugCaptureRunning.value)
+        assertEquals(ServiceState.DEGRADED, fsm.state.value)
+        assertEquals(TriggerReason.MANUAL_DEBUG, fsm.lastReport.value?.triggerReason)
+        assertNull(fsm.lastReport.value?.debugRgbaBytes)
+        assertEquals(0, fsm.lastReport.value?.debugWidth)
+        assertTrue(pixels.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun fixedRule_cancelsOldProbeAndSuppressesReleaseNotificationAndRetryProbes() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val applied = mutableListOf<ScreenOrientation>()
+        var yields = 0
+        val fsm = RotationStateMachine(this, {
+            reasons += it.reason
+            delay(100L)
+            matched()
+        }, applier({ applied += it }, { yields++ }), FakePreconditions())
+        fsm.updateSettings(AppSettings(perAppRules = mapOf("fixed" to AppRotationRule.FORCE_LANDSCAPE_RIGHT)))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        fsm.onForegroundAppChanged("fixed", false)
+        fsm.onExternalCameraBusyChanged(true)
+        fsm.onExternalCameraBusyChanged(false)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(5_000L)
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED), reasons)
+        assertEquals(listOf(ScreenOrientation.REVERSE_LANDSCAPE), applied)
+        assertEquals(0, yields)
+        assertNull(fsm.lastReport.value)
+        fsm.onForegroundAppChanged("normal", false)
+        assertEquals(1, yields)
+    }
+
+    @Test
+    fun externalCameraTakeover_discardsInFlightResultAndReleasesSubsequentRuleOnExit() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        var yields = 0
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(this, {
+            delay(100L)
+            matched()
+        }, applier({ applied += it }, { yields++ }), pre)
+        fsm.updateSettings(AppSettings(perAppRules = mapOf("fixed" to AppRotationRule.FORCE_LANDSCAPE_RIGHT)))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        pre.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(true)
+        advanceTimeBy(1_000L)
+        assertTrue(applied.isEmpty())
+        assertTrue(fsm.isYieldedToSystem.value)
+        assertEquals(1, yields)
+        assertTrue(fsm.lastReport.value?.outcome is ProbeOutcome.Skipped)
+        fsm.onForegroundAppChanged("fixed", false)
+        assertEquals(listOf(ScreenOrientation.REVERSE_LANDSCAPE), applied)
+        fsm.onForegroundAppChanged("normal", false)
+        assertEquals(2, yields)
+    }
+
+    @Test
+    fun overlayOnlyNeverClaimsNativePassThroughOrForcesAnOverlayOnHome() = runTest {
+        val locks = mutableListOf<ScreenOrientation>()
+        val fsm = RotationStateMachine(this, { matched() }, object : RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
+            override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) =
+                error("WRITE_SETTINGS is not granted")
+        }, FakePreconditions(canWrite = false))
+        fsm.updateSettings(AppSettings(outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("home", true)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.LANDSCAPE)
+        runCurrent()
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertTrue(locks.isEmpty())
+        fsm.onForegroundAppChanged("app", false)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
+    }
+
+    @Test
+    fun changingEngine_replaysPassThrough_andKeepLastPolicyActuallyLocksIt() = runTest {
+        val locks = mutableListOf<ScreenOrientation>()
+        var passThrough = 0
+        val fsm = RotationStateMachine(this, { matched() }, object : RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
+            override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { passThrough++ }
+        }, FakePreconditions())
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.LANDSCAPE)
+        runCurrent()
+        assertEquals(1, passThrough)
+        fsm.updateSettings(AppSettings(
+            outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY,
+            cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION
+        ))
+        assertEquals(2, passThrough)
+        fsm.onExternalCameraBusyChanged(true)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
+    }
+
+    @Test
+    fun passThroughDisabledDuringCapture_doesNotReenableAndChecksCameraOnlyOnce() = runTest {
+        var availabilityChecks = 0
+        val fsm = RotationStateMachine(this, {
+            delay(100L)
+            matched()
+        }, applier(), object : PreconditionChecker {
+            override fun isScreenInteractive() = true
+            override fun isKeyguardLocked() = false
+            override fun isFrontCameraAvailable(): Boolean {
+                availabilityChecks++
+                return true
+            }
+        })
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.LANDSCAPE)
+        runCurrent()
+        fsm.updateSettings(AppSettings(gravityAlignedPassThroughEnabled = false))
+        advanceTimeBy(101L)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertEquals(1, availabilityChecks)
+    }
 
     @Test
     fun gravityChange_sideLyingFaceMatchesPortrait_suppressesRotation() = runTest {
@@ -1557,7 +1748,7 @@ class RotationStateMachineTest {
 
         assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.FOLD_STATE_CHANGED), reasons)
         assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
-        assertEquals(ScreenOrientation.PORTRAIT, applied.last())
+        assertEquals("No stale inner-screen action on the cover", listOf(ScreenOrientation.PORTRAIT), applied)
     }
 
     @Test

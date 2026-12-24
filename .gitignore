@@ -9,3 +9,11 @@ third_party/ncnn-*.zip
 .idea/
 third_party/
 .kotlin/
+
+# Local signing material and APKs
+*.jks
+*.keystore
+*.p12
+keystore.properties
+*.apk
+*.apk.idsig

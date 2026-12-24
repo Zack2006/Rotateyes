@@ -236,8 +236,14 @@ enum class OuterRotationEngine(val labelZh: String, val descZh: String) {
     ),
     OVERLAY_APP_ONLY(
         labelZh = "应用内悬浮窗强锁（进阶）",
-        descZh = "可强掰竖屏应用横屏，进桌面与多任务自动撤除"
-    )
+        descZh = "可覆盖应用的方向限制，进桌面与多任务自动撤除"
+    );
+
+    fun hasRotationPermission(
+        isLargeScreen: Boolean,
+        writeSettingsGranted: Boolean,
+        overlayGranted: Boolean
+    ): Boolean = if (isLargeScreen || this == SYSTEM_COHERENT) writeSettingsGranted else overlayGranted
 }
 
 enum class OuterLauncherRecentsPolicy(val labelZh: String, val descZh: String) {

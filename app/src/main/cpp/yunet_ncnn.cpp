@@ -42,6 +42,7 @@ bool YuNetNcnnEngine::loadFromAssets(
     int numThreads
 ) {
     if (!assetManager || !paramPath || !binPath) return false;
+    loaded_ = false;
     net_.clear();
     configureOptions(numThreads);
     if (net_.load_param(assetManager, paramPath) != 0) {
@@ -62,6 +63,7 @@ bool YuNetNcnnEngine::loadFromFiles(
     int numThreads
 ) {
     if (!paramPath || !binPath) return false;
+    loaded_ = false;
     net_.clear();
     configureOptions(numThreads);
     if (net_.load_param(paramPath) != 0) {
@@ -97,7 +99,7 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     int topK
 ) const {
     std::vector<YuNetFace> results;
-    if (!loaded_ || !bgr || width <= 0 || height <= 0) {
+    if (!loaded_ || !bgr || width <= 0 || height <= 0 || topK <= 0) {
         return results;
     }
 
@@ -107,6 +109,7 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
 
     // YuNet expects float32 BGR in [0, 255] with no mean/std normalization
     ncnn::Mat in = ncnn::Mat::from_pixels(bgr, ncnn::Mat::PIXEL_BGR, width, height);
+    if (in.empty()) return results;
     ncnn::Mat inPad;
     if (padW != width || padH != height) {
         ncnn::copy_make_border(
@@ -124,7 +127,7 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     }
 
     ncnn::Extractor ex = net_.create_extractor();
-    ex.input("in0", inPad);
+    if (inPad.empty() || ex.input("in0", inPad) != 0) return results;
 
     std::vector<YuNetFace> candidates;
     for (int sIdx = 0; sIdx < 3; ++sIdx) {
@@ -139,7 +142,8 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
         const int rows = padH / stride;
         const int anchors = rows * cols;
 
-        if (clsMat.h < anchors || objMat.h < anchors || bboxMat.h < anchors || kpsMat.h < anchors) {
+        if (clsMat.h < anchors || objMat.h < anchors || bboxMat.h < anchors || kpsMat.h < anchors ||
+            clsMat.w < 1 || objMat.w < 1 || bboxMat.w < 4 || kpsMat.w < 10) {
             continue;
         }
 
@@ -150,13 +154,16 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
                 const float clsScore = std::clamp(clsMat.row(idx)[0], 0.0f, 1.0f);
                 const float objScore = std::clamp(objMat.row(idx)[0], 0.0f, 1.0f);
                 const float score = std::sqrt(clsScore * objScore);
-                if (score < scoreThreshold) continue;
+                if (!std::isfinite(score) || score < scoreThreshold) continue;
 
                 const float* bRow = bboxMat.row(idx);
                 const float cx = (static_cast<float>(c) + bRow[0]) * stride;
                 const float cy = (static_cast<float>(r) + bRow[1]) * stride;
                 const float w = std::exp(bRow[2]) * stride;
                 const float h = std::exp(bRow[3]) * stride;
+
+                if (!std::isfinite(cx) || !std::isfinite(cy) ||
+                    !std::isfinite(w) || !std::isfinite(h) || w <= 0.f || h <= 0.f) continue;
 
                 YuNetFace face;
                 face.x = cx - w * 0.5f;
@@ -170,7 +177,9 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
                     face.landmarks[2 * n] = (kRow[2 * n] + static_cast<float>(c)) * stride;
                     face.landmarks[2 * n + 1] = (kRow[2 * n + 1] + static_cast<float>(r)) * stride;
                 }
-                candidates.push_back(face);
+                if (std::all_of(face.landmarks, face.landmarks + 10, [](float value) {
+                    return std::isfinite(value);
+                })) candidates.push_back(face);
             }
         }
     }

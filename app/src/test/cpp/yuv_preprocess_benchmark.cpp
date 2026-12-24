@@ -1,0 +1,33 @@
+// Build from the project root. For an older revision replace the last .cpp with that revision's copy.
+// g++ -std=c++17 -O3 -include cstddef app/src/test/cpp/yuv_preprocess_benchmark.cpp app/src/main/cpp/yuv_preprocess.cpp -o yuv_bench
+// Compare median process CPU time over multiple alternating runs on the same host.
+// This measures only preprocessing. Android camera latency and model inference are excluded.
+#include "../../main/cpp/yuv_preprocess.h"
+#include <cstdio>
+#include <ctime>
+
+int main() {
+    constexpr int stride = 336, height = 240;
+    std::vector<uint8_t> y(stride * height), u(stride * height / 2), v(stride * height / 2);
+    for (size_t i = 0; i < y.size(); ++i) y[i] = i * 47;
+    for (size_t i = 0; i < u.size(); ++i) {
+        u[i] = i * 29;
+        v[i] = i * 7;
+    }
+
+    unsigned long long checksum = 0;
+    const auto start = std::clock();
+    for (int i = 0; i < 100; ++i) {
+        for (int rotation : {0, 90, 180, 270}) {
+            const auto frame = rotateyes::preprocessYuvToRotatedBgr(
+                y.data(), y.size(), u.data(), u.size(), v.data(), v.size(),
+                320, height, stride, stride, 2, rotation, 256, false, true, false
+            );
+            if (frame.rgba.empty()) return 1;
+            checksum += frame.rgba[(i * 628 + rotation * 88) % frame.rgba.size()] + frame.meanLuma;
+        }
+    }
+    const double totalMs = (std::clock() - start) * 1e3 / CLOCKS_PER_SEC;
+    std::printf("%.1f ms per 400 conversions, checksum %llu\n", totalMs, checksum);
+    return checksum == 100747 ? 0 : 1;
+}

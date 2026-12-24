@@ -1,9 +1,10 @@
 package dev.rotateyes.service
 
 import android.app.PendingIntent
-import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import androidx.core.service.quicksettings.PendingIntentActivityWrapper
+import androidx.core.service.quicksettings.TileServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.RotateyesApplication
 
@@ -31,9 +32,7 @@ class SmartRotateTileService : TileService() {
             SmartRotateService.stop(this)
             qsTile?.let { tile ->
                 tile.state = Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "已关闭"
-                }
+                tile.subtitle = "已关闭"
                 tile.updateTile()
             }
             return
@@ -41,18 +40,10 @@ class SmartRotateTileService : TileService() {
 
         val launchStart = Runnable {
             val trampoline = ForegroundTrampolineActivity.createStartIntent(this)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pending = PendingIntent.getActivity(
-                    this,
-                    100,
-                    trampoline,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                )
-                startActivityAndCollapse(pending)
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(trampoline)
-            }
+            TileServiceCompat.startActivityAndCollapse(
+                this,
+                PendingIntentActivityWrapper(this, 100, trampoline, PendingIntent.FLAG_UPDATE_CURRENT, false)
+            )
         }
 
         if (isLocked) {
@@ -69,13 +60,13 @@ class SmartRotateTileService : TileService() {
         val active = container.isServiceActive()
         tile.label = getString(R.string.tile_label)
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = when {
-                !active -> "已关闭"
-                container.stateMachine.isYieldedToSystem.value -> "系统接管"
-                else -> container.stateMachine.currentOrientation.value.shortLabel
-            }
-        }
+        val fsm = container.stateMachine
+        tile.subtitle = if (!active) "已关闭" else fsm.activeForegroundOverride.value.controlLabel(
+            fsm.currentOrientation.value,
+            container.currentDisplayGeometry().isNaturalLandscape,
+            fsm.isYieldedToSystem.value,
+            fsm.isGravityPassThroughActive.value
+        )
         tile.updateTile()
     }
 }
