@@ -1,20 +1,35 @@
 # 更新日志
 
+## 0.8.1-beta · 2026-12-24
+
+基于 `0.8.0-beta` 迭代，版本码升至 **14**（沿用同一永久 RSA-4096 正式签名密钥，支持直接覆盖升级）。
+
+### 自启动恢复与控制中心磁贴修复
+- **修复控制中心磁贴“假亮”不同步**：移除 `SmartRotateTileService` 的 `ACTIVE_TILE=true` 静态缓存标记，改为标准被动实时监听；每次下拉控制中心都会读取服务真实运行状态，重启或被系统深度省电清理后绝不再显示虚假亮起状态，并清晰区分 `已暂停 · 点此恢复` 与 `已关闭`。
+- **修复重启 / 退出深度省电后无法自动拉起**：
+  - 持久化用户总开关意愿（`serviceDesiredEnabled`），仅手动关闭时才置为关闭，重启或被系统强杀均保留开启意愿；
+  - 新增 `BootRecoveryReceiver`（监听 `BOOT_COMPLETED` 与 `MY_PACKAGE_REPLACED`，新增标准开机普通权限 `RECEIVE_BOOT_COMPLETED`，依然严格保持零网络/零存储/零应用列表权限）与无障碍服务重连恢复钩子；
+  - 亮屏解锁且具备无障碍或悬浮窗后台豁免时，自动弹出 0 动画全透明 `ForegroundTrampolineActivity` 无感拉起相机前台服务（锁屏期间先挂一次性解锁监听，解锁瞬间自动触发）；若被国产 ROM（如未开「后台弹出界面」）静默拦截，1.5 秒复核后自动发送不重复打扰的一键恢复通知；
+  - 长按磁贴或直接打开主界面 `MainActivity` 时，若此前总开关处于开启状态且权限齐全，自动恢复监听，无需再次手动开启。
+
+### 开源合规与文档完善
+- **全量 GPL-3.0 合规归档**：全部 54 个第一方源码与脚本统一补充 `SPDX-License-Identifier: GPL-3.0-only` 与版权声明头；新增 `THIRD_PARTY_LICENSES.md` 完整归档所有第三方依赖与模型（MIT / BSD-3-Clause / Apache-2.0）版权与 GPL-3.0 兼容性审计清单。
+- **双语文档与首页视觉升级**：新增高分矢量图标 `docs/assets/logo.svg` 与完整英文版 `README_EN.md`，并在首页底部维护直链下载区。
+
+---
+
 ## 0.8.0-beta · 2026-12-24
 
-首个公开 **GitHub Release（公开测试版）**，基于 `0.7.0` 全量工程审计优化，版本码升至 **13**，并正式启用永久 RSA-4096 发布签名密钥（APK Signature Scheme v2/v3，有效期至 2076 年）。
-
-> **升级提示**：此前安装了内部测试版（`≤ 0.6.3`，使用调试密钥签名）的设备，首次升级到 `0.8.0-beta` 需先卸载旧版；从 `0.8.0-beta` 起后续所有版本（`0.8.1-beta`、`0.8.2-beta`…）均可直接覆盖升级。
+基于 `0.7.0` 全量工程审计优化，版本码升至 **13**，正式启用永久 RSA-4096 发布签名密钥（APK Signature Scheme v2/v3，有效期至 2076 年）。
 
 ### 修复与完善
 - **修复深睡后传感器时钟域错位导致的假死风险**：`GravityMonitor` 严格分离 `SystemClock.elapsedRealtime()`（`CLOCK_BOOTTIME`，用于活性心跳与传感器新鲜度）与硬件 `SensorEvent.timestamp`（部分 OEM Sensor Hub 使用 `CLOCK_MONOTONIC`），彻底避免手机深睡后误丢全部传感器回调或触发看门狗循环重启；放宽静置批处理场景下的四元数/陀螺仪有效窗口。
 - **优化诊断页防截屏体验**：仅在真机诊断页实际展示内存人脸预览图时开启 `FLAG_SECURE`；未抓拍或销毁预览帧后自动放行截屏，便于用户截取传感器与四向得分文本反馈问题。
 - **改进验证脚本兼容性**：`scripts/verify.sh` 自动探测 SDK 35 / 最新版 `build-tools` 中的 `aapt2` 与 `zipalign`，并纳入 16 KiB 页对齐校验。
 
-### 正式签名、发布工程与开源合规
+### 正式签名与发布工程
 - **Scheme A 正式签名链路**：`app/build.gradle.kts` 支持通过环境变量（`ROTATEYES_KEYSTORE_*`）或未纳入版本控制的 `keystore.properties` 自动正式签名；未配置密钥时默认输出未签名 Release 包（兼容外部开源贡献者验证），仍保留 `-PsideloadWithDebugKey=true` 调试侧载选项。
 - **自动化 CI 与发布工作流**：新增 `.github/workflows/release.yml`，主干提交自动执行 C++ ASan/UBSan、JVM 单元测试、Android Lint、权限与 16 KiB 对齐检查；推送 `v*` 标签自动完成正式签名并发布为 GitHub `Latest` Release。
-- **开源合规归档（`GPL-3.0-only`）**：全量第一方源码统一添加 `SPDX-License-Identifier: GPL-3.0-only` 与版权声明头，并新增 `THIRD_PARTY_LICENSES.md` 完整归档所有第三方依赖与模型（MIT / BSD-3-Clause / Apache-2.0）版权与兼容性说明。
 
 ---
 

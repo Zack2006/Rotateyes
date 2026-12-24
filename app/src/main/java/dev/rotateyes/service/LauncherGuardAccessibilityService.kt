@@ -17,6 +17,7 @@ import dev.rotateyes.core.display.WindowCategory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Optional ultra-lightweight foreground App & Launcher/Recents detector.
@@ -38,6 +39,11 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         lastReportedPkg = null
         lastReportedCategory = null
         _isRunning.value = true
+        val app = application as? RotateyesApplication ?: return
+        app.container.appScope.launch {
+            app.container.awaitSettings()
+            app.container.attemptAutoRecovery(reason = "accessibility_connected")
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -103,6 +109,11 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         )
         if (category == WindowCategory.IGNORE) return
 
+        val app = application as? RotateyesApplication
+        if (app != null && app.container.needsAutoRecoveryFastCheck()) {
+            app.container.attemptAutoRecovery(reason = "accessibility_window")
+        }
+
         if (lastReportedPkg == pkg && lastReportedCategory == category) return
         lastReportedPkg = pkg
         lastReportedCategory = category
@@ -116,8 +127,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
         _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
 
-        val app = application as? RotateyesApplication ?: return
-        app.container.onForegroundAppChanged(packageName = pkg, windowCategory = category)
+        app?.container?.onForegroundAppChanged(packageName = pkg, windowCategory = category)
     }
 
     override fun onInterrupt() = Unit

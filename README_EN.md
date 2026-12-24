@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk">Direct APK</a> ·
     <a href="#download">Download</a> ·
     <a href="#features">Features</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
@@ -25,7 +25,7 @@
 </div>
 
 > [!NOTE]
-> **Current Public Beta: [v0.8.0-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — Verified end-to-end on real devices including Xiaomi 18 Fold (HyperOS / Android 17), with ongoing multi-device and OEM ROM refinement. Starting from `v0.8.0-beta`, all releases are signed with our permanent release key for seamless in-place upgrades.
+> **Current Public Beta: [v0.8.1-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — Verified end-to-end on real devices including Xiaomi 18 Fold (HyperOS / Android 17), with ongoing multi-device and OEM ROM refinement. All public releases are signed with the same permanent release key for seamless in-place upgrades.
 
 ## How It Works
 
@@ -48,7 +48,7 @@ flowchart LR
 | **Coherent System & Video Fullscreen** | Defaults to the zero-overlay native `USER_ROTATION` channel so cover-screen launchers never overlap and recents animations stay seamless. Automatically enables native auto-rotate when face and gravity agree (smooth fullscreen in Bilibili/YouTube & landscape photos in WeChat/QQ), while pre-locking early at `≥ 26°` tilt or flat placement to prevent side-lying flicker. |
 | **Native Foldable Adaptation** | Zero-permission form-factor detection (phone / foldable / tablet — foldable controls stay hidden on bar phones); dynamic multi-front-camera discovery, 3-layer fold recalibration (`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`), and aspect-ratio-aware `NavigationRail` / `NavigationBar`. |
 | **Per-App Custom Rules (9 Modes)** | Default, Follow Rotateyes, System Whitelist, Force Gyroscope, Pure Lock, or **4 Fixed Orientations** with pinhole diagrams and foldable cover/inner scope. **Works as a standalone zero-camera orientation utility even when Smart Rotation is turned off.** |
-| **System Integration & Diagnostics** | Android 13+ Quick Settings tile (**long-press opens the app directly**), optional live status notification, hide-from-recents toggle, OEM auto-start & battery shortcuts, and a live sensor + 4-way model diagnostics console. |
+| **System Integration & Auto-Recovery** | Passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, optional live status notification, hide-from-recents toggle, OEM auto-start shortcuts, and a live sensor + 4-way model diagnostics console. |
 
 > [!TIP]
 > **Graceful Yielding**: In pitch-black environments where face detection cannot succeed, or whenever another app uses the front camera (selfies, face pay, video calls), Rotateyes immediately hands control back to Android and restores your original auto-rotate setting, then resumes automatically once the camera is free.
@@ -64,6 +64,7 @@ flowchart LR
 | `WRITE_SETTINGS` | Read, write, and restore system auto-rotate & `USER_ROTATION` | Native channel, large screens & video pass-through |
 | `SYSTEM_ALERT_WINDOW` | Optional in-app overlay lock (e.g., forcing fixed landscape in games) | Optional |
 | `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"` — observes package/class switches only, no view-tree inspection | Per-app rules & launcher protection |
+| `RECEIVE_BOOT_COMPLETED` | Triggers auto-recovery or a 1-tap resume notification after reboot or self-update | Normal permission (auto-recovery) |
 | `POST_NOTIFICATIONS` | Optional live status notification & recovery alerts | Optional |
 | Battery optimization / Auto-start | Prevents aggressive OEM ROMs from killing the background service | Optional |
 
@@ -106,8 +107,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.8.0-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.8.0-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk.sha256) | Verify APK integrity |
+| **Direct APK Download** | [Rotateyes-v0.8.1-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.1-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk.sha256) | Verify APK integrity |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
-> **Upgrade Note**: Starting with `v0.8.0-beta`, APKs are signed with the permanent release key. If you previously installed an internal `≤ 0.6.3` debug-signed build, uninstall it once before installing `v0.8.0-beta`; all subsequent releases will upgrade seamlessly in place.
+> **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.

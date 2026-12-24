@@ -3,15 +3,21 @@
 
 package dev.rotateyes.app
 
+import android.Manifest
 import android.app.Application
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import dev.rotateyes.camera.CameraAvailabilityTracker
 import dev.rotateyes.camera.OneShotCameraCapture
 import dev.rotateyes.core.display.DeviceFormFactorDetector
@@ -30,19 +36,26 @@ import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.core.recovery.AutoRecoveryPolicy
+import dev.rotateyes.core.recovery.RecoveryAction
 import dev.rotateyes.data.SettingsRepository
 import dev.rotateyes.rotation.DisplayGeometryReader
 import dev.rotateyes.rotation.OverlayRotationController
 import dev.rotateyes.rotation.RotationController
 import dev.rotateyes.rotation.SystemRotationSnapshot
 import dev.rotateyes.rotation.SystemSettingsRotationController
+import dev.rotateyes.service.ForegroundTrampolineActivity
+import dev.rotateyes.service.LauncherGuardAccessibilityService
+import dev.rotateyes.service.SmartRotateService
 import dev.rotateyes.vision.OrientationProbePipeline
 import dev.rotateyes.vision.impl.LiteRtAnatomyVerifier
 import dev.rotateyes.vision.impl.NcnnYuNetDetector
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -240,9 +253,19 @@ class AppContainer(private val appContext: Context) {
         displayOrientationProvider = { currentDisplayOrientation() }
     )
 
+    private var pendingDesiredEnabled: Boolean? = null
+    private var desiredEditGeneration: Long = 0L
+    private var lastTrampolineAttemptAtMs: Long = 0L
+    private var recoveryNotificationPosted: Boolean = false
+    private var trampolineVerifyJob: Job? = null
+    private var unlockRecoveryReceiver: BroadcastReceiver? = null
+
     init {
         appScope.launch {
-            settingsRepository.settingsFlow.collect { newSettings ->
+            settingsRepository.settingsFlow.collect { rawSettings ->
+                val newSettings = pendingDesiredEnabled?.let {
+                    rawSettings.copy(serviceDesiredEnabled = it)
+                } ?: rawSettings
                 val previous = settings.value
                 currentSettings.value = newSettings
                 val engineChanged = previous.outerRotationEngine != newSettings.outerRotationEngine
@@ -299,9 +322,146 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
+    /**
+     * Persists whether the user wants Smart Rotation enabled across reboots and OEM deep
+     * power-saving process kills. Updates in-memory state immediately so rapid tile/UI reads
+     * never observe a stale pre-edit value before DataStore flushes.
+     */
+    fun setServiceDesiredEnabled(enabled: Boolean) {
+        val gen = ++desiredEditGeneration
+        pendingDesiredEnabled = enabled
+        if (currentSettings.value.serviceDesiredEnabled != enabled) {
+            currentSettings.value = currentSettings.value.copy(serviceDesiredEnabled = enabled)
+        }
+        appScope.launch {
+            try {
+                settingsRepository.setServiceDesiredEnabled(enabled)
+            } catch (_: IOException) {
+                // Keep optimistic in-memory state if storage is temporarily unavailable.
+            } finally {
+                if (desiredEditGeneration == gen) {
+                    pendingDesiredEnabled = null
+                }
+            }
+        }
+    }
+
     fun isServiceActive(): Boolean {
         val st = stateMachine.state.value
         return st != ServiceState.STOPPED && st != ServiceState.DEGRADED
+    }
+
+    fun hasPermissionsToStartService(): Boolean {
+        val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val canRotate = settings.value.outerRotationEngine.hasRotationPermission(
+            currentDisplayGeometry().isLargeScreen,
+            systemSettingsController.hasPermission(),
+            overlayController.hasPermission()
+        )
+        return hasCamera && canRotate
+    }
+
+    fun needsAutoRecoveryFastCheck(): Boolean =
+        hasLoadedSettings && !isServiceActive() && settings.value.serviceDesiredEnabled
+
+    fun onServiceStartedForeground() {
+        setServiceDesiredEnabled(true)
+        cancelPendingAutoRecovery()
+        lastTrampolineAttemptAtMs = 0L
+    }
+
+    fun cancelPendingAutoRecovery() {
+        trampolineVerifyJob?.cancel()
+        trampolineVerifyJob = null
+        recoveryNotificationPosted = false
+        unregisterUnlockRecoveryReceiver()
+        SmartRotateService.cancelRecoveryNotification(appContext)
+    }
+
+    private fun postRecoveryNotificationOnce() {
+        if (!recoveryNotificationPosted) {
+            recoveryNotificationPosted = true
+            SmartRotateService.postRecoveryNotification(appContext)
+        }
+        SmartRotateService.requestTileRefresh(appContext)
+    }
+
+    /**
+     * Multi-path recovery invoked after BOOT_COMPLETED, MY_PACKAGE_REPLACED, AccessibilityService
+     * reconnect (e.g. after exiting HyperOS deep power saving), or unlock after reboot.
+     */
+    fun attemptAutoRecovery(reason: String) {
+        if (!hasLoadedSettings) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val canTrampoline = LauncherGuardAccessibilityService.isRunning.value || overlayController.hasPermission()
+        val action = AutoRecoveryPolicy.decide(
+            isServiceActive = isServiceActive(),
+            serviceDesiredEnabled = settings.value.serviceDesiredEnabled,
+            hasRequiredPermissions = hasPermissionsToStartService(),
+            isScreenInteractive = powerManager.isInteractive,
+            isKeyguardLocked = keyguardManager.isKeyguardLocked,
+            canLaunchBackgroundTrampoline = canTrampoline,
+            nowMs = nowMs,
+            lastTrampolineAttemptAtMs = lastTrampolineAttemptAtMs
+        )
+        android.util.Log.i("RotateyesRecovery", "attemptAutoRecovery($reason) -> $action")
+        when (action) {
+            RecoveryAction.NOOP -> Unit
+            RecoveryAction.WAIT_FOR_UNLOCK -> {
+                registerUnlockRecoveryReceiver()
+                postRecoveryNotificationOnce()
+            }
+            RecoveryAction.LAUNCH_SILENT_TRAMPOLINE -> {
+                lastTrampolineAttemptAtMs = nowMs
+                unregisterUnlockRecoveryReceiver()
+                val launched = runCatching {
+                    appContext.startActivity(ForegroundTrampolineActivity.createAutoRecoveryIntent(appContext))
+                    true
+                }.getOrDefault(false)
+                if (!launched) {
+                    postRecoveryNotificationOnce()
+                    return
+                }
+                // OEM ROMs (e.g. HyperOS without "Background pop-up") can silently drop background
+                // startActivity without throwing. Verify after 1.5s and surface a 1-tap notification.
+                trampolineVerifyJob?.cancel()
+                trampolineVerifyJob = appScope.launch {
+                    delay(TRAMPOLINE_VERIFY_DELAY_MS)
+                    if (!isServiceActive() && settings.value.serviceDesiredEnabled) {
+                        postRecoveryNotificationOnce()
+                    }
+                }
+            }
+            RecoveryAction.POST_RECOVERY_NOTIFICATION -> {
+                postRecoveryNotificationOnce()
+            }
+        }
+    }
+
+    private fun registerUnlockRecoveryReceiver() {
+        if (unlockRecoveryReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_USER_PRESENT) return
+                unregisterUnlockRecoveryReceiver()
+                attemptAutoRecovery(reason = "user_present_unlock")
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        runCatching {
+            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            unlockRecoveryReceiver = receiver
+        }
+    }
+
+    private fun unregisterUnlockRecoveryReceiver() {
+        val receiver = unlockRecoveryReceiver ?: return
+        unlockRecoveryReceiver = null
+        runCatching { appContext.unregisterReceiver(receiver) }
+    }
+
+    companion object {
+        private const val TRAMPOLINE_VERIFY_DELAY_MS = 1_500L
     }
 
     private fun getControllerForEngine(engine: OuterRotationEngine): RotationController = when (engine) {

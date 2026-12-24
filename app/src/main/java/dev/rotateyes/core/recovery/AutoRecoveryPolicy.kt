@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
+package dev.rotateyes.core.recovery
+
+/**
+ * Action chosen by [AutoRecoveryPolicy] when Rotateyes detects that the user had Smart Rotation
+ * enabled before a reboot, package update, or OEM deep power-saving process kill.
+ */
+enum class RecoveryAction {
+    /** Already running, explicitly turned off by the user, or missing required permissions. */
+    NOOP,
+
+    /** Screen is off or locked; wait for unlock (ACTION_USER_PRESENT) before launching trampoline. */
+    WAIT_FOR_UNLOCK,
+
+    /** Screen is awake & unlocked and app holds a valid BAL exemption (Accessibility or Overlay). */
+    LAUNCH_SILENT_TRAMPOLINE,
+
+    /** No silent trampoline available (or cooldown active); surface a 1-tap recovery notification. */
+    POST_RECOVERY_NOTIFICATION
+}
+
+/**
+ * Live display state for the Control Center Quick Settings tile.
+ */
+enum class TileDisplayMode {
+    ACTIVE,
+    PAUSED_TAP_TO_RESUME,
+    STOPPED
+}
+
+/**
+ * Pure JVM decision policy for post-reboot / post-power-saver auto-recovery and honest QS tile state.
+ */
+object AutoRecoveryPolicy {
+
+    const val DEFAULT_TRAMPOLINE_COOLDOWN_MS = 60_000L
+
+    fun decide(
+        isServiceActive: Boolean,
+        serviceDesiredEnabled: Boolean,
+        hasRequiredPermissions: Boolean,
+        isScreenInteractive: Boolean,
+        isKeyguardLocked: Boolean,
+        canLaunchBackgroundTrampoline: Boolean,
+        nowMs: Long,
+        lastTrampolineAttemptAtMs: Long,
+        trampolineCooldownMs: Long = DEFAULT_TRAMPOLINE_COOLDOWN_MS
+    ): RecoveryAction {
+        if (isServiceActive || !serviceDesiredEnabled || !hasRequiredPermissions) {
+            return RecoveryAction.NOOP
+        }
+        if (!isScreenInteractive || isKeyguardLocked) {
+            return RecoveryAction.WAIT_FOR_UNLOCK
+        }
+        val cooldownSatisfied = lastTrampolineAttemptAtMs == 0L ||
+            (nowMs - lastTrampolineAttemptAtMs) >= trampolineCooldownMs
+        return if (canLaunchBackgroundTrampoline && cooldownSatisfied) {
+            RecoveryAction.LAUNCH_SILENT_TRAMPOLINE
+        } else {
+            RecoveryAction.POST_RECOVERY_NOTIFICATION
+        }
+    }
+
+    fun resolveTileMode(
+        isServiceActive: Boolean,
+        settingsLoaded: Boolean,
+        serviceDesiredEnabled: Boolean
+    ): TileDisplayMode = when {
+        isServiceActive -> TileDisplayMode.ACTIVE
+        settingsLoaded && serviceDesiredEnabled -> TileDisplayMode.PAUSED_TAP_TO_RESUME
+        else -> TileDisplayMode.STOPPED
+    }
+}

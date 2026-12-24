@@ -44,7 +44,7 @@ check_apk() {
   unexpected="$(awk -F"'" '
     /^uses-permission/ && $2 ~ /^android[.]permission[.]/ {
       sub(/^android[.]permission[.]/, "", $2)
-      if ($2 !~ /^(CAMERA|FOREGROUND_SERVICE|FOREGROUND_SERVICE_CAMERA|POST_NOTIFICATIONS|WRITE_SETTINGS|SYSTEM_ALERT_WINDOW)$/) print $2
+      if ($2 !~ /^(CAMERA|FOREGROUND_SERVICE|FOREGROUND_SERVICE_CAMERA|POST_NOTIFICATIONS|RECEIVE_BOOT_COMPLETED|WRITE_SETTINGS|SYSTEM_ALERT_WINDOW)$/) print $2
     }' <<<"$permissions")"
   if [[ -n "$unexpected" ]]; then
     printf 'Unexpected Android permission in %s\n%s\n' "$apk" "$unexpected" >&2

@@ -445,6 +445,7 @@ data class AppSettings(
     val postSettleRecheckEnabled: Boolean = true,
     val statusNotificationEnabled: Boolean = false,
     val excludeFromRecentsEnabled: Boolean = false,
+    val serviceDesiredEnabled: Boolean = false,
     val preferredOuterCameraId: String = "",
     val preferredInnerCameraId: String = "",
     val debounceMs: Long = sensitivityProfile.stillnessWindowMs,

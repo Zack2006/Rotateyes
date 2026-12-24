@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Default gentle rotation control (respects fullscreen video/games) -->
     <uses-permission
@@ -67,7 +68,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Transparent foreground trampoline for Android 14+ camera FGS startup from Tile / Notification -->
+        <!-- Transparent foreground trampoline for Android 14+ camera FGS startup from Tile / Recovery -->
         <activity
             android:name=".service.ForegroundTrampolineActivity"
             android:excludeFromRecents="true"
@@ -82,6 +83,8 @@
             android:exported="false"
             android:foregroundServiceType="camera" />
 
+        <!-- Passive-mode QS tile so SystemUI always calls onStartListening() when pulling down Control Center,
+             preventing stale "lit-up" state after reboot or OEM deep power-saving process kills. -->
         <service
             android:name=".service.SmartRotateTileService"
             android:exported="true"
@@ -91,10 +94,18 @@
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
-            <meta-data
-                android:name="android.service.quicksettings.ACTIVE_TILE"
-                android:value="true" />
         </service>
+
+        <!-- Restores Smart Rotation or posts a 1-tap recovery notice after reboot or self-update -->
+        <receiver
+            android:name=".service.BootRecoveryReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Optional lightweight Launcher/Recents guard (no view tree, local launcher/SystemUI hints) -->
         <service

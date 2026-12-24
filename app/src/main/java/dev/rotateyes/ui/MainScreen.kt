@@ -914,7 +914,7 @@ private fun PermissionsCard(
 
             ActionJumpRow(
                 title = "后台自启动（防杀推荐）",
-                subtitle = "跳转系统自启动管理页",
+                subtitle = "开启自启动（澎湃 OS 可一并允许后台弹出界面）便于重启/省电后自动恢复",
                 buttonLabel = "去设置",
                 onClick = onRequestAutoStart
             )

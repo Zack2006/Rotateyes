@@ -117,4 +117,15 @@ class SettingsRepositoryTest {
         assertEquals(2, snapshots.size)
         assertEquals(AppSettings(allowReversePortrait = true), snapshots.last())
     }
+
+    @Test
+    fun serviceDesiredEnabledPersistsAcrossReads() = runTest {
+        val store = Store()
+        val repository = SettingsRepository(store)
+        assertFalse(repository.settingsFlow.first().serviceDesiredEnabled)
+        repository.setServiceDesiredEnabled(true)
+        assertTrue(SettingsRepository(store).settingsFlow.first().serviceDesiredEnabled)
+        repository.setServiceDesiredEnabled(false)
+        assertFalse(SettingsRepository(store).settingsFlow.first().serviceDesiredEnabled)
+    }
 }

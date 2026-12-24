@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#核心特性">核心特性</a> ·
     <a href="CHANGELOG.md">更新日志</a> ·
@@ -25,7 +25,7 @@
 </div>
 
 > [!NOTE]
-> **当前公开测试版：[v0.8.0-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — 已在小米 18 Fold（澎湃 OS / Android 17）等真机跑通核心链路，持续打磨多机型与国产 ROM 兼容性。自 `v0.8.0-beta` 起已启用永久正式签名密钥，后续所有版本支持直接覆盖升级。
+> **当前公开测试版：[v0.8.1-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — 已在小米 18 Fold（澎湃 OS / Android 17）等真机跑通核心链路，持续打磨多机型与国产 ROM 兼容性。全部公开版本均使用同一永久正式签名密钥，后续更新支持直接覆盖升级。
 
 ## 工作原理
 
@@ -48,7 +48,7 @@ flowchart LR
 | **系统连贯 · 视频自动全屏** | 默认走「系统原生连贯通道（`USER_ROTATION`，零悬浮窗）」，外屏桌面绝不横屏重叠，多任务动画自然连贯；同向自动放行原生旋转（B站/YouTube 自动全屏、微信/QQ 看图自动横屏），倾斜 `≥ 26°` 或放平时提前预锁防侧躺闪屏。 |
 | **折叠屏原生自适应** | 零权限自动识别直板机 / 折叠屏 / 平板（直板机自动隐藏冗余选项）；支持多前摄动态枚举与记忆、三层折展重校准（`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`）及宽屏侧边栏（`NavigationRail`）/ 底部栏动态切换。 |
 | **按应用自定义规则（9 种）** | 支持默认、听 Rotateyes、听系统白名单、强制陀螺仪、纯锁定以及 **4 方向固定（配开孔示意图）**；支持折叠屏内外屏生效范围，**关闭智能旋转总开关时也可作为零相机独立方向工具生效**。 |
-| **系统集成 · 真机诊断** | Android 13+ 控制中心磁贴（**长按直达应用主界面**）、可选实时状态通知、后台任务卡片隐藏、直达国产系统自启动与省电设置；内置实时传感器/四向模型打分诊断页。 |
+| **系统集成 · 自启恢复与诊断** | Android 13+ 被动实时控制中心磁贴（不假亮，**长按直达应用主界面**）、重启/深度省电三层自启恢复与进 App 自动续开、可选实时状态通知、后台任务卡片隐藏、直达国产系统自启动设置，以及实时四向打分诊断页。 |
 
 > [!TIP]
 > **极暗与前摄冲突避让**：黑灯环境无法识别，或自拍、刷脸支付、视频通话占用前摄时，Rotateyes 默认立即交还系统原生旋转并恢复用户原有自动旋转设置，前摄释放后自动复核接回。
@@ -64,7 +64,8 @@ flowchart LR
 | `WRITE_SETTINGS` | 写入并还原系统自动旋转开关与锁定角度 | 原生连贯通道、大屏及同向放行必需 |
 | `SYSTEM_ALERT_WINDOW` | 进阶仅应用内悬浮窗强锁（如强锁游戏左右横屏） | 可选 |
 | `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"`，仅监听窗口包名/类名切换，不读取视图树 | 应用规则、桌面保护必需 |
-| `POST_NOTIFICATIONS` | 可选实时状态通知与异常恢复提醒 | 可选 |
+| `RECEIVE_BOOT_COMPLETED` | 开机重启或覆盖更新后触发自启恢复或发送一键恢复提醒 | 普通权限（自动恢复） |
+| `POST_NOTIFICATIONS` | 可选实时状态通知与异常/重启恢复提醒 | 可选 |
 | 系统电池优化 / 自启动 | 减少国产 ROM 杀后台导致的服务中断 | 可选 |
 
 ## 从源码构建
@@ -93,12 +94,13 @@ flowchart LR
 
 ## 版本演进
 
-- **V0.8.0-beta**：首个公开 GitHub Release（测试版），启用永久正式 RSA-4096 签名密钥与 GitHub Actions 自动化验证发版；修复 `GravityMonitor` 深睡后时钟域错位隐患，优化诊断页动态防截屏与 16 KiB 自动校验。详见 [CHANGELOG.md](CHANGELOG.md)。
-- **V0.7.0**：系统性工程审计与性能优化（35–42% 原生 YUV 预处理提速、117 项单测、0 Lint 错误、原生内存安全测试）。详见 [审计记录](docs/audit-0.7.0.md)。
+- **V0.8.1-beta**：修复重启与小米深度省电后无法自动拉起及控制中心磁贴假亮（持久化开关意愿 + `BOOT_COMPLETED` / 无障碍重连 / 进 App 三层恢复 + 磁贴改为被动实时状态）；补齐全量源码 `SPDX` 版权头与 `THIRD_PARTY_LICENSES.md`。详见 [CHANGELOG.md](CHANGELOG.md)。
+- **V0.8.0-beta**：启用永久正式 RSA-4096 签名密钥与 GitHub Actions 自动化验证发版；修复 `GravityMonitor` 深睡后时钟域错位隐患，优化诊断页动态防截屏与 16 KiB 自动校验。
 
 <details>
-<summary>展开早期版本演进（V0.1.0 – V0.6.3）</summary>
+<summary>展开早期版本演进（V0.1.0 – V0.7.0）</summary>
 
+- **V0.7.0**：系统性工程审计与性能优化（35–42% 原生 YUV 预处理提速、117 项单测、0 Lint 错误、原生内存安全测试）。详见 [审计记录](docs/audit-0.7.0.md)。
 - **V0.6.3**：根治息屏/久置假死（5 路唤醒恢复 + 亮屏期传感器活性看门狗 + Camera2 超时防泄漏）；硬件陀螺仪偏航融合修复桌面平放旋转；全面精简文案。
 - **V0.6.2**：按应用规则支持折叠屏「内外屏通用 / 仅外屏 / 仅内屏」生效范围与宽屏语义映射；零权限硬件形态自动识别。
 - **V0.6.1**：折叠屏导航栏按宽高比动态切换侧边/底部；首版桌面平放水平旋转识别与视频同向放行统一兼容。
@@ -124,8 +126,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.8.0-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.8.0-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.0-beta/Rotateyes-v0.8.0-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.8.1-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.8.1-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
-> **升级提示**：自 `v0.8.0-beta` 起使用永久正式签名密钥；若曾安装 `≤ 0.6.3` 内部调试版，首次安装需先卸载旧版，此后所有版本均可直接覆盖升级。
+> **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

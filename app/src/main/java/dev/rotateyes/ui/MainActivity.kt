@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
         )
     )
     private var selectedTab by mutableIntStateOf(0)
+    private var autoResumeAttemptedInSession = false
 
     private val requestCameraLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -122,9 +123,12 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleService = { enabled ->
                         if (enabled) {
-                            SmartRotateService.startFromForeground(this)
+                            autoResumeAttemptedInSession = false
+                            if (SmartRotateService.startFromForeground(this)) {
+                                container.setServiceDesiredEnabled(true)
+                            }
                         } else {
-                            SmartRotateService.stop(this)
+                            SmartRotateService.stopByUser(this)
                         }
                     },
                     onRequestAddQuickSettingsTile = { requestAddQuickSettingsTile() },
@@ -156,6 +160,18 @@ class MainActivity : ComponentActivity() {
         refreshPermissions()
         container.ensureInteractiveResumeIfNeeded()
         applyExcludeFromRecents(container.settings.value.excludeFromRecentsEnabled)
+        SmartRotateService.requestTileRefresh(this)
+        lifecycleScope.launch {
+            val loaded = container.awaitSettings() ?: return@launch
+            if (loaded.serviceDesiredEnabled &&
+                !container.isServiceActive() &&
+                !autoResumeAttemptedInSession &&
+                container.hasPermissionsToStartService()
+            ) {
+                autoResumeAttemptedInSession = true
+                SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false)
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

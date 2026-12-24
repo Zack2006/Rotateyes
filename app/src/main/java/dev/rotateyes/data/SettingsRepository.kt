@@ -64,6 +64,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val POST_SETTLE_RECHECK = booleanPreferencesKey("post_settle_recheck")
         val STATUS_NOTIFICATION_ENABLED = booleanPreferencesKey("status_notification_enabled")
         val EXCLUDE_FROM_RECENTS = booleanPreferencesKey("exclude_from_recents")
+        val SERVICE_DESIRED_ENABLED = booleanPreferencesKey("service_desired_enabled")
         val PREFERRED_OUTER_CAMERA_ID = stringPreferencesKey("preferred_outer_camera_id")
         val PREFERRED_INNER_CAMERA_ID = stringPreferencesKey("preferred_inner_camera_id")
         val GRAVITY_THRESHOLD_DEG = floatPreferencesKey("gravity_threshold_deg")
@@ -103,6 +104,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 postSettleRecheckEnabled = prefs.read(Keys.POST_SETTLE_RECHECK) ?: defaults.postSettleRecheckEnabled,
                 statusNotificationEnabled = prefs.read(Keys.STATUS_NOTIFICATION_ENABLED) ?: defaults.statusNotificationEnabled,
                 excludeFromRecentsEnabled = prefs.read(Keys.EXCLUDE_FROM_RECENTS) ?: defaults.excludeFromRecentsEnabled,
+                serviceDesiredEnabled = prefs.read(Keys.SERVICE_DESIRED_ENABLED) ?: defaults.serviceDesiredEnabled,
                 preferredOuterCameraId = prefs.read(Keys.PREFERRED_OUTER_CAMERA_ID).orEmpty(),
                 preferredInnerCameraId = prefs.read(Keys.PREFERRED_INNER_CAMERA_ID).orEmpty(),
                 gravitySwitchThresholdDeg = prefs.read(Keys.GRAVITY_THRESHOLD_DEG)?.takeIf { it in 0f..90f }
@@ -205,6 +207,10 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setExcludeFromRecentsEnabled(enabled: Boolean) {
         store.edit { it[Keys.EXCLUDE_FROM_RECENTS] = enabled }
+    }
+
+    suspend fun setServiceDesiredEnabled(enabled: Boolean) {
+        store.edit { it[Keys.SERVICE_DESIRED_ENABLED] = enabled }
     }
 
     suspend fun setPreferredOuterCameraId(cameraId: String) {

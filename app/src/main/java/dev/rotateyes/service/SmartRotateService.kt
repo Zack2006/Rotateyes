@@ -96,6 +96,8 @@ class SmartRotateService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                container.setServiceDesiredEnabled(false)
+                container.cancelPendingAutoRecovery()
                 shutdownService()
                 return START_NOT_STICKY
             }
@@ -119,18 +121,22 @@ class SmartRotateService : Service() {
             val promoted = promoteToCameraForeground()
             if (!promoted) {
                 container.stateMachine.markDegraded()
-                postRecoveryNotification()
+                postRecoveryNotification(this)
+                requestTileRefresh(this)
                 stopSelf()
                 return START_NOT_STICKY
             }
             startedForeground = true
             try {
                 startMonitoringPipeline()
+                container.onServiceStartedForeground()
+                requestTileRefresh(this)
             } catch (error: RuntimeException) {
                 android.util.Log.e("SmartRotateService", "Monitoring setup failed", error)
                 stopMonitoringPipeline()
                 container.stateMachine.markDegraded()
-                postRecoveryNotification()
+                postRecoveryNotification(this)
+                requestTileRefresh(this)
                 stopSelf(startId)
             }
         } else {
@@ -145,7 +151,7 @@ class SmartRotateService : Service() {
     override fun onDestroy() {
         stopMonitoringPipeline()
         serviceScope.cancel()
-        requestTileRefresh()
+        requestTileRefresh(this)
         super.onDestroy()
     }
 
@@ -556,63 +562,12 @@ class SmartRotateService : Service() {
             .build()
     }
 
-    private fun postRecoveryNotification() {
-        val resumeIntent = PendingIntent.getActivity(
-            this,
-            3,
-            ForegroundTrampolineActivity.createStartIntent(this),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
-            .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle("Rotateyes 服务已暂停")
-            .setContentText("Android 后台限制已暂停监听，点击此处一键恢复")
-            .setAutoCancel(true)
-            .setContentIntent(resumeIntent)
-            .build()
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID_RECOVERY, notif)
-    }
-
     private fun ensureNotificationChannels() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val minimalChannel = NotificationChannel(
-            CHANNEL_MINIMAL,
-            getString(R.string.notif_channel_minimal_name),
-            NotificationManager.IMPORTANCE_MIN
-        ).apply {
-            description = getString(R.string.notif_channel_minimal_desc)
-            setShowBadge(false)
-            setSound(null, null)
-        }
-        val statusChannel = NotificationChannel(
-            CHANNEL_STATUS,
-            getString(R.string.notif_channel_status_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = getString(R.string.notif_channel_status_desc)
-            setShowBadge(false)
-            setSound(null, null)
-        }
-        val alertChannel = NotificationChannel(
-            CHANNEL_ALERT,
-            getString(R.string.notif_channel_alert_name),
-            NotificationManager.IMPORTANCE_DEFAULT
-        ).apply {
-            description = getString(R.string.notif_channel_alert_desc)
-        }
-        nm.createNotificationChannel(minimalChannel)
-        nm.createNotificationChannel(statusChannel)
-        nm.createNotificationChannel(alertChannel)
+        ensureNotificationChannels(this)
     }
 
     private fun requestTileRefresh() {
-        runCatching {
-            TileService.requestListeningState(
-                this,
-                ComponentName(this, SmartRotateTileService::class.java)
-            )
-        }
+        requestTileRefresh(this)
     }
 
     companion object {
@@ -641,20 +596,88 @@ class SmartRotateService : Service() {
             )
         }
 
-        fun startFromForeground(context: Context): Boolean {
+        fun ensureNotificationChannels(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val minimalChannel = NotificationChannel(
+                CHANNEL_MINIMAL,
+                context.getString(R.string.notif_channel_minimal_name),
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = context.getString(R.string.notif_channel_minimal_desc)
+                setShowBadge(false)
+                setSound(null, null)
+            }
+            val statusChannel = NotificationChannel(
+                CHANNEL_STATUS,
+                context.getString(R.string.notif_channel_status_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = context.getString(R.string.notif_channel_status_desc)
+                setShowBadge(false)
+                setSound(null, null)
+            }
+            val alertChannel = NotificationChannel(
+                CHANNEL_ALERT,
+                context.getString(R.string.notif_channel_alert_name),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = context.getString(R.string.notif_channel_alert_desc)
+            }
+            nm.createNotificationChannel(minimalChannel)
+            nm.createNotificationChannel(statusChannel)
+            nm.createNotificationChannel(alertChannel)
+        }
+
+        fun postRecoveryNotification(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            ensureNotificationChannels(context)
+            val resumeIntent = PendingIntent.getActivity(
+                context,
+                3,
+                ForegroundTrampolineActivity.createStartIntent(context),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val notif = NotificationCompat.Builder(context, CHANNEL_ALERT)
+                .setSmallIcon(R.drawable.ic_tile_rotateyes)
+                .setContentTitle("Rotateyes 服务已暂停")
+                .setContentText("重启或省电清理后等待恢复，轻点此处一键重启监听")
+                .setAutoCancel(true)
+                .setContentIntent(resumeIntent)
+                .build()
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching { nm.notify(NOTIF_ID_RECOVERY, notif) }
+        }
+
+        fun cancelRecoveryNotification(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching { nm.cancel(NOTIF_ID_RECOVERY) }
+        }
+
+        fun requestTileRefresh(context: Context) {
+            runCatching {
+                TileService.requestListeningState(
+                    context.applicationContext,
+                    ComponentName(context.applicationContext, SmartRotateTileService::class.java)
+                )
+            }
+        }
+
+        fun startFromForeground(context: Context, showToastOnFailure: Boolean = true): Boolean {
             val container = (context.applicationContext as RotateyesApplication).container
             if (!container.hasLoadedSettings) {
-                Toast.makeText(context, "设置尚未读取完成，请稍后重试", Toast.LENGTH_SHORT).show()
+                if (showToastOnFailure) {
+                    Toast.makeText(context, "设置尚未读取完成，请稍后重试", Toast.LENGTH_SHORT).show()
+                }
                 return false
             }
-            val hasCamera = context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-            val canRotate = container.settings.value.outerRotationEngine.hasRotationPermission(
-                container.currentDisplayGeometry().isLargeScreen,
-                container.systemSettingsController.hasPermission(),
-                container.overlayController.hasPermission()
-            )
-            if (!hasCamera || !canRotate) {
-                Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
+            if (!container.hasPermissionsToStartService()) {
+                if (showToastOnFailure) {
+                    Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
+                }
                 return false
             }
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)
@@ -662,13 +685,23 @@ class SmartRotateService : Service() {
                 context.startForegroundService(intent)
                 true
             } catch (_: RuntimeException) {
-                Toast.makeText(context, "系统限制了服务启动，请在前台重新开启", Toast.LENGTH_LONG).show()
+                if (showToastOnFailure) {
+                    Toast.makeText(context, "系统限制了服务启动，请在前台重新开启", Toast.LENGTH_LONG).show()
+                }
                 false
             }
         }
 
-        fun stop(context: Context) {
+        fun stopByUser(context: Context) {
+            val container = (context.applicationContext as RotateyesApplication).container
+            container.setServiceDesiredEnabled(false)
+            container.cancelPendingAutoRecovery()
             context.stopService(Intent(context, SmartRotateService::class.java))
+            requestTileRefresh(context)
+        }
+
+        fun stop(context: Context) {
+            stopByUser(context)
         }
     }
 }
