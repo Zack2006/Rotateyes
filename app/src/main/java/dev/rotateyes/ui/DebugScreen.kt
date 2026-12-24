@@ -86,6 +86,10 @@ fun DebugDiagnosticScreen(
     val displayGeo = remember(lastReport?.timestampMs, diagRefreshTick) {
         container.currentDisplayGeometry()
     }
+    val formFactor = remember(displayGeo, diagRefreshTick) {
+        container.currentDeviceFormFactor(displayGeo)
+    }
+    val isFoldable = formFactor == dev.rotateyes.core.model.DeviceFormFactor.FOLDABLE
     val sysRotSnapshot = remember(lastReport?.timestampMs, diagRefreshTick) {
         container.readSystemRotationSnapshot()
     }
@@ -113,7 +117,11 @@ fun DebugDiagnosticScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "真机视觉校准与折叠屏旋转诊断（V0.6.1）",
+                text = if (isFoldable) {
+                    "真机视觉校准与折叠屏旋转诊断（V0.6.2）"
+                } else {
+                    "真机视觉校准与旋转诊断（V0.6.2）"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -153,7 +161,7 @@ fun DebugDiagnosticScreen(
                 }
             }
 
-            // Live Foldable Display Geometry & Rotation Controller Diagnostics (for Xiaomi 18 Fold / HyperOS verification)
+            // Live Display Geometry & Rotation Controller Diagnostics
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -176,12 +184,14 @@ fun DebugDiagnosticScreen(
                         }
                     }
                     MetricLine(
-                        "逻辑屏尺寸 / swDp",
-                        "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
+                        "设备形态 / 自然方向",
+                        "${formFactor.labelZh}" +
+                            (if (isFoldable) " · ${displayGeo.foldProfile.labelZh}" else "") +
+                            " · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}${if (displayGeo.isLargeScreen) " (≥600dp)" else ""}"
                     )
                     MetricLine(
-                        "折叠形态 / 自然方向",
-                        "${displayGeo.foldProfile.labelZh} · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}${if (displayGeo.isLargeScreen) " (≥600dp)" else ""}"
+                        "逻辑屏尺寸 / swDp",
+                        "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
                     )
                     MetricLine(
                         "当前 Display.rotation",
@@ -238,11 +248,15 @@ fun DebugDiagnosticScreen(
             }
         }
 
-        // Foldable & multi-front-camera hardware status
+        // Front-camera hardware status
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "前摄硬件状态（当前：${displayGeo.foldProfile.labelZh}）",
+                    text = if (isFoldable) {
+                        "前摄硬件状态（当前：${displayGeo.foldProfile.labelZh}）"
+                    } else {
+                        "前摄硬件状态"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold
                 )

@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import dev.rotateyes.app.RotateyesApplication
@@ -40,6 +41,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         lastReportedPkg = null
         lastReportedCategory = null
         _isRunning.value = true
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val app = application as? RotateyesApplication ?: return
+        app.container.onDisplayConfigurationChanged()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

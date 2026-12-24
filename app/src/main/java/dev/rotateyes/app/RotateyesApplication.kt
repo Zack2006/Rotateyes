@@ -3,9 +3,14 @@ package dev.rotateyes.app
 import android.app.Application
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.os.Build
 import android.os.PowerManager
 import dev.rotateyes.camera.CameraAvailabilityTracker
 import dev.rotateyes.camera.OneShotCameraCapture
+import dev.rotateyes.core.display.DeviceFormFactorDetector
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.LauncherGuardPolicy
@@ -14,9 +19,11 @@ import dev.rotateyes.core.fsm.PreconditionChecker
 import dev.rotateyes.core.fsm.RotationStateMachine
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.RotationMode
+import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
@@ -53,9 +60,11 @@ class RotateyesApplication : Application() {
  * Lightweight manual DI container shared between MainActivity, DebugScreen, AppRulesScreen,
  * TileService, LauncherGuardAccessibilityService, and SmartRotateService.
  *
- * Also hosts the zero-camera standalone per-app rule engine so custom app orientation rules
- * (e.g. force a game into Left Landscape, lock current orientation, or force gyroscope) work
- * seamlessly even when the AI face-rotation service is turned OFF.
+ * Also hosts:
+ * - Zero-permission hardware form-factor detection ([currentDeviceFormFactor]) so standard slab
+ *   phones automatically hide redundant inner/outer foldable controls;
+ * - Zero-camera standalone per-app rule engine (with Scheme A foldable screen scope & semantic
+ *   landscape-natural orientation mapping) that works even when the AI service is OFF.
  */
 class AppContainer(private val appContext: Context) {
 
@@ -95,6 +104,27 @@ class AppContainer(private val appContext: Context) {
 
     private var lastForegroundPackage: String = ""
     private var lastForegroundCategory: WindowCategory = WindowCategory.NORMAL_APP
+    private var lastObservedFoldProfile: DisplayFoldProfile = displayGeometryReader.currentFoldProfile()
+
+    @Volatile
+    private var hasObservedFoldTransition: Boolean = false
+
+    private val hasHardwareHingeFeature: Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        runCatching {
+            appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)
+        }.getOrDefault(false)
+    } else {
+        false
+    }
+
+    private val hasHardwareHingeSensor: Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        runCatching {
+            val sm = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            sm?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE) != null
+        }.getOrDefault(false)
+    } else {
+        false
+    }
 
     private val _standaloneActiveRule = MutableStateFlow<Pair<String, AppRotationRule>?>(null)
     val standaloneActiveRule: StateFlow<Pair<String, AppRotationRule>?> = _standaloneActiveRule.asStateFlow()
@@ -190,29 +220,61 @@ class AppContainer(private val appContext: Context) {
     }
 
     /**
-     * Atomically saves a per-app rule on [appScope] (never cancelled if the user closes the dialog
-     * or immediately switches into the target game/app!), awaits DataStore persistence, and commits
-     * the full updated rule map straight into [stateMachine] and standalone rule controller.
+     * Classifies this device as [DeviceFormFactor.FOLDABLE], [DeviceFormFactor.TABLET], or
+     * [DeviceFormFactor.SLAB_PHONE] from OS hinge feature/sensor hardware + live display geometry.
+     */
+    fun currentDeviceFormFactor(geometry: DisplayGeometry = currentDisplayGeometry()): DeviceFormFactor {
+        if (geometry.foldProfile != lastObservedFoldProfile) {
+            lastObservedFoldProfile = geometry.foldProfile
+            hasObservedFoldTransition = true
+        }
+        return DeviceFormFactorDetector.classify(
+            hasHingeFeature = hasHardwareHingeFeature,
+            hasHingeSensor = hasHardwareHingeSensor,
+            hasObservedFoldTransition = hasObservedFoldTransition,
+            currentGeometry = geometry
+        )
+    }
+
+    /**
+     * Atomically saves a per-app rule + Scheme A screen scope on [appScope] (never cancelled if the
+     * user closes the dialog or immediately switches into the target game/app!), awaits DataStore
+     * persistence, and commits the full updated rule maps straight into [stateMachine] and standalone
+     * rule controller.
      */
     fun savePerAppRuleAndApply(
         packageName: String,
         rule: AppRotationRule,
+        scope: RuleScreenScope = RuleScreenScope.BOTH,
         onCommitted: (() -> Unit)? = null
     ) {
         appScope.launch {
             val updatedRules = settings.value.perAppRules.toMutableMap().apply {
                 if (rule == AppRotationRule.DEFAULT) remove(packageName) else put(packageName, rule)
             }
-            val immediateSettings = settings.value.copy(perAppRules = updatedRules)
+            val updatedScopes = settings.value.perAppRuleScopes.toMutableMap().apply {
+                if (rule == AppRotationRule.DEFAULT || scope == RuleScreenScope.BOTH) {
+                    remove(packageName)
+                } else {
+                    put(packageName, scope)
+                }
+            }
+            val immediateSettings = settings.value.copy(
+                perAppRules = updatedRules,
+                perAppRuleScopes = updatedScopes
+            )
             // Apply live immediately so switching to the target app within 10ms already sees the new rule
             stateMachine.updateSettings(immediateSettings, forceReapplyForeground = true)
             if (!isServiceActive() && lastForegroundPackage.isNotEmpty()) {
                 applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, immediateSettings)
             }
             // Persist durably to DataStore (never cancelled by dialog/screen disposal)
-            settingsRepository.setPerAppRule(packageName, rule)
+            settingsRepository.setPerAppRule(packageName, rule, scope)
             // Re-commit full persisted state after disk flush
-            val persisted = settings.value.copy(perAppRules = updatedRules)
+            val persisted = settings.value.copy(
+                perAppRules = updatedRules,
+                perAppRuleScopes = updatedScopes
+            )
             stateMachine.updateSettings(persisted, forceReapplyForeground = true)
             if (!isServiceActive() && lastForegroundPackage.isNotEmpty()) {
                 applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, persisted)
@@ -223,7 +285,10 @@ class AppContainer(private val appContext: Context) {
 
     fun clearAllPerAppRulesAndApply(onCommitted: (() -> Unit)? = null) {
         appScope.launch {
-            val cleared = settings.value.copy(perAppRules = emptyMap())
+            val cleared = settings.value.copy(
+                perAppRules = emptyMap(),
+                perAppRuleScopes = emptyMap()
+            )
             stateMachine.updateSettings(cleared, forceReapplyForeground = true)
             if (!isServiceActive()) {
                 releaseStandaloneController()
@@ -266,8 +331,29 @@ class AppContainer(private val appContext: Context) {
     }
 
     fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
+        if (newProfile != lastObservedFoldProfile) {
+            lastObservedFoldProfile = newProfile
+            hasObservedFoldTransition = true
+        }
         activeController?.onFoldProfileChanged(newProfile)
         standaloneController?.onFoldProfileChanged(newProfile)
+        if (!isServiceActive() && lastForegroundPackage.isNotEmpty()) {
+            applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
+        }
+    }
+
+    /**
+     * Lightweight display-config hook called by [dev.rotateyes.service.LauncherGuardAccessibilityService]
+     * so folding/unfolding immediately re-evaluates Scheme A `OUTER_ONLY` / `INNER_ONLY` per-app rules
+     * even when the AI face-rotation service is OFF (standalone tool mode).
+     */
+    fun onDisplayConfigurationChanged() {
+        val geo = currentDisplayGeometry()
+        if (geo.foldProfile != lastObservedFoldProfile) {
+            onFoldProfileChanged(geo.foldProfile)
+        } else if (!isServiceActive() && lastForegroundPackage.isNotEmpty()) {
+            applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
+        }
     }
 
     fun releaseRotationController() {
@@ -304,20 +390,25 @@ class AppContainer(private val appContext: Context) {
     ) {
         val activeSettings = settingsOverride ?: settings.value
         val rule = activeSettings.perAppRules[packageName] ?: AppRotationRule.DEFAULT
+        val ruleScope = activeSettings.perAppRuleScopes[packageName] ?: RuleScreenScope.BOTH
         val geometry = currentDisplayGeometry()
         val override = LauncherGuardPolicy.resolveForegroundOverride(
             rule = rule,
             windowCategory = windowCategory,
             outerPolicy = activeSettings.outerLauncherPolicy,
             innerPolicy = activeSettings.innerLauncherPolicy,
-            foldProfile = geometry.foldProfile
+            foldProfile = geometry.foldProfile,
+            ruleScope = ruleScope,
+            isNaturalLandscape = geometry.isNaturalLandscape
         )
 
-        // When AI service is OFF, only explicit per-app custom overrides engage; DEFAULT / FOLLOW_ROTATEYES /
-        // SYSTEM_NATIVE / Launcher guards leave the system completely untouched.
+        // When AI service is OFF, only explicit per-app custom overrides that match the active
+        // screen scope engage; DEFAULT / FOLLOW_ROTATEYES / SYSTEM_NATIVE / out-of-scope rules
+        // leave the system completely untouched.
         val isStandaloneActionable = rule != AppRotationRule.DEFAULT &&
             rule != AppRotationRule.FOLLOW_ROTATEYES &&
-            rule != AppRotationRule.SYSTEM_NATIVE
+            rule != AppRotationRule.SYSTEM_NATIVE &&
+            ruleScope.matches(geometry.foldProfile)
 
         if (!isStandaloneActionable || packageName.isEmpty()) {
             releaseStandaloneController()

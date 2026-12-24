@@ -356,9 +356,61 @@ enum class AppRotationRule(
         descZh = "打开即锁定 270° 右横屏（开闭总开关均生效）"
     );
 
+    fun isFixedDirection(): Boolean = category == AppRuleCategory.FIXED_DIRECTION
+
     companion object {
         fun fromNameOrDefault(raw: String?): AppRotationRule =
             entries.firstOrNull { it.name == raw } ?: DEFAULT
+    }
+}
+
+/**
+ * Hardware form factor classified purely from Android OS hardware signals (zero extra permissions):
+ * - [SLAB_PHONE]: standard bar smartphone (hides all inner/outer foldable menus cleanly).
+ * - [FOLDABLE]: device with hardware hinge sensor/feature or observed fold transition.
+ * - [TABLET]: non-foldable large-screen tablet (>=600dp without hinge hardware).
+ */
+enum class DeviceFormFactor(val labelZh: String) {
+    SLAB_PHONE("直板手机"),
+    FOLDABLE("折叠屏设备"),
+    TABLET("大屏平板")
+}
+
+/**
+ * Scheme A per-app foldable screen scope: lets foldable users keep a single clean rule per app
+ * while optionally restricting it to outer cover screen only or unfolded inner screen only.
+ * Completely hidden on non-foldable slab phones and tablets (defaults to [BOTH]).
+ */
+enum class RuleScreenScope(
+    val labelZh: String,
+    val shortPrefixZh: String,
+    val descZh: String
+) {
+    BOTH(
+        labelZh = "内外屏通用",
+        shortPrefixZh = "",
+        descZh = "折叠外屏与展开内屏均按此规则生效（宽屏内屏自动映射语义横/竖屏）"
+    ),
+    OUTER_ONLY(
+        labelZh = "仅外屏生效",
+        shortPrefixZh = "外屏·",
+        descZh = "仅折叠外屏按此规则生效，展开内屏自动回退智能旋转"
+    ),
+    INNER_ONLY(
+        labelZh = "仅内屏生效",
+        shortPrefixZh = "内屏·",
+        descZh = "仅展开内屏按此规则生效，折叠外屏自动回退智能旋转"
+    );
+
+    fun matches(foldProfile: DisplayFoldProfile): Boolean = when (this) {
+        BOTH -> true
+        OUTER_ONLY -> foldProfile == DisplayFoldProfile.OUTER_OR_SLAB
+        INNER_ONLY -> foldProfile == DisplayFoldProfile.INNER_UNFOLDED
+    }
+
+    companion object {
+        fun fromNameOrBoth(raw: String?): RuleScreenScope =
+            entries.firstOrNull { it.name == raw } ?: BOTH
     }
 }
 
@@ -376,6 +428,7 @@ data class AppSettings(
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
     val launcherRotationPolicy: LauncherRotationPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
     val perAppRules: Map<String, AppRotationRule> = emptyMap(),
+    val perAppRuleScopes: Map<String, RuleScreenScope> = emptyMap(),
     val gravityAlignedPassThroughEnabled: Boolean = true,
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,

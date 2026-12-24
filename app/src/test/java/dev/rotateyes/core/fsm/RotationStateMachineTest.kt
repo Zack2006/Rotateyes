@@ -2109,4 +2109,129 @@ class RotationStateMachineTest {
         assertEquals(1, probeCount)
         assertFalse(fsm.isGravityPassThroughActive.value)
     }
+
+    @Test
+    fun schemeAOuterOnlyRule_locksOuterScreenAndYieldsToAiAutomaticallyOnUnfold() = runTest {
+        val forceFixedCalls = mutableListOf<ScreenOrientation>()
+        val probeReasons = mutableListOf<TriggerReason>()
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                probeReasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 90,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 95f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.PORTRAIT,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 90
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = Unit
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                    forceFixedCalls += orientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf(
+                    "com.miHoYo.Yuanshen" to dev.rotateyes.core.model.AppRotationRule.FORCE_LANDSCAPE_LEFT
+                ),
+                perAppRuleScopes = mapOf(
+                    "com.miHoYo.Yuanshen" to dev.rotateyes.core.model.RuleScreenScope.OUTER_ONLY
+                ),
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(
+            initialOrientation = ScreenOrientation.PORTRAIT,
+            initialFoldProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            initialIsNaturalLandscape = false
+        )
+
+        // 1. Open Genshin Impact on outer cover screen -> OUTER_ONLY rule locks LANDSCAPE (90°), 0 probes
+        fsm.onForegroundAppChanged("com.miHoYo.Yuanshen", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), forceFixedCalls)
+        assertTrue(fsm.activeForegroundOverride.value is dev.rotateyes.core.display.EffectiveForegroundOverride.ForceFixed)
+        assertTrue(probeReasons.isEmpty())
+
+        // 2. Unfold Xiaomi 18 Fold while inside Genshin -> OUTER_ONLY lifts cleanly and AI recalibrates inner screen!
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.PORTRAIT,
+            isNaturalLandscape = true
+        )
+        assertEquals(dev.rotateyes.core.display.EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), probeReasons)
+
+        // 3. Fold shut back to cover screen -> OUTER_ONLY immediately re-locks LANDSCAPE (90°)!
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            liveOrientation = ScreenOrientation.PORTRAIT,
+            isNaturalLandscape = false
+        )
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.LANDSCAPE), forceFixedCalls)
+        assertTrue(fsm.activeForegroundOverride.value is dev.rotateyes.core.display.EffectiveForegroundOverride.ForceFixed)
+    }
+
+    @Test
+    fun schemeABothScopeFixedRule_mapsSemanticallyAcrossWideNaturalLandscapeInnerScreen() = runTest {
+        val forceFixedCalls = mutableListOf<ScreenOrientation>()
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("Fixed direction rule must never open camera") },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = Unit
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                    forceFixedCalls += orientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf(
+                    "com.miHoYo.Yuanshen" to dev.rotateyes.core.model.AppRotationRule.FORCE_LANDSCAPE_LEFT
+                ),
+                perAppRuleScopes = emptyMap() // BOTH
+            )
+        )
+        fsm.start(
+            initialOrientation = ScreenOrientation.PORTRAIT,
+            initialFoldProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            initialIsNaturalLandscape = false
+        )
+
+        // Outer portrait-natural screen: FORCE_LANDSCAPE_LEFT -> ROTATION_90 (LANDSCAPE)
+        fsm.onForegroundAppChanged("com.miHoYo.Yuanshen", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), forceFixedCalls)
+
+        // Unfold to Xiaomi 18 Fold wide natural-landscape inner screen (2364x1672):
+        // FORCE_LANDSCAPE_LEFT MUST semantically map to ROTATION_0 (ScreenOrientation.PORTRAIT = natural horizontal)!
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.PORTRAIT,
+            isNaturalLandscape = true
+        )
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.PORTRAIT), forceFixedCalls)
+    }
 }

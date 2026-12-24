@@ -64,6 +64,8 @@ class SettingsRepository(private val context: Context) {
             ?.let { runCatching { InnerLauncherPolicy.valueOf(it) }.getOrNull() }
             ?: InnerLauncherPolicy.ALLOW_ROTATE
 
+        val (decodedRules, decodedScopes) = PerAppRuleCodec.decodeWithScopes(prefs[Keys.PER_APP_RULES])
+
         AppSettings(
             outerRotationEngine = outerEngine,
             outerLauncherPolicy = outerLauncher,
@@ -83,7 +85,8 @@ class SettingsRepository(private val context: Context) {
             launcherRotationPolicy = prefs[Keys.LAUNCHER_ROTATION_POLICY]
                 ?.let { runCatching { LauncherRotationPolicy.valueOf(it) }.getOrNull() }
                 ?: LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
-            perAppRules = PerAppRuleCodec.decode(prefs[Keys.PER_APP_RULES]),
+            perAppRules = decodedRules,
+            perAppRuleScopes = decodedScopes,
             gravityAlignedPassThroughEnabled = prefs[Keys.GRAVITY_ALIGNED_PASS_THROUGH] ?: true,
             allowReversePortrait = prefs[Keys.ALLOW_REVERSE_PORTRAIT] ?: false,
             recheckOnUnlock = prefs[Keys.RECHECK_ON_UNLOCK] ?: true,
@@ -140,15 +143,27 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.LAUNCHER_ROTATION_POLICY] = policy.name }
     }
 
-    suspend fun setPerAppRule(packageName: String, rule: AppRotationRule) {
+    suspend fun setPerAppRule(
+        packageName: String,
+        rule: AppRotationRule,
+        scope: dev.rotateyes.core.model.RuleScreenScope = dev.rotateyes.core.model.RuleScreenScope.BOTH
+    ) {
         context.settingsDataStore.edit { prefs ->
-            val map = PerAppRuleCodec.decode(prefs[Keys.PER_APP_RULES]).toMutableMap()
+            val (existingRules, existingScopes) = PerAppRuleCodec.decodeWithScopes(prefs[Keys.PER_APP_RULES])
+            val rulesMap = existingRules.toMutableMap()
+            val scopesMap = existingScopes.toMutableMap()
             if (rule == AppRotationRule.DEFAULT) {
-                map.remove(packageName)
+                rulesMap.remove(packageName)
+                scopesMap.remove(packageName)
             } else {
-                map[packageName] = rule
+                rulesMap[packageName] = rule
+                if (scope == dev.rotateyes.core.model.RuleScreenScope.BOTH) {
+                    scopesMap.remove(packageName)
+                } else {
+                    scopesMap[packageName] = scope
+                }
             }
-            prefs[Keys.PER_APP_RULES] = PerAppRuleCodec.encode(map)
+            prefs[Keys.PER_APP_RULES] = PerAppRuleCodec.encodeWithScopes(rulesMap, scopesMap)
         }
     }
 

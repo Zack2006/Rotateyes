@@ -60,6 +60,7 @@ import dev.rotateyes.core.display.AdaptiveNavigationPolicy
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
+import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.FrontCameraInfo
@@ -137,6 +138,14 @@ fun RotateyesAppScaffold(
             widthDp = maxWidth.value,
             heightDp = maxHeight.value
         )
+        val scaffoldFormFactor = remember(maxWidth, maxHeight) {
+            container.currentDeviceFormFactor()
+        }
+        val topBarSubtitle = when (scaffoldFormFactor) {
+            DeviceFormFactor.FOLDABLE -> "100% 本地离线 · 零联网权限 · 折叠屏内外屏适配 · 按应用定制方向"
+            DeviceFormFactor.TABLET -> "100% 本地离线 · 零联网权限 · 大屏原生适配 · 按应用定制方向"
+            DeviceFormFactor.SLAB_PHONE -> "100% 本地离线 · 零联网权限 · 按应用定制方向"
+        }
 
         if (useNavigationRail) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -175,7 +184,7 @@ fun RotateyesAppScaffold(
                                 Column {
                                     Text("Rotateyes", fontWeight = FontWeight.Bold)
                                     Text(
-                                        text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
+                                        text = topBarSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -199,7 +208,7 @@ fun RotateyesAppScaffold(
                             Column {
                                 Text("Rotateyes", fontWeight = FontWeight.Bold)
                                 Text(
-                                    text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
+                                    text = topBarSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -275,6 +284,11 @@ private fun MainControlScreen(
         container.currentDisplayGeometry()
     }
     val displayProfile = displayGeometry.foldProfile
+    val formFactor = remember(displayGeometry) {
+        container.currentDeviceFormFactor(displayGeometry)
+    }
+    val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
+    val isTablet = formFactor == DeviceFormFactor.TABLET
 
     val isRunning = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
     val rotationPermReady = when (settings.outerRotationEngine) {
@@ -339,7 +353,11 @@ private fun MainControlScreen(
                                 style = MaterialTheme.typography.bodySmall
                             )
                             Text(
-                                text = "屏幕：${displayProfile.labelZh}（${displayGeometry.widthPx}×${displayGeometry.heightPx}${if (displayGeometry.isNaturalLandscape) " · 自然横屏" else ""}）",
+                                text = if (isFoldable) {
+                                    "屏幕：${displayProfile.labelZh}（${displayGeometry.widthPx}×${displayGeometry.heightPx}${if (displayGeometry.isNaturalLandscape) " · 自然横屏" else ""}）"
+                                } else {
+                                    "屏幕：${displayGeometry.widthPx}×${displayGeometry.heightPx}${if (displayGeometry.isNaturalLandscape) " · 自然横屏" else ""}"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -396,7 +414,11 @@ private fun MainControlScreen(
                         fontWeight = FontWeight.Medium
                     )
                     val camInfo = if (report.cameraId.isNotBlank()) {
-                        "${report.displayProfile.labelZh}前摄#${report.cameraId} · "
+                        if (isFoldable) {
+                            "${report.displayProfile.labelZh}前摄#${report.cameraId} · "
+                        } else {
+                            "前摄#${report.cameraId} · "
+                        }
                     } else {
                         ""
                     }
@@ -411,11 +433,13 @@ private fun MainControlScreen(
             }
         }
 
-        // Permissions & onboarding checklist card (including OEM AutoStart & optional Launcher Guard)
+        // Permissions & onboarding checklist card (tailored to form factor)
         PermissionsCard(
             settings = settings,
             permissions = permissions,
             accessibilityEnabled = accessibilityEnabled,
+            isFoldable = isFoldable,
+            isTablet = isTablet,
             onRequestCamera = onRequestCamera,
             onRequestNotifications = onRequestNotifications,
             onRequestWriteSettings = onRequestWriteSettings,
@@ -426,149 +450,182 @@ private fun MainControlScreen(
             onOpenAppDetails = onOpenAppDetails
         )
 
-        // Unified Inner / Outer foldable rotation & Desktop/Recents coherence strategy card
+        // Form-factor-aware rotation & Desktop/Recents coherence strategy card:
+        // - FOLDABLE: Inner unfolded + Outer cover + Video pass-through
+        // - TABLET: Large-screen native desktop + Video pass-through (no outer cover clutter)
+        // - SLAB_PHONE: Rotation engine + Desktop/Recents + Video pass-through (no inner-screen clutter)
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("内外屏分层旋转策略", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-
-                // Section 1: Unfolded Inner Screen (>= 600dp)
                 Text(
-                    text = "一、折叠屏展开内屏（大屏 ≥600dp）",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "展开内屏始终走系统原生 USER_ROTATION 通道（零悬浮窗），直接切换完整桌面与四向方向。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                InnerLauncherPolicy.entries.forEach { innerPolicy ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = settings.innerLauncherPolicy == innerPolicy,
-                            onClick = { scope.launch { container.settingsRepository.setInnerLauncherPolicy(innerPolicy) } }
-                        )
-                        Column(modifier = Modifier.padding(start = 6.dp)) {
-                            Text(innerPolicy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                innerPolicy.descZh,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider()
-
-                // Section 2: Outer Cover Screen / Slab Phone (< 600dp)
-                Text(
-                    text = "二、折叠外屏 / 直板机（小屏 <600dp）",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "外屏方向接管通道",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                OuterRotationEngine.entries.forEach { engine ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = settings.outerRotationEngine == engine,
-                            onClick = { scope.launch { container.settingsRepository.setOuterRotationEngine(engine) } }
-                        )
-                        Column(modifier = Modifier.padding(start = 6.dp)) {
-                            Text(engine.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                engine.descZh,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
-                    Text(
-                        text = "重要提示：建议同时授予「修改系统设置 WRITE_SETTINGS」，既用于折叠屏展开内屏（≥600dp）原生接管，也让外屏竖屏 0° 与多任务过渡无需挂载悬浮窗。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "外屏桌面与多任务连贯策略",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                val needsA11yUrgently = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
-                    settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY ||
-                    settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS
-                Text(
-                    text = when {
-                        accessibilityEnabled ->
-                            "窗口感知已就绪：已精准区分「系统桌面」与「系统多任务」，普通应用切多任务与回桌面动画连贯不重叠。"
-                        needsA11yUrgently ->
-                            "尚未开启「桌面与多任务感知（无障碍）」：当前策略需要无障碍准确区分桌面、多任务与普通应用才能撤除悬浮窗或锁回桌面。"
-                        else ->
-                            "当前为「系统原生连贯通道」，即使不开无障碍也绝不会将外屏桌面强掰横屏；开启无障碍后可额外支持按应用规则与精确返回保护。"
+                    text = when (formFactor) {
+                        DeviceFormFactor.FOLDABLE -> "内外屏分层旋转策略"
+                        DeviceFormFactor.TABLET -> "大屏旋转与桌面策略"
+                        DeviceFormFactor.SLAB_PHONE -> "旋转通道与桌面防错乱策略"
                     },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = when {
-                        accessibilityEnabled -> MaterialTheme.colorScheme.primary
-                        needsA11yUrgently -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
                 )
-                if (!accessibilityEnabled) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
-                            onClick = onRequestAccessibilityGuard,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+
+                // Large-screen / unfolded inner-screen section (ONLY shown on foldables & tablets!)
+                if (isFoldable || isTablet) {
+                    Text(
+                        text = if (isFoldable) {
+                            "一、折叠屏展开内屏（大屏 ≥600dp）"
+                        } else {
+                            "一、大屏桌面与多任务策略"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (isFoldable) {
+                            "展开内屏始终走系统原生 USER_ROTATION 通道（零悬浮窗），直接切换完整桌面与四向方向。"
+                        } else {
+                            "大屏设备始终走系统原生 USER_ROTATION 通道（零悬浮窗），直接切换完整桌面与四向方向。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    InnerLauncherPolicy.entries.forEach { innerPolicy ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("去开启无障碍感知", style = MaterialTheme.typography.labelSmall)
-                        }
-                        OutlinedButton(
-                            onClick = onOpenAppDetails,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-                OuterLauncherRecentsPolicy.entries.forEach { policy ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = settings.outerLauncherPolicy == policy,
-                            onClick = { scope.launch { container.settingsRepository.setOuterLauncherPolicy(policy) } }
-                        )
-                        Column(modifier = Modifier.padding(start = 6.dp)) {
-                            Text(policy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                policy.descZh,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            RadioButton(
+                                selected = settings.innerLauncherPolicy == innerPolicy,
+                                onClick = { scope.launch { container.settingsRepository.setInnerLauncherPolicy(innerPolicy) } }
                             )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(innerPolicy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    innerPolicy.descZh,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
+                    HorizontalDivider()
                 }
 
-                HorizontalDivider()
+                // Compact-screen engine & Desktop/Recents section (shown on foldables & slab phones; hidden on tablets)
+                if (!isTablet) {
+                    Text(
+                        text = if (isFoldable) {
+                            "二、折叠外屏（小屏 <600dp）"
+                        } else {
+                            "一、屏幕方向接管通道"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (isFoldable) {
+                        Text(
+                            text = "外屏方向接管通道",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    OuterRotationEngine.entries.forEach { engine ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.outerRotationEngine == engine,
+                                onClick = { scope.launch { container.settingsRepository.setOuterRotationEngine(engine) } }
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(engine.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    engine.descZh,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
+                        Text(
+                            text = if (isFoldable) {
+                                "重要提示：建议同时授予「修改系统设置 WRITE_SETTINGS」，既用于折叠屏展开内屏（≥600dp）原生接管，也让外屏竖屏 0° 与多任务过渡无需挂载悬浮窗。"
+                            } else {
+                                "重要提示：建议同时授予「修改系统设置 WRITE_SETTINGS」，让竖屏 0° 与桌面/多任务过渡无需挂载悬浮窗。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (isFoldable) "外屏桌面与多任务连贯策略" else "二、桌面与多任务连贯策略",
+                        style = if (isFoldable) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isFoldable) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
+                    )
+                    val needsA11yUrgently = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
+                        settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY ||
+                        settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS
+                    Text(
+                        text = when {
+                            accessibilityEnabled ->
+                                "窗口感知已就绪：已精准区分「系统桌面」与「系统多任务」，普通应用切多任务与回桌面动画连贯不重叠。"
+                            needsA11yUrgently ->
+                                "尚未开启「桌面与多任务感知（无障碍）」：当前策略需要无障碍准确区分桌面、多任务与普通应用才能撤除悬浮窗或锁回桌面。"
+                            else ->
+                                "当前为「系统原生连贯通道」，即使不开无障碍也绝不会将桌面强掰横屏；开启无障碍后可额外支持按应用规则与精确返回保护。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when {
+                            accessibilityEnabled -> MaterialTheme.colorScheme.primary
+                            needsA11yUrgently -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    if (!accessibilityEnabled) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = onRequestAccessibilityGuard,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text("去开启无障碍感知", style = MaterialTheme.typography.labelSmall)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenAppDetails,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    OuterLauncherRecentsPolicy.entries.forEach { policy ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.outerLauncherPolicy == policy,
+                                onClick = { scope.launch { container.settingsRepository.setOuterLauncherPolicy(policy) } }
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(policy.labelZh, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    policy.descZh,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+                }
 
                 Text(
-                    text = "三、视频播放器自动全屏协同",
+                    text = if (isTablet) "二、视频播放器自动全屏协同" else "三、视频播放器自动全屏协同",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary
@@ -584,10 +641,14 @@ private fun MainControlScreen(
             }
         }
 
-        // Notification, background recents, and foldable camera card
+        // Notification, background recents, and (foldable / multi-front-camera only) camera card
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("系统集成与折叠屏选项", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (isFoldable) "系统集成与折叠屏选项" else "系统集成选项",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
 
                 SettingToggleRow(
                     title = "常驻实时状态通知（可选）",
@@ -612,15 +673,18 @@ private fun MainControlScreen(
                     }
                 )
 
-                HorizontalDivider()
-
-                FoldableCameraSection(
-                    frontCameras = frontCameras,
-                    currentProfile = displayProfile,
-                    settings = settings,
-                    onSelectOuter = { id -> scope.launch { container.settingsRepository.setPreferredOuterCameraId(id) } },
-                    onSelectInner = { id -> scope.launch { container.settingsRepository.setPreferredInnerCameraId(id) } }
-                )
+                // Hide foldable camera section completely on standard single-selfie slab phones & tablets!
+                if (isFoldable || frontCameras.size >= 2) {
+                    HorizontalDivider()
+                    FoldableCameraSection(
+                        frontCameras = frontCameras,
+                        currentProfile = displayProfile,
+                        isFoldable = isFoldable,
+                        settings = settings,
+                        onSelectOuter = { id -> scope.launch { container.settingsRepository.setPreferredOuterCameraId(id) } },
+                        onSelectInner = { id -> scope.launch { container.settingsRepository.setPreferredInnerCameraId(id) } }
+                    )
+                }
             }
         }
 
@@ -787,12 +851,18 @@ private fun MainControlScreen(
                     onCheckedChange = { scope.launch { container.settingsRepository.setRecheckOnUnlock(it) } }
                 )
 
-                SettingToggleRow(
-                    title = "允许外屏/直板 180° 倒置竖屏",
-                    subtitle = "默认关闭（折叠屏展开内屏与自然横屏设备已自动开放四向旋转，无需开启此项）",
-                    checked = settings.allowReversePortrait,
-                    onCheckedChange = { scope.launch { container.settingsRepository.setAllowReversePortrait(it) } }
-                )
+                if (!isTablet) {
+                    SettingToggleRow(
+                        title = if (isFoldable) "允许外屏 180° 倒置竖屏" else "允许 180° 倒置竖屏",
+                        subtitle = if (isFoldable) {
+                            "默认关闭（折叠屏展开内屏与自然横屏已自动开放四向旋转，无需开启此项）"
+                        } else {
+                            "默认关闭，开启后允许倒拿手机时屏幕上下 180° 翻转"
+                        },
+                        checked = settings.allowReversePortrait,
+                        onCheckedChange = { scope.launch { container.settingsRepository.setAllowReversePortrait(it) } }
+                    )
+                }
             }
         }
 
@@ -805,21 +875,26 @@ private fun MainControlScreen(
 private fun FoldableCameraSection(
     frontCameras: List<FrontCameraInfo>,
     currentProfile: DisplayFoldProfile,
+    isFoldable: Boolean,
     settings: AppSettings,
     onSelectOuter: (String) -> Unit,
     onSelectInner: (String) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "折叠屏与多前摄识别",
+            text = if (isFoldable) "折叠屏与多前摄识别" else "多前摄镜头选择",
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium
         )
         val summary = if (frontCameras.isEmpty()) {
-            "当前屏幕：${currentProfile.labelZh} · 未枚举到前置摄像头"
+            if (isFoldable) "当前屏幕：${currentProfile.labelZh} · 未枚举到前置摄像头" else "未枚举到前置摄像头"
         } else {
             val ids = frontCameras.joinToString("，") { "#${it.id}(${it.sensorOrientationDeg}°)" }
-            "当前屏幕：${currentProfile.labelZh} · 发现 ${frontCameras.size} 颗前摄：$ids"
+            if (isFoldable) {
+                "当前屏幕：${currentProfile.labelZh} · 发现 ${frontCameras.size} 颗前摄：$ids"
+            } else {
+                "发现 ${frontCameras.size} 颗前置摄像头：$ids"
+            }
         }
         Text(
             text = summary,
@@ -828,25 +903,37 @@ private fun FoldableCameraSection(
         )
 
         if (frontCameras.size >= 2) {
-            Text(
-                text = "展开内屏前摄（默认自动探测并记忆）：",
-                style = MaterialTheme.typography.labelMedium
-            )
-            CameraChoiceRow(
-                cameras = frontCameras,
-                selectedId = settings.preferredInnerCameraId,
-                onSelect = onSelectInner
-            )
-            Text(
-                text = "折叠外屏前摄（默认自动探测并记忆）：",
-                style = MaterialTheme.typography.labelMedium
-            )
-            CameraChoiceRow(
-                cameras = frontCameras,
-                selectedId = settings.preferredOuterCameraId,
-                onSelect = onSelectOuter
-            )
-        } else {
+            if (isFoldable) {
+                Text(
+                    text = "展开内屏前摄（默认自动探测并记忆）：",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                CameraChoiceRow(
+                    cameras = frontCameras,
+                    selectedId = settings.preferredInnerCameraId,
+                    onSelect = onSelectInner
+                )
+                Text(
+                    text = "折叠外屏前摄（默认自动探测并记忆）：",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                CameraChoiceRow(
+                    cameras = frontCameras,
+                    selectedId = settings.preferredOuterCameraId,
+                    onSelect = onSelectOuter
+                )
+            } else {
+                Text(
+                    text = "首选前置摄像头（默认自动选择）：",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                CameraChoiceRow(
+                    cameras = frontCameras,
+                    selectedId = settings.preferredOuterCameraId,
+                    onSelect = onSelectOuter
+                )
+            }
+        } else if (isFoldable) {
             Text(
                 text = "已支持展开内屏动态前摄切换；单前摄或由系统底层自动路由内外屏前摄的机型无需手动配置。",
                 style = MaterialTheme.typography.bodySmall,
@@ -892,6 +979,8 @@ private fun PermissionsCard(
     settings: AppSettings,
     permissions: PermissionSnapshot,
     accessibilityEnabled: Boolean,
+    isFoldable: Boolean,
+    isTablet: Boolean,
     onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
@@ -913,20 +1002,29 @@ private fun PermissionsCard(
             )
 
             PermissionRow(
-                title = "修改系统设置 WRITE_SETTINGS" +
-                    if (settings.outerRotationEngine == OuterRotationEngine.SYSTEM_COHERENT) "（默认原生通道必需）" else "（折叠内屏与连贯过渡必需）",
-                subtitle = "用于写入系统 USER_ROTATION；默认原生通道与折叠屏展开内屏（≥600dp）均通过此权限实现零重叠旋转",
+                title = "修改系统设置 WRITE_SETTINGS" + when {
+                    isTablet || settings.outerRotationEngine == OuterRotationEngine.SYSTEM_COHERENT -> "（默认原生通道必需）"
+                    isFoldable -> "（折叠内屏与连贯过渡必需）"
+                    else -> "（桌面连贯过渡推荐）"
+                },
+                subtitle = when {
+                    isFoldable -> "用于写入系统 USER_ROTATION；默认原生通道与折叠屏展开内屏（≥600dp）均通过此权限实现零重叠旋转"
+                    isTablet -> "用于写入系统 USER_ROTATION，实现大屏原生四向无重叠旋转"
+                    else -> "用于写入系统 USER_ROTATION，实现默认原生通道的零重叠流畅旋转"
+                },
                 granted = permissions.writeSettingsGranted,
                 onGrant = onRequestWriteSettings
             )
 
-            PermissionRow(
-                title = "悬浮窗权限 SYSTEM_ALERT_WINDOW" +
-                    if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) "（当前悬浮窗通道必需）" else "（可选 · 仅强锁小屏竖屏应用用）",
-                subtitle = "仅在选择「悬浮窗强力覆盖」时用于普通应用内部，进入桌面与多任务一律立即撤除",
-                granted = permissions.overlayGranted,
-                onGrant = onRequestOverlay
-            )
+            if (!isTablet) {
+                PermissionRow(
+                    title = "悬浮窗权限 SYSTEM_ALERT_WINDOW" +
+                        if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) "（当前悬浮窗通道必需）" else "（可选 · 仅强锁固定方向应用用）",
+                    subtitle = "仅在强锁游戏固定左右横屏或开启「悬浮窗强力覆盖」时用于应用内部，进入桌面与多任务一律立即撤除",
+                    granted = permissions.overlayGranted,
+                    onGrant = onRequestOverlay
+                )
+            }
 
             PermissionRow(
                 title = "通知权限（可选）",
@@ -954,7 +1052,11 @@ private fun PermissionsCard(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 PermissionRow(
                     title = "窗口与桌面感知 · 无障碍（可选推荐）",
-                    subtitle = "零读取屏幕内容（仅区分普通应用 / 系统桌面 / 多任务），支持按应用规则与外屏切换防错乱",
+                    subtitle = if (isFoldable) {
+                        "零读取屏幕内容（仅区分普通应用 / 系统桌面 / 多任务），支持按应用规则与外屏切换防错乱"
+                    } else {
+                        "零读取屏幕内容（仅区分普通应用 / 系统桌面 / 多任务），支持按应用自定义规则与桌面切换防错乱"
+                    },
                     granted = accessibilityEnabled,
                     onGrant = onRequestAccessibilityGuard,
                     actionLabel = "去开启"

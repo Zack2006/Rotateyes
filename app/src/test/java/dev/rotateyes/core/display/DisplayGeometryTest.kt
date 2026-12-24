@@ -293,4 +293,152 @@ class DisplayGeometryTest {
         // 8. Narrow split screen half on unfolded foldable (430x608dp) -> Bottom NavigationBar
         assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(430f, 608f))
     }
+
+    @Test
+    fun deviceFormFactorDetector_separatesSlabFoldableAndTabletAccurately() {
+        val slabGeo = DisplayGeometry.fromMetrics(1080, 2400, 2.75f, 0)
+        val foldOuterGeo = DisplayGeometry.fromMetrics(1168, 1712, 2.75f, 0)
+        val foldInnerGeo = DisplayGeometry.fromMetrics(2364, 1672, 2.75f, 0)
+        val tabletGeo = DisplayGeometry.fromMetrics(2560, 1600, 2.0f, 0)
+
+        // Regular bar smartphone (even dual selfie cam!) -> SLAB_PHONE (hides all foldable menus)
+        assertEquals(
+            dev.rotateyes.core.model.DeviceFormFactor.SLAB_PHONE,
+            DeviceFormFactorDetector.classify(
+                hasHingeFeature = false,
+                hasHingeSensor = false,
+                hasObservedFoldTransition = false,
+                currentGeometry = slabGeo
+            )
+        )
+        // Xiaomi 18 Fold folded on cover screen -> FOLDABLE immediately via hinge sensor/feature!
+        assertEquals(
+            dev.rotateyes.core.model.DeviceFormFactor.FOLDABLE,
+            DeviceFormFactorDetector.classify(
+                hasHingeFeature = true,
+                hasHingeSensor = true,
+                hasObservedFoldTransition = false,
+                currentGeometry = foldOuterGeo
+            )
+        )
+        // Older foldable missing hinge sensor -> FOLDABLE once fold transition is observed
+        assertEquals(
+            dev.rotateyes.core.model.DeviceFormFactor.FOLDABLE,
+            DeviceFormFactorDetector.classify(
+                hasHingeFeature = false,
+                hasHingeSensor = false,
+                hasObservedFoldTransition = true,
+                currentGeometry = foldInnerGeo
+            )
+        )
+        // Regular non-foldable Android tablet -> TABLET (no outer cover screen clutter)
+        assertEquals(
+            dev.rotateyes.core.model.DeviceFormFactor.TABLET,
+            DeviceFormFactorDetector.classify(
+                hasHingeFeature = false,
+                hasHingeSensor = false,
+                hasObservedFoldTransition = false,
+                currentGeometry = tabletGeo
+            )
+        )
+    }
+
+    @Test
+    fun semanticFixedOrientation_isExactInverseOfActivityOrientationOnWideNaturalLandscapeFoldable() {
+        val portraitNatural = DisplayGeometry.fromMetrics(1168, 1712, 2.75f, 0)
+        val wideNaturalLandscape = DisplayGeometry.fromMetrics(2364, 1672, 2.75f, 0)
+
+        // Outer portrait-natural screen: 1:1 direct mapping
+        assertEquals(ScreenOrientation.PORTRAIT, DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_PORTRAIT, portraitNatural.isNaturalLandscape))
+        assertEquals(ScreenOrientation.LANDSCAPE, DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_LANDSCAPE_LEFT, portraitNatural.isNaturalLandscape))
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_REVERSE_PORTRAIT, portraitNatural.isNaturalLandscape))
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_LANDSCAPE_RIGHT, portraitNatural.isNaturalLandscape))
+
+        // Xiaomi 18 Fold unfolded wide natural-landscape screen (2364x1672):
+        // "固定左横屏" MUST map to ROTATION_0 (natural wide 2364x1672), NEVER vertical ROTATION_90!
+        val innerLeftLand = DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_LANDSCAPE_LEFT, wideNaturalLandscape.isNaturalLandscape)!!
+        val innerRightLand = DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_LANDSCAPE_RIGHT, wideNaturalLandscape.isNaturalLandscape)!!
+        val innerPortrait = DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_PORTRAIT, wideNaturalLandscape.isNaturalLandscape)!!
+        val innerRevPortrait = DisplayGeometry.resolveSemanticFixedOrientation(AppRotationRule.FORCE_REVERSE_PORTRAIT, wideNaturalLandscape.isNaturalLandscape)!!
+
+        assertEquals(ScreenOrientation.PORTRAIT, innerLeftLand)
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, innerRightLand)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, innerPortrait)
+        assertEquals(ScreenOrientation.LANDSCAPE, innerRevPortrait)
+
+        // Exact mathematical inverse proof against AOSP DisplayRotation
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_LANDSCAPE, wideNaturalLandscape.toActivityOrientation(innerLeftLand))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE, wideNaturalLandscape.toActivityOrientation(innerRightLand))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_PORTRAIT, wideNaturalLandscape.toActivityOrientation(innerPortrait))
+        assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_PORTRAIT, wideNaturalLandscape.toActivityOrientation(innerRevPortrait))
+    }
+
+    @Test
+    fun perAppRuleCodecWithScopes_roundTripsAndPreservesLegacyV060Format() {
+        val rules = mapOf(
+            "com.miHoYo.Yuanshen" to AppRotationRule.FORCE_LANDSCAPE_LEFT,
+            "com.tencent.mm" to AppRotationRule.SYSTEM_NATIVE,
+            "tv.danmaku.bili" to AppRotationRule.FORCE_PORTRAIT
+        )
+        val scopes = mapOf(
+            "com.miHoYo.Yuanshen" to dev.rotateyes.core.model.RuleScreenScope.OUTER_ONLY,
+            "tv.danmaku.bili" to dev.rotateyes.core.model.RuleScreenScope.INNER_ONLY
+        )
+        val encoded = PerAppRuleCodec.encodeWithScopes(rules, scopes)
+        assertTrue(encoded.contains("com.miHoYo.Yuanshen=FORCE_LANDSCAPE_LEFT@OUTER_ONLY"))
+        assertTrue(encoded.contains("com.tencent.mm=SYSTEM_NATIVE"))
+        assertFalse(encoded.contains("com.tencent.mm=SYSTEM_NATIVE@"))
+        assertTrue(encoded.contains("tv.danmaku.bili=FORCE_PORTRAIT@INNER_ONLY"))
+
+        val (decRules, decScopes) = PerAppRuleCodec.decodeWithScopes(encoded)
+        assertEquals(rules, decRules)
+        assertEquals(scopes, decScopes)
+
+        // Legacy V0.4-V0.6.1 format without '@' decodes cleanly as BOTH
+        val (legacyRules, legacyScopes) = PerAppRuleCodec.decodeWithScopes("com.miHoYo.Yuanshen=FORCE_LANDSCAPE_LEFT")
+        assertEquals(AppRotationRule.FORCE_LANDSCAPE_LEFT, legacyRules["com.miHoYo.Yuanshen"])
+        assertTrue(legacyScopes.isEmpty())
+    }
+
+    @Test
+    fun launcherGuardPolicy_respectsSchemeARuleScreenScope() {
+        // OUTER_ONLY rule applies on outer screen, falls back to DEFAULT (None) on unfolded inner screen
+        assertEquals(
+            EffectiveForegroundOverride.ForceFixed(ScreenOrientation.LANDSCAPE),
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                windowCategory = WindowCategory.NORMAL_APP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
+                ruleScope = dev.rotateyes.core.model.RuleScreenScope.OUTER_ONLY,
+                isNaturalLandscape = false
+            )
+        )
+        assertEquals(
+            EffectiveForegroundOverride.None,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                windowCategory = WindowCategory.NORMAL_APP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+                ruleScope = dev.rotateyes.core.model.RuleScreenScope.OUTER_ONLY,
+                isNaturalLandscape = true
+            )
+        )
+        // BOTH scope on wide natural-landscape inner screen maps FORCE_LANDSCAPE_LEFT semantically to ROTATION_0!
+        assertEquals(
+            EffectiveForegroundOverride.ForceFixed(ScreenOrientation.PORTRAIT),
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                windowCategory = WindowCategory.NORMAL_APP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+                ruleScope = dev.rotateyes.core.model.RuleScreenScope.BOTH,
+                isNaturalLandscape = true
+            )
+        )
+    }
 }

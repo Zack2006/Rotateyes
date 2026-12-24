@@ -170,6 +170,7 @@ class RotationStateMachine(
     private var hasAppliedControl: Boolean = false
     private var externalCameraBusy: Boolean = false
     private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+    private var currentIsNaturalLandscape: Boolean = false
     private var currentForegroundPackage: String = ""
     private var currentWindowCategory: WindowCategory = WindowCategory.NORMAL_APP
     private var pendingFoldRecheck: Boolean = false
@@ -238,11 +239,13 @@ class RotationStateMachine(
 
     fun start(
         initialOrientation: ScreenOrientation,
-        initialFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+        initialFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
+        initialIsNaturalLandscape: Boolean = false
     ) {
         cancelTimers()
         _currentOrientation.value = initialOrientation
         currentFoldProfile = initialFoldProfile
+        currentIsNaturalLandscape = initialIsNaturalLandscape
         _isYieldedToSystem.value = false
         _isLauncherGuarded.value = false
         _isGravityPassThroughActive.value = false
@@ -378,9 +381,11 @@ class RotationStateMachine(
     fun onFoldProfileChanged(
         newProfile: DisplayFoldProfile,
         liveOrientation: ScreenOrientation,
-        proposedGravity: ScreenOrientation? = null
+        proposedGravity: ScreenOrientation? = null,
+        isNaturalLandscape: Boolean = false
     ) {
         currentFoldProfile = newProfile
+        currentIsNaturalLandscape = isNaturalLandscape
         val st = _state.value
         if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED) {
             _currentOrientation.value = liveOrientation
@@ -481,12 +486,16 @@ class RotationStateMachine(
         }
 
         val rule = settings.perAppRules[currentForegroundPackage] ?: AppRotationRule.DEFAULT
+        val ruleScope = settings.perAppRuleScopes[currentForegroundPackage]
+            ?: dev.rotateyes.core.model.RuleScreenScope.BOTH
         val desiredOverride = LauncherGuardPolicy.resolveForegroundOverride(
             rule = rule,
             windowCategory = currentWindowCategory,
             outerPolicy = settings.outerLauncherPolicy,
             innerPolicy = settings.innerLauncherPolicy,
-            foldProfile = currentFoldProfile
+            foldProfile = currentFoldProfile,
+            ruleScope = ruleScope,
+            isNaturalLandscape = currentIsNaturalLandscape
         )
         val prevOverride = _activeForegroundOverride.value
         if (desiredOverride == prevOverride && !forceReapplyCurrentOverride) {

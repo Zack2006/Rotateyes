@@ -2,10 +2,12 @@ package dev.rotateyes.core.display
 
 import dev.rotateyes.core.camera.FoldableCameraSelector
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
+import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.ScreenOrientation
 
 /**
@@ -79,6 +81,40 @@ data class DisplayGeometry(
         const val ACTIVITY_ORIENTATION_REVERSE_PORTRAIT = 9
         const val LARGE_SCREEN_SW_DP = 600f
 
+        /**
+         * Maps a semantic user-configured fixed direction ([AppRotationRule.FORCE_PORTRAIT],
+         * [AppRotationRule.FORCE_LANDSCAPE_LEFT], [AppRotationRule.FORCE_REVERSE_PORTRAIT],
+         * [AppRotationRule.FORCE_LANDSCAPE_RIGHT]) to the exact [ScreenOrientation] (Surface.ROTATION_*)
+         * for the active display's natural orientation.
+         *
+         * Exact mathematical inverse of [toActivityOrientation]:
+         * - Portrait-natural screens (slab phones, outer cover screens, square foldables):
+         *   PORTRAIT->0°, LANDSCAPE_LEFT->90°, REVERSE_PORTRAIT->180°, LANDSCAPE_RIGHT->270°.
+         * - Landscape-natural screens (e.g. Xiaomi 18 Fold unfolded 2364x1672, landscape tablets):
+         *   LANDSCAPE_LEFT->0° (natural wide), LANDSCAPE_RIGHT->180° (reverse wide),
+         *   PORTRAIT->270° (upright vertical), REVERSE_PORTRAIT->90° (inverted vertical).
+         */
+        fun resolveSemanticFixedOrientation(
+            rule: AppRotationRule,
+            isNaturalLandscape: Boolean
+        ): ScreenOrientation? = if (!isNaturalLandscape) {
+            when (rule) {
+                AppRotationRule.FORCE_PORTRAIT -> ScreenOrientation.PORTRAIT
+                AppRotationRule.FORCE_LANDSCAPE_LEFT -> ScreenOrientation.LANDSCAPE
+                AppRotationRule.FORCE_REVERSE_PORTRAIT -> ScreenOrientation.REVERSE_PORTRAIT
+                AppRotationRule.FORCE_LANDSCAPE_RIGHT -> ScreenOrientation.REVERSE_LANDSCAPE
+                else -> null
+            }
+        } else {
+            when (rule) {
+                AppRotationRule.FORCE_LANDSCAPE_LEFT -> ScreenOrientation.PORTRAIT
+                AppRotationRule.FORCE_REVERSE_PORTRAIT -> ScreenOrientation.LANDSCAPE
+                AppRotationRule.FORCE_LANDSCAPE_RIGHT -> ScreenOrientation.REVERSE_PORTRAIT
+                AppRotationRule.FORCE_PORTRAIT -> ScreenOrientation.REVERSE_LANDSCAPE
+                else -> null
+            }
+        }
+
         fun fromMetrics(
             widthPx: Int,
             heightPx: Int,
@@ -107,6 +143,25 @@ data class DisplayGeometry(
                 isNaturalLandscape = natW > natH
             )
         }
+    }
+}
+
+/**
+ * Pure-Kotlin hardware form-factor classifier so non-foldable slab phones never see redundant
+ * inner/outer foldable menus, while all foldables (including when launched folded on cover screen)
+ * automatically enable foldable options.
+ */
+object DeviceFormFactorDetector {
+    fun classify(
+        hasHingeFeature: Boolean,
+        hasHingeSensor: Boolean,
+        hasObservedFoldTransition: Boolean,
+        currentGeometry: DisplayGeometry
+    ): DeviceFormFactor = when {
+        hasHingeFeature || hasHingeSensor || hasObservedFoldTransition -> DeviceFormFactor.FOLDABLE
+        currentGeometry.isLargeScreen || currentGeometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED ->
+            DeviceFormFactor.TABLET
+        else -> DeviceFormFactor.SLAB_PHONE
     }
 }
 
@@ -229,7 +284,8 @@ object LauncherGuardPolicy {
 
     /**
      * Resolves the effective rotation override for the active foreground window by combining:
-     * 1. Explicit per-app custom rules (highest precedence),
+     * 1. Explicit per-app custom rules filtered by Scheme A [ruleScope] (outer/inner/both) and
+     *    semantic orientation mapping for landscape-natural screens ([isNaturalLandscape]),
      * 2. Separated [InnerLauncherPolicy] (unfolded large screen >=600dp) vs
      *    [OuterLauncherRecentsPolicy] (folded cover screen / slab phone),
      * 3. Distinct handling for [WindowCategory.HOME_DESKTOP] vs [WindowCategory.RECENTS_OVERVIEW].
@@ -239,17 +295,28 @@ object LauncherGuardPolicy {
         windowCategory: WindowCategory,
         outerPolicy: OuterLauncherRecentsPolicy,
         innerPolicy: InnerLauncherPolicy,
-        foldProfile: DisplayFoldProfile
+        foldProfile: DisplayFoldProfile,
+        ruleScope: RuleScreenScope = RuleScreenScope.BOTH,
+        isNaturalLandscape: Boolean = false
     ): EffectiveForegroundOverride {
-        return when (rule) {
+        val effectiveRule = if (rule != AppRotationRule.DEFAULT && !ruleScope.matches(foldProfile)) {
+            AppRotationRule.DEFAULT
+        } else {
+            rule
+        }
+        return when (effectiveRule) {
             AppRotationRule.FOLLOW_ROTATEYES -> EffectiveForegroundOverride.None
             AppRotationRule.SYSTEM_NATIVE -> EffectiveForegroundOverride.SystemNative
             AppRotationRule.SYSTEM_AUTO_ROTATE -> EffectiveForegroundOverride.ForceSystemAutoRotate
             AppRotationRule.LOCK_CURRENT -> EffectiveForegroundOverride.LockCurrent
-            AppRotationRule.FORCE_PORTRAIT -> EffectiveForegroundOverride.ForceFixed(ScreenOrientation.PORTRAIT)
-            AppRotationRule.FORCE_LANDSCAPE_LEFT -> EffectiveForegroundOverride.ForceFixed(ScreenOrientation.LANDSCAPE)
-            AppRotationRule.FORCE_REVERSE_PORTRAIT -> EffectiveForegroundOverride.ForceFixed(ScreenOrientation.REVERSE_PORTRAIT)
-            AppRotationRule.FORCE_LANDSCAPE_RIGHT -> EffectiveForegroundOverride.ForceFixed(ScreenOrientation.REVERSE_LANDSCAPE)
+            AppRotationRule.FORCE_PORTRAIT,
+            AppRotationRule.FORCE_LANDSCAPE_LEFT,
+            AppRotationRule.FORCE_REVERSE_PORTRAIT,
+            AppRotationRule.FORCE_LANDSCAPE_RIGHT -> {
+                val target = DisplayGeometry.resolveSemanticFixedOrientation(effectiveRule, isNaturalLandscape)
+                    ?: ScreenOrientation.PORTRAIT
+                EffectiveForegroundOverride.ForceFixed(target)
+            }
             AppRotationRule.DEFAULT -> {
                 if (!windowCategory.isHomeOrRecents()) {
                     EffectiveForegroundOverride.None
@@ -325,30 +392,59 @@ sealed class EffectiveForegroundOverride {
 }
 
 /**
- * Lightweight zero-dependency persistence codec for per-app rules (`package=RULE_NAME` per line).
+ * Lightweight zero-dependency persistence codec for per-app rules & Scheme A screen scopes.
+ *
+ * Wire format per line (100% backwards-compatible with V0.4–V0.6.1):
+ * - `package=RULE_NAME` when scope is [RuleScreenScope.BOTH]
+ * - `package=RULE_NAME@OUTER_ONLY` or `package=RULE_NAME@INNER_ONLY` when scope-restricted
  */
 object PerAppRuleCodec {
-    fun encode(rules: Map<String, AppRotationRule>): String {
+    fun encode(rules: Map<String, AppRotationRule>): String =
+        encodeWithScopes(rules, emptyMap())
+
+    fun encodeWithScopes(
+        rules: Map<String, AppRotationRule>,
+        scopes: Map<String, RuleScreenScope>
+    ): String {
         if (rules.isEmpty()) return ""
         return rules.entries
             .filter { it.key.isNotBlank() && it.value != AppRotationRule.DEFAULT }
             .sortedBy { it.key }
-            .joinToString("\n") { (pkg, rule) -> "$pkg=${rule.name}" }
+            .joinToString("\n") { (pkg, rule) ->
+                val scope = scopes[pkg] ?: RuleScreenScope.BOTH
+                if (scope == RuleScreenScope.BOTH) {
+                    "$pkg=${rule.name}"
+                } else {
+                    "$pkg=${rule.name}@${scope.name}"
+                }
+            }
     }
 
-    fun decode(raw: String?): Map<String, AppRotationRule> {
-        if (raw.isNullOrBlank()) return emptyMap()
-        val result = LinkedHashMap<String, AppRotationRule>()
+    fun decode(raw: String?): Map<String, AppRotationRule> =
+        decodeWithScopes(raw).first
+
+    fun decodeWithScopes(raw: String?): Pair<Map<String, AppRotationRule>, Map<String, RuleScreenScope>> {
+        if (raw.isNullOrBlank()) return emptyMap<String, AppRotationRule>() to emptyMap()
+        val rules = LinkedHashMap<String, AppRotationRule>()
+        val scopes = LinkedHashMap<String, RuleScreenScope>()
         for (line in raw.lineSequence()) {
-            val idx = line.indexOf('=')
-            if (idx <= 0 || idx >= line.length - 1) continue
-            val pkg = line.substring(0, idx).trim()
-            val rule = AppRotationRule.fromNameOrDefault(line.substring(idx + 1).trim())
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0 || eqIdx >= line.length - 1) continue
+            val pkg = line.substring(0, eqIdx).trim()
+            val rhs = line.substring(eqIdx + 1).trim()
+            val atIdx = rhs.indexOf('@')
+            val ruleName = if (atIdx > 0) rhs.substring(0, atIdx).trim() else rhs
+            val scopeName = if (atIdx > 0 && atIdx < rhs.length - 1) rhs.substring(atIdx + 1).trim() else null
+            val rule = AppRotationRule.fromNameOrDefault(ruleName)
+            val scope = RuleScreenScope.fromNameOrBoth(scopeName)
             if (pkg.isNotEmpty() && rule != AppRotationRule.DEFAULT) {
-                result[pkg] = rule
+                rules[pkg] = rule
+                if (scope != RuleScreenScope.BOTH) {
+                    scopes[pkg] = scope
+                }
             }
         }
-        return result
+        return rules to scopes
     }
 }
 

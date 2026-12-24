@@ -77,6 +77,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.DeviceFormFactor
+import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
@@ -94,6 +96,10 @@ private data class InstalledAppEntry(
  * Works BOTH:
  * - Alongside AI face rotation (whitelist apps to follow system / force gyroscope / lock / fix direction)
  * - As a standalone 0-camera orientation utility even when the AI face-rotation master switch is OFF.
+ *
+ * On foldable devices, Scheme A lets each configured rule optionally target Both / Outer Only / Inner Only,
+ * with automatic semantic orientation mapping on wide landscape-natural inner screens. On standard slab
+ * phones and tablets, all foldable scope controls are completely hidden.
  */
 @Composable
 fun AppRulesScreen(
@@ -111,6 +117,10 @@ fun AppRulesScreen(
 
     val accessibilityEnabled = permissions.accessibilityGuardEnabled || accessibilityLive
     val hasAnyRotationPerm = permissions.writeSettingsGranted || permissions.overlayGranted
+    val formFactor = remember(settings.perAppRules, settings.perAppRuleScopes) {
+        container.currentDeviceFormFactor()
+    }
+    val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
 
     var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
     var loadingApps by remember { mutableStateOf(true) }
@@ -127,6 +137,7 @@ fun AppRulesScreen(
     }
 
     val rules = settings.perAppRules
+    val ruleScopes = settings.perAppRuleScopes
     val configuredCount = rules.size
 
     val filteredApps = remember(installedApps, rules, searchQuery, onlyConfigured) {
@@ -200,7 +211,11 @@ fun AppRulesScreen(
                             )
                         }
                         Text(
-                            text = "可为任意应用设置白名单或固定四向；关闭智能旋转总开关时仍作为独立 0 相机工具生效。",
+                            text = if (isFoldable) {
+                                "可为任意应用设置白名单或固定四向，并按需限定仅外屏/仅内屏/内外屏通用；关闭总开关时仍作为独立 0 相机工具生效。"
+                            } else {
+                                "可为任意应用设置白名单或固定四向；关闭智能旋转总开关时仍作为独立 0 相机工具生效。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (accessibilityEnabled && hasAnyRotationPerm) {
                                 MaterialTheme.colorScheme.onSecondaryContainer
@@ -209,8 +224,13 @@ fun AppRulesScreen(
                             }
                         )
                         standaloneActive?.let { (pkg, activeRule) ->
+                            val scopePrefix = if (isFoldable) {
+                                (ruleScopes[pkg] ?: RuleScreenScope.BOTH).shortPrefixZh
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "独立小工具生效中：$pkg → ${activeRule.shortLabel}",
+                                text = "独立小工具生效中：$pkg → $scopePrefix${activeRule.shortLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary
@@ -327,9 +347,12 @@ fun AppRulesScreen(
             } else {
                 items(filteredApps, key = { it.packageName }) { app ->
                     val currentRule = rules[app.packageName] ?: AppRotationRule.DEFAULT
+                    val currentScope = ruleScopes[app.packageName] ?: RuleScreenScope.BOTH
                     AppRuleRow(
                         app = app,
                         rule = currentRule,
+                        scope = currentScope,
+                        showScopePrefix = isFoldable,
                         onClick = { editingApp = app }
                     )
                 }
@@ -342,19 +365,29 @@ fun AppRulesScreen(
 
     editingApp?.let { targetApp ->
         val currentRule = rules[targetApp.packageName] ?: AppRotationRule.DEFAULT
+        val currentScope = ruleScopes[targetApp.packageName] ?: RuleScreenScope.BOTH
         AppRulePickerDialog(
             app = targetApp,
             initialRule = currentRule,
+            initialScope = currentScope,
+            isFoldable = isFoldable,
             overlayGranted = permissions.overlayGranted,
-            onSaveRule = { newRule ->
+            onSaveRule = { newRule, newScope ->
                 editingApp = null
+                val effectiveScope = if (isFoldable) newScope else RuleScreenScope.BOTH
                 container.savePerAppRuleAndApply(
                     packageName = targetApp.packageName,
                     rule = newRule,
+                    scope = effectiveScope,
                     onCommitted = {
+                        val scopePrefix = if (isFoldable && newRule != AppRotationRule.DEFAULT) {
+                            effectiveScope.shortPrefixZh
+                        } else {
+                            ""
+                        }
                         Toast.makeText(
                             context,
-                            "已保存并生效：${targetApp.label} → ${newRule.shortLabel}",
+                            "已保存并生效：${targetApp.label} → $scopePrefix${newRule.shortLabel}",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -369,9 +402,16 @@ fun AppRulesScreen(
 private fun AppRuleRow(
     app: InstalledAppEntry,
     rule: AppRotationRule,
+    scope: RuleScreenScope,
+    showScopePrefix: Boolean,
     onClick: () -> Unit
 ) {
     val isCustom = rule != AppRotationRule.DEFAULT
+    val badgeText = if (isCustom && showScopePrefix) {
+        "${scope.shortPrefixZh}${rule.shortLabel}"
+    } else {
+        rule.shortLabel
+    }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -433,7 +473,7 @@ private fun AppRuleRow(
                 onClick = onClick,
                 label = {
                     Text(
-                        text = rule.shortLabel,
+                        text = badgeText,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = if (isCustom) FontWeight.Bold else FontWeight.Normal,
                         color = if (isCustom) {
@@ -452,16 +492,16 @@ private fun AppRuleRow(
 private fun AppRulePickerDialog(
     app: InstalledAppEntry,
     initialRule: AppRotationRule,
+    initialScope: RuleScreenScope,
+    isFoldable: Boolean,
     overlayGranted: Boolean,
-    onSaveRule: (AppRotationRule) -> Unit,
+    onSaveRule: (AppRotationRule, RuleScreenScope) -> Unit,
     onDismiss: () -> Unit
 ) {
     var selectedRule by remember(app.packageName, initialRule) { mutableStateOf(initialRule) }
+    var selectedScope by remember(app.packageName, initialScope) { mutableStateOf(initialScope) }
 
-    val isFixedSelected = selectedRule == AppRotationRule.FORCE_PORTRAIT ||
-        selectedRule == AppRotationRule.FORCE_REVERSE_PORTRAIT ||
-        selectedRule == AppRotationRule.FORCE_LANDSCAPE_LEFT ||
-        selectedRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT
+    val isFixedSelected = selectedRule.isFixedDirection()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -478,116 +518,174 @@ private fun AppRulePickerDialog(
             }
         },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Section 1: Smart / Default follow
-                Text(
-                    text = "一、跟随与智能控制",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                RuleRadioOption(
-                    rule = AppRotationRule.DEFAULT,
-                    selected = selectedRule == AppRotationRule.DEFAULT,
-                    onClick = { selectedRule = AppRotationRule.DEFAULT }
-                )
-                RuleRadioOption(
-                    rule = AppRotationRule.FOLLOW_ROTATEYES,
-                    selected = selectedRule == AppRotationRule.FOLLOW_ROTATEYES,
-                    onClick = { selectedRule = AppRotationRule.FOLLOW_ROTATEYES }
-                )
-
-                HorizontalDivider()
-
-                // Section 2: System native / Gyroscope / Lock current
-                Text(
-                    text = "二、交由系统与锁定（白名单）",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                RuleRadioOption(
-                    rule = AppRotationRule.SYSTEM_NATIVE,
-                    selected = selectedRule == AppRotationRule.SYSTEM_NATIVE,
-                    onClick = { selectedRule = AppRotationRule.SYSTEM_NATIVE }
-                )
-                RuleRadioOption(
-                    rule = AppRotationRule.SYSTEM_AUTO_ROTATE,
-                    selected = selectedRule == AppRotationRule.SYSTEM_AUTO_ROTATE,
-                    onClick = { selectedRule = AppRotationRule.SYSTEM_AUTO_ROTATE }
-                )
-                RuleRadioOption(
-                    rule = AppRotationRule.LOCK_CURRENT,
-                    selected = selectedRule == AppRotationRule.LOCK_CURRENT,
-                    onClick = { selectedRule = AppRotationRule.LOCK_CURRENT }
-                )
-
-                HorizontalDivider()
-
-                // Section 3: 4 Fixed Directions with visual phone-with-camera-hole schematics
-                Text(
-                    text = "三、固定四个方向（独立小工具也生效）",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "图示圆点为前置摄像头开孔位置；打开此应用后立即强制锁定对应朝向，退出自动还原：",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FixedDirectionVisualCard(
-                        orientation = ScreenOrientation.PORTRAIT,
-                        title = "竖屏 0°",
-                        subtitle = "镜头在上",
-                        selected = selectedRule == AppRotationRule.FORCE_PORTRAIT,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedRule = AppRotationRule.FORCE_PORTRAIT }
-                    )
-                    FixedDirectionVisualCard(
-                        orientation = ScreenOrientation.REVERSE_PORTRAIT,
-                        title = "倒立 180°",
-                        subtitle = "镜头在下",
-                        selected = selectedRule == AppRotationRule.FORCE_REVERSE_PORTRAIT,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedRule = AppRotationRule.FORCE_REVERSE_PORTRAIT }
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FixedDirectionVisualCard(
-                        orientation = ScreenOrientation.LANDSCAPE,
-                        title = "左横屏 90°",
-                        subtitle = "镜头在左",
-                        selected = selectedRule == AppRotationRule.FORCE_LANDSCAPE_LEFT,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_LEFT }
-                    )
-                    FixedDirectionVisualCard(
-                        orientation = ScreenOrientation.REVERSE_LANDSCAPE,
-                        title = "右横屏 270°",
-                        subtitle = "镜头在右",
-                        selected = selectedRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_RIGHT }
-                    )
-                }
-                if (isFixedSelected && !overlayGranted) {
+                    // Section 1: Smart / Default follow
                     Text(
-                        text = "提示：对于自带横/竖屏锁定的游戏或应用，授予「悬浮窗权限」后可在外屏/直板精确强制锁定指定左右方向。",
+                        text = "一、跟随与智能控制",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    RuleRadioOption(
+                        rule = AppRotationRule.DEFAULT,
+                        selected = selectedRule == AppRotationRule.DEFAULT,
+                        onClick = { selectedRule = AppRotationRule.DEFAULT }
+                    )
+                    RuleRadioOption(
+                        rule = AppRotationRule.FOLLOW_ROTATEYES,
+                        selected = selectedRule == AppRotationRule.FOLLOW_ROTATEYES,
+                        onClick = { selectedRule = AppRotationRule.FOLLOW_ROTATEYES }
+                    )
+
+                    HorizontalDivider()
+
+                    // Section 2: System native / Gyroscope / Lock current
+                    Text(
+                        text = "二、交由系统与锁定（白名单）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    RuleRadioOption(
+                        rule = AppRotationRule.SYSTEM_NATIVE,
+                        selected = selectedRule == AppRotationRule.SYSTEM_NATIVE,
+                        onClick = { selectedRule = AppRotationRule.SYSTEM_NATIVE }
+                    )
+                    RuleRadioOption(
+                        rule = AppRotationRule.SYSTEM_AUTO_ROTATE,
+                        selected = selectedRule == AppRotationRule.SYSTEM_AUTO_ROTATE,
+                        onClick = { selectedRule = AppRotationRule.SYSTEM_AUTO_ROTATE }
+                    )
+                    RuleRadioOption(
+                        rule = AppRotationRule.LOCK_CURRENT,
+                        selected = selectedRule == AppRotationRule.LOCK_CURRENT,
+                        onClick = { selectedRule = AppRotationRule.LOCK_CURRENT }
+                    )
+
+                    HorizontalDivider()
+
+                    // Section 3: 4 Fixed Directions with visual phone-with-camera-hole schematics
+                    Text(
+                        text = "三、固定四个方向（独立小工具也生效）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (isFoldable) {
+                            "图示圆点为前置摄像头开孔位置；打开此应用即锁定对应语义朝向（宽屏展开内屏自动映射真实横/竖屏），退出自动还原："
+                        } else {
+                            "图示圆点为前置摄像头开孔位置；打开此应用后立即强制锁定对应朝向，退出自动还原："
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FixedDirectionVisualCard(
+                            orientation = ScreenOrientation.PORTRAIT,
+                            title = "竖屏 0°",
+                            subtitle = "镜头在上",
+                            selected = selectedRule == AppRotationRule.FORCE_PORTRAIT,
+                            modifier = Modifier.weight(1f),
+                            onClick = { selectedRule = AppRotationRule.FORCE_PORTRAIT }
+                        )
+                        FixedDirectionVisualCard(
+                            orientation = ScreenOrientation.REVERSE_PORTRAIT,
+                            title = "倒立 180°",
+                            subtitle = "镜头在下",
+                            selected = selectedRule == AppRotationRule.FORCE_REVERSE_PORTRAIT,
+                            modifier = Modifier.weight(1f),
+                            onClick = { selectedRule = AppRotationRule.FORCE_REVERSE_PORTRAIT }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FixedDirectionVisualCard(
+                            orientation = ScreenOrientation.LANDSCAPE,
+                            title = "左横屏 90°",
+                            subtitle = "镜头在左",
+                            selected = selectedRule == AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                            modifier = Modifier.weight(1f),
+                            onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_LEFT }
+                        )
+                        FixedDirectionVisualCard(
+                            orientation = ScreenOrientation.REVERSE_LANDSCAPE,
+                            title = "右横屏 270°",
+                            subtitle = "镜头在右",
+                            selected = selectedRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT,
+                            modifier = Modifier.weight(1f),
+                            onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_RIGHT }
+                        )
+                    }
+                    if (isFixedSelected && !overlayGranted) {
+                        Text(
+                            text = if (isFoldable) {
+                                "提示：对于自带横/竖屏锁定的游戏或应用，授予「悬浮窗权限」后可在折叠外屏精确强制锁定指定左右方向。"
+                            } else {
+                                "提示：对于自带横/竖屏锁定的游戏或应用，授予「悬浮窗权限」后可精确强制锁定指定左右方向。"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                // Scheme A foldable screen scope bar (sticky above Cancel/Save, ONLY shown on foldables!)
+                if (isFoldable && selectedRule != AppRotationRule.DEFAULT) {
+                    HorizontalDivider(modifier = Modifier.padding(top = 8.dp, bottom = 6.dp))
+                    Text(
+                        text = "折叠屏生效范围",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        RuleScreenScope.entries.forEach { sc ->
+                            val isSel = selectedScope == sc
+                            val shortTitle = when (sc) {
+                                RuleScreenScope.BOTH -> "内外屏通用"
+                                RuleScreenScope.OUTER_ONLY -> "仅外屏"
+                                RuleScreenScope.INNER_ONLY -> "仅内屏"
+                            }
+                            if (isSel) {
+                                FilledTonalButton(
+                                    onClick = { selectedScope = sc },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                                ) {
+                                    Text(shortTitle, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { selectedScope = sc },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                                ) {
+                                    Text(shortTitle, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = selectedScope.descZh,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -598,7 +696,7 @@ private fun AppRulePickerDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSaveRule(selectedRule) }) {
+            Button(onClick = { onSaveRule(selectedRule, selectedScope) }) {
                 Text("保存")
             }
         }

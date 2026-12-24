@@ -170,7 +170,8 @@ class SmartRotateService : Service() {
         container.attachRotationController(initialOrientation)
         container.stateMachine.start(
             initialOrientation = initialOrientation,
-            initialFoldProfile = initialGeometry.foldProfile
+            initialFoldProfile = initialGeometry.foldProfile,
+            initialIsNaturalLandscape = initialGeometry.isNaturalLandscape
         )
 
         val gMon = GravityMonitor(
@@ -346,7 +347,8 @@ class SmartRotateService : Service() {
         container.stateMachine.onFoldProfileChanged(
             newProfile = liveGeo.foldProfile,
             liveOrientation = liveGeo.currentOrientation,
-            proposedGravity = gravityMonitor?.latestProposedOrientation
+            proposedGravity = gravityMonitor?.latestProposedOrientation,
+            isNaturalLandscape = liveGeo.isNaturalLandscape
         )
         return true
     }
