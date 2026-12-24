@@ -7,7 +7,7 @@
 > **升级提示**：此前安装了内部测试版（`≤ 0.6.3`，使用调试密钥签名）的设备，首次升级到 `0.8.0-beta` 需先卸载旧版；从 `0.8.0-beta` 起后续所有版本（`0.8.1-beta`、`0.8.2-beta`…）均可直接覆盖升级。
 
 ### 修复与完善
-- **修复深睡后传感器时钟域错位导致的假死风险**：[`GravityMonitor`](app/src/main/java/dev/rotateyes/sensor/GravityMonitor.kt) 严格分离 `SystemClock.elapsedRealtime()`（`CLOCK_BOOTTIME`，用于活性心跳与传感器新鲜度）与硬件 `SensorEvent.timestamp`（部分 OEM Sensor Hub 使用 `CLOCK_MONOTONIC`），彻底避免手机深睡后误丢全部传感器回调或触发看门狗循环重启；放宽静置批处理场景下的四元数/陀螺仪有效窗口。
+- **修复深睡后传感器时钟域错位导致的假死风险**：`GravityMonitor` 严格分离 `SystemClock.elapsedRealtime()`（`CLOCK_BOOTTIME`，用于活性心跳与传感器新鲜度）与硬件 `SensorEvent.timestamp`（部分 OEM Sensor Hub 使用 `CLOCK_MONOTONIC`），彻底避免手机深睡后误丢全部传感器回调或触发看门狗循环重启；放宽静置批处理场景下的四元数/陀螺仪有效窗口。
 - **优化诊断页防截屏体验**：仅在真机诊断页实际展示内存人脸预览图时开启 `FLAG_SECURE`；未抓拍或销毁预览帧后自动放行截屏，便于用户截取传感器与四向得分文本反馈问题。
 - **改进验证脚本兼容性**：`scripts/verify.sh` 自动探测 SDK 35 / 最新版 `build-tools` 中的 `aapt2` 与 `zipalign`，并纳入 16 KiB 页对齐校验。
 
