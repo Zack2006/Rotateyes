@@ -40,6 +40,7 @@ class SystemSettingsRotationController(
     private var attached = false
     private var controlling = false
     private var passThroughActive = false
+    private var hasPulsedForTarget = false
     private var pendingVerifyRunnable: Runnable? = null
 
     override fun hasPermission(): Boolean = Settings.System.canWrite(context)
@@ -78,6 +79,7 @@ class SystemSettingsRotationController(
 
         val wasPassThrough = passThroughActive
         passThroughActive = false
+        hasPulsedForTarget = false
 
         if (controlling &&
             !wasPassThrough &&
@@ -152,20 +154,36 @@ class SystemSettingsRotationController(
             applyOrientation(desiredOrientation)
             return
         }
+        val targetChanged = this.desiredOrientation != desiredOrientation
+        if (targetChanged) {
+            hasPulsedForTarget = false
+        }
         this.desiredOrientation = desiredOrientation
         runCatching {
-            Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+            val liveAuto = runCatching {
+                Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+            }.getOrNull()
             val storedRot = runCatching {
                 Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
             }.getOrNull()
-            // AOSP SettingsProvider skips ContentObserver notification when old == new.
-            // If USER_ROTATION already equals desired while display is stuck at actualCurrentOrientation
-            // (e.g. launcher blocked it), briefly write actualCurrentOrientation (0 visual flicker since
-            // display is already there) then write desiredOrientation to force WindowManager re-evaluation.
-            if (storedRot == desiredOrientation.surfaceRotation && actualCurrentOrientation != desiredOrientation) {
-                Settings.System.putInt(resolver, Settings.System.USER_ROTATION, actualCurrentOrientation.surfaceRotation)
+
+            if (liveAuto != 0 || storedRot != desiredOrientation.surfaceRotation) {
+                // External actor (e.g. freezeRotation(-1) or posture handoff) overwrote system state ->
+                // cleanly re-assert without pulsing through actualCurrentOrientation.
+                Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+                Settings.System.putInt(resolver, Settings.System.USER_ROTATION, desiredOrientation.surfaceRotation)
+                hasPulsedForTarget = false
+                return@runCatching
             }
-            Settings.System.putInt(resolver, Settings.System.USER_ROTATION, desiredOrientation.surfaceRotation)
+
+            // USER_ROTATION is already cleanly locked at desiredOrientation (AUTO=0).
+            // Pulse at most ONCE per target so portrait-locked apps (WeChat/QQ chat, Bilibili
+            // portrait feed) never suffer repeated 0->90 churn that could flash a newly tapped photo!
+            if (!hasPulsedForTarget && actualCurrentOrientation != desiredOrientation) {
+                hasPulsedForTarget = true
+                Settings.System.putInt(resolver, Settings.System.USER_ROTATION, actualCurrentOrientation.surfaceRotation)
+                Settings.System.putInt(resolver, Settings.System.USER_ROTATION, desiredOrientation.surfaceRotation)
+            }
         }
     }
 
@@ -212,6 +230,7 @@ class SystemSettingsRotationController(
 
         desiredOrientation = alignedOrientation
         passThroughActive = true
+        hasPulsedForTarget = false
 
         if (liveAuto == 1 && liveUserRot == alignedOrientation.surfaceRotation) {
             return
@@ -242,6 +261,7 @@ class SystemSettingsRotationController(
         }
         desiredOrientation = null
         passThroughActive = false
+        hasPulsedForTarget = false
         runCatching {
             Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1)
         }
@@ -253,6 +273,7 @@ class SystemSettingsRotationController(
         cancelPendingVerify()
         controlling = false
         passThroughActive = false
+        hasPulsedForTarget = false
         desiredOrientation = null
         savedAutoRotate = null
         savedUserRotation = null
@@ -262,6 +283,7 @@ class SystemSettingsRotationController(
         cancelPendingVerify()
         desiredOrientation = null
         passThroughActive = false
+        hasPulsedForTarget = false
         if (!controlling) return
         controlling = false
         if (!hasPermission()) {
@@ -288,6 +310,7 @@ class SystemSettingsRotationController(
         attached = false
         controlling = false
         passThroughActive = false
+        hasPulsedForTarget = false
         desiredOrientation = null
         savedAutoRotate = null
         savedUserRotation = null

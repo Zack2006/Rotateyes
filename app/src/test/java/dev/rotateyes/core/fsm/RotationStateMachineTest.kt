@@ -586,23 +586,110 @@ class RotationStateMachineTest {
     }
 
     @Test
-    fun faceUpOnTableSettled_neverOpensCamera() = runTest {
+    fun faceUpFlatOnDeskSpin_triggersProbeAndRotatesViaLockedUserRotation() = runTest {
         var probeCount = 0
+        val lockedApplies = mutableListOf<ScreenOrientation>()
+        val passThroughApplies = mutableListOf<ScreenOrientation>()
+
         val fsm = RotationStateMachine(
             scope = this,
             probeExecutor = {
                 probeCount++
-                error("Should never open camera when placed face-up on table")
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 140L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 100f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
             },
-            rotationApplier = applier(),
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    lockedApplies += orientation
+                }
+
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughApplies += alignedOrientation
+                }
+            },
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = true,
+                cooldownMs = 500L
+            )
+        )
         fsm.start(ScreenOrientation.PORTRAIT)
 
-        fsm.onMotionEvent(MotionEvent.Moving(null, 40f, 70f))
-        assertEquals(ServiceState.DEBOUNCING, fsm.state.value)
+        // Spin phone 90° flat on a desk (gravity = null, isFaceUpFlat = true, delta3DDeg = 90°)
+        fsm.onMotionEvent(MotionEvent.Moving(null, 80f, 90f))
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = null,
+                delta3DDeg = 90f,
+                peakExcursionDeg = 90f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = true,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(5000L)
+        runCurrent()
 
+        assertEquals("Clean tabletop spin should run 1 probe without redundant confirm probe", 1, probeCount)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), lockedApplies)
+        assertTrue("Flat desk must stay locked USER_ROTATION (never AUTO=1 pass-through)", passThroughApplies.isEmpty())
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+    }
+
+    @Test
+    fun faceUpFlatOnDeskNoFace_keepsOrientationCalmlyWithZeroRetries() = runTest {
+        var probeCount = 0
+        var yieldCount = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 140L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 120f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.NoFaceFound(isDark = false)
+                )
+            },
+            rotationApplier = applier(onYield = { yieldCount++ }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                postSettleRecheckEnabled = true,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // User puts phone face-up on desk and walks away (ceiling only -> NoFaceFound)
         fsm.onMotionEvent(
             MotionEvent.Settled(
                 proposedGravity = null,
@@ -615,10 +702,11 @@ class RotationStateMachineTest {
                 isBedPosture = false
             )
         )
-        advanceTimeBy(5000L)
+        advanceTimeBy(10000L)
         runCurrent()
 
-        assertEquals(0, probeCount)
+        assertEquals("Ceiling-only desk placement must NOT spam follow-up retries", 1, probeCount)
+        assertEquals("Flat desk NoFaceFound should calmly KeepOnly instead of yielding", 0, yieldCount)
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
     }
 
@@ -1831,5 +1919,194 @@ class RotationStateMachineTest {
             forceReapplyForeground = true
         )
         assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.REVERSE_LANDSCAPE), forceFixedCalls)
+    }
+
+    @Test
+    fun flatDeskFullLifecycle_preLocksOnSetDown_clearsStaleGravity_andResumesPassThroughOnGentlePickup() = runTest {
+        var probeCount = 0
+        var faceResult = ScreenOrientation.PORTRAIT
+        val lockedApplies = mutableListOf<ScreenOrientation>()
+        val passThroughApplies = mutableListOf<ScreenOrientation>()
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 100f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = faceResult,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    lockedApplies += orientation
+                }
+
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughApplies += alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        // Use Tier 2 CONSERVATIVE (postureShiftTriggerDeg = 38°) to verify gentle 30° pickup still resumes pass-through!
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.CONSERVATIVE,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = true,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // 1. Sitting upright in Portrait -> Pass-Through active (Bilibili auto-rotate works!)
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 2f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(500L)
+        runCurrent()
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), passThroughApplies)
+
+        // 2. Put phone flat on desk -> 20Hz monitor immediately pre-locks AUTO=0 & clears stale gravity!
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 0f, isFlat = true, proposedGravity = null)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), lockedApplies)
+
+        // 3. Spin phone 90° flat on desk (e.g. to view WeChat photo in Landscape) -> probes once, locks USER_ROTATION=LANDSCAPE
+        faceResult = ScreenOrientation.LANDSCAPE
+        fsm.onMotionEvent(MotionEvent.Moving(null, 85f, 90f))
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = null,
+                delta3DDeg = 90f,
+                peakExcursionDeg = 90f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = true,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(3000L)
+        runCurrent()
+        assertEquals(2, probeCount)
+        assertFalse("Flat desk must stay locked USER_ROTATION (never AUTO=1)", fsm.isGravityPassThroughActive.value)
+        assertEquals(ScreenOrientation.LANDSCAPE, lockedApplies.last())
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // 4. Gently lift/prop phone 30° off desk (< 38° Tier-2 threshold) still in LANDSCAPE ->
+        //    gravity now matches verified Face (LANDSCAPE), so Pass-Through resumes with ZERO extra camera wakes!
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 3f, isFlat = false, proposedGravity = ScreenOrientation.LANDSCAPE)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 30f,
+                peakExcursionDeg = 30f,
+                pitchDeltaDeg = 30f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Gentle pickup matching verified orientation must open 0 extra cameras", 2, probeCount)
+        assertTrue("Pass-Through must resume on pickup so Bilibili auto-fullscreen works again", fsm.isGravityPassThroughActive.value)
+        assertEquals(ScreenOrientation.LANDSCAPE, passThroughApplies.last())
+    }
+
+    @Test
+    fun flatDeskOnOuterLauncher_keepsCoherentNativeProtectionAndAppliesOnAppOpen() = runTest {
+        val applied = mutableListOf<ScreenOrientation>()
+        val suspendCalls = mutableListOf<Pair<Boolean, ScreenOrientation?>>()
+        var probeCount = 0
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 100f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 1.5f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                }
+
+                override fun suspendForLauncher(
+                    lockNatural: Boolean,
+                    coherentOrientation: ScreenOrientation?
+                ) {
+                    suspendCalls += (lockNatural to coherentOrientation)
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                outerLauncherPolicy = dev.rotateyes.core.model.OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // Phone flat on desk while sitting on outer Home Desktop -> spin 90° flat to Landscape
+        fsm.onForegroundAppChanged("com.miui.home", dev.rotateyes.core.display.WindowCategory.HOME_DESKTOP)
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 0f, isFlat = true, proposedGravity = null)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = null,
+                delta3DDeg = 90f,
+                peakExcursionDeg = 90f,
+                pitchDeltaDeg = 1f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = true,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+
+        assertEquals(1, probeCount)
+        assertEquals(false to ScreenOrientation.LANDSCAPE, suspendCalls.last())
+        assertTrue("Must not attach overlay or force Home on outer desktop", applied.isEmpty())
+
+        // Tap WeChat / Browser from Home -> immediately opens in flat-desk LANDSCAPE with 0 extra probes!
+        fsm.onForegroundAppChanged("com.tencent.mm", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), applied)
+        assertEquals(1, probeCount)
+        assertFalse(fsm.isGravityPassThroughActive.value)
     }
 }

@@ -351,3 +351,24 @@ object PerAppRuleCodec {
         return result
     }
 }
+
+/**
+ * Aspect-ratio-aware Android Material 3 adaptive navigation policy for foldables, tablets, and phones.
+ *
+ * - Compact windows (`widthDp < 600dp`, outer cover screen / slab portrait / narrow split-screen):
+ *   ALWAYS Bottom NavigationBar.
+ * - Tall / Portrait wide foldables & tablets (e.g. Xiaomi 18 Fold unfolded vertically `608×860dp`,
+ *   `w/h = 0.71 < 0.92`): Bottom NavigationBar so tall vertical screens keep full width.
+ * - Landscape / Horizontal wide screens (e.g. Xiaomi 18 Fold unfolded horizontally `860×608dp`,
+ *   `w/h = 1.41`, or slab landscape `>= 600dp`) and nearly-square big foldables (`w/h >= 0.92`):
+ *   Left NavigationRail matching Google Play / Android large-screen canonical layouts.
+ */
+object AdaptiveNavigationPolicy {
+    private const val RAIL_MIN_WIDTH_DP = 600f
+    private const val RAIL_MIN_ASPECT_RATIO = 0.92f
+
+    fun shouldUseNavigationRail(widthDp: Float, heightDp: Float): Boolean {
+        if (widthDp < RAIL_MIN_WIDTH_DP || heightDp <= 0f) return false
+        return (widthDp / heightDp) >= RAIL_MIN_ASPECT_RATIO
+    }
+}

@@ -62,8 +62,8 @@ data class SettlementConfig(
     val maxHoldSettleSpeedDegPerSec: Float = 75f,
     val settleTrigger3DDeg: Float = 26f,
     val peakExcursionTriggerDeg: Float = 34f,
-    val faceUpFlatZRatio: Float = 0.90f,
-    val faceDownFlatZRatio: Float = -0.90f,
+    val faceUpFlatZRatio: Float = 0.88f,
+    val faceDownFlatZRatio: Float = -0.88f,
     val bedPostureZRatio: Float = -0.35f
 )
 
@@ -75,8 +75,8 @@ data class SettlementConfig(
  * 2. Upright handheld stalls: tolerates natural one-hand micro-sway (~15–22°/s) with a fast 35ms
  *    filter and bounded max-hold cap so lifting the phone upright triggers crisply without hanging.
  * 3. Stuck wrong orientation after settling: tracks full 3D attitude relative to the last probed
- *    [anchorPose] (including pitch changes and overhead face-down spins), while staying 100% quiet
- *    (0 camera wakes) when the user lies still.
+ *    [anchorPose] (including pitch changes, overhead face-down spins, and flat-desk horizontal spins),
+ *    while absorbing ultra-slow MEMS gyro yaw drift so motionless phones stay 100% quiet (0 camera wakes).
  */
 class MotionSettlementTracker(
     private val configProvider: () -> SettlementConfig = { SettlementConfig() }
@@ -206,6 +206,28 @@ class MotionSettlementTracker(
         val driftFromQuietStart = angularDistance3DDeg(qStart, next)
         val bucketChanged = currentBucket != null && currentBucket != anchorGravityBucket
 
+        // Absorb ultra-slow stationary MEMS gyroscope yaw drift (TYPE_GAME_ROTATION_VECTOR has no
+        // magnetometer and can drift ~0.01–0.05°/s on an untouched phone lying flat on a desk).
+        // Any real human turn (even a gentle 5-second 45° spin = 9°/s) exceeds 2.5°/s cleanly.
+        val quietElapsedSoFarMs = (sample.timestampMs - quietStartMs).coerceAtLeast(0L)
+        val isSlowGyroBiasDrift = !inMotionEpisode &&
+            !bucketChanged &&
+            speedDegPerSec < GYRO_DRIFT_MAX_INSTANT_SPEED_DEG_PER_SEC &&
+            driftFromQuietStart >= cfg.quietDriftThresholdDeg &&
+            quietElapsedSoFarMs >= GYRO_DRIFT_MIN_WINDOW_MS &&
+            (driftFromQuietStart / (quietElapsedSoFarMs / 1000f)) < GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC
+
+        if (isSlowGyroBiasDrift) {
+            quietStartMs = sample.timestampMs
+            quietStartPose = next
+            if (settledEmittedForCurrentRest || peakExcursionDeg < cfg.motionEpisodeStartDeg) {
+                anchorPose = next
+                anchorGravityBucket = currentBucket
+                peakExcursionDeg = 0f
+            }
+            return null
+        }
+
         peakExcursionDeg = max(peakExcursionDeg, max(deltaFromAnchor, rawDeltaFromAnchor))
 
         val isMovingNow = speedDegPerSec >= cfg.movingSpeedThresholdDegPerSec ||
@@ -281,7 +303,9 @@ class MotionSettlementTracker(
         settledEmittedForCurrentRest = true
         quietStartMs = sample.timestampMs
         quietStartPose = next
-        if (isFaceUpFlat) {
+        if (isFaceUpFlat &&
+            (deltaFromAnchor >= cfg.settleTrigger3DDeg || peakExcursionDeg >= cfg.peakExcursionTriggerDeg)
+        ) {
             anchorPose = next
             anchorGravityBucket = currentBucket
             peakExcursionDeg = 0f
@@ -392,5 +416,11 @@ class MotionSettlementTracker(
             val dot = (a.ugx * b.ugx + a.ugy * b.ugy + a.ugz * b.ugz).coerceIn(-1f, 1f)
             (acos(dot.toDouble()) * 180.0 / PI).toFloat()
         }
+    }
+
+    companion object {
+        private const val GYRO_DRIFT_MIN_WINDOW_MS = 4_000L
+        private const val GYRO_DRIFT_MAX_INSTANT_SPEED_DEG_PER_SEC = 4.0f
+        private const val GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC = 2.5f
     }
 }

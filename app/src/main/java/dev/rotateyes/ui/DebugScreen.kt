@@ -113,7 +113,7 @@ fun DebugDiagnosticScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "真机视觉校准与折叠屏旋转诊断（V0.6.0）",
+                text = "真机视觉校准与折叠屏旋转诊断（V0.6.1）",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )

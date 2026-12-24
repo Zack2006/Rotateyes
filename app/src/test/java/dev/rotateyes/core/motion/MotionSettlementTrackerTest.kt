@@ -234,6 +234,71 @@ class MotionSettlementTrackerTest {
     }
 
     @Test
+    fun faceUpFlatOnDeskSpin_90DegInPlane_detectedViaQuaternion() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 320L) }
+        var t = 0L
+
+        // Phone resting face-up flat on a desk (pitch = +90°, gz = +9.81, yaw = 0°)
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // Spin phone 90° flat on the desk without lifting it (gravity stays 0, 0, +9.81!)
+        for (step in 1..5) {
+            t += 100L
+            tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 90f * (step / 5f)),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+        }
+
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 90f),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+
+        assertNotNull("In-plane 90° spin while flat on desk must emit Settled", settled)
+        assertTrue("Expected ~90° quaternion spin delta, got ${settled!!.delta3DDeg}", settled.delta3DDeg >= 75f)
+        assertTrue("Phone remained face-up flat on desk", settled.isFaceUpFlat)
+        assertNull("Gravity cannot distinguish yaw on flat desk", settled.proposedGravity)
+    }
+
+    @Test
+    fun stationaryFlatDesk_slowMemsGyroYawDrift_absorbedWithZeroEvents() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 320L) }
+        var t = 0L
+
+        // Phone placed face-up flat on a desk and probed once
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // Simulate 10 full minutes (600s) of 0.05°/s MEMS gyro yaw bias drift (= 30° total > 26° trigger!)
+        // on a completely motionless phone lying on a desk. Must absorb drift with ZERO events!
+        val events = mutableListOf<MotionEvent>()
+        var yaw = 0f
+        for (step in 1..600) {
+            t += 1000L
+            yaw += 0.05f
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = yaw),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev != null) events += ev
+        }
+        assertTrue("Ultra-slow stationary gyro yaw drift must NEVER wake camera, got $events", events.isEmpty())
+    }
+
+    @Test
     fun microHandTremorWhileReading_triggersNothing() {
         val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 400L) }
         var t = 0L

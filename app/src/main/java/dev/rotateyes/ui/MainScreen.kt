@@ -2,6 +2,7 @@ package dev.rotateyes.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -51,11 +52,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
+import dev.rotateyes.core.display.AdaptiveNavigationPolicy
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
@@ -92,11 +93,6 @@ fun RotateyesAppScaffold(
 ) {
     val settings by container.settings.collectAsStateWithLifecycle()
     val customRuleCount = settings.perAppRules.size
-    val configuration = LocalConfiguration.current
-    // Official Android Material 3 WindowSizeClass specification:
-    // Medium/Expanded width (>= 600dp, e.g. unfolded foldable inner screen or landscape) -> Left NavigationRail
-    // Compact width (< 600dp, e.g. outer cover screen or slab portrait) -> Bottom NavigationBar
-    val useNavigationRail = configuration.screenWidthDp >= 600
     val rulesLabel = if (customRuleCount > 0) "应用规则($customRuleCount)" else "应用规则"
 
     val contentBody: @Composable (Modifier) -> Unit = { contentModifier ->
@@ -133,37 +129,70 @@ fun RotateyesAppScaffold(
         }
     }
 
-    if (useNavigationRail) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            NavigationRail(
-                modifier = Modifier.fillMaxHeight(),
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-            ) {
-                Spacer(modifier = Modifier.height(16.dp))
-                NavigationRailItem(
-                    selected = selectedTab == 0,
-                    onClick = { onSelectTab(0) },
-                    icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
-                    label = { Text("控制面板") }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                NavigationRailItem(
-                    selected = selectedTab == 2,
-                    onClick = { onSelectTab(2) },
-                    icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
-                    label = { Text(rulesLabel) }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                NavigationRailItem(
-                    selected = selectedTab == 1,
-                    onClick = { onSelectTab(1) },
-                    icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
-                    label = { Text("真机诊断") }
-                )
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        // Aspect-ratio-aware foldable & large-screen navigation:
+        // - Horizontal / Landscape wide screen (e.g. 860x608dp) or nearly-square big foldable -> Left NavigationRail
+        // - Vertical / Portrait wide foldable (e.g. 608x860dp), compact outer screen, or split screen -> Bottom NavigationBar
+        val useNavigationRail = AdaptiveNavigationPolicy.shouldUseNavigationRail(
+            widthDp = maxWidth.value,
+            heightDp = maxHeight.value
+        )
+
+        if (useNavigationRail) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail(
+                    modifier = Modifier.fillMaxHeight(),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                ) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    NavigationRailItem(
+                        selected = selectedTab == 0,
+                        onClick = { onSelectTab(0) },
+                        icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
+                        label = { Text("控制面板") }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    NavigationRailItem(
+                        selected = selectedTab == 2,
+                        onClick = { onSelectTab(2) },
+                        icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
+                        label = { Text(rulesLabel) }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    NavigationRailItem(
+                        selected = selectedTab == 1,
+                        onClick = { onSelectTab(1) },
+                        icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
+                        label = { Text("真机诊断") }
+                    )
+                }
+                VerticalDivider(modifier = Modifier.fillMaxHeight())
+                Scaffold(
+                    modifier = Modifier.weight(1f),
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Column {
+                                    Text("Rotateyes", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        )
+                    }
+                ) { innerPadding ->
+                    contentBody(
+                        Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    )
+                }
             }
-            VerticalDivider(modifier = Modifier.fillMaxHeight())
+        } else {
             Scaffold(
-                modifier = Modifier.weight(1f),
                 topBar = {
                     TopAppBar(
                         title = {
@@ -177,6 +206,28 @@ fun RotateyesAppScaffold(
                             }
                         }
                     )
+                },
+                bottomBar = {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { onSelectTab(0) },
+                            icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
+                            label = { Text("控制面板") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { onSelectTab(2) },
+                            icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
+                            label = { Text(rulesLabel) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { onSelectTab(1) },
+                            icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
+                            label = { Text("真机诊断") }
+                        )
+                    }
                 }
             ) { innerPadding ->
                 contentBody(
@@ -185,51 +236,6 @@ fun RotateyesAppScaffold(
                         .padding(innerPadding)
                 )
             }
-        }
-    } else {
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text("Rotateyes", fontWeight = FontWeight.Bold)
-                            Text(
-                                text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                )
-            },
-            bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { onSelectTab(0) },
-                        icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
-                        label = { Text("控制面板") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { onSelectTab(2) },
-                        icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
-                        label = { Text(rulesLabel) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { onSelectTab(1) },
-                        icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
-                        label = { Text("真机诊断") }
-                    )
-                }
-            }
-        ) { innerPadding ->
-            contentBody(
-                Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            )
         }
     }
 }

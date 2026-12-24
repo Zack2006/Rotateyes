@@ -96,7 +96,8 @@ class RotationStateMachine(
         val isBedPosture: Boolean,
         val allowConfirmation: Boolean,
         val attempt: Int = 0,
-        val isConfirmation: Boolean = false
+        val isConfirmation: Boolean = false,
+        val isFaceUpFlat: Boolean = false
     )
 
     private data class FollowUpPlan(
@@ -176,6 +177,7 @@ class RotationStateMachine(
     private var lastKnownGravity: ScreenOrientation? = null
     private var lastKnownIsFlat: Boolean = false
     private var preLockedFromPassThrough: Boolean = false
+    private var withheldPassThroughBecauseFlat: Boolean = false
 
     fun updateSettings(newSettings: AppSettings, forceReapplyForeground: Boolean = false) {
         val prevPassThroughPref = settings.gravityAlignedPassThroughEnabled
@@ -188,6 +190,7 @@ class RotationStateMachine(
         if (!active || _isYieldedToSystem.value || externalCameraBusy) return
 
         if (prevPassThroughPref && !newSettings.gravityAlignedPassThroughEnabled) {
+            withheldPassThroughBecauseFlat = false
             if (_isGravityPassThroughActive.value || preLockedFromPassThrough) {
                 _isGravityPassThroughActive.value = false
                 preLockedFromPassThrough = false
@@ -198,19 +201,22 @@ class RotationStateMachine(
                 }
             }
         } else if (!prevPassThroughPref && newSettings.gravityAlignedPassThroughEnabled) {
-            if (hasAppliedControl &&
-                !isDeviceMoving &&
-                canUseGravityAlignedPassThrough(
-                    targetOrientation = _currentOrientation.value,
-                    proposedGravity = lastKnownGravity,
-                    isFlatPosture = lastKnownIsFlat,
-                    activeSettings = newSettings
-                )
-            ) {
-                _isGravityPassThroughActive.value = true
-                preLockedFromPassThrough = false
-                clearPendingReapply()
-                rotationApplier.enableGravityAlignedPassThrough(_currentOrientation.value)
+            if (hasAppliedControl && !isDeviceMoving) {
+                if (canUseGravityAlignedPassThrough(
+                        targetOrientation = _currentOrientation.value,
+                        proposedGravity = lastKnownGravity,
+                        isFlatPosture = lastKnownIsFlat,
+                        activeSettings = newSettings
+                    )
+                ) {
+                    _isGravityPassThroughActive.value = true
+                    preLockedFromPassThrough = false
+                    withheldPassThroughBecauseFlat = false
+                    clearPendingReapply()
+                    rotationApplier.enableGravityAlignedPassThrough(_currentOrientation.value)
+                } else if (lastKnownIsFlat) {
+                    withheldPassThroughBecauseFlat = true
+                }
             }
         }
     }
@@ -249,6 +255,7 @@ class RotationStateMachine(
         lastKnownGravity = null
         lastKnownIsFlat = false
         preLockedFromPassThrough = false
+        withheldPassThroughBecauseFlat = false
         cooldownUntilMs = 0L
         pendingGravityCandidate = null
         deferredSettledEvent = null
@@ -272,6 +279,7 @@ class RotationStateMachine(
         lastKnownGravity = null
         lastKnownIsFlat = false
         preLockedFromPassThrough = false
+        withheldPassThroughBecauseFlat = false
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
@@ -292,6 +300,7 @@ class RotationStateMachine(
         lastKnownGravity = null
         lastKnownIsFlat = false
         preLockedFromPassThrough = false
+        withheldPassThroughBecauseFlat = false
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
@@ -312,6 +321,7 @@ class RotationStateMachine(
         pendingGravityCandidate = null
         deferredSettledEvent = null
         preLockedFromPassThrough = false
+        withheldPassThroughBecauseFlat = false
         isDeviceMoving = false
         externalCameraBusy = false
         _isLauncherGuarded.value = false
@@ -324,6 +334,7 @@ class RotationStateMachine(
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) return
         isDeviceMoving = false
         preLockedFromPassThrough = false
+        withheldPassThroughBecauseFlat = false
         _isGravityPassThroughActive.value = false
         proposedGravity?.let { lastKnownGravity = it }
         externalCameraBusy = !preconditions.isFrontCameraAvailable()
@@ -394,6 +405,7 @@ class RotationStateMachine(
         _isYieldedToSystem.value = false
         _isGravityPassThroughActive.value = false
         preLockedFromPassThrough = false
+        withheldPassThroughBecauseFlat = false
         _currentOrientation.value = liveOrientation
         syncForegroundOverrideState(forceReapplyCurrentOverride = true)
 
@@ -504,6 +516,7 @@ class RotationStateMachine(
                             ) {
                                 _isGravityPassThroughActive.value = true
                                 preLockedFromPassThrough = false
+                                withheldPassThroughBecauseFlat = false
                                 clearPendingReapply()
                                 rotationApplier.enableGravityAlignedPassThrough(desired)
                             } else {
@@ -519,6 +532,7 @@ class RotationStateMachine(
                             // AI has ever taken control -> cleanly restore OS control.
                             _isGravityPassThroughActive.value = false
                             preLockedFromPassThrough = false
+                            withheldPassThroughBecauseFlat = false
                             rotationApplier.yieldToSystem()
                         }
                     }
@@ -548,6 +562,7 @@ class RotationStateMachine(
                 suspendActiveProbesForPerAppRule()
                 _isGravityPassThroughActive.value = false
                 preLockedFromPassThrough = false
+                withheldPassThroughBecauseFlat = false
                 rotationApplier.yieldToSystem()
             }
 
@@ -555,6 +570,7 @@ class RotationStateMachine(
                 suspendActiveProbesForPerAppRule()
                 _isGravityPassThroughActive.value = false
                 preLockedFromPassThrough = false
+                withheldPassThroughBecauseFlat = false
                 rotationApplier.forceSystemAutoRotate()
             }
 
@@ -562,6 +578,7 @@ class RotationStateMachine(
                 suspendActiveProbesForPerAppRule()
                 _isGravityPassThroughActive.value = false
                 preLockedFromPassThrough = false
+                withheldPassThroughBecauseFlat = false
                 val liveNow = displayOrientationProvider?.invoke() ?: _currentOrientation.value
                 rotationApplier.applyOrientation(liveNow)
             }
@@ -570,6 +587,7 @@ class RotationStateMachine(
                 suspendActiveProbesForPerAppRule()
                 _isGravityPassThroughActive.value = false
                 preLockedFromPassThrough = false
+                withheldPassThroughBecauseFlat = false
                 rotationApplier.applyForceFixedOrientation(desiredOverride.orientation)
             }
         }
@@ -628,7 +646,7 @@ class RotationStateMachine(
      * `ACCELEROMETER_ROTATION = 0` at the current verified orientation the instant tilt crosses
      * [PASS_THROUGH_PRELOCK_TILT_DEG] (26°), fast-motion tilt crosses [PASS_THROUGH_FAST_PRELOCK_TILT_DEG]
      * (16°), or the phone tilts flat — hundreds of milliseconds BEFORE Android's ~55°/300ms
-     * WindowOrientationListener can flash a wrong orientation when lying down in bed!
+     * WindowOrientationListener can flash a wrong orientation when lying down in bed or setting on a desk!
      */
     fun onLiveGravitySample(
         tiltFromCurrentDeg: Float,
@@ -636,7 +654,10 @@ class RotationStateMachine(
         proposedGravity: ScreenOrientation?
     ) {
         lastKnownIsFlat = isFlat
-        if (!isFlat && proposedGravity != null) {
+        if (isFlat) {
+            // Clear stale pre-desk gravity so flat-desk probes or transitions never inherit an old bucket.
+            lastKnownGravity = null
+        } else if (proposedGravity != null) {
             lastKnownGravity = proposedGravity
         }
 
@@ -732,6 +753,7 @@ class RotationStateMachine(
             val curOrient = _currentOrientation.value
             _isGravityPassThroughActive.value = false
             preLockedFromPassThrough = false
+            withheldPassThroughBecauseFlat = false
             val summary = if (activeSettings.cameraBusyPolicy == dev.rotateyes.core.model.CameraBusyPolicy.YIELD_TO_SYSTEM) {
                 rotationApplier.yieldToSystem()
                 _isYieldedToSystem.value = true
@@ -834,7 +856,9 @@ class RotationStateMachine(
                 isDeviceMoving = false
                 val settledIsFlat = event.isFaceUpFlat || event.isFaceDownFlat
                 lastKnownIsFlat = settledIsFlat
-                if (!settledIsFlat && event.proposedGravity != null) {
+                if (settledIsFlat) {
+                    lastKnownGravity = null
+                } else if (event.proposedGravity != null) {
                     lastKnownGravity = event.proposedGravity
                 }
 
@@ -867,19 +891,10 @@ class RotationStateMachine(
                             isBedPosture = event.isBedPosture,
                             allowConfirmation = false,
                             attempt = 0,
-                            isConfirmation = false
+                            isConfirmation = false,
+                            isFaceUpFlat = event.isFaceUpFlat
                         )
                     )
-                    return
-                }
-
-                if (event.isFaceUpFlat) {
-                    followUpJob?.cancel()
-                    followUpJob = null
-                    deferredSettledEvent = null
-                    if (currentState == ServiceState.DEBOUNCING || currentState == ServiceState.RECHECKING) {
-                        _state.value = ServiceState.IDLE_MONITORING
-                    }
                     return
                 }
 
@@ -895,10 +910,12 @@ class RotationStateMachine(
                     bucketActionable
 
                 if (!shouldTrigger) {
-                    // If an earlier tilt briefly triggered early pre-lock (AUTO=0) and the user
-                    // returned right back to the same verified Face==Gravity posture without triggering
-                    // a new probe, seamlessly re-enable pass-through with 0 camera wakes!
-                    if (preLockedFromPassThrough &&
+                    // Two zero-camera pass-through resume paths when the phone settles upright/tilted
+                    // with gravity strictly matching the already face-verified orientation:
+                    // 1) Brief tilt pre-locked AUTO=0 and returned to the same Face==Gravity posture;
+                    // 2) Phone was previously verified flat on a desk (withheldPassThroughBecauseFlat)
+                    //    and user gently lifted/propped it up so Bilibili/video auto-rotate works again!
+                    if ((preLockedFromPassThrough || withheldPassThroughBecauseFlat) &&
                         !_isYieldedToSystem.value &&
                         canUseGravityAlignedPassThrough(
                             targetOrientation = curOrient,
@@ -909,6 +926,7 @@ class RotationStateMachine(
                     ) {
                         _isGravityPassThroughActive.value = true
                         preLockedFromPassThrough = false
+                        withheldPassThroughBecauseFlat = false
                         clearPendingReapply()
                         rotationApplier.enableGravityAlignedPassThrough(curOrient)
                     }
@@ -963,7 +981,8 @@ class RotationStateMachine(
                 isBedPosture = event.isBedPosture,
                 allowConfirmation = true,
                 attempt = 0,
-                isConfirmation = false
+                isConfirmation = false,
+                isFaceUpFlat = event.isFaceUpFlat
             )
         )
     }
@@ -1165,7 +1184,8 @@ class RotationStateMachine(
                 outcome = execResult.outcome,
                 currentOrientation = curOrientation,
                 proposedGravity = proposedGravity,
-                policy = activeSettings.fallbackPolicy
+                policy = activeSettings.fallbackPolicy,
+                isFaceUpFlat = settleContext?.isFaceUpFlat == true
             )
 
             var yieldedNow = _isYieldedToSystem.value
@@ -1176,12 +1196,14 @@ class RotationStateMachine(
                 } else when (decision) {
                     is DecisionAction.Apply -> {
                         val activeOv = _activeForegroundOverride.value
-                        val effectiveGravity = proposedGravity ?: lastKnownGravity
-                        val usePassThrough = execResult.outcome is ProbeOutcome.FaceMatched &&
+                        val effectiveIsFlat = lastKnownIsFlat || (settleContext?.isFaceUpFlat == true)
+                        val effectiveGravity = if (effectiveIsFlat) null else (proposedGravity ?: lastKnownGravity)
+                        val isFaceMatch = execResult.outcome is ProbeOutcome.FaceMatched
+                        val usePassThrough = isFaceMatch &&
                             canUseGravityAlignedPassThrough(
                                 targetOrientation = decision.targetOrientation,
                                 proposedGravity = effectiveGravity,
-                                isFlatPosture = lastKnownIsFlat,
+                                isFlatPosture = effectiveIsFlat,
                                 activeSettings = activeSettings
                             )
 
@@ -1193,6 +1215,9 @@ class RotationStateMachine(
                             _isYieldedToSystem.value = false
                             _isGravityPassThroughActive.value = false
                             preLockedFromPassThrough = false
+                            withheldPassThroughBecauseFlat = isFaceMatch &&
+                                effectiveIsFlat &&
+                                activeSettings.gravityAlignedPassThroughEnabled
                             yieldedNow = false
                             clearPendingReapply()
                             rotationApplier.suspendForLauncher(
@@ -1212,6 +1237,7 @@ class RotationStateMachine(
                             _isYieldedToSystem.value = false
                             _isGravityPassThroughActive.value = true
                             preLockedFromPassThrough = false
+                            withheldPassThroughBecauseFlat = false
                             yieldedNow = false
                             clearPendingReapply()
                             rotationApplier.enableGravityAlignedPassThrough(decision.targetOrientation)
@@ -1225,6 +1251,9 @@ class RotationStateMachine(
                             _isYieldedToSystem.value = false
                             _isGravityPassThroughActive.value = false
                             preLockedFromPassThrough = false
+                            withheldPassThroughBecauseFlat = isFaceMatch &&
+                                effectiveIsFlat &&
+                                activeSettings.gravityAlignedPassThroughEnabled
                             yieldedNow = false
                             clearPendingReapply()
                             rotationApplier.suspendForLauncher(
@@ -1236,6 +1265,9 @@ class RotationStateMachine(
                             val wasPassThrough = _isGravityPassThroughActive.value
                             _isGravityPassThroughActive.value = false
                             preLockedFromPassThrough = false
+                            withheldPassThroughBecauseFlat = isFaceMatch &&
+                                effectiveIsFlat &&
+                                activeSettings.gravityAlignedPassThroughEnabled
 
                             val orientationChanged = decision.targetOrientation != curOrientation
                             val actualMismatch = displayOrientationProvider != null &&
@@ -1247,17 +1279,20 @@ class RotationStateMachine(
                                 actualMismatch ||
                                 _isYieldedToSystem.value ||
                                 wasPassThrough ||
-                                (controllerNeedsReassert && execResult.outcome is ProbeOutcome.FaceMatched)
+                                (controllerNeedsReassert && isFaceMatch)
                             ) {
                                 _currentOrientation.value = decision.targetOrientation
                                 rotationApplier.applyOrientation(decision.targetOrientation)
                                 hasAppliedControl = true
                                 appliedNow = true
-                            } else if (!hasAppliedControl && execResult.outcome is ProbeOutcome.FaceMatched) {
+                            } else if (!hasAppliedControl && isFaceMatch) {
                                 val gravityDisagrees = effectiveGravity != null && effectiveGravity != decision.targetOrientation
                                 val forceAssertReason = reason == TriggerReason.SERVICE_STARTED ||
                                     reason == TriggerReason.FOLD_STATE_CHANGED
-                                if (forceAssertReason || (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE)) {
+                                if (forceAssertReason ||
+                                    effectiveIsFlat ||
+                                    (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE)
+                                ) {
                                     rotationApplier.applyOrientation(decision.targetOrientation)
                                     hasAppliedControl = true
                                     appliedNow = true
@@ -1276,6 +1311,7 @@ class RotationStateMachine(
                         clearPendingReapply()
                         _isGravityPassThroughActive.value = false
                         preLockedFromPassThrough = false
+                        withheldPassThroughBecauseFlat = false
                         rotationApplier.yieldToSystem()
                         _isYieldedToSystem.value = true
                         hasAppliedControl = false
@@ -1409,6 +1445,10 @@ class RotationStateMachine(
         val profile = settings.sensitivityProfile
         if (context.isConfirmation || context.attempt >= 2) return null
 
+        // When placed face-up flat on a desk showing only the ceiling (NoFaceFound),
+        // never spam follow-up retries staring at the ceiling.
+        if (context.isFaceUpFlat && outcome is ProbeOutcome.NoFaceFound) return null
+
         // Under YIELD_TO_SYSTEM, pitch-black no-face or low-confidence ambiguity yields immediately
         // without flashing the camera repeatedly in the dark.
         if (settings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM) {
@@ -1450,11 +1490,17 @@ class RotationStateMachine(
         ) {
             val rollBorderline = outcome is ProbeOutcome.FaceMatched && abs(outcome.residualRollDeg) >= 15f
             val gravityDisagrees = context.proposedGravity != null && context.proposedGravity != appliedOrientation
-            val majorTransition = context.delta3DDeg >= 45f ||
-                context.pitchDeltaDeg >= 20f ||
-                context.isBedPosture ||
-                gravityDisagrees ||
+            // On a flat desk, once a crisp tabletop face match succeeds (|roll| < 15°), there is no
+            // pillow-settling delay to wait for — skip redundant 2s confirmation probe.
+            val majorTransition = if (context.isFaceUpFlat) {
                 rollBorderline
+            } else {
+                context.delta3DDeg >= 45f ||
+                    context.pitchDeltaDeg >= 20f ||
+                    context.isBedPosture ||
+                    gravityDisagrees ||
+                    rollBorderline
+            }
 
             if (majorTransition) {
                 return FollowUpPlan(
@@ -1475,7 +1521,8 @@ class RotationStateMachine(
         outcome: ProbeOutcome,
         currentOrientation: ScreenOrientation,
         proposedGravity: ScreenOrientation?,
-        policy: FallbackPolicy
+        policy: FallbackPolicy,
+        isFaceUpFlat: Boolean = false
     ): DecisionAction {
         return when (outcome) {
             is ProbeOutcome.FaceMatched -> {
@@ -1517,6 +1564,12 @@ class RotationStateMachine(
                 )
             }
             is ProbeOutcome.NoFaceFound -> {
+                if (isFaceUpFlat) {
+                    return DecisionAction.KeepOnly(
+                        targetOrientation = currentOrientation,
+                        summary = "桌面平放未检测到人脸，保持 ${currentOrientation.shortLabel}"
+                    )
+                }
                 val prefix = if (outcome.isDark) "黑灯暗光低置信度" else "未检测到清晰人脸"
                 when (policy) {
                     FallbackPolicy.YIELD_TO_SYSTEM -> DecisionAction.YieldToSystem(

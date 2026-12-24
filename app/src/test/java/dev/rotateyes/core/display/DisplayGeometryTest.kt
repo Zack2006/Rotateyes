@@ -271,4 +271,26 @@ class DisplayGeometryTest {
             LauncherGuardPolicy.classifyWindow("com.tencent.mm", "android.widget.PopupWindow", homes)
         )
     }
+
+    @Test
+    fun adaptiveNavigationPolicy_respectsAspectRatioForWideFoldablesAndSquareFoldables() {
+        // 1. Xiaomi 18 Fold unfolded inner screen HORIZONTAL (860x608dp, w/h=1.41) -> Left NavigationRail
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(860f, 608f))
+        // 2. Xiaomi 18 Fold unfolded inner screen VERTICAL (608x860dp, w/h=0.71) -> Bottom NavigationBar!
+        assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(608f, 860f))
+        // 3. Xiaomi 18 Fold outer screen PORTRAIT (425x622dp) -> Bottom NavigationBar
+        assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(425f, 622f))
+        // 4. Xiaomi 18 Fold outer screen LANDSCAPE (622x425dp) -> Left NavigationRail
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(622f, 425f))
+        // 5. Nearly-square big foldable (e.g. 720x760dp, w/h=0.95) -> Left NavigationRail
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(720f, 760f))
+        // 6. Standard slab phone portrait vs landscape
+        assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(393f, 873f))
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(873f, 393f))
+        // 7. Portrait tablet (750x1200dp) -> Bottom NavigationBar; Landscape tablet (1200x750dp) -> Left Rail
+        assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(750f, 1200f))
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(1200f, 750f))
+        // 8. Narrow split screen half on unfolded foldable (430x608dp) -> Bottom NavigationBar
+        assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(430f, 608f))
+    }
 }
