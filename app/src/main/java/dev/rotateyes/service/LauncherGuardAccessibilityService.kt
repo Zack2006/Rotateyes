@@ -51,6 +51,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        (application as? RotateyesApplication)?.container?.ensureInteractiveResumeIfNeeded()
         val type = event.eventType
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         if (pkg.isEmpty()) return

@@ -43,6 +43,9 @@ class CameraAvailabilityTracker(private val context: Context) {
     @Volatile
     var onExternalCameraBusyChanged: ((Boolean) -> Unit)? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingPostCaptureRecheck: Runnable? = null
+
     private val callback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
             availabilityById[cameraId] = true
@@ -57,25 +60,39 @@ class CameraAvailabilityTracker(private val context: Context) {
 
     fun start() {
         if (registered) return
+        availabilityById.clear()
         externalBusyState.set(false)
-        cameraManager.registerAvailabilityCallback(callback, Handler(Looper.getMainLooper()))
+        cameraManager.registerAvailabilityCallback(callback, mainHandler)
         registered = true
     }
 
     fun stop() {
+        pendingPostCaptureRecheck?.let { mainHandler.removeCallbacks(it) }
+        pendingPostCaptureRecheck = null
         if (!registered) return
         runCatching { cameraManager.unregisterAvailabilityCallback(callback) }
         registered = false
+        availabilityById.clear()
         externalBusyState.set(false)
     }
 
     fun markSelfCaptureStarted() {
+        pendingPostCaptureRecheck?.let { mainHandler.removeCallbacks(it) }
+        pendingPostCaptureRecheck = null
         selfCaptureActive.set(true)
     }
 
     fun markSelfCaptureEnded() {
         selfCaptureEndedAtMs.set(SystemClock.elapsedRealtime())
         selfCaptureActive.set(false)
+        // After the self-capture grace window expires, re-sync external busy state so a release event
+        // that arrived during the grace window can NEVER leave externalBusyState stuck true!
+        val recheck = Runnable {
+            pendingPostCaptureRecheck = null
+            if (registered) evaluateExternalBusyTransition()
+        }
+        pendingPostCaptureRecheck = recheck
+        mainHandler.postDelayed(recheck, SELF_CAPTURE_GRACE_MS + 50L)
     }
 
     private fun isWithinSelfCaptureGraceWindow(): Boolean {
@@ -86,8 +103,10 @@ class CameraAvailabilityTracker(private val context: Context) {
     }
 
     private fun evaluateExternalBusyTransition() {
-        if (isWithinSelfCaptureGraceWindow()) return
         val nowBusy = !isFrontCameraAvailable(settingsProvider())
+        // During our own brief one-shot capture, suppress false->true (don't treat ourselves as external),
+        // but ALWAYS allow true->false so a released external camera NEVER stays stuck busy!
+        if (nowBusy && isWithinSelfCaptureGraceWindow()) return
         val prevBusy = externalBusyState.getAndSet(nowBusy)
         if (nowBusy != prevBusy) {
             onExternalCameraBusyChanged?.invoke(nowBusy)
@@ -151,8 +170,10 @@ class CameraAvailabilityTracker(private val context: Context) {
         val learned = learnedWinnerByProfile[profile]
         if (learned != null) {
             val match = fronts.firstOrNull { it.id == learned }
-            if (match != null) return match.isAvailable
+            if (match != null && match.isAvailable) return true
         }
+        // Fallback: on foldables, if the learned camera for a profile is temporarily marked
+        // unavailable during a panel swap while another front camera IS available, stay openable!
         return fronts.any { it.isAvailable }
     }
 

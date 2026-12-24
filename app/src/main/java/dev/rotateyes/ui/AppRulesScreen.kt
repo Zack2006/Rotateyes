@@ -197,9 +197,9 @@ fun AppRulesScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (accessibilityEnabled && hasAnyRotationPerm) {
-                                    "按应用自定义规则已就绪（已配置 $configuredCount 个）"
+                                    "规则引擎就绪 · 已配置 $configuredCount 个（关闭总开关仍生效）"
                                 } else {
-                                    "开启下方权限后，按应用方向规则即刻生效"
+                                    "需开启下方权限以启用按应用规则"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
@@ -210,19 +210,6 @@ fun AppRulesScreen(
                                 }
                             )
                         }
-                        Text(
-                            text = if (isFoldable) {
-                                "可为任意应用设置白名单或固定四向，并按需限定仅外屏/仅内屏/内外屏通用；关闭总开关时仍作为独立 0 相机工具生效。"
-                            } else {
-                                "可为任意应用设置白名单或固定四向；关闭智能旋转总开关时仍作为独立 0 相机工具生效。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (accessibilityEnabled && hasAnyRotationPerm) {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            }
-                        )
                         standaloneActive?.let { (pkg, activeRule) ->
                             val scopePrefix = if (isFoldable) {
                                 (ruleScopes[pkg] ?: RuleScreenScope.BOTH).shortPrefixZh
@@ -230,7 +217,7 @@ fun AppRulesScreen(
                                 ""
                             }
                             Text(
-                                text = "独立小工具生效中：$pkg → $scopePrefix${activeRule.shortLabel}",
+                                text = "独立生效中：$pkg → $scopePrefix${activeRule.shortLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary
@@ -243,13 +230,13 @@ fun AppRulesScreen(
                                         onClick = onRequestAccessibilityGuard,
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                                     ) {
-                                        Text("开启应用感知无障碍", style = MaterialTheme.typography.labelSmall)
+                                        Text("开启无障碍", style = MaterialTheme.typography.labelSmall)
                                     }
                                     OutlinedButton(
                                         onClick = onOpenAppDetails,
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                     ) {
-                                        Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
+                                        Text("受限设置", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                                 if (!hasAnyRotationPerm) {
@@ -257,7 +244,7 @@ fun AppRulesScreen(
                                         onClick = onRequestWriteSettings,
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                                     ) {
-                                        Text("授予修改系统设置", style = MaterialTheme.typography.labelSmall)
+                                        Text("修改系统设置", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }
@@ -272,7 +259,7 @@ fun AppRulesScreen(
                     onValueChange = { searchQuery = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    placeholder = { Text("搜索应用名称或包名") },
+                    placeholder = { Text("搜索应用") },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     trailingIcon = {
                         if (searchQuery.isNotEmpty()) {
@@ -294,19 +281,19 @@ fun AppRulesScreen(
                         FilterChip(
                             selected = !onlyConfigured,
                             onClick = { onlyConfigured = false },
-                            label = { Text("全部应用 (${installedApps.size})") }
+                            label = { Text("全部 (${installedApps.size})") }
                         )
                         FilterChip(
                             selected = onlyConfigured,
                             onClick = { onlyConfigured = true },
-                            label = { Text("已自定义 ($configuredCount)") }
+                            label = { Text("已配置 ($configuredCount)") }
                         )
                     }
                     if (configuredCount > 0) {
                         TextButton(
                             onClick = {
                                 container.clearAllPerAppRulesAndApply {
-                                    Toast.makeText(context, "已清空并生效所有应用规则", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "已清空应用规则", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         ) {
@@ -338,7 +325,7 @@ fun AppRulesScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (onlyConfigured) "尚未配置任何应用规则，切到「全部应用」点选配置" else "未找到匹配的应用",
+                            text = if (onlyConfigured) "暂无自定义规则" else "未找到匹配应用",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -387,7 +374,7 @@ fun AppRulesScreen(
                         }
                         Toast.makeText(
                             context,
-                            "已保存并生效：${targetApp.label} → $scopePrefix${newRule.shortLabel}",
+                            "已保存：${targetApp.label} → $scopePrefix${newRule.shortLabel}",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -525,9 +512,8 @@ private fun AppRulePickerDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Section 1: Smart / Default follow
                     Text(
-                        text = "一、跟随与智能控制",
+                        text = "智能控制",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
@@ -545,9 +531,8 @@ private fun AppRulePickerDialog(
 
                     HorizontalDivider()
 
-                    // Section 2: System native / Gyroscope / Lock current
                     Text(
-                        text = "二、交由系统与锁定（白名单）",
+                        text = "白名单与锁定",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
@@ -570,19 +555,14 @@ private fun AppRulePickerDialog(
 
                     HorizontalDivider()
 
-                    // Section 3: 4 Fixed Directions with visual phone-with-camera-hole schematics
                     Text(
-                        text = "三、固定四个方向（独立小工具也生效）",
+                        text = "固定方向",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = if (isFoldable) {
-                            "图示圆点为前置摄像头开孔位置；打开此应用即锁定对应语义朝向（宽屏展开内屏自动映射真实横/竖屏），退出自动还原："
-                        } else {
-                            "图示圆点为前置摄像头开孔位置；打开此应用后立即强制锁定对应朝向，退出自动还原："
-                        },
+                        text = "圆点表示前摄位置，退出应用自动还原",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -630,11 +610,7 @@ private fun AppRulePickerDialog(
                     }
                     if (isFixedSelected && !overlayGranted) {
                         Text(
-                            text = if (isFoldable) {
-                                "提示：对于自带横/竖屏锁定的游戏或应用，授予「悬浮窗权限」后可在折叠外屏精确强制锁定指定左右方向。"
-                            } else {
-                                "提示：对于自带横/竖屏锁定的游戏或应用，授予「悬浮窗权限」后可精确强制锁定指定左右方向。"
-                            },
+                            text = "提示：强锁游戏左右横屏建议在首页授予悬浮窗权限。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -645,7 +621,7 @@ private fun AppRulePickerDialog(
                 if (isFoldable && selectedRule != AppRotationRule.DEFAULT) {
                     HorizontalDivider(modifier = Modifier.padding(top = 8.dp, bottom = 6.dp))
                     Text(
-                        text = "折叠屏生效范围",
+                        text = "生效屏幕",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary

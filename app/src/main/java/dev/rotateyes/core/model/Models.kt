@@ -108,9 +108,9 @@ enum class SensitivityProfile(
 ) {
     ULTRA_SAVER(
         level = 1,
-        labelZh = "1档 · 极简省电（极保守）",
+        labelZh = "1档 · 极简省电",
         shortLabel = "极简省电",
-        descZh = "仅在 ≥52° 明显大翻转且完全静止 0.85s 后触发单次识别，无自动补检，冷却 3.5s，最大化省电与隐私静默",
+        descZh = "仅大翻转触发，关闭自动补检，最省电",
         stillnessWindowMs = 850L,
         cooldownMs = 3500L,
         postureShiftTriggerDeg = 52f,
@@ -128,7 +128,7 @@ enum class SensitivityProfile(
         level = 2,
         labelZh = "2档 · 稳健省电",
         shortLabel = "稳健省电",
-        descZh = "等待 0.52s 停稳、≥38° 姿态变化才识别，冷却 1.8s，最多补检 1 次，少亮绿点且抗误触",
+        descZh = "停稳 0.5s 后识别，抗误触、少亮绿点",
         stillnessWindowMs = 520L,
         cooldownMs = 1800L,
         postureShiftTriggerDeg = 38f,
@@ -144,9 +144,9 @@ enum class SensitivityProfile(
     ),
     BALANCED(
         level = 3,
-        labelZh = "3档 · 智能均衡（默认推荐）",
+        labelZh = "3档 · 智能均衡（默认）",
         shortLabel = "智能均衡",
-        descZh = "停稳 0.32s、≥26° 触发，冷却 0.85s，兼顾躺床稳态复核、单手竖持流畅度与低功耗",
+        descZh = "速度、稳态复核与功耗平衡",
         stillnessWindowMs = 320L,
         cooldownMs = 850L,
         postureShiftTriggerDeg = 26f,
@@ -164,7 +164,7 @@ enum class SensitivityProfile(
         level = 4,
         labelZh = "4档 · 敏捷响应",
         shortLabel = "敏捷响应",
-        descZh = "停稳 0.22s、≥21° 轻微调整即检，冷却 0.65s，复核提速至 1.7s，适合频繁横竖切换",
+        descZh = "轻微转动即识别，适合频繁横竖切换",
         stillnessWindowMs = 220L,
         cooldownMs = 650L,
         postureShiftTriggerDeg = 21f,
@@ -180,9 +180,9 @@ enum class SensitivityProfile(
     ),
     ULTRA_RESPONSIVE(
         level = 5,
-        labelZh = "5档 · 极速高频（极灵敏）",
+        labelZh = "5档 · 极速高频",
         shortLabel = "极速高频",
-        descZh = "紧贴硬件调度安全上限：停稳 0.14s、≥16° 微调即检、冷却 0.45s，反应极快但前摄唤醒较频繁",
+        descZh = "最快响应，前摄唤醒较频繁",
         stillnessWindowMs = 140L,
         cooldownMs = 450L,
         postureShiftTriggerDeg = 16f,
@@ -205,90 +205,90 @@ enum class SensitivityProfile(
 
 enum class CameraBusyPolicy(val labelZh: String, val descZh: String) {
     YIELD_TO_SYSTEM(
-        labelZh = "交还系统原生决定（推荐）",
-        descZh = "自拍、刷脸支付、活体认证或视频通话占用前摄时立刻退让不干涉，交回系统陀螺仪与当前 App 方向约束；前摄释放后自动复核接回"
+        labelZh = "交还系统（推荐）",
+        descZh = "自拍、刷脸或通话时暂让，释放后自动接回"
     ),
     KEEP_LAST_ORIENTATION(
-        labelZh = "保持最后一次识别方向",
-        descZh = "前摄被占用期间维持当前方向不变（适合侧躺微信视频防误转；强力悬浮窗模式下若停在横屏可能影响竖屏刷脸页）"
+        labelZh = "保持当前方向",
+        descZh = "前摄被占用期间锁定上次方向不动"
     )
 }
 
 enum class FallbackPolicy(val labelZh: String, val descZh: String) {
     YIELD_TO_SYSTEM(
-        labelZh = "交还系统原生决定（推荐）",
-        descZh = "黑灯暗光、遮挡或置信度过低时不干涉，交回系统自身的自动旋转或方向锁设置"
+        labelZh = "交还系统（推荐）",
+        descZh = "暗光或无人脸时不干涉，听系统自身设置"
     ),
     KEEP_CURRENT(
         labelZh = "保持当前方向",
-        descZh = "暗光或未检测到人脸时不旋转，继续锁定当前方向"
+        descZh = "识别失败时继续锁定当前方向"
     ),
     FALLBACK_TO_GRAVITY(
-        labelZh = "回退重力传感器",
-        descZh = "暗光或未检测到人脸时，强制按重力方向旋转"
+        labelZh = "跟随重力旋转",
+        descZh = "识别失败时按重力传感器方向旋转"
     )
 }
 
 enum class OuterRotationEngine(val labelZh: String, val descZh: String) {
     SYSTEM_COHERENT(
-        labelZh = "系统原生连贯通道 · USER_ROTATION（默认推荐）",
-        descZh = "不挂载越权悬浮窗，通过系统方向控制支持旋转的应用；外屏桌面绝不横屏重叠，切多任务与回桌面动画 100% 连贯丝滑"
+        labelZh = "系统原生通道（推荐）",
+        descZh = "无悬浮窗，桌面与多任务动画连贯不重叠"
     ),
     OVERLAY_APP_ONLY(
-        labelZh = "仅普通应用悬浮窗强力覆盖（进阶）",
-        descZh = "可将原生锁死竖屏的普通应用强掰横屏；进入桌面/多任务自动撤除悬浮窗，竖屏 0° 不挂悬浮窗（注意：上滑手势首帧早于无障碍回调，强掰横屏后切多任务仍可能出现短暂过渡跳变）"
+        labelZh = "应用内悬浮窗强锁（进阶）",
+        descZh = "可强掰竖屏应用横屏，进桌面与多任务自动撤除"
     )
 }
 
 enum class OuterLauncherRecentsPolicy(val labelZh: String, val descZh: String) {
     COHERENT_NATIVE(
-        labelZh = "桌面禁横屏 · 多任务连贯跟随前应用（默认推荐）",
-        descZh = "桌面与多任务绝不挂载悬浮窗；从横屏应用上滑多任务保持原生横屏多任务不撕裂，回桌面由系统原生播放连贯竖屏倒放动画，零图标重叠"
+        labelZh = "桌面禁横屏 · 多任务跟前应用（推荐）",
+        descZh = "横屏切多任务不撕裂，回桌面原生竖屏"
     ),
     LOCK_DESKTOP_ONLY(
-        labelZh = "仅桌面强制锁竖屏 0° · 多任务跟随前应用",
-        descZh = "回到桌面时额外锁回 USER_ROTATION=0（适配系统自带外屏横屏桌面的机型），上滑多任务保持与前应用方向一致不撕裂"
+        labelZh = "仅桌面锁 0° · 多任务跟前应用",
+        descZh = "适合系统自带横屏桌面的机型"
     ),
     LOCK_DESKTOP_AND_RECENTS(
-        labelZh = "桌面与多任务一律强制锁竖屏 0°",
-        descZh = "进入桌面或上滑多任务均撤除悬浮窗并强制回正竖屏 0°（偏好任何状态下后台卡片均为竖屏时选用）"
+        labelZh = "桌面与多任务均锁 0°",
+        descZh = "后台卡片一律强制竖屏显示"
     ),
     NO_PROTECTION(
-        labelZh = "不干涉桌面与多任务",
-        descZh = "不做特殊处理，完全跟随人脸或系统（仅建议原生适配横屏的第三方桌面）"
+        labelZh = "不干涉",
+        descZh = "桌面与多任务同样跟随识别结果"
     )
 }
 
 enum class InnerLauncherPolicy(val labelZh: String, val descZh: String) {
     ALLOW_ROTATE(
-        labelZh = "允许内屏桌面与多任务自由跟随人脸旋转（默认推荐）",
-        descZh = "展开大屏原生适配四向桌面与多任务，直接彻底切换系统方向，动画完全连贯"
+        labelZh = "允许桌面与多任务自由旋转（推荐）",
+        descZh = "展开大屏原生支持四向桌面与多任务"
     ),
     LOCK_NATURAL(
-        labelZh = "内屏桌面与多任务锁回默认 0°",
-        descZh = "仅普通应用跟随人脸旋转，回到内屏桌面或多任务时自动锁回默认自然方向 0°"
+        labelZh = "桌面与多任务锁回 0°",
+        descZh = "仅应用内旋转，回桌面自动回正"
     )
 }
 
 enum class LauncherRotationPolicy(val labelZh: String, val descZh: String) {
     RESPECT_SYSTEM_AUTO(
         labelZh = "智能遵循系统桌面规则（推荐）",
-        descZh = "直板机与折叠屏外屏保护桌面不乱序，展开内屏允许桌面自由旋转"
+        descZh = "外屏防桌面乱序，展开内屏自由旋转"
     ),
     ALWAYS_LOCK_NATURAL(
         labelZh = "始终禁止桌面与多任务旋转",
-        descZh = "无论外屏还是内屏，进入桌面与多任务一律锁回 0°"
+        descZh = "内外屏进入桌面均锁回 0°"
     ),
     ALLOW_FOLLOW_FACE(
-        labelZh = "允许桌面与多任务跟随人脸旋转",
-        descZh = "不对桌面与多任务做特殊保护"
+        labelZh = "允许桌面与多任务跟随旋转",
+        descZh = "不对桌面与多任务做保护"
     )
 }
 
 enum class AppRuleCategory(val titleZh: String) {
-    FOLLOW("一、跟随与智能控制"),
-    SYSTEM_OR_LOCK("二、交由系统与锁定"),
-    FIXED_DIRECTION("三、固定四个方向（与识别无关）")
+    FOLLOW("智能控制"),
+    SYSTEM_OR_LOCK("白名单与锁定"),
+    FIXED_DIRECTION("固定方向")
 }
 
 /**
@@ -305,55 +305,55 @@ enum class AppRotationRule(
         category = AppRuleCategory.FOLLOW,
         labelZh = "默认（跟随总开关）",
         shortLabel = "默认",
-        descZh = "优先听总开关：开启智能旋转时用人脸识别；关闭智能旋转时完全交回系统原生控制"
+        descZh = "开启总开关用人脸，关闭则听系统"
     ),
     FOLLOW_ROTATEYES(
         category = AppRuleCategory.FOLLOW,
-        labelZh = "听 Rotateyes 人脸识别",
+        labelZh = "听 Rotateyes",
         shortLabel = "听本软件",
-        descZh = "进入此应用时强制由本软件人脸识别接管（需智能旋转总开关已开启）"
+        descZh = "强制由人脸识别接管（需开启总开关）"
     ),
     SYSTEM_NATIVE(
         category = AppRuleCategory.SYSTEM_OR_LOCK,
-        labelZh = "听系统原生（白名单跳过）",
+        labelZh = "听系统原生（白名单）",
         shortLabel = "听系统",
-        descZh = "完全交还操作系统：系统开了自动旋转就自动转，系统锁了方向就按系统锁定的来，不干涉"
+        descZh = "交还系统，完全不干涉"
     ),
     SYSTEM_AUTO_ROTATE(
         category = AppRuleCategory.SYSTEM_OR_LOCK,
-        labelZh = "强制听陀螺仪（自动旋转）",
+        labelZh = "强制听陀螺仪",
         shortLabel = "听陀螺仪",
-        descZh = "忽略人脸与系统锁定，进入时自动开启系统陀螺仪旋转；退出该应用自动还原"
+        descZh = "进入时自动开启系统重力旋转"
     ),
     LOCK_CURRENT(
         category = AppRuleCategory.SYSTEM_OR_LOCK,
         labelZh = "纯锁定当前方向",
         shortLabel = "纯锁定",
-        descZh = "人脸与陀螺仪都不听，保持进入该应用前原本的屏幕方向不动"
+        descZh = "保持进入前的屏幕方向不动"
     ),
     FORCE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
-        labelZh = "固定竖屏（正立 0°）",
+        labelZh = "固定竖屏（0°）",
         shortLabel = "固定 0°",
-        descZh = "打开即锁定 0° 正立方向（无论怎么拿手机、是否开启人脸识别）"
+        descZh = "打开即锁定 0° 正立方向"
     ),
     FORCE_LANDSCAPE_LEFT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定左横屏（90°）",
         shortLabel = "固定左横",
-        descZh = "打开即锁定 90° 左横屏（适合横屏游戏/视频，开闭总开关均生效）"
+        descZh = "打开即锁定 90° 左横屏"
     ),
     FORCE_REVERSE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
-        labelZh = "固定倒置（倒立 180°）",
+        labelZh = "固定倒置（180°）",
         shortLabel = "固定 180°",
-        descZh = "打开即锁定 180° 倒立方向（宽屏折叠内屏对应反向横屏）"
+        descZh = "打开即锁定 180° 倒立方向"
     ),
     FORCE_LANDSCAPE_RIGHT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定右横屏（270°）",
         shortLabel = "固定右横",
-        descZh = "打开即锁定 270° 右横屏（开闭总开关均生效）"
+        descZh = "打开即锁定 270° 右横屏"
     );
 
     fun isFixedDirection(): Boolean = category == AppRuleCategory.FIXED_DIRECTION
@@ -372,8 +372,8 @@ enum class AppRotationRule(
  */
 enum class DeviceFormFactor(val labelZh: String) {
     SLAB_PHONE("直板手机"),
-    FOLDABLE("折叠屏设备"),
-    TABLET("大屏平板")
+    FOLDABLE("折叠屏"),
+    TABLET("平板")
 }
 
 /**
@@ -389,17 +389,17 @@ enum class RuleScreenScope(
     BOTH(
         labelZh = "内外屏通用",
         shortPrefixZh = "",
-        descZh = "折叠外屏与展开内屏均按此规则生效（宽屏内屏自动映射语义横/竖屏）"
+        descZh = "外屏与展开内屏均生效"
     ),
     OUTER_ONLY(
         labelZh = "仅外屏生效",
         shortPrefixZh = "外屏·",
-        descZh = "仅折叠外屏按此规则生效，展开内屏自动回退智能旋转"
+        descZh = "仅外屏生效，展开内屏恢复默认"
     ),
     INNER_ONLY(
         labelZh = "仅内屏生效",
         shortPrefixZh = "内屏·",
-        descZh = "仅展开内屏按此规则生效，折叠外屏自动回退智能旋转"
+        descZh = "仅展开内屏生效，外屏恢复默认"
     );
 
     fun matches(foldProfile: DisplayFoldProfile): Boolean = when (this) {
@@ -524,14 +524,14 @@ enum class TriggerReason(val labelZh: String) {
 
 enum class ServiceState(val labelZh: String) {
     STOPPED("未运行"),
-    IDLE_MONITORING("监听中（0 相机占用）"),
+    IDLE_MONITORING("监听中"),
     PAUSED_SCREEN_OFF("息屏休眠"),
-    DEBOUNCING("等待姿势稳定"),
-    CAPTURING("瞬时抓拍中"),
-    INFERRING("离线识别中"),
-    COOLDOWN("冷却防抖中"),
-    RECHECKING("等待稳态复核"),
-    DEGRADED("已暂停（需点击恢复）")
+    DEBOUNCING("等待停稳"),
+    CAPTURING("抓拍中"),
+    INFERRING("识别中"),
+    COOLDOWN("冷却中"),
+    RECHECKING("复核中"),
+    DEGRADED("已暂停")
 }
 
 sealed class ProbeOutcome {

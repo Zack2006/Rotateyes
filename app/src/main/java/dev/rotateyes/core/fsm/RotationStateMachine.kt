@@ -13,13 +13,16 @@ import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.motion.MotionEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlin.math.abs
 
 data class ProbeRequest(
@@ -169,6 +172,7 @@ class RotationStateMachine(
     private var isDeviceMoving: Boolean = false
     private var hasAppliedControl: Boolean = false
     private var externalCameraBusy: Boolean = false
+    private var probeStartedAtMs: Long = 0L
     private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
     private var currentIsNaturalLandscape: Boolean = false
     private var currentForegroundPackage: String = ""
@@ -252,6 +256,7 @@ class RotationStateMachine(
         _activeForegroundOverride.value = EffectiveForegroundOverride.None
         hasAppliedControl = false
         externalCameraBusy = false
+        probeStartedAtMs = 0L
         pendingDesiredOrientation = null
         pendingFoldRecheck = false
         pendingFoldGravity = null
@@ -286,6 +291,7 @@ class RotationStateMachine(
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
+        probeStartedAtMs = 0L
         _isYieldedToSystem.value = false
         _isLauncherGuarded.value = false
         _isGravityPassThroughActive.value = false
@@ -307,6 +313,7 @@ class RotationStateMachine(
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
+        probeStartedAtMs = 0L
         _isYieldedToSystem.value = false
         _isLauncherGuarded.value = false
         _isGravityPassThroughActive.value = false
@@ -327,6 +334,7 @@ class RotationStateMachine(
         withheldPassThroughBecauseFlat = false
         isDeviceMoving = false
         externalCameraBusy = false
+        probeStartedAtMs = 0L
         _isLauncherGuarded.value = false
         _isGravityPassThroughActive.value = false
         _activeForegroundOverride.value = EffectiveForegroundOverride.None
@@ -339,6 +347,7 @@ class RotationStateMachine(
         preLockedFromPassThrough = false
         withheldPassThroughBecauseFlat = false
         _isGravityPassThroughActive.value = false
+        probeStartedAtMs = 0L
         proposedGravity?.let { lastKnownGravity = it }
         externalCameraBusy = !preconditions.isFrontCameraAvailable()
         _state.value = ServiceState.IDLE_MONITORING
@@ -407,6 +416,9 @@ class RotationStateMachine(
         pendingGravityCandidate = null
         deferredSettledEvent = null
         hasAppliedControl = false
+        // Re-evaluate live front camera availability for the new panel so an unavailable camera on
+        // the closed panel can NEVER leave externalCameraBusy stuck true on the active panel!
+        externalCameraBusy = !preconditions.isFrontCameraAvailable()
         _isYieldedToSystem.value = false
         _isGravityPassThroughActive.value = false
         preLockedFromPassThrough = false
@@ -821,16 +833,65 @@ class RotationStateMachine(
     }
 
     /**
+     * Public idempotent self-heal check callable from both [onMotionEvent] and interactive service
+     * watchdogs/resume hooks. Recovers automatically from:
+     * 1. Stuck [ServiceState.PAUSED_SCREEN_OFF] while screen is already awake & unlocked;
+     * 2. Stalled [ServiceState.CAPTURING]/[ServiceState.INFERRING] or expired [ServiceState.COOLDOWN];
+     * 3. Stale cached [externalCameraBusy] when live Camera2 reports front camera available.
+     */
+    fun checkHealthSelfHeal(): Boolean {
+        var currentState = _state.value
+        if (currentState == ServiceState.STOPPED || currentState == ServiceState.DEGRADED) {
+            return false
+        }
+        var healed = false
+        if (currentState == ServiceState.PAUSED_SCREEN_OFF) {
+            if (preconditions.isScreenInteractive() && !preconditions.isKeyguardLocked()) {
+                _state.value = ServiceState.IDLE_MONITORING
+                currentState = ServiceState.IDLE_MONITORING
+                externalCameraBusy = !preconditions.isFrontCameraAvailable()
+                syncForegroundOverrideState()
+                healed = true
+            } else {
+                return false
+            }
+        }
+        if ((currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) &&
+            (probeJob?.isActive != true || (probeStartedAtMs > 0L && (clockMs() - probeStartedAtMs) > PROBE_STUCK_RECOVERY_MS))
+        ) {
+            probeJob?.cancel()
+            probeJob = null
+            probeStartedAtMs = 0L
+            _state.value = ServiceState.IDLE_MONITORING
+            currentState = ServiceState.IDLE_MONITORING
+            healed = true
+        } else if (currentState == ServiceState.COOLDOWN &&
+            clockMs() >= cooldownUntilMs &&
+            probeJob?.isActive != true &&
+            followUpJob?.isActive != true
+        ) {
+            _state.value = ServiceState.IDLE_MONITORING
+            healed = true
+        }
+        if (externalCameraBusy && preconditions.isFrontCameraAvailable()) {
+            externalCameraBusy = false
+            healed = true
+        }
+        return healed
+    }
+
+    /**
      * Primary V0.3+ sensor entrypoint driven by [dev.rotateyes.core.motion.MotionSettlementTracker].
      * Holds off while the phone is moving, probes once truly still, defers settlements that arrive
      * during cooldown instead of dropping them, and stays 100% quiet once settled.
      */
     fun onMotionEvent(event: MotionEvent) {
+        if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) {
+            return
+        }
+        checkHealthSelfHeal()
         val currentState = _state.value
-        if (currentState == ServiceState.STOPPED ||
-            currentState == ServiceState.DEGRADED ||
-            currentState == ServiceState.PAUSED_SCREEN_OFF
-        ) {
+        if (currentState == ServiceState.PAUSED_SCREEN_OFF) {
             return
         }
 
@@ -1162,19 +1223,34 @@ class RotationStateMachine(
 
         probeJob?.cancel()
         val startMotionGen = motionGeneration
+        probeStartedAtMs = clockMs()
         probeJob = scope.launch {
             val restoreStoppedAfter = (prevState == ServiceState.STOPPED)
             _state.value = ServiceState.CAPTURING
             val execResult = try {
-                probeExecutor.execute(
-                    ProbeRequest(
-                        reason = reason,
-                        proposedGravityOrientation = proposedGravity,
-                        currentOrientation = curOrientation,
-                        settings = activeSettings,
-                        includeDebugImage = includeDebugImage
+                withTimeout(PROBE_HARD_TIMEOUT_MS) {
+                    probeExecutor.execute(
+                        ProbeRequest(
+                            reason = reason,
+                            proposedGravityOrientation = proposedGravity,
+                            currentOrientation = curOrientation,
+                            settings = activeSettings,
+                            includeDebugImage = includeDebugImage
+                        )
                     )
+                }
+            } catch (tce: TimeoutCancellationException) {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = -1,
+                    captureMs = PROBE_HARD_TIMEOUT_MS,
+                    inferMs = 0L,
+                    totalPasses = 0,
+                    meanLuma = 0f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.Failed("前摄抓拍或识别超时，已自动恢复")
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 ProbeExecutionResult(
                     sensorOrientationDeg = -1,
@@ -1185,6 +1261,8 @@ class RotationStateMachine(
                     usedLowLightBoost = false,
                     outcome = ProbeOutcome.Failed(t.message ?: t::class.java.simpleName)
                 )
+            } finally {
+                probeStartedAtMs = 0L
             }
 
             _state.value = ServiceState.INFERRING
@@ -1684,5 +1762,7 @@ class RotationStateMachine(
         private const val REAPPLY_MAX_ATTEMPTS = 25
         private const val PASS_THROUGH_PRELOCK_TILT_DEG = 26f
         private const val PASS_THROUGH_FAST_PRELOCK_TILT_DEG = 16f
+        private const val PROBE_HARD_TIMEOUT_MS = 6_500L
+        private const val PROBE_STUCK_RECOVERY_MS = 10_000L
     }
 }

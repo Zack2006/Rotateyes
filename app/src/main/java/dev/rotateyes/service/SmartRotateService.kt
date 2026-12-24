@@ -50,12 +50,15 @@ import kotlin.math.abs
 class SmartRotateService : Service() {
 
     private lateinit var container: AppContainer
+    private lateinit var powerManager: android.os.PowerManager
+    private lateinit var keyguardManager: android.app.KeyguardManager
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var gravityMonitor: GravityMonitor? = null
     private var hingeAngleMonitor: HingeAngleMonitor? = null
     private var screenStateMonitor: ScreenStateMonitor? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
+    private var interactiveWatchdogJob: kotlinx.coroutines.Job? = null
     private var startedForeground = false
     private var lastFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
     private var lastNaturalWidthPx: Int = 0
@@ -65,12 +68,15 @@ class SmartRotateService : Service() {
     override fun onCreate() {
         super.onCreate()
         container = (application as RotateyesApplication).container
+        powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
         ensureNotificationChannels()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (startedForeground) {
+            ensureActiveAndHealthy()
             checkForFoldTransition(forcedByHinge = false)
         }
     }
@@ -83,6 +89,7 @@ class SmartRotateService : Service() {
             }
             ACTION_PROBE_NOW -> {
                 if (startedForeground) {
+                    ensureActiveAndHealthy()
                     container.stateMachine.triggerManualProbe(
                         reason = TriggerReason.MANUAL_NOTIFICATION,
                         proposedGravity = gravityMonitor?.latestProposedOrientation,
@@ -103,6 +110,8 @@ class SmartRotateService : Service() {
             }
             startedForeground = true
             startMonitoringPipeline()
+        } else {
+            ensureActiveAndHealthy()
         }
 
         return START_NOT_STICKY
@@ -204,6 +213,8 @@ class SmartRotateService : Service() {
         )
         gravityMonitor = gMon
         container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
+        container.onInteractiveResumeRequest = { ensureActiveAndHealthy() }
+        container.liveSensorDiagnosticProvider = { gravityMonitor?.diagnosticSummary() ?: "服务未启动" }
         gMon.start()
 
         // Hardware on-change hinge sensor (API 30+ TYPE_HINGE_ANGLE, 0 polling): guarantees fold/unfold
@@ -211,6 +222,7 @@ class SmartRotateService : Service() {
         val hMon = HingeAngleMonitor(
             context = this,
             onFoldPostureChanged = { _, _ ->
+                ensureActiveAndHealthy()
                 checkForFoldTransition(forcedByHinge = true)
             }
         )
@@ -233,12 +245,12 @@ class SmartRotateService : Service() {
         val sMon = ScreenStateMonitor(
             context = this,
             onScreenOff = {
+                stopInteractiveWatchdog()
                 gravityMonitor?.stop()
                 container.stateMachine.onScreenOff()
             },
             onScreenUnlocked = {
-                gravityMonitor?.start()
-                container.stateMachine.onScreenUnlocked(gravityMonitor?.latestProposedOrientation)
+                ensureActiveAndHealthy()
             }
         )
         screenStateMonitor = sMon
@@ -254,6 +266,10 @@ class SmartRotateService : Service() {
             }
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                    if (powerManager.isInteractive) {
+                        screenStateMonitor?.nudgeUnlockWatch()
+                        ensureActiveAndHealthy()
+                    }
                     val triggeredFold = checkForFoldTransition(forcedByHinge = false)
                     if (!triggeredFold) {
                         container.stateMachine.onDisplayChangeHint()
@@ -263,6 +279,10 @@ class SmartRotateService : Service() {
         }
         displayListener = dListener
         dm.registerDisplayListener(dListener, android.os.Handler(android.os.Looper.getMainLooper()))
+
+        if (powerManager.isInteractive) {
+            startInteractiveWatchdog()
+        }
 
         // Immediately switch between minimal silent placeholder and detailed live status when user toggles setting
         serviceScope.launch {
@@ -319,6 +339,64 @@ class SmartRotateService : Service() {
         requestTileRefresh()
     }
 
+    /**
+     * Idempotent anti-freeze recovery called by ScreenStateMonitor (SCREEN_ON/USER_PRESENT/unlock
+     * watcher), DisplayListener, MainActivity.onResume, LauncherGuardAccessibilityService, and the
+     * interactive-only health watchdog.
+     *
+     * Guarantees Rotateyes NEVER stays dead after screen-off wake, biometric fast-unlock, or long
+     * idle HyperOS sensor-listener throttling.
+     */
+    private fun ensureActiveAndHealthy() {
+        if (!startedForeground) return
+        if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) return
+
+        val fsmState = container.stateMachine.state.value
+        val gMon = gravityMonitor
+        if (fsmState == ServiceState.PAUSED_SCREEN_OFF) {
+            gMon?.forceRestart()
+            container.stateMachine.onScreenUnlocked(gMon?.latestProposedOrientation)
+        } else {
+            if (gMon != null) {
+                if (!gMon.isRegistered) {
+                    gMon.start()
+                } else if (gMon.isSensorStreamStale()) {
+                    // HyperOS deep-idle / Doze occasionally silences a registered SensorEventListener
+                    // without delivering onDestroy(); force a clean unregister+register cycle!
+                    gMon.forceRestart()
+                }
+            }
+            container.stateMachine.checkHealthSelfHeal()
+        }
+        startInteractiveWatchdog()
+    }
+
+    /**
+     * Ultra-lightweight interactive-only heartbeat (0 wakeups while screen is off).
+     * Verifies every 3.5s while awake that sensor callbacks remain alive and FSM isn't stalled.
+     */
+    private fun startInteractiveWatchdog() {
+        if (interactiveWatchdogJob?.isActive == true) return
+        interactiveWatchdogJob = serviceScope.launch {
+            while (startedForeground) {
+                kotlinx.coroutines.delay(INTERACTIVE_WATCHDOG_INTERVAL_MS)
+                if (!startedForeground) break
+                if (!powerManager.isInteractive) {
+                    // Screen went off — stop watchdog completely (0 battery wakeups while asleep)
+                    break
+                }
+                if (!keyguardManager.isKeyguardLocked) {
+                    ensureActiveAndHealthy()
+                }
+            }
+        }
+    }
+
+    private fun stopInteractiveWatchdog() {
+        interactiveWatchdogJob?.cancel()
+        interactiveWatchdogJob = null
+    }
+
     private fun checkForFoldTransition(forcedByHinge: Boolean): Boolean {
         if (!startedForeground) return false
         val liveGeo = container.currentDisplayGeometry()
@@ -364,6 +442,9 @@ class SmartRotateService : Service() {
     }
 
     private fun cleanupMonitors() {
+        stopInteractiveWatchdog()
+        container.onInteractiveResumeRequest = null
+        container.liveSensorDiagnosticProvider = null
         container.stateMachine.onAnchorAcknowledged = null
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = null
         displayListener?.let { listener ->
@@ -558,6 +639,7 @@ class SmartRotateService : Service() {
         private const val STARTUP_CALIBRATION_DELAY_MS = 180L
         private const val PANEL_SWAP_DELTA_PX = 150
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
+        private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 3_500L
 
         fun startFromForeground(context: Context) {
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)

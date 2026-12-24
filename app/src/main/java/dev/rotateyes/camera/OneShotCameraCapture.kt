@@ -17,6 +17,8 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Size
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -42,10 +44,11 @@ data class CapturedYuvFrame(
 
 /**
  * One-shot, preview-less front camera grabber using Camera2 with:
+ * - Off-main-thread execution ([Dispatchers.IO]) so Camera2 IPC & close() never block the UI thread
  * - Explicit target camera ID support (for foldable inner vs outer front cameras)
  * - Smallest viable YUV_420_888 resolution (~320x240)
- * - Fast AE early-stop (converged / flash_required / 6 frames / 350ms cap)
- * - Strict 1400ms watchdog timeout & guaranteed close in finally
+ * - Fast AE early-stop (converged / flash_required / 5 frames / 260ms cap)
+ * - Strict 1200ms watchdog timeout & guaranteed close in finally
  */
 class OneShotCameraCapture(context: Context) {
 
@@ -57,7 +60,7 @@ class OneShotCameraCapture(context: Context) {
         watchdogTimeoutMs: Long = 1200L,
         aeMaxWaitMs: Long = 260L,
         aeMaxFrames: Int = 5
-    ): CapturedYuvFrame {
+    ): CapturedYuvFrame = withContext(Dispatchers.IO) {
         val frontId = targetCameraId?.takeIf { it.isNotBlank() }
             ?: CameraAvailabilityTracker.findFrontCameraId(cameraManager)
             ?: throw IllegalStateException("未找到前置摄像头")
@@ -78,9 +81,10 @@ class OneShotCameraCapture(context: Context) {
         var cameraDevice: CameraDevice? = null
         var captureSession: CameraCaptureSession? = null
         var imageReader: ImageReader? = null
+        val aborted = AtomicBoolean(false)
 
         try {
-            return withTimeout(watchdogTimeoutMs) {
+            withTimeout(watchdogTimeoutMs) {
                 val frameResult = CompletableDeferred<CapturedYuvFrame>()
                 val finished = AtomicBoolean(false)
                 val readyToGrab = AtomicBoolean(false)
@@ -97,7 +101,7 @@ class OneShotCameraCapture(context: Context) {
                 reader.setOnImageAvailableListener({ r ->
                     val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
-                        if (finished.get()) return@setOnImageAvailableListener
+                        if (finished.get() || aborted.get()) return@setOnImageAvailableListener
                         val count = frameCounter.incrementAndGet()
                         val elapsedSinceSession = (SystemClock.elapsedRealtime() - startMs)
                         val shouldTake = readyToGrab.get() ||
@@ -125,19 +129,23 @@ class OneShotCameraCapture(context: Context) {
                 val openedDevice = CompletableDeferred<CameraDevice>()
                 cameraManager.openCamera(frontId, object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        if (aborted.get()) {
+                            runCatching { camera.close() }
+                            return
+                        }
                         cameraDevice = camera
                         openedDevice.complete(camera)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        camera.close()
+                        runCatching { camera.close() }
                         val ex = IllegalStateException("前摄已断开")
                         openedDevice.completeExceptionally(ex)
                         frameResult.completeExceptionally(ex)
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        camera.close()
+                        runCatching { camera.close() }
                         val ex = IllegalStateException("前摄打开失败 (code=$error)")
                         openedDevice.completeExceptionally(ex)
                         frameResult.completeExceptionally(ex)
@@ -151,6 +159,10 @@ class OneShotCameraCapture(context: Context) {
                     listOf(reader.surface),
                     object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(session: CameraCaptureSession) {
+                            if (aborted.get()) {
+                                runCatching { session.close() }
+                                return
+                            }
                             captureSession = session
                             sessionStartMs.set((SystemClock.elapsedRealtime() - startMs).toInt())
                             sessionDeferred.complete(session)
@@ -182,7 +194,7 @@ class OneShotCameraCapture(context: Context) {
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
-                            if (finished.get()) return
+                            if (finished.get() || aborted.get()) return
                             val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
                             val frames = frameCounter.get()
                             // Accept once AE converges or indicates low light (after at least 2 frames)
@@ -203,6 +215,7 @@ class OneShotCameraCapture(context: Context) {
                 frameResult.await()
             }
         } finally {
+            aborted.set(true)
             runCatching { captureSession?.stopRepeating() }
             runCatching { captureSession?.abortCaptures() }
             runCatching { captureSession?.close() }

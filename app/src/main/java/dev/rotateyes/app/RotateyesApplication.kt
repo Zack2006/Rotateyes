@@ -129,6 +129,29 @@ class AppContainer(private val appContext: Context) {
     private val _standaloneActiveRule = MutableStateFlow<Pair<String, AppRotationRule>?>(null)
     val standaloneActiveRule: StateFlow<Pair<String, AppRotationRule>?> = _standaloneActiveRule.asStateFlow()
 
+    @Volatile
+    var onInteractiveResumeRequest: (() -> Unit)? = null
+
+    @Volatile
+    var liveSensorDiagnosticProvider: (() -> String)? = null
+
+    fun currentSensorDiagnosticSummary(): String =
+        liveSensorDiagnosticProvider?.invoke() ?: "服务未启动"
+
+    /**
+     * Belt-and-suspenders anti-freeze self-heal: whenever the screen is awake & unlocked, verifies
+     * that an active SmartRotateService is not stuck in PAUSED_SCREEN_OFF, has live (non-stale)
+     * sensor listeners registered, and has no stalled probe or stale camera-busy flag.
+     */
+    fun ensureInteractiveResumeIfNeeded() {
+        if (isServiceActive() &&
+            powerManager.isInteractive &&
+            !keyguardManager.isKeyguardLocked
+        ) {
+            onInteractiveResumeRequest?.invoke()
+        }
+    }
+
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
 
@@ -372,6 +395,7 @@ class AppContainer(private val appContext: Context) {
      * custom-rule controller when the AI service is OFF.
      */
     fun onForegroundAppChanged(packageName: String, windowCategory: WindowCategory) {
+        ensureInteractiveResumeIfNeeded()
         lastForegroundPackage = packageName
         lastForegroundCategory = windowCategory
         stateMachine.onForegroundAppChanged(packageName, windowCategory)

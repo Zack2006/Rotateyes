@@ -152,6 +152,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissions()
+        container.ensureInteractiveResumeIfNeeded()
         applyExcludeFromRecents(container.settings.value.excludeFromRecentsEnabled)
     }
 

@@ -2234,4 +2234,151 @@ class RotationStateMachineTest {
         )
         assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.PORTRAIT), forceFixedCalls)
     }
+
+    @Test
+    fun selfHeal_recoversFromStuckPausedScreenOffAndStaleExternalCameraBusy() = runTest {
+        var probeCount = 0
+        val preconditions = FakePreconditions(interactive = true, keyguardLocked = false, cameraAvailable = true)
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 100L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 1.5f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = applier(),
+            preconditions = preconditions,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 400L))
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. Screen turns off -> PAUSED_SCREEN_OFF. Then screen wakes unlocked WITHOUT USER_PRESENT!
+        fsm.onScreenOff()
+        assertEquals(ServiceState.PAUSED_SCREEN_OFF, fsm.state.value)
+        preconditions.interactive = true
+        preconditions.keyguardLocked = false
+
+        // Self-heal recovers cleanly on checkHealthSelfHeal() AND on motion
+        assertTrue(fsm.checkHealthSelfHeal())
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+
+        // 2. Simulate dropped CameraAvailabilityCallback release: externalCameraBusy stuck true
+        //    even though live preconditions report front camera is free!
+        fsm.onExternalCameraBusyChanged(busy = true)
+        preconditions.cameraAvailable = true
+
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(500L)
+        runCurrent()
+
+        assertEquals("Stale externalCameraBusy must self-heal and allow probe", 1, probeCount)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+    }
+
+    @Test
+    fun probeHardTimeout_recoversBackToIdleMonitoringInsteadOfFreezing() = runTest {
+        var callIndex = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                callIndex++
+                if (callIndex == 1) {
+                    // Simulate hung Camera2 HAL or stalled inference that never returns
+                    kotlinx.coroutines.delay(20_000L)
+                }
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 500L))
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // First motion triggers hung probe -> must time out at 6500ms + 500ms cooldown = 7000ms
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(7_500L)
+        runCurrent()
+
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+        assertTrue(
+            "Hung probe must record Failed timeout outcome, got ${fsm.lastReport.value?.outcome}",
+            fsm.lastReport.value?.outcome is ProbeOutcome.Failed
+        )
+
+        // Second motion MUST succeed normally instead of staying frozen!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        assertEquals(2, callIndex)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+    }
 }

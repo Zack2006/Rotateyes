@@ -407,4 +407,100 @@ class MotionSettlementTrackerTest {
         assertNotNull("Max-hold anti-starvation cap must eventually emit Settled while walking", settled)
         assertEquals(ScreenOrientation.PORTRAIT, settled!!.proposedGravity)
     }
+
+    @Test
+    fun lateQuaternionWarmup_upgradesAnchorSoFlatDeskSpinTriggers() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 320L) }
+        var t = 0L
+
+        // Initial flat-desk samples arrive BEFORE GAME_ROTATION_VECTOR finishes warming up (hasQuaternion=false)
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 0f, withQuat = false), ScreenOrientation.PORTRAIT, false, 55f)
+        t += 100L
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 0f, withQuat = false), ScreenOrientation.PORTRAIT, false, 55f)
+
+        // Quaternion finally warms up while still resting flat on desk -> anchor MUST auto-upgrade!
+        t += 100L
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 0f, withQuat = true), ScreenOrientation.PORTRAIT, false, 55f)
+
+        // Now spin phone 90° horizontally on the desk without lifting it
+        for (step in 1..5) {
+            t += 100L
+            tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 90f * (step / 5f), withQuat = true),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+        }
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..8) {
+            t += 100L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 90f, yawDeg = 90f, withQuat = true),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+
+        assertNotNull("Late-arriving quaternion must upgrade anchor so flat-desk 90° spin fires", settled)
+        assertTrue("Expected delta3DDeg >= 75°, got ${settled!!.delta3DDeg}", settled.delta3DDeg >= 75f)
+        assertTrue(settled.isFaceUpFlat)
+    }
+
+    @Test
+    fun flatDeskHardwareGyroscopeOnly_noQuaternion_detects90DegSpinAndRejectsSmallNoise() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 320L) }
+        var t = 0L
+
+        // Phone flat on desk, NO rotation-vector quaternion at all (hasQuaternion=false), ONLY gravity + gyro!
+        tracker.onSample(
+            PoseSample(t, gx = 0f, gy = 0f, gz = 9.81f, hasQuaternion = false, gyroZRadPerSec = 0f, hasGyroscope = true),
+            ScreenOrientation.PORTRAIT,
+            false,
+            55f
+        )
+        tracker.acknowledgeAnchor()
+
+        // 1. 10 seconds of tiny stationary MEMS gyro noise (0.01 rad/s ≈ 0.57°/s < 4.5°/s deadband) -> ZERO events!
+        for (i in 1..100) {
+            t += 100L
+            val ev = tracker.onSample(
+                PoseSample(t, gx = 0f, gy = 0f, gz = 9.81f, hasQuaternion = false, gyroZRadPerSec = 0.01f, hasGyroscope = true),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            assertNull("Tiny stationary gyro bias must stay completely silent, got $ev", ev)
+        }
+
+        // 2. Spin phone horizontally on desk at 2.0 rad/s (~114.6°/s) around Z for 800ms (~91.7° total!)
+        for (step in 1..16) {
+            t += 50L
+            tracker.onSample(
+                PoseSample(t, gx = 0f, gy = 0f, gz = 9.81f, hasQuaternion = false, gyroZRadPerSec = 2.0f, hasGyroscope = true),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+        }
+
+        // 3. Stop spinning flat on desk and hold still for 600ms -> MUST emit Settled!
+        var settled: MotionEvent.Settled? = null
+        for (step in 1..12) {
+            t += 50L
+            val ev = tracker.onSample(
+                PoseSample(t, gx = 0f, gy = 0f, gz = 9.81f, hasQuaternion = false, gyroZRadPerSec = 0f, hasGyroscope = true),
+                ScreenOrientation.PORTRAIT,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+
+        assertNotNull("Hardware gyroscope yaw fusion must detect 90° flat-desk spin without quaternion", settled)
+        assertTrue("Expected fused yaw delta >= 75°, got ${settled!!.delta3DDeg}", settled.delta3DDeg >= 75f)
+        assertTrue(settled.isFaceUpFlat)
+    }
 }

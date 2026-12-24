@@ -87,6 +87,8 @@ class OrientationProbePipeline(
             val frame = try {
                 cameraTracker.markSelfCaptureStarted()
                 cameraCapture.captureSingleFrame(targetCameraId = cam.id)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 lastError = t
                 continue

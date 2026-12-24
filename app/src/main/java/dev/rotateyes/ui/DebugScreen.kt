@@ -96,6 +96,9 @@ fun DebugDiagnosticScreen(
     val backendLabel = remember(lastReport?.timestampMs, diagRefreshTick, passThroughActive) {
         container.currentActiveBackendLabel()
     }
+    val sensorDiag = remember(state, lastReport?.timestampMs, diagRefreshTick) {
+        container.currentSensorDiagnosticSummary()
+    }
 
     // Automatically scrub and free any RAM-only diagnostic preview image when leaving this tab
     DisposableEffect(Unit) {
@@ -117,18 +120,9 @@ fun DebugDiagnosticScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = if (isFoldable) {
-                    "真机视觉校准与折叠屏旋转诊断（V0.6.2）"
-                } else {
-                    "真机视觉校准与旋转诊断（V0.6.2）"
-                },
+                text = "真机诊断（V0.6.3）",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace 锚框解码 + 478 点 FaceMesh 局部解剖校验，并支持暗光提亮与半脸/边缘残缺镜像补全（Pass 3）。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             // Strict RAM-only privacy & zero-persistence deletion guarantee card
@@ -145,16 +139,14 @@ fun DebugDiagnosticScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "零落盘隐私与自动销毁机制",
+                            text = "仅驻内存 · 零落盘",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                     }
                     Text(
-                        text = "• 本页预览帧仅临时存放于运行内存（RAM），绝不写入相册、缓存目录或本地文件，且应用无存储与联网权限。\n" +
-                            "• 自动清零时机：① 点击下方「立即销毁预览帧」立刻覆写清零；② 再次抓拍时自动清零旧帧；③ 切换标签页或应用退到后台时立即执行 ByteArray.fill(0) 覆写清零并释放内存。\n" +
-                            "• 日常后台自动旋转模式全程不生成预览图，推理结束即刻销毁。",
+                        text = "预览帧绝不写入存储或相册；切换页面、退至后台、再次抓拍或点击销毁时立即 ByteArray.fill(0) 清零。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
@@ -170,7 +162,7 @@ fun DebugDiagnosticScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "屏幕几何与旋转通道实时诊断",
+                            text = "实时状态与旋转通道",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -184,31 +176,31 @@ fun DebugDiagnosticScreen(
                         }
                     }
                     MetricLine(
-                        "设备形态 / 自然方向",
+                        "设备形态",
                         "${formFactor.labelZh}" +
                             (if (isFoldable) " · ${displayGeo.foldProfile.labelZh}" else "") +
-                            " · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}${if (displayGeo.isLargeScreen) " (≥600dp)" else ""}"
+                            " · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}"
                     )
                     MetricLine(
-                        "逻辑屏尺寸 / swDp",
+                        "逻辑尺寸",
                         "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
                     )
                     MetricLine(
-                        "当前 Display.rotation",
+                        "当前方向",
                         "${displayGeo.currentOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (rot=${displayGeo.currentOrientation.surfaceRotation})"
                     )
+                    MetricLine("姿态传感器", sensorDiag)
                     MetricLine(
-                        "System AUTO / USER_ROT",
+                        "系统旋转",
                         "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
                     )
-                    MetricLine("当前接管通道", backendLabel)
-                    MetricLine("同向原生放行", if (passThroughActive) "放行中（AUTO=1 · 倾角 ≥26° 预锁）" else "人脸锁向（AUTO=0）")
-                    MetricLine("桌面防乱序无障碍", if (accessibilityLive) "运行中" else "未开启")
-                    MetricLine("最近窗口感知", lastWindowDiag)
+                    MetricLine("接管通道", backendLabel)
+                    MetricLine("同向放行", if (passThroughActive) "放行中（AUTO=1）" else "人脸锁向（AUTO=0）")
+                    MetricLine("窗口无障碍", if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启")
 
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "一键直测当前屏幕旋转通道（测试后会延时 350ms 自动回读上方状态）：",
+                    text = "直测方向通道：",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

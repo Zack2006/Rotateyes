@@ -11,8 +11,9 @@ import kotlin.math.sqrt
 
 /**
  * Timestamped 3D device posture sample (pure Kotlin, zero Android framework dependency).
- * Combines gravity vector (m/s^2) with optional unit quaternion from GAME_ROTATION_VECTOR
- * or ROTATION_VECTOR so in-plane rotations while lying flat on one's back are also detected.
+ * Combines gravity vector (m/s^2), optional unit quaternion (GAME_ROTATION_VECTOR / ROTATION_VECTOR),
+ * and optional calibrated hardware gyroscope angular velocity (rad/s) for bulletproof in-plane
+ * flat-desk & overhead horizontal rotation detection even if virtual rotation vectors stall.
  */
 data class PoseSample(
     val timestampMs: Long,
@@ -23,7 +24,11 @@ data class PoseSample(
     val qy: Float = 0f,
     val qz: Float = 0f,
     val qw: Float = 1f,
-    val hasQuaternion: Boolean = false
+    val hasQuaternion: Boolean = false,
+    val gyroXRadPerSec: Float = 0f,
+    val gyroYRadPerSec: Float = 0f,
+    val gyroZRadPerSec: Float = 0f,
+    val hasGyroscope: Boolean = false
 )
 
 sealed class MotionEvent {
@@ -70,13 +75,14 @@ data class SettlementConfig(
 /**
  * Physics-based 3D posture & motion-settlement tracker.
  *
- * Solves three real-world usage problems:
+ * Solves four real-world usage problems:
  * 1. Mid-motion misfires: waits until active rotation finishes before firing [MotionEvent.Settled].
  * 2. Upright handheld stalls: tolerates natural one-hand micro-sway (~15–22°/s) with a fast 35ms
  *    filter and bounded max-hold cap so lifting the phone upright triggers crisply without hanging.
- * 3. Stuck wrong orientation after settling: tracks full 3D attitude relative to the last probed
- *    [anchorPose] (including pitch changes, overhead face-down spins, and flat-desk horizontal spins),
- *    while absorbing ultra-slow MEMS gyro yaw drift so motionless phones stay 100% quiet (0 camera wakes).
+ * 3. Flat-desk & overhead horizontal spins: fuses both 3D quaternion deltas (with automatic upgrade
+ *    when the rotation vector finishes warming up) AND direct hardware gyroscope yaw integration
+ *    projected onto the gravity axis (with deadband so stationary bias never drifts).
+ * 4. Stuck stillness: stays 100% quiet (0 camera wakes) when the user lies or leaves the phone still.
  */
 class MotionSettlementTracker(
     private val configProvider: () -> SettlementConfig = { SettlementConfig() }
@@ -101,6 +107,10 @@ class MotionSettlementTracker(
 
     private var quietStartPose: SmoothedPose? = null
     private var quietStartMs: Long = 0L
+    private var quietMaxSpeedDegPerSec: Float = 0f
+
+    private var integratedYawDeg: Float = 0f
+    private var quietIntegratedYawDeg: Float = 0f
 
     private var inMotionEpisode: Boolean = false
     private var motionEpisodeStartMs: Long = 0L
@@ -110,6 +120,18 @@ class MotionSettlementTracker(
     // Remember the latest settled pose so acknowledgeAnchor() locks onto the exact pose that was probed
     private var latestSmoothedPose: SmoothedPose? = null
     private var latestGravityBucket: ScreenOrientation? = null
+
+    @Volatile
+    var lastObservedDelta3DDeg: Float = 0f
+        private set
+
+    @Volatile
+    var lastObservedYawDeg: Float = 0f
+        private set
+
+    @Volatile
+    var lastObservedIsFlat: Boolean = false
+        private set
 
     val currentProposedOrientation: ScreenOrientation?
         get() = latestGravityBucket
@@ -121,23 +143,33 @@ class MotionSettlementTracker(
         anchorGravityBucket = null
         quietStartPose = null
         quietStartMs = 0L
+        quietMaxSpeedDegPerSec = 0f
+        integratedYawDeg = 0f
+        quietIntegratedYawDeg = 0f
         inMotionEpisode = false
         motionEpisodeStartMs = 0L
         peakExcursionDeg = 0f
         settledEmittedForCurrentRest = false
         latestSmoothedPose = null
         latestGravityBucket = null
+        lastObservedDelta3DDeg = 0f
+        lastObservedYawDeg = 0f
+        lastObservedIsFlat = false
     }
 
     /**
-     * Marks the device's current posture as the verified reference anchor after a probe runs
-     * (or when the phone rests flat face-up on a desk), preventing repeated probes while still.
+     * Marks the device's current posture as the verified reference anchor after a probe runs,
+     * preventing repeated probes while still.
      */
     fun acknowledgeAnchor() {
         val current = latestSmoothedPose ?: return
         anchorPose = current
         anchorGravityBucket = latestGravityBucket
         peakExcursionDeg = 0f
+        integratedYawDeg = 0f
+        quietIntegratedYawDeg = 0f
+        quietMaxSpeedDegPerSec = 0f
+        lastObservedYawDeg = 0f
         if (!inMotionEpisode) {
             quietStartPose = current
             settledEmittedForCurrentRest = true
@@ -173,10 +205,14 @@ class MotionSettlementTracker(
             anchorGravityBucket = currentBucket
             quietStartPose = rawNorm
             quietStartMs = sample.timestampMs
+            quietMaxSpeedDegPerSec = 0f
+            integratedYawDeg = 0f
+            quietIntegratedYawDeg = 0f
             inMotionEpisode = false
             motionEpisodeStartMs = 0L
             peakExcursionDeg = 0f
             settledEmittedForCurrentRest = false
+            lastObservedIsFlat = abs(rawNorm.ugz) >= cfg.faceUpFlatZRatio
             return null
         }
 
@@ -188,31 +224,75 @@ class MotionSettlementTracker(
         val next = smoothPose(prev, rawNorm, dtMs)
         smoothedPose = next
         latestSmoothedPose = next
+        lastObservedIsFlat = abs(next.ugz) >= cfg.faceUpFlatZRatio
 
-        val anchor = anchorPose ?: next.also {
+        // Critical fix: if the rotation-vector quaternion sensor finished warming up AFTER the
+        // initial gravity-only anchor was created, immediately upgrade anchor & quietStart so
+        // flat-desk quaternion rotations are never permanently stuck comparing gravity-only (0°)!
+        var anchor = anchorPose ?: next.also {
             anchorPose = it
             anchorGravityBucket = currentBucket
         }
-        val qStart = quietStartPose ?: next.also {
+        var qStart = quietStartPose ?: next.also {
             quietStartPose = it
+            quietStartMs = sample.timestampMs
+        }
+        if (!anchor.hasQuaternion && next.hasQuaternion) {
+            anchor = next
+            anchorPose = next
+        }
+        if (!qStart.hasQuaternion && next.hasQuaternion) {
+            qStart = next
+            quietStartPose = next
             quietStartMs = sample.timestampMs
         }
 
         val dtSec = (dtMs.coerceAtLeast(1L)) / 1000f
-        val stepAngleDeg = angularDistance3DDeg(prev, next)
-        val speedDegPerSec = stepAngleDeg / dtSec
-        val deltaFromAnchor = angularDistance3DDeg(anchor, next)
-        val rawDeltaFromAnchor = angularDistance3DDeg(anchor, rawNorm)
-        val driftFromQuietStart = angularDistance3DDeg(qStart, next)
+
+        // Direct hardware gyroscope horizontal-plane yaw integration around Earth's vertical axis:
+        // omega · g_hat captures flat-desk & face-down overhead spins immediately with zero fusion
+        // lag and zero stationary drift thanks to the 4.5°/s deadband.
+        var gyroSpeedDegPerSec = 0f
+        if (sample.hasGyroscope && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
+            val wx = sample.gyroXRadPerSec
+            val wy = sample.gyroYRadPerSec
+            val wz = sample.gyroZRadPerSec
+            val gyroMagDeg = (sqrt(wx * wx + wy * wy + wz * wz) * RAD_TO_DEG).toFloat()
+            if (gyroMagDeg.isFinite() && gyroMagDeg >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
+                gyroSpeedDegPerSec = gyroMagDeg
+            }
+            val yawRateDeg = ((wx * next.ugx + wy * next.ugy + wz * next.ugz) * RAD_TO_DEG).toFloat()
+            if (yawRateDeg.isFinite() && abs(yawRateDeg) >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
+                val stepYawDeg = yawRateDeg * dtSec
+                integratedYawDeg += stepYawDeg
+                quietIntegratedYawDeg += stepYawDeg
+            }
+        }
+
+        val poseStepAngleDeg = angularDistance3DDeg(prev, next)
+        val poseSpeedDegPerSec = poseStepAngleDeg / dtSec
+        val poseDeltaFromAnchor = angularDistance3DDeg(anchor, next)
+        val poseRawDeltaFromAnchor = angularDistance3DDeg(anchor, rawNorm)
+        val poseDriftFromQuietStart = angularDistance3DDeg(qStart, next)
+
+        val speedDegPerSec = max(poseSpeedDegPerSec, gyroSpeedDegPerSec)
+        val deltaFromAnchor = max(poseDeltaFromAnchor, abs(integratedYawDeg))
+        val rawDeltaFromAnchor = max(poseRawDeltaFromAnchor, abs(integratedYawDeg))
+        val driftFromQuietStart = max(poseDriftFromQuietStart, abs(quietIntegratedYawDeg))
         val bucketChanged = currentBucket != null && currentBucket != anchorGravityBucket
 
-        // Absorb ultra-slow stationary MEMS gyroscope yaw drift (TYPE_GAME_ROTATION_VECTOR has no
-        // magnetometer and can drift ~0.01–0.05°/s on an untouched phone lying flat on a desk).
-        // Any real human turn (even a gentle 5-second 45° spin = 9°/s) exceeds 2.5°/s cleanly.
+        lastObservedDelta3DDeg = deltaFromAnchor
+        lastObservedYawDeg = integratedYawDeg
+
+        // Track maximum instantaneous speed observed during the current quiet span so only genuine
+        // ultra-slow stationary MEMS gyro bias (<2.5°/s throughout) is absorbed, never a real turn!
+        quietMaxSpeedDegPerSec = max(quietMaxSpeedDegPerSec, speedDegPerSec)
+
         val quietElapsedSoFarMs = (sample.timestampMs - quietStartMs).coerceAtLeast(0L)
         val isSlowGyroBiasDrift = !inMotionEpisode &&
             !bucketChanged &&
-            speedDegPerSec < GYRO_DRIFT_MAX_INSTANT_SPEED_DEG_PER_SEC &&
+            abs(quietIntegratedYawDeg) < 1.0f &&
+            quietMaxSpeedDegPerSec < GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC &&
             driftFromQuietStart >= cfg.quietDriftThresholdDeg &&
             quietElapsedSoFarMs >= GYRO_DRIFT_MIN_WINDOW_MS &&
             (driftFromQuietStart / (quietElapsedSoFarMs / 1000f)) < GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC
@@ -220,10 +300,14 @@ class MotionSettlementTracker(
         if (isSlowGyroBiasDrift) {
             quietStartMs = sample.timestampMs
             quietStartPose = next
+            quietMaxSpeedDegPerSec = 0f
+            quietIntegratedYawDeg = 0f
             if (settledEmittedForCurrentRest || peakExcursionDeg < cfg.motionEpisodeStartDeg) {
                 anchorPose = next
                 anchorGravityBucket = currentBucket
                 peakExcursionDeg = 0f
+                integratedYawDeg = 0f
+                lastObservedYawDeg = 0f
             }
             return null
         }
@@ -244,6 +328,8 @@ class MotionSettlementTracker(
         if (isMovingNow && !holdCapExceeded) {
             quietStartMs = sample.timestampMs
             quietStartPose = next
+            quietMaxSpeedDegPerSec = 0f
+            quietIntegratedYawDeg = 0f
             settledEmittedForCurrentRest = false
 
             val significantMotion = inMotionEpisode ||
@@ -303,12 +389,16 @@ class MotionSettlementTracker(
         settledEmittedForCurrentRest = true
         quietStartMs = sample.timestampMs
         quietStartPose = next
+        quietMaxSpeedDegPerSec = 0f
+        quietIntegratedYawDeg = 0f
         if (isFaceUpFlat &&
             (deltaFromAnchor >= cfg.settleTrigger3DDeg || peakExcursionDeg >= cfg.peakExcursionTriggerDeg)
         ) {
             anchorPose = next
             anchorGravityBucket = currentBucket
             peakExcursionDeg = 0f
+            integratedYawDeg = 0f
+            lastObservedYawDeg = 0f
         } else if (deltaFromAnchor < cfg.settleTrigger3DDeg &&
             peakExcursionDeg < cfg.peakExcursionTriggerDeg &&
             !bucketChanged
@@ -419,8 +509,10 @@ class MotionSettlementTracker(
     }
 
     companion object {
+        private const val RAD_TO_DEG = 180.0 / PI
+        private const val GYRO_YAW_DEADBAND_DEG_PER_SEC = 4.5f
+        private const val MAX_GYRO_INTEGRATION_DT_SEC = 0.5f
         private const val GYRO_DRIFT_MIN_WINDOW_MS = 4_000L
-        private const val GYRO_DRIFT_MAX_INSTANT_SPEED_DEG_PER_SEC = 4.0f
         private const val GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC = 2.5f
     }
 }

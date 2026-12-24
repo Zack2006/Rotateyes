@@ -40,12 +40,21 @@ class GravityMonitor(
     private val accelSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val gameRotationSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
     private val rotationSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val gyroSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
     private val tracker = MotionSettlementTracker(settlementConfigProvider)
 
-    private var registered = false
+    @Volatile
+    var isRegistered: Boolean = false
+        private set
+
+    @Volatile
+    var lastSensorEventAtMs: Long = 0L
+        private set
+
     private var usingRawAccel = false
     private var hasRotationSensorRegistered = false
+    private var hasGyroSensorRegistered = false
     private var startedAtMs = 0L
 
     // Low-pass filter state when falling back to raw accelerometer
@@ -65,7 +74,14 @@ class GravityMonitor(
     private var lastQy = 0f
     private var lastQz = 0f
     private var lastQw = 1f
+    @Volatile
     private var hasQuat = false
+
+    private var lastGyroX = 0f
+    private var lastGyroY = 0f
+    private var lastGyroZ = 0f
+    @Volatile
+    private var hasGyro = false
 
     private var lastFeedMs = 0L
 
@@ -74,7 +90,7 @@ class GravityMonitor(
         private set
 
     fun start() {
-        if (registered) return
+        if (isRegistered) return
         val gSensor = gravitySensor ?: accelSensor ?: return
         usingRawAccel = (gSensor.type == Sensor.TYPE_ACCELEROMETER)
 
@@ -82,27 +98,55 @@ class GravityMonitor(
         hasFilterInit = false
         hasGravity = false
         hasQuat = false
+        hasGyro = false
+        lastGyroX = 0f
+        lastGyroY = 0f
+        lastGyroZ = 0f
         lastFeedMs = 0L
+        lastSensorEventAtMs = 0L
         startedAtMs = SystemClock.elapsedRealtime()
         tracker.reset()
 
-        // 20 Hz gravity on hardware Sensor Hub catches fast tilts >250ms before OS gyroscope triggers;
-        // 10 Hz rotation vector tracks 3D quaternion stillness with minimal power draw.
+        // 20 Hz gravity + 20 Hz hardware gyroscope + 10 Hz rotation vector on hardware Sensor Hub:
+        // guarantees instant tilt pre-lock AND rock-solid flat-desk horizontal spin detection.
         val gOk = sensorManager.registerListener(this, gSensor, GRAVITY_SAMPLE_PERIOD_US)
         hasRotationSensorRegistered = if (rSensor != null) {
             sensorManager.registerListener(this, rSensor, ROTATION_SAMPLE_PERIOD_US)
         } else {
             false
         }
-        registered = gOk || hasRotationSensorRegistered
+        hasGyroSensorRegistered = if (gyroSensor != null) {
+            sensorManager.registerListener(this, gyroSensor, GYRO_SAMPLE_PERIOD_US)
+        } else {
+            false
+        }
+        isRegistered = gOk || hasRotationSensorRegistered || hasGyroSensorRegistered
     }
 
     fun stop() {
-        if (!registered) return
+        if (!isRegistered) return
         sensorManager.unregisterListener(this)
-        registered = false
+        isRegistered = false
         hasRotationSensorRegistered = false
+        hasGyroSensorRegistered = false
+        hasQuat = false
+        hasGyro = false
+        lastSensorEventAtMs = 0L
         tracker.reset()
+    }
+
+    fun isSensorStreamStale(
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        maxSilenceMs: Long = SENSOR_STALE_MS
+    ): Boolean {
+        if (!isRegistered) return true
+        val ref = if (lastSensorEventAtMs > 0L) lastSensorEventAtMs else startedAtMs
+        return ref > 0L && (nowMs - ref) > maxSilenceMs
+    }
+
+    fun forceRestart() {
+        stop()
+        start()
     }
 
     /**
@@ -113,8 +157,18 @@ class GravityMonitor(
         tracker.acknowledgeAnchor()
     }
 
+    fun diagnosticSummary(): String {
+        if (!isRegistered) return "传感器已暂停（息屏休眠）"
+        val liveTag = if (isSensorStreamStale()) "⚠无回调" else "活跃"
+        val qTag = if (hasQuat) "四元数✓" else "四元数✗"
+        val gTag = if (hasGyro) "陀螺仪✓" else "陀螺仪✗"
+        val flatTag = if (tracker.lastObservedIsFlat) "平放" else "立持"
+        return "$liveTag · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(tracker.lastObservedYawDeg)}°"
+    }
+
     override fun onSensorChanged(event: SensorEvent) {
         val nowMs = SystemClock.elapsedRealtime()
+        lastSensorEventAtMs = nowMs
         var isGravityUpdate = false
         when (event.sensor.type) {
             Sensor.TYPE_GRAVITY -> {
@@ -145,11 +199,34 @@ class GravityMonitor(
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
                 SensorManager.getQuaternionFromVector(quatBuf, event.values)
-                lastQw = quatBuf[0]
-                lastQx = quatBuf[1]
-                lastQy = quatBuf[2]
-                lastQz = quatBuf[3]
-                hasQuat = true
+                val qx = quatBuf[1]
+                val qy = quatBuf[2]
+                val qz = quatBuf[3]
+                var qw = quatBuf[0]
+                // Guard against OEM HALs that leave rv[3] == 0 on 4-element arrays
+                val xyzSq = qx * qx + qy * qy + qz * qz
+                val normSq = xyzSq + qw * qw
+                if (!qw.isFinite() || kotlin.math.abs(normSq - 1f) > 0.2f) {
+                    qw = kotlin.math.sqrt((1f - xyzSq).coerceAtLeast(0f))
+                }
+                if (qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite()) {
+                    lastQw = qw
+                    lastQx = qx
+                    lastQy = qy
+                    lastQz = qz
+                    hasQuat = true
+                }
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                val wx = event.values[0]
+                val wy = event.values[1]
+                val wz = event.values[2]
+                if (wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+                    lastGyroX = wx
+                    lastGyroY = wy
+                    lastGyroZ = wz
+                    hasGyro = true
+                }
             }
             else -> return
         }
@@ -187,7 +264,7 @@ class GravityMonitor(
             return
         }
 
-        // Throttle combined 3D settlement evaluations to ~12.5 Hz max when both sensors fire together
+        // Evaluate combined 3D + gyroscope settlement at 20 Hz max (matching gravity & gyro rate)
         if (lastFeedMs != 0L && (nowMs - lastFeedMs) < MIN_FEED_INTERVAL_MS) {
             return
         }
@@ -202,7 +279,11 @@ class GravityMonitor(
             qy = lastQy,
             qz = lastQz,
             qw = lastQw,
-            hasQuaternion = hasQuat
+            hasQuaternion = hasQuat,
+            gyroXRadPerSec = lastGyroX,
+            gyroYRadPerSec = lastGyroY,
+            gyroZRadPerSec = lastGyroZ,
+            hasGyroscope = hasGyro
         )
 
         val motionEvent = tracker.onSample(
@@ -221,8 +302,10 @@ class GravityMonitor(
 
     companion object {
         private const val GRAVITY_SAMPLE_PERIOD_US = 50_000 // 20 Hz for instant tilt pre-lock
+        private const val GYRO_SAMPLE_PERIOD_US = 50_000 // 20 Hz for crisp flat-desk yaw integration
         private const val ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz for 3D quaternion stillness
-        private const val MIN_FEED_INTERVAL_MS = 80L
+        private const val MIN_FEED_INTERVAL_MS = 50L
         private const val QUAT_WARMUP_MS = 300L
+        private const val SENSOR_STALE_MS = 4_500L
     }
 }
