@@ -868,7 +868,13 @@ class RotationStateMachineTest {
             clockMs = { testScheduler.currentTime },
             displayOrientationProvider = { liveDisplayOrientation }
         )
-        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 600L))
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 600L
+            )
+        )
         fsm.start(ScreenOrientation.PORTRAIT)
 
         // Lying on foldable cover launcher (blocks landscape!) -> probe succeeds with LANDSCAPE
@@ -1578,5 +1584,252 @@ class RotationStateMachineTest {
         )
         assertFalse(fsm.isLauncherGuarded.value)
         assertEquals("Inner unfolded desktop with ALLOW_ROTATE must not invoke suspendForLauncher", suspendsBeforeUnfold, suspendCalls.size)
+    }
+
+    @Test
+    fun gravityAlignedPassThrough_enablesAutoRotateWhenFaceMatchesGravityAndPreLocksOnEarlyTilt() = runTest {
+        val lockedApplies = mutableListOf<ScreenOrientation>()
+        val passThroughApplies = mutableListOf<ScreenOrientation>()
+        var faceResult = ScreenOrientation.LANDSCAPE
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 95f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = faceResult,
+                        detection = sampleFace(),
+                        residualRollDeg = 1.5f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    lockedApplies += orientation
+                }
+
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughApplies += alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // 1. Sitting upright & turning phone sideways: Face == LANDSCAPE == Gravity -> enables pass-through!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), passThroughApplies)
+        assertTrue(lockedApplies.isEmpty())
+
+        // 2. Small normal sway (14° < 26°): stays cleanly in pass-through with 0 pre-locks
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 14f, isFlat = false, proposedGravity = ScreenOrientation.LANDSCAPE)
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        assertTrue(lockedApplies.isEmpty())
+
+        // 3. User starts rolling sideways onto bed (tilt hits 28° >= 26°, long before OS 55° switch!):
+        //    IMMEDIATELY pre-locks AUTO=0 at current LANDSCAPE!
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), lockedApplies)
+
+        // 4. User finishes lying down sideways: Gravity=PORTRAIT, Face=LANDSCAPE (Face != Gravity!) -> stays locked AUTO=0
+        advanceTimeBy(500L)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 80f,
+                peakExcursionDeg = 80f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(1, passThroughApplies.size)
+
+        // 5. User turns phone upright while sitting (Face == PORTRAIT == Gravity) -> re-enters pass-through!
+        advanceTimeBy(500L)
+        faceResult = ScreenOrientation.PORTRAIT
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 70f,
+                peakExcursionDeg = 70f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        assertEquals(ScreenOrientation.PORTRAIT, passThroughApplies.last())
+
+        // 6. Toggling pass-through OFF immediately drops back to V0.5.0 locked AUTO=0 mode!
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(ScreenOrientation.PORTRAIT, lockedApplies.last())
+    }
+
+    @Test
+    fun gravityAlignedPassThrough_briefTiltReturnToSamePosture_restoresPassThroughZeroCamera() = runTest {
+        var probeCount = 0
+        val lockedApplies = mutableListOf<ScreenOrientation>()
+        val passThroughApplies = mutableListOf<ScreenOrientation>()
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 95f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.PORTRAIT,
+                        detection = sampleFace(),
+                        residualRollDeg = 1f,
+                        probePassIndex = 0,
+                        rotatedWidth = 180,
+                        rotatedHeight = 240,
+                        cwRotateDeg = 270
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    lockedApplies += orientation
+                }
+
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughApplies += alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // Establish Face == Gravity == PORTRAIT pass-through
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        assertEquals(1, probeCount)
+        assertTrue(fsm.isGravityPassThroughActive.value)
+
+        // Brief 28° tilt triggers instant pre-lock (AUTO=0), then user settles straight back at PORTRAIT (delta=4°)
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), lockedApplies)
+
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 4f,
+                peakExcursionDeg = 12f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertTrue("Returning to same upright posture must restore pass-through without extra probe", fsm.isGravityPassThroughActive.value)
+        assertEquals(1, probeCount)
+        assertEquals(2, passThroughApplies.size)
+    }
+
+    @Test
+    fun perAppForceFixedRule_invokesForceFixedEscalationAndReactsImmediatelyOnAtomicUpdate() = runTest {
+        val forceFixedCalls = mutableListOf<ScreenOrientation>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("Per-app ForceFixed must never open camera") },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = Unit
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                    forceFixedCalls += orientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf(
+                    "com.miHoYo.Yuanshen" to dev.rotateyes.core.model.AppRotationRule.FORCE_LANDSCAPE_LEFT
+                )
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // Open Genshin Impact -> immediately invokes applyForceFixedOrientation(LANDSCAPE)
+        fsm.onForegroundAppChanged("com.miHoYo.Yuanshen", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), forceFixedCalls)
+
+        // Atomic rule save switching Left -> Right Landscape with forceReapplyForeground=true applies immediately!
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf(
+                    "com.miHoYo.Yuanshen" to dev.rotateyes.core.model.AppRotationRule.FORCE_LANDSCAPE_RIGHT
+                )
+            ),
+            forceReapplyForeground = true
+        )
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.REVERSE_LANDSCAPE), forceFixedCalls)
     }
 }

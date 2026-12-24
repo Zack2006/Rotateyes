@@ -376,6 +376,7 @@ data class AppSettings(
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
     val launcherRotationPolicy: LauncherRotationPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
     val perAppRules: Map<String, AppRotationRule> = emptyMap(),
+    val gravityAlignedPassThroughEnabled: Boolean = true,
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
     val lowLightBoostEnabled: Boolean = true,

@@ -107,6 +107,9 @@ class AppContainer(private val appContext: Context) {
         probeExecutor = probePipeline,
         rotationApplier = object : dev.rotateyes.core.fsm.RotationApplier {
             override fun applyOrientation(orientation: ScreenOrientation) {
+                if (activeController != overlayController) {
+                    overlayController.withdrawOverlayIfAttached()
+                }
                 activeController?.applyOrientation(orientation)
             }
 
@@ -115,6 +118,9 @@ class AppContainer(private val appContext: Context) {
             }
 
             override fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) {
+                if (activeController != overlayController) {
+                    overlayController.withdrawOverlayIfAttached()
+                }
                 activeController?.reapplyOrientation(actualCurrent, desired)
             }
 
@@ -122,14 +128,42 @@ class AppContainer(private val appContext: Context) {
                 lockNatural: Boolean,
                 coherentOrientation: ScreenOrientation?
             ) {
+                if (activeController != overlayController) {
+                    overlayController.withdrawOverlayIfAttached()
+                }
                 activeController?.suspendForLauncher(lockNatural, coherentOrientation)
             }
 
+            override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                if (activeController != overlayController) {
+                    overlayController.withdrawOverlayIfAttached()
+                }
+                activeController?.enableGravityAlignedPassThrough(alignedOrientation)
+            }
+
+            override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                // Explicit user-configured per-app fixed direction (e.g. Genshin Impact Left/Right
+                // Landscape) must override Android games declaring `sensorLandscape` / `portrait`.
+                // Escalate to overlayController ONLY inside that explicit app on outer/slab screens
+                // (<600dp) when overlay permission is granted; immediately withdrawn upon exit!
+                if (overlayController.hasPermission() && !currentDisplayGeometry().isLargeScreen) {
+                    overlayController.applyForceFixedOrientation(orientation)
+                } else {
+                    activeController?.applyOrientation(orientation)
+                }
+            }
+
             override fun forceSystemAutoRotate() {
+                if (activeController != overlayController) {
+                    overlayController.withdrawOverlayIfAttached()
+                }
                 activeController?.forceSystemAutoRotate()
             }
 
             override fun yieldToSystem() {
+                if (activeController != overlayController) {
+                    overlayController.withdrawOverlayIfAttached()
+                }
                 activeController?.yieldToSystem()
             }
         },
@@ -149,9 +183,53 @@ class AppContainer(private val appContext: Context) {
                 if (isServiceActive()) {
                     syncActiveRotationController(newSettings.outerRotationEngine)
                 } else if (lastForegroundPackage.isNotEmpty()) {
-                    applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
+                    applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, newSettings)
                 }
             }
+        }
+    }
+
+    /**
+     * Atomically saves a per-app rule on [appScope] (never cancelled if the user closes the dialog
+     * or immediately switches into the target game/app!), awaits DataStore persistence, and commits
+     * the full updated rule map straight into [stateMachine] and standalone rule controller.
+     */
+    fun savePerAppRuleAndApply(
+        packageName: String,
+        rule: AppRotationRule,
+        onCommitted: (() -> Unit)? = null
+    ) {
+        appScope.launch {
+            val updatedRules = settings.value.perAppRules.toMutableMap().apply {
+                if (rule == AppRotationRule.DEFAULT) remove(packageName) else put(packageName, rule)
+            }
+            val immediateSettings = settings.value.copy(perAppRules = updatedRules)
+            // Apply live immediately so switching to the target app within 10ms already sees the new rule
+            stateMachine.updateSettings(immediateSettings, forceReapplyForeground = true)
+            if (!isServiceActive() && lastForegroundPackage.isNotEmpty()) {
+                applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, immediateSettings)
+            }
+            // Persist durably to DataStore (never cancelled by dialog/screen disposal)
+            settingsRepository.setPerAppRule(packageName, rule)
+            // Re-commit full persisted state after disk flush
+            val persisted = settings.value.copy(perAppRules = updatedRules)
+            stateMachine.updateSettings(persisted, forceReapplyForeground = true)
+            if (!isServiceActive() && lastForegroundPackage.isNotEmpty()) {
+                applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, persisted)
+            }
+            onCommitted?.invoke()
+        }
+    }
+
+    fun clearAllPerAppRulesAndApply(onCommitted: (() -> Unit)? = null) {
+        appScope.launch {
+            val cleared = settings.value.copy(perAppRules = emptyMap())
+            stateMachine.updateSettings(cleared, forceReapplyForeground = true)
+            if (!isServiceActive()) {
+                releaseStandaloneController()
+            }
+            settingsRepository.clearAllPerAppRules()
+            onCommitted?.invoke()
         }
     }
 
@@ -193,6 +271,7 @@ class AppContainer(private val appContext: Context) {
     }
 
     fun releaseRotationController() {
+        overlayController.withdrawOverlayIfAttached()
         activeController?.release()
         activeController = null
         // If user stopped AI service while inside an app with a standalone custom rule, preserve it cleanly
@@ -218,15 +297,20 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
-    private fun applyStandaloneRuleForCurrentApp(packageName: String, windowCategory: WindowCategory) {
-        val activeSettings = settings.value
+    private fun applyStandaloneRuleForCurrentApp(
+        packageName: String,
+        windowCategory: WindowCategory,
+        settingsOverride: AppSettings? = null
+    ) {
+        val activeSettings = settingsOverride ?: settings.value
         val rule = activeSettings.perAppRules[packageName] ?: AppRotationRule.DEFAULT
+        val geometry = currentDisplayGeometry()
         val override = LauncherGuardPolicy.resolveForegroundOverride(
             rule = rule,
             windowCategory = windowCategory,
             outerPolicy = activeSettings.outerLauncherPolicy,
             innerPolicy = activeSettings.innerLauncherPolicy,
-            foldProfile = currentDisplayGeometry().foldProfile
+            foldProfile = geometry.foldProfile
         )
 
         // When AI service is OFF, only explicit per-app custom overrides engage; DEFAULT / FOLLOW_ROTATEYES /
@@ -240,7 +324,16 @@ class AppContainer(private val appContext: Context) {
             return
         }
 
-        val controller = pickBestPermittedStandaloneController(activeSettings.outerRotationEngine)
+        // For explicit ForceFixed rules on outer/slab screen (<600dp), prefer overlayController so
+        // games declaring `sensorLandscape` (e.g. Genshin Impact) obey exact Left vs Right direction!
+        val controller = if (override is EffectiveForegroundOverride.ForceFixed &&
+            !geometry.isLargeScreen &&
+            overlayController.hasPermission()
+        ) {
+            overlayController
+        } else {
+            pickBestPermittedStandaloneController(activeSettings.outerRotationEngine)
+        }
         if (controller == null) {
             releaseStandaloneController()
             return
@@ -256,7 +349,7 @@ class AppContainer(private val appContext: Context) {
         when (override) {
             EffectiveForegroundOverride.ForceSystemAutoRotate -> controller.forceSystemAutoRotate()
             EffectiveForegroundOverride.LockCurrent -> controller.applyOrientation(currentDisplayOrientation())
-            is EffectiveForegroundOverride.ForceFixed -> controller.applyOrientation(override.orientation)
+            is EffectiveForegroundOverride.ForceFixed -> controller.applyForceFixedOrientation(override.orientation)
             else -> releaseStandaloneController()
         }
     }
@@ -272,6 +365,7 @@ class AppContainer(private val appContext: Context) {
     }
 
     private fun releaseStandaloneController() {
+        overlayController.withdrawOverlayIfAttached()
         standaloneController?.release()
         standaloneController = null
         _standaloneActiveRule.value = null
@@ -280,6 +374,7 @@ class AppContainer(private val appContext: Context) {
     private fun syncActiveRotationController(engine: OuterRotationEngine) {
         val desired = getControllerForEngine(engine)
         if (activeController != desired) {
+            overlayController.withdrawOverlayIfAttached()
             activeController?.release()
             activeController = desired
             desired.attach(stateMachine.currentOrientation.value)

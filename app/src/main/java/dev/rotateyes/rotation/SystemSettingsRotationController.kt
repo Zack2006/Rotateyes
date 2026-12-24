@@ -39,6 +39,7 @@ class SystemSettingsRotationController(
     private var desiredOrientation: ScreenOrientation? = null
     private var attached = false
     private var controlling = false
+    private var passThroughActive = false
     private var pendingVerifyRunnable: Runnable? = null
 
     override fun hasPermission(): Boolean = Settings.System.canWrite(context)
@@ -58,6 +59,9 @@ class SystemSettingsRotationController(
         val liveUserRot = runCatching {
             Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
         }.getOrNull()
+        if (passThroughActive) {
+            return liveAuto != 1
+        }
         return liveAuto != 0 || liveUserRot != desiredOrientation.surfaceRotation
     }
 
@@ -72,7 +76,11 @@ class SystemSettingsRotationController(
             Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
         }.getOrNull()
 
+        val wasPassThrough = passThroughActive
+        passThroughActive = false
+
         if (controlling &&
+            !wasPassThrough &&
             desiredOrientation == orientation &&
             liveAuto == 0 &&
             liveUserRot == orientation.surfaceRotation
@@ -100,13 +108,13 @@ class SystemSettingsRotationController(
             Settings.System.putInt(resolver, Settings.System.USER_ROTATION, orientation.surfaceRotation)
         }
 
-        // When transitioning ACCELEROMETER_ROTATION 1 -> 0 (very common right after unfolding),
-        // WindowManager may asynchronously run freezeRotation(-1) and overwrite USER_ROTATION back
-        // to the previous angle ~20-100ms later. Run ONE lightweight check at +120ms to re-assert.
+        // When transitioning ACCELEROMETER_ROTATION 1 -> 0 (very common right after unfolding or
+        // when pre-locking from pass-through), WindowManager may asynchronously run freezeRotation(-1)
+        // and overwrite USER_ROTATION ~20-100ms later. Run ONE lightweight check at +120ms to re-assert.
         if (liveAuto != 0) {
             val verify = Runnable {
                 pendingVerifyRunnable = null
-                if (!controlling || desiredOrientation != orientation || !hasPermission()) return@Runnable
+                if (!controlling || passThroughActive || desiredOrientation != orientation || !hasPermission()) return@Runnable
                 val curAuto = runCatching {
                     Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
                 }.getOrNull()
@@ -139,6 +147,7 @@ class SystemSettingsRotationController(
     ) {
         if (!hasPermission()) return
         val resolver = context.contentResolver
+        passThroughActive = false
         if (!controlling) {
             applyOrientation(desiredOrientation)
             return
@@ -176,8 +185,42 @@ class SystemSettingsRotationController(
             applyOrientation(coherentOrientation)
         }
         // Otherwise (lockNatural=false, coherentOrientation=null): preserve current USER_ROTATION &
-        // AUTO=0 cleanly so Landscape App -> Recents stays natively Landscape and Portrait App -> Home/App
-        // never flashes Landscape via ACCELEROMETER_ROTATION=1!
+        // AUTO state cleanly so Landscape App -> Recents stays natively Landscape and Portrait App -> Home/App
+        // never flashes Landscape!
+    }
+
+    override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+        if (!hasPermission()) return
+        cancelPendingVerify()
+        val resolver = context.contentResolver
+        val liveAuto = runCatching {
+            Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION)
+        }.getOrNull()
+        val liveUserRot = runCatching {
+            Settings.System.getInt(resolver, Settings.System.USER_ROTATION)
+        }.getOrNull()
+
+        if (!controlling) {
+            if (savedAutoRotate == null) {
+                savedAutoRotate = liveAuto
+            }
+            if (savedUserRotation == null) {
+                savedUserRotation = liveUserRot
+            }
+            controlling = true
+        }
+
+        desiredOrientation = alignedOrientation
+        passThroughActive = true
+
+        if (liveAuto == 1 && liveUserRot == alignedOrientation.surfaceRotation) {
+            return
+        }
+
+        runCatching {
+            Settings.System.putInt(resolver, Settings.System.USER_ROTATION, alignedOrientation.surfaceRotation)
+            Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1)
+        }
     }
 
     override fun forceSystemAutoRotate() {
@@ -198,6 +241,7 @@ class SystemSettingsRotationController(
             controlling = true
         }
         desiredOrientation = null
+        passThroughActive = false
         runCatching {
             Settings.System.putInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1)
         }
@@ -208,6 +252,7 @@ class SystemSettingsRotationController(
         // per fold posture. Drop the previous posture's snapshot without writing it onto the new posture.
         cancelPendingVerify()
         controlling = false
+        passThroughActive = false
         desiredOrientation = null
         savedAutoRotate = null
         savedUserRotation = null
@@ -216,6 +261,7 @@ class SystemSettingsRotationController(
     override fun yieldToSystem() {
         cancelPendingVerify()
         desiredOrientation = null
+        passThroughActive = false
         if (!controlling) return
         controlling = false
         if (!hasPermission()) {
@@ -241,6 +287,7 @@ class SystemSettingsRotationController(
         val origRot = savedUserRotation
         attached = false
         controlling = false
+        passThroughActive = false
         desiredOrientation = null
         savedAutoRotate = null
         savedUserRotation = null
@@ -256,7 +303,11 @@ class SystemSettingsRotationController(
         }
     }
 
-    override fun activeBackendLabel(): String = "系统 USER_ROTATION（温和模式）"
+    override fun activeBackendLabel(): String = if (passThroughActive) {
+        "系统原生自动旋转（同向放行中 · 视频自动全屏）"
+    } else {
+        "系统 USER_ROTATION（原生连贯通道）"
+    }
 
     fun readLiveSnapshot(): SystemRotationSnapshot {
         val resolver = context.contentResolver

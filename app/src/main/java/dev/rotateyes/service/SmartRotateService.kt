@@ -192,6 +192,13 @@ class SmartRotateService : Service() {
                     peakExcursionTriggerDeg = p.peakExcursionTriggerDeg
                 )
             },
+            onLiveGravitySample = { tiltDeg, isFlat, proposedGravity ->
+                container.stateMachine.onLiveGravitySample(
+                    tiltFromCurrentDeg = tiltDeg,
+                    isFlat = isFlat,
+                    proposedGravity = proposedGravity
+                )
+            },
             onMotionEvent = { motionEvent -> container.stateMachine.onMotionEvent(motionEvent) }
         )
         gravityMonitor = gMon
@@ -419,13 +426,16 @@ class SmartRotateService : Service() {
         )
 
         val yielded = container.stateMachine.isYieldedToSystem.value
+        val passThrough = container.stateMachine.isGravityPassThroughActive.value
         val activeOverride = container.stateMachine.activeForegroundOverride.value
         val liveGeo = container.currentDisplayGeometry()
+        val orientShort = container.stateMachine.currentOrientation.value.shortLabelForDisplay(liveGeo.isNaturalLandscape)
         val modeTag = when {
             activeOverride != dev.rotateyes.core.display.EffectiveForegroundOverride.None ->
                 activeOverride.shortLabelZh()
             yielded -> "系统接管"
-            else -> container.stateMachine.currentOrientation.value.shortLabelForDisplay(liveGeo.isNaturalLandscape)
+            passThrough -> "$orientShort·同向放行"
+            else -> orientShort
         }
         val summaryLine = report?.decisionSummary ?: state.labelZh
 
@@ -435,6 +445,8 @@ class SmartRotateService : Service() {
                 append("（当前规则：${activeOverride.shortLabelZh()}）")
             } else if (yielded) {
                 append("（低置信/暗光，已交还系统原生决定）")
+            } else if (passThrough) {
+                append("（人脸与重力同向，已放行原生自动旋转 AUTO=1）")
             }
             append("\n通道：${container.currentActiveBackendLabel()}")
             if (report != null) {

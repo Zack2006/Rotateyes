@@ -1,15 +1,18 @@
 package dev.rotateyes.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,6 +35,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -39,12 +44,14 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,50 +92,17 @@ fun RotateyesAppScaffold(
 ) {
     val settings by container.settings.collectAsStateWithLifecycle()
     val customRuleCount = settings.perAppRules.size
+    val configuration = LocalConfiguration.current
+    // Official Android Material 3 WindowSizeClass specification:
+    // Medium/Expanded width (>= 600dp, e.g. unfolded foldable inner screen or landscape) -> Left NavigationRail
+    // Compact width (< 600dp, e.g. outer cover screen or slab portrait) -> Bottom NavigationBar
+    val useNavigationRail = configuration.screenWidthDp >= 600
+    val rulesLabel = if (customRuleCount > 0) "应用规则($customRuleCount)" else "应用规则"
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("Rotateyes", fontWeight = FontWeight.Bold)
-                        Text(
-                            text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { onSelectTab(0) },
-                    icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
-                    label = { Text("控制面板") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { onSelectTab(2) },
-                    icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
-                    label = { Text(if (customRuleCount > 0) "应用规则($customRuleCount)" else "应用规则") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { onSelectTab(1) },
-                    icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
-                    label = { Text("真机诊断") }
-                )
-            }
-        }
-    ) { innerPadding ->
+    val contentBody: @Composable (Modifier) -> Unit = { contentModifier ->
         when (selectedTab) {
             0 -> MainControlScreen(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
+                modifier = contentModifier,
                 container = container,
                 permissions = permissions,
                 onToggleService = onToggleService,
@@ -143,9 +117,7 @@ fun RotateyesAppScaffold(
                 onOpenAppDetails = onOpenAppDetails
             )
             2 -> AppRulesScreen(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
+                modifier = contentModifier,
                 container = container,
                 permissions = permissions,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
@@ -153,12 +125,110 @@ fun RotateyesAppScaffold(
                 onOpenAppDetails = onOpenAppDetails
             )
             else -> DebugDiagnosticScreen(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
+                modifier = contentModifier,
                 container = container,
                 cameraGranted = permissions.cameraGranted,
                 onRequestCamera = onRequestCamera
+            )
+        }
+    }
+
+    if (useNavigationRail) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            NavigationRail(
+                modifier = Modifier.fillMaxHeight(),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Spacer(modifier = Modifier.height(16.dp))
+                NavigationRailItem(
+                    selected = selectedTab == 0,
+                    onClick = { onSelectTab(0) },
+                    icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
+                    label = { Text("控制面板") }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                NavigationRailItem(
+                    selected = selectedTab == 2,
+                    onClick = { onSelectTab(2) },
+                    icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
+                    label = { Text(rulesLabel) }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                NavigationRailItem(
+                    selected = selectedTab == 1,
+                    onClick = { onSelectTab(1) },
+                    icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
+                    label = { Text("真机诊断") }
+                )
+            }
+            VerticalDivider(modifier = Modifier.fillMaxHeight())
+            Scaffold(
+                modifier = Modifier.weight(1f),
+                topBar = {
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text("Rotateyes", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    )
+                }
+            ) { innerPadding ->
+                contentBody(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+            }
+        }
+    } else {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Rotateyes", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "100% 本地离线 · 零联网权限 · 折叠屏大屏适配 · 按应用定制方向",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                )
+            },
+            bottomBar = {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { onSelectTab(0) },
+                        icon = { Icon(Icons.Default.Home, contentDescription = "控制面板") },
+                        label = { Text("控制面板") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { onSelectTab(2) },
+                        icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
+                        label = { Text(rulesLabel) }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { onSelectTab(1) },
+                        icon = { Icon(Icons.Default.BugReport, contentDescription = "真机诊断") },
+                        label = { Text("真机诊断") }
+                    )
+                }
+            }
+        ) { innerPadding ->
+            contentBody(
+                Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
             )
         }
     }
@@ -184,6 +254,7 @@ private fun MainControlScreen(
     val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
     val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
     val isYielded by container.stateMachine.isYieldedToSystem.collectAsStateWithLifecycle()
+    val isPassThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
     val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
@@ -206,65 +277,73 @@ private fun MainControlScreen(
     }
     val canStart = permissions.cameraGranted && rotationPermReady
 
-    Column(
-        modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        // Privacy badge
-        AssistChip(
-            onClick = {},
-            leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
-            label = { Text("零联网与零存储权限 · 图像帧仅驻内存用完即清零销毁") }
-        )
-
-        // Master switch card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = if (isRunning) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant
-                }
-            )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 800.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isRunning) "智能人脸旋转已开启" else "智能人脸旋转已关闭",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        val controlStatus = when {
-                            isRunning && activeOverride != EffectiveForegroundOverride.None ->
-                                activeOverride.shortLabelZh()
-                            isRunning && isYielded -> "已交还系统原生控制（不干涉）"
-                            else -> "当前方向：${currentOrientation.labelForDisplay(displayGeometry.isNaturalLandscape)}"
+            // Privacy badge
+            AssistChip(
+                onClick = {},
+                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+                label = { Text("零联网与零存储权限 · 图像帧仅驻内存用完即清零销毁") }
+            )
+
+            // Master switch card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isRunning) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isRunning) "智能人脸旋转已开启" else "智能人脸旋转已关闭",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            val orientLabel = currentOrientation.labelForDisplay(displayGeometry.isNaturalLandscape)
+                            val controlStatus = when {
+                                isRunning && activeOverride != EffectiveForegroundOverride.None ->
+                                    activeOverride.shortLabelZh()
+                                isRunning && isYielded -> "已交还系统原生控制（不干涉）"
+                                isRunning && isPassThroughActive -> "$orientLabel（同向原生放行）"
+                                else -> "当前方向：$orientLabel"
+                            }
+                            Text(
+                                text = "状态：${serviceState.labelZh} · $controlStatus",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "屏幕：${displayProfile.labelZh}（${displayGeometry.widthPx}×${displayGeometry.heightPx}${if (displayGeometry.isNaturalLandscape) " · 自然横屏" else ""}）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        Text(
-                            text = "状态：${serviceState.labelZh} · $controlStatus",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Text(
-                            text = "屏幕：${displayProfile.labelZh}（${displayGeometry.widthPx}×${displayGeometry.heightPx}${if (displayGeometry.isNaturalLandscape) " · 自然横屏" else ""}）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Switch(
+                            checked = isRunning,
+                            enabled = isRunning || canStart,
+                            onCheckedChange = { checked -> onToggleService(checked) }
                         )
                     }
-                    Switch(
-                        checked = isRunning,
-                        enabled = isRunning || canStart,
-                        onCheckedChange = { checked -> onToggleService(checked) }
-                    )
-                }
 
                 if (!canStart && !isRunning) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -479,6 +558,23 @@ private fun MainControlScreen(
                         }
                     }
                 }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "三、视频播放器自动全屏协同",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                SettingToggleRow(
+                    title = "同向原生自动旋转放行（默认开启）",
+                    subtitle = "视觉确认人脸与重力同向（如正常坐姿横持或竖持）时自动放行原生自动旋转，使 B站、YouTube 等视频 App 自然自动全屏/退全屏；手机倾斜 ≥26° 即抢先预锁防侧躺闪屏。关闭则完全保持 V0.5.0 纯锁向模式",
+                    checked = settings.gravityAlignedPassThroughEnabled,
+                    onCheckedChange = { enabled ->
+                        scope.launch { container.settingsRepository.setGravityAlignedPassThroughEnabled(enabled) }
+                    }
+                )
             }
         }
 
@@ -695,6 +791,7 @@ private fun MainControlScreen(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
     }
 }
 

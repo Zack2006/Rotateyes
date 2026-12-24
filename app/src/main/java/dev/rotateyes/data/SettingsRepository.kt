@@ -35,6 +35,7 @@ class SettingsRepository(private val context: Context) {
         val FALLBACK_POLICY_V4 = stringPreferencesKey("fallback_policy_v4")
         val LAUNCHER_ROTATION_POLICY = stringPreferencesKey("launcher_rotation_policy_v41")
         val PER_APP_RULES = stringPreferencesKey("per_app_rules_v41")
+        val GRAVITY_ALIGNED_PASS_THROUGH = booleanPreferencesKey("gravity_aligned_pass_through_v6")
         val ALLOW_REVERSE_PORTRAIT = booleanPreferencesKey("allow_reverse_portrait")
         val RECHECK_ON_UNLOCK = booleanPreferencesKey("recheck_on_unlock")
         val LOW_LIGHT_BOOST = booleanPreferencesKey("low_light_boost")
@@ -83,6 +84,7 @@ class SettingsRepository(private val context: Context) {
                 ?.let { runCatching { LauncherRotationPolicy.valueOf(it) }.getOrNull() }
                 ?: LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
             perAppRules = PerAppRuleCodec.decode(prefs[Keys.PER_APP_RULES]),
+            gravityAlignedPassThroughEnabled = prefs[Keys.GRAVITY_ALIGNED_PASS_THROUGH] ?: true,
             allowReversePortrait = prefs[Keys.ALLOW_REVERSE_PORTRAIT] ?: false,
             recheckOnUnlock = prefs[Keys.RECHECK_ON_UNLOCK] ?: true,
             lowLightBoostEnabled = prefs[Keys.LOW_LIGHT_BOOST] ?: true,
@@ -154,6 +156,10 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.PER_APP_RULES] = ""
         }
+    }
+
+    suspend fun setGravityAlignedPassThroughEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.GRAVITY_ALIGNED_PASS_THROUGH] = enabled }
     }
 
     suspend fun setAllowReversePortrait(enabled: Boolean) {

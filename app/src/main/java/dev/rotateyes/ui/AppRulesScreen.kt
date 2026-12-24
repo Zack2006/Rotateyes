@@ -7,6 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,13 +59,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,9 +77,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private data class InstalledAppEntry(
@@ -99,7 +108,6 @@ fun AppRulesScreen(
     val settings by container.settings.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val standaloneActive by container.standaloneActiveRule.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
 
     val accessibilityEnabled = permissions.accessibilityGuardEnabled || accessibilityLive
     val hasAnyRotationPerm = permissions.writeSettingsGranted || permissions.overlayGranted
@@ -138,186 +146,196 @@ fun AppRulesScreen(
             )
     }
 
-    LazyColumn(
+    Box(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        contentAlignment = Alignment.TopCenter
     ) {
-        item(key = "header_status") {
-            // Status & standalone-tool explanation banner (scrolls away cleanly with the page)
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (accessibilityEnabled && hasAnyRotationPerm) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.errorContainer
-                    }
-                )
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = if (accessibilityEnabled && hasAnyRotationPerm) {
-                                Icons.Default.CheckCircle
-                            } else {
-                                Icons.Default.Warning
-                            },
-                            contentDescription = null,
-                            tint = if (accessibilityEnabled && hasAnyRotationPerm) {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            }
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 800.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item(key = "header_status") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (accessibilityEnabled && hasAnyRotationPerm) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        }
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                    Icons.Default.CheckCircle
+                                } else {
+                                    Icons.Default.Warning
+                                },
+                                contentDescription = null,
+                                tint = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                    "按应用自定义规则已就绪（已配置 $configuredCount 个）"
+                                } else {
+                                    "开启下方权限后，按应用方向规则即刻生效"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (accessibilityEnabled && hasAnyRotationPerm) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                }
+                            )
+                        }
                         Text(
-                            text = if (accessibilityEnabled && hasAnyRotationPerm) {
-                                "按应用自定义规则已就绪（已配置 $configuredCount 个）"
-                            } else {
-                                "开启下方权限后，按应用方向规则即刻生效"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
+                            text = "可为任意应用设置白名单或固定四向；关闭智能旋转总开关时仍作为独立 0 相机工具生效。",
+                            style = MaterialTheme.typography.bodySmall,
                             color = if (accessibilityEnabled && hasAnyRotationPerm) {
                                 MaterialTheme.colorScheme.onSecondaryContainer
                             } else {
                                 MaterialTheme.colorScheme.onErrorContainer
                             }
                         )
-                    }
-                    Text(
-                        text = "可为任意应用设置白名单或固定四向；关闭智能旋转总开关时仍作为独立 0 相机工具生效。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (accessibilityEnabled && hasAnyRotationPerm) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onErrorContainer
+                        standaloneActive?.let { (pkg, activeRule) ->
+                            Text(
+                                text = "独立小工具生效中：$pkg → ${activeRule.shortLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
-                    )
-                    standaloneActive?.let { (pkg, activeRule) ->
-                        Text(
-                            text = "独立小工具生效中：$pkg → ${activeRule.shortLabel}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    if (!accessibilityEnabled || !hasAnyRotationPerm) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!accessibilityEnabled) {
-                                FilledTonalButton(
-                                    onClick = onRequestAccessibilityGuard,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                ) {
-                                    Text("开启应用感知无障碍", style = MaterialTheme.typography.labelSmall)
+                        if (!accessibilityEnabled || !hasAnyRotationPerm) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!accessibilityEnabled) {
+                                    FilledTonalButton(
+                                        onClick = onRequestAccessibilityGuard,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("开启应用感知无障碍", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenAppDetails,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
+                                    }
                                 }
-                                OutlinedButton(
-                                    onClick = onOpenAppDetails,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                ) {
-                                    Text("允许受限设置", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                            if (!hasAnyRotationPerm) {
-                                FilledTonalButton(
-                                    onClick = onRequestWriteSettings,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                ) {
-                                    Text("授予修改系统设置", style = MaterialTheme.typography.labelSmall)
+                                if (!hasAnyRotationPerm) {
+                                    FilledTonalButton(
+                                        onClick = onRequestWriteSettings,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("授予修改系统设置", style = MaterialTheme.typography.labelSmall)
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        item(key = "header_search") {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = { Text("搜索应用名称或包名") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "清除搜索")
+            item(key = "header_search") {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("搜索应用名称或包名") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "清除搜索")
+                            }
                         }
                     }
-                }
-            )
-        }
-
-        item(key = "header_filters") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !onlyConfigured,
-                        onClick = { onlyConfigured = false },
-                        label = { Text("全部应用 (${installedApps.size})") }
-                    )
-                    FilterChip(
-                        selected = onlyConfigured,
-                        onClick = { onlyConfigured = true },
-                        label = { Text("已自定义 ($configuredCount)") }
-                    )
-                }
-                if (configuredCount > 0) {
-                    TextButton(
-                        onClick = { scope.launch { container.settingsRepository.clearAllPerAppRules() } }
-                    ) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("清空", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-        }
-
-        if (loadingApps) {
-            item(key = "state_loading") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 48.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
-                }
-            }
-        } else if (filteredApps.isEmpty()) {
-            item(key = "state_empty") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 48.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (onlyConfigured) "尚未配置任何应用规则，切到「全部应用」点选配置" else "未找到匹配的应用",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        } else {
-            items(filteredApps, key = { it.packageName }) { app ->
-                val currentRule = rules[app.packageName] ?: AppRotationRule.DEFAULT
-                AppRuleRow(
-                    app = app,
-                    rule = currentRule,
-                    onClick = { editingApp = app }
                 )
             }
-            item(key = "footer_spacer") {
-                Spacer(modifier = Modifier.height(12.dp))
+
+            item(key = "header_filters") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !onlyConfigured,
+                            onClick = { onlyConfigured = false },
+                            label = { Text("全部应用 (${installedApps.size})") }
+                        )
+                        FilterChip(
+                            selected = onlyConfigured,
+                            onClick = { onlyConfigured = true },
+                            label = { Text("已自定义 ($configuredCount)") }
+                        )
+                    }
+                    if (configuredCount > 0) {
+                        TextButton(
+                            onClick = {
+                                container.clearAllPerAppRulesAndApply {
+                                    Toast.makeText(context, "已清空并生效所有应用规则", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("清空", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+
+            if (loadingApps) {
+                item(key = "state_loading") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+            } else if (filteredApps.isEmpty()) {
+                item(key = "state_empty") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (onlyConfigured) "尚未配置任何应用规则，切到「全部应用」点选配置" else "未找到匹配的应用",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                items(filteredApps, key = { it.packageName }) { app ->
+                    val currentRule = rules[app.packageName] ?: AppRotationRule.DEFAULT
+                    AppRuleRow(
+                        app = app,
+                        rule = currentRule,
+                        onClick = { editingApp = app }
+                    )
+                }
+                item(key = "footer_spacer") {
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
             }
         }
     }
@@ -326,12 +344,21 @@ fun AppRulesScreen(
         val currentRule = rules[targetApp.packageName] ?: AppRotationRule.DEFAULT
         AppRulePickerDialog(
             app = targetApp,
-            currentRule = currentRule,
-            onSelectRule = { newRule ->
-                scope.launch {
-                    container.settingsRepository.setPerAppRule(targetApp.packageName, newRule)
-                }
+            initialRule = currentRule,
+            overlayGranted = permissions.overlayGranted,
+            onSaveRule = { newRule ->
                 editingApp = null
+                container.savePerAppRuleAndApply(
+                    packageName = targetApp.packageName,
+                    rule = newRule,
+                    onCommitted = {
+                        Toast.makeText(
+                            context,
+                            "已保存并生效：${targetApp.label} → ${newRule.shortLabel}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
             },
             onDismiss = { editingApp = null }
         )
@@ -424,10 +451,18 @@ private fun AppRuleRow(
 @Composable
 private fun AppRulePickerDialog(
     app: InstalledAppEntry,
-    currentRule: AppRotationRule,
-    onSelectRule: (AppRotationRule) -> Unit,
+    initialRule: AppRotationRule,
+    overlayGranted: Boolean,
+    onSaveRule: (AppRotationRule) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var selectedRule by remember(app.packageName, initialRule) { mutableStateOf(initialRule) }
+
+    val isFixedSelected = selectedRule == AppRotationRule.FORCE_PORTRAIT ||
+        selectedRule == AppRotationRule.FORCE_REVERSE_PORTRAIT ||
+        selectedRule == AppRotationRule.FORCE_LANDSCAPE_LEFT ||
+        selectedRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -458,13 +493,13 @@ private fun AppRulePickerDialog(
                 )
                 RuleRadioOption(
                     rule = AppRotationRule.DEFAULT,
-                    selected = currentRule == AppRotationRule.DEFAULT,
-                    onClick = { onSelectRule(AppRotationRule.DEFAULT) }
+                    selected = selectedRule == AppRotationRule.DEFAULT,
+                    onClick = { selectedRule = AppRotationRule.DEFAULT }
                 )
                 RuleRadioOption(
                     rule = AppRotationRule.FOLLOW_ROTATEYES,
-                    selected = currentRule == AppRotationRule.FOLLOW_ROTATEYES,
-                    onClick = { onSelectRule(AppRotationRule.FOLLOW_ROTATEYES) }
+                    selected = selectedRule == AppRotationRule.FOLLOW_ROTATEYES,
+                    onClick = { selectedRule = AppRotationRule.FOLLOW_ROTATEYES }
                 )
 
                 HorizontalDivider()
@@ -478,23 +513,23 @@ private fun AppRulePickerDialog(
                 )
                 RuleRadioOption(
                     rule = AppRotationRule.SYSTEM_NATIVE,
-                    selected = currentRule == AppRotationRule.SYSTEM_NATIVE,
-                    onClick = { onSelectRule(AppRotationRule.SYSTEM_NATIVE) }
+                    selected = selectedRule == AppRotationRule.SYSTEM_NATIVE,
+                    onClick = { selectedRule = AppRotationRule.SYSTEM_NATIVE }
                 )
                 RuleRadioOption(
                     rule = AppRotationRule.SYSTEM_AUTO_ROTATE,
-                    selected = currentRule == AppRotationRule.SYSTEM_AUTO_ROTATE,
-                    onClick = { onSelectRule(AppRotationRule.SYSTEM_AUTO_ROTATE) }
+                    selected = selectedRule == AppRotationRule.SYSTEM_AUTO_ROTATE,
+                    onClick = { selectedRule = AppRotationRule.SYSTEM_AUTO_ROTATE }
                 )
                 RuleRadioOption(
                     rule = AppRotationRule.LOCK_CURRENT,
-                    selected = currentRule == AppRotationRule.LOCK_CURRENT,
-                    onClick = { onSelectRule(AppRotationRule.LOCK_CURRENT) }
+                    selected = selectedRule == AppRotationRule.LOCK_CURRENT,
+                    onClick = { selectedRule = AppRotationRule.LOCK_CURRENT }
                 )
 
                 HorizontalDivider()
 
-                // Section 3: 4 Fixed Directions in a clean 2x2 visual pad
+                // Section 3: 4 Fixed Directions with visual phone-with-camera-hole schematics
                 Text(
                     text = "三、固定四个方向（独立小工具也生效）",
                     style = MaterialTheme.typography.labelLarge,
@@ -502,7 +537,7 @@ private fun AppRulePickerDialog(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "无视人脸识别与陀螺仪，打开此应用立即强制转到指定方向，退出自动还原：",
+                    text = "图示圆点为前置摄像头开孔位置；打开此应用后立即强制锁定对应朝向，退出自动还原：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -510,41 +545,61 @@ private fun AppRulePickerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FixedDirectionButton(
-                        label = "↑ 竖屏 0°",
-                        selected = currentRule == AppRotationRule.FORCE_PORTRAIT,
+                    FixedDirectionVisualCard(
+                        orientation = ScreenOrientation.PORTRAIT,
+                        title = "竖屏 0°",
+                        subtitle = "镜头在上",
+                        selected = selectedRule == AppRotationRule.FORCE_PORTRAIT,
                         modifier = Modifier.weight(1f),
-                        onClick = { onSelectRule(AppRotationRule.FORCE_PORTRAIT) }
+                        onClick = { selectedRule = AppRotationRule.FORCE_PORTRAIT }
                     )
-                    FixedDirectionButton(
-                        label = "↓ 倒立 180°",
-                        selected = currentRule == AppRotationRule.FORCE_REVERSE_PORTRAIT,
+                    FixedDirectionVisualCard(
+                        orientation = ScreenOrientation.REVERSE_PORTRAIT,
+                        title = "倒立 180°",
+                        subtitle = "镜头在下",
+                        selected = selectedRule == AppRotationRule.FORCE_REVERSE_PORTRAIT,
                         modifier = Modifier.weight(1f),
-                        onClick = { onSelectRule(AppRotationRule.FORCE_REVERSE_PORTRAIT) }
+                        onClick = { selectedRule = AppRotationRule.FORCE_REVERSE_PORTRAIT }
                     )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FixedDirectionButton(
-                        label = "← 左横屏 90°",
-                        selected = currentRule == AppRotationRule.FORCE_LANDSCAPE_LEFT,
+                    FixedDirectionVisualCard(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        title = "左横屏 90°",
+                        subtitle = "镜头在左",
+                        selected = selectedRule == AppRotationRule.FORCE_LANDSCAPE_LEFT,
                         modifier = Modifier.weight(1f),
-                        onClick = { onSelectRule(AppRotationRule.FORCE_LANDSCAPE_LEFT) }
+                        onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_LEFT }
                     )
-                    FixedDirectionButton(
-                        label = "→ 右横屏 270°",
-                        selected = currentRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT,
+                    FixedDirectionVisualCard(
+                        orientation = ScreenOrientation.REVERSE_LANDSCAPE,
+                        title = "右横屏 270°",
+                        subtitle = "镜头在右",
+                        selected = selectedRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT,
                         modifier = Modifier.weight(1f),
-                        onClick = { onSelectRule(AppRotationRule.FORCE_LANDSCAPE_RIGHT) }
+                        onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_RIGHT }
+                    )
+                }
+                if (isFixedSelected && !overlayGranted) {
+                    Text(
+                        text = "提示：对于自带横/竖屏锁定的游戏或应用，授予「悬浮窗权限」后可在外屏/直板精确强制锁定指定左右方向。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
             }
         },
-        confirmButton = {
+        dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("关闭")
+                Text("取消")
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSaveRule(selectedRule) }) {
+                Text("保存")
             }
         }
     )
@@ -580,27 +635,162 @@ private fun RuleRadioOption(
 }
 
 @Composable
-private fun FixedDirectionButton(
-    label: String,
+private fun FixedDirectionVisualCard(
+    orientation: ScreenOrientation,
+    title: String,
+    subtitle: String,
     selected: Boolean,
     modifier: Modifier,
     onClick: () -> Unit
 ) {
-    if (selected) {
-        FilledTonalButton(
-            onClick = onClick,
-            modifier = modifier,
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
-        ) {
-            Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-        }
+    val containerColor = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer
     } else {
-        OutlinedButton(
-            onClick = onClick,
-            modifier = modifier,
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
+        MaterialTheme.colorScheme.surface
+    }
+    val borderColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val accentColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        border = BorderStroke(if (selected) 1.8.dp else 1.dp, borderColor)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(label, style = MaterialTheme.typography.labelMedium)
+            PhoneOrientationDiagram(
+                orientation = orientation,
+                frameColor = contentColor,
+                screenFillColor = accentColor.copy(alpha = if (selected) 0.14f else 0.08f),
+                cameraColor = if (selected) MaterialTheme.colorScheme.primary else contentColor
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = contentColor
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/**
+ * Clean vector schematic of a modern punch-hole slab smartphone rotated to one of the 4
+ * Android [ScreenOrientation] states:
+ * - [ScreenOrientation.PORTRAIT] (0°): vertical phone, circular camera punch-hole at TOP
+ * - [ScreenOrientation.REVERSE_PORTRAIT] (180°): vertical phone, circular camera punch-hole at BOTTOM
+ * - [ScreenOrientation.LANDSCAPE] (90° CCW): horizontal phone, circular camera punch-hole at LEFT
+ * - [ScreenOrientation.REVERSE_LANDSCAPE] (270° CCW): horizontal phone, circular camera punch-hole at RIGHT
+ */
+@Composable
+private fun PhoneOrientationDiagram(
+    orientation: ScreenOrientation,
+    frameColor: Color,
+    screenFillColor: Color,
+    cameraColor: Color
+) {
+    ComposeCanvas(modifier = Modifier.size(48.dp)) {
+        val isHorizontal = orientation == ScreenOrientation.LANDSCAPE ||
+            orientation == ScreenOrientation.REVERSE_LANDSCAPE
+
+        val bodyW = if (isHorizontal) size.width * 0.88f else size.width * 0.50f
+        val bodyH = if (isHorizontal) size.height * 0.50f else size.height * 0.88f
+        val left = (size.width - bodyW) / 2f
+        val top = (size.height - bodyH) / 2f
+        val corner = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+
+        // Inner screen fill
+        val inset = 2.5.dp.toPx()
+        drawRoundRect(
+            color = screenFillColor,
+            topLeft = Offset(left + inset, top + inset),
+            size = Size(bodyW - inset * 2f, bodyH - inset * 2f),
+            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+        )
+
+        // Outer phone body outline
+        drawRoundRect(
+            color = frameColor,
+            topLeft = Offset(left, top),
+            size = Size(bodyW, bodyH),
+            cornerRadius = corner,
+            style = Stroke(width = 1.8.dp.toPx())
+        )
+
+        // Prominent circular front-camera punch-hole marking the physical top edge of the phone
+        val holeRadius = 2.6.dp.toPx()
+        val holeEdgeOffset = 6.dp.toPx()
+        val holeCenter = when (orientation) {
+            ScreenOrientation.PORTRAIT ->
+                Offset(left + bodyW / 2f, top + holeEdgeOffset)
+            ScreenOrientation.REVERSE_PORTRAIT ->
+                Offset(left + bodyW / 2f, top + bodyH - holeEdgeOffset)
+            ScreenOrientation.LANDSCAPE ->
+                Offset(left + holeEdgeOffset, top + bodyH / 2f)
+            ScreenOrientation.REVERSE_LANDSCAPE ->
+                Offset(left + bodyW - holeEdgeOffset, top + bodyH / 2f)
+        }
+        drawCircle(
+            color = cameraColor,
+            radius = holeRadius,
+            center = holeCenter
+        )
+
+        // Subtle opposite-edge bottom pill/chin bar so phone top vs bottom reads instantly at a glance
+        val barThick = 1.6.dp.toPx()
+        val barLen = 8.dp.toPx()
+        val barOffset = 4.5.dp.toPx()
+        val barColor = frameColor.copy(alpha = 0.45f)
+        when (orientation) {
+            ScreenOrientation.PORTRAIT -> drawRoundRect(
+                color = barColor,
+                topLeft = Offset(left + (bodyW - barLen) / 2f, top + bodyH - barOffset - barThick / 2f),
+                size = Size(barLen, barThick),
+                cornerRadius = CornerRadius(barThick, barThick)
+            )
+            ScreenOrientation.REVERSE_PORTRAIT -> drawRoundRect(
+                color = barColor,
+                topLeft = Offset(left + (bodyW - barLen) / 2f, top + barOffset - barThick / 2f),
+                size = Size(barLen, barThick),
+                cornerRadius = CornerRadius(barThick, barThick)
+            )
+            ScreenOrientation.LANDSCAPE -> drawRoundRect(
+                color = barColor,
+                topLeft = Offset(left + bodyW - barOffset - barThick / 2f, top + (bodyH - barLen) / 2f),
+                size = Size(barThick, barLen),
+                cornerRadius = CornerRadius(barThick, barThick)
+            )
+            ScreenOrientation.REVERSE_LANDSCAPE -> drawRoundRect(
+                color = barColor,
+                topLeft = Offset(left + barOffset - barThick / 2f, top + (bodyH - barLen) / 2f),
+                size = Size(barThick, barLen),
+                cornerRadius = CornerRadius(barThick, barThick)
+            )
         }
     }
 }

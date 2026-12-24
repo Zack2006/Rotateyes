@@ -44,6 +44,23 @@ interface RotationController {
     fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {}
 
     /**
+     * Enables Gravity-Aligned Native Auto-Rotate Pass-Through: writes [alignedOrientation] to
+     * USER_ROTATION, withdraws any overlay, and sets ACCELEROMETER_ROTATION = 1 so video players
+     * using in-process OrientationEventListener (Bilibili, YouTube, etc.) auto-enter and auto-exit
+     * fullscreen naturally while Face == Gravity. Preserves pre-service snapshot for restoration.
+     */
+    fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) =
+        applyOrientation(alignedOrientation)
+
+    /**
+     * Applies an explicit user-configured per-app fixed orientation (e.g. Force Left/Right Landscape
+     * on games declaring `sensorLandscape`). Unlike general rotation, this escalates to an overlay on
+     * outer/slab screens when overlay permission is granted so manifest-locked games always obey.
+     */
+    fun applyForceFixedOrientation(orientation: ScreenOrientation) =
+        applyOrientation(orientation)
+
+    /**
      * Temporarily enables Android's native gyroscope auto-rotate (ACCELEROMETER_ROTATION = 1,
      * removing any overlay) for per-app "Force Gyroscope" rules while preserving the pre-control
      * snapshot so leaving the app restores the previous state cleanly.

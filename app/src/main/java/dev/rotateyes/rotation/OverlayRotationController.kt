@@ -187,6 +187,69 @@ class OverlayRotationController(
         }
     }
 
+    override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+        cancelPendingBridgeRelease()
+        if (systemSettingsFallback.hasPermission()) {
+            usingLargeScreenBridge = true
+            removeOverlayOnly()
+            systemSettingsFallback.enableGravityAlignedPassThrough(alignedOrientation)
+        } else {
+            applyOrientation(alignedOrientation)
+        }
+    }
+
+    override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+        cancelPendingBridgeRelease()
+        val geometry = displayGeometryReader.read()
+        // On unfolded large screens (>=600dp), Android blocks overlay orientation; USER_ROTATION works natively.
+        if (shouldBridgeToSystemSettings(geometry)) {
+            usingLargeScreenBridge = true
+            systemSettingsFallback.applyOrientation(orientation)
+            removeOverlayOnly()
+            return
+        }
+        // On outer/slab screens (<600dp), explicit per-app ForceFixed rules MUST override games/apps
+        // declaring sensorLandscape or portrait — attach overlay even for PORTRAIT (0°) when permitted.
+        if (!hasPermission()) {
+            if (systemSettingsFallback.hasPermission()) {
+                usingLargeScreenBridge = true
+                systemSettingsFallback.applyOrientation(orientation)
+            }
+            return
+        }
+        if (systemSettingsFallback.hasPermission()) {
+            usingLargeScreenBridge = true
+            systemSettingsFallback.applyOrientation(orientation)
+        }
+        val targetActivityOrient = geometry.toActivityOrientation(orientation)
+        runOnMain {
+            val view = overlayView
+            val params = layoutParams
+            val wm = activeWindowManager
+            if (view == null || params == null || wm == null) {
+                attachOverlayOnMain(targetActivityOrient)
+            } else if (params.screenOrientation != targetActivityOrient) {
+                params.screenOrientation = targetActivityOrient
+                runCatching { wm.updateViewLayout(view, params) }
+                    .onFailure {
+                        removeOverlayOnMain()
+                        attachOverlayOnMain(targetActivityOrient)
+                    }
+            }
+        }
+    }
+
+    /**
+     * Safely withdraws any temporary per-app ForceFixed overlay without disturbing
+     * [systemSettingsFallback] state owned by [SystemSettingsRotationController].
+     */
+    fun withdrawOverlayIfAttached() {
+        cancelPendingBridgeRelease()
+        if (overlayView != null) {
+            removeOverlayOnly()
+        }
+    }
+
     override fun forceSystemAutoRotate() {
         cancelPendingBridgeRelease()
         removeOverlayOnly()

@@ -6,6 +6,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
+import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.motion.MotionEvent
 import dev.rotateyes.core.motion.MotionSettlementTracker
@@ -17,6 +18,8 @@ import dev.rotateyes.core.motion.SettlementConfig
  *
  * Combines:
  * - TYPE_GRAVITY (fallback TYPE_ACCELEROMETER with low-pass) for Earth-frame upright/flat/bed pitch
+ *   and 20 Hz continuous tilt tracking (powering instant ~1ms pre-lock when Gravity-Aligned
+ *   Pass-Through is active, well ahead of Android WindowOrientationListener's ~55°/300ms threshold)
  * - TYPE_GAME_ROTATION_VECTOR (fallback TYPE_ROTATION_VECTOR, optional) for full 3D quaternion tracking
  *   (including in-plane phone spins while lying flat on one's back, and smooth angular-speed stillness).
  *
@@ -28,6 +31,7 @@ class GravityMonitor(
     private val allowReversePortraitProvider: () -> Boolean,
     private val switchThresholdProvider: () -> Float,
     private val settlementConfigProvider: () -> SettlementConfig = { SettlementConfig() },
+    private val onLiveGravitySample: (tiltFromCurrentDeg: Float, isFlat: Boolean, proposedGravity: ScreenOrientation?) -> Unit = { _, _, _ -> },
     private val onMotionEvent: (MotionEvent) -> Unit
 ) : SensorEventListener {
 
@@ -82,10 +86,11 @@ class GravityMonitor(
         startedAtMs = SystemClock.elapsedRealtime()
         tracker.reset()
 
-        // 100ms (10 Hz) on hardware Sensor Hub gives crisp stillness settlement with minimal draw
-        val gOk = sensorManager.registerListener(this, gSensor, SAMPLE_PERIOD_US)
+        // 20 Hz gravity on hardware Sensor Hub catches fast tilts >250ms before OS gyroscope triggers;
+        // 10 Hz rotation vector tracks 3D quaternion stillness with minimal power draw.
+        val gOk = sensorManager.registerListener(this, gSensor, GRAVITY_SAMPLE_PERIOD_US)
         hasRotationSensorRegistered = if (rSensor != null) {
-            sensorManager.registerListener(this, rSensor, SAMPLE_PERIOD_US)
+            sensorManager.registerListener(this, rSensor, ROTATION_SAMPLE_PERIOD_US)
         } else {
             false
         }
@@ -110,12 +115,14 @@ class GravityMonitor(
 
     override fun onSensorChanged(event: SensorEvent) {
         val nowMs = SystemClock.elapsedRealtime()
+        var isGravityUpdate = false
         when (event.sensor.type) {
             Sensor.TYPE_GRAVITY -> {
                 lastGx = event.values[0]
                 lastGy = event.values[1]
                 lastGz = event.values[2]
                 hasGravity = true
+                isGravityUpdate = true
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 if (!hasFilterInit) {
@@ -133,6 +140,7 @@ class GravityMonitor(
                 lastGy = filteredY
                 lastGz = filteredZ
                 hasGravity = true
+                isGravityUpdate = true
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
@@ -148,21 +156,42 @@ class GravityMonitor(
 
         if (!hasGravity) return
 
+        val curOrient = currentOrientationProvider()
+        val allowRev = allowReversePortraitProvider()
+        val switchThresh = switchThresholdProvider()
+
+        if (isGravityUpdate) {
+            val liveReading = CoordinateMapper.computeGravityOrientation(
+                gx = lastGx,
+                gy = lastGy,
+                gz = lastGz,
+                currentOrientation = curOrient,
+                allowReversePortrait = allowRev,
+                switchThresholdDeg = switchThresh
+            )
+            liveReading.proposedOrientation?.let { latestProposedOrientation = it }
+            val tiltFromCurrentDeg = if (liveReading.isFlat || liveReading.continuousCcwDeg == null) {
+                0f
+            } else {
+                ScreenOrientation.angularDistance(
+                    liveReading.continuousCcwDeg,
+                    curOrient.degrees.toFloat()
+                )
+            }
+            onLiveGravitySample(tiltFromCurrentDeg, liveReading.isFlat, liveReading.proposedOrientation)
+        }
+
         // Wait briefly for the first quaternion sample when a rotation vector sensor is registered
         // so the initial 3D anchor includes full quaternion state.
         if (hasRotationSensorRegistered && !hasQuat && (nowMs - startedAtMs) < QUAT_WARMUP_MS) {
             return
         }
 
-        // Throttle combined evaluations to ~12.5 Hz max when both sensors fire nearly together
+        // Throttle combined 3D settlement evaluations to ~12.5 Hz max when both sensors fire together
         if (lastFeedMs != 0L && (nowMs - lastFeedMs) < MIN_FEED_INTERVAL_MS) {
             return
         }
         lastFeedMs = nowMs
-
-        val curOrient = currentOrientationProvider()
-        val allowRev = allowReversePortraitProvider()
-        val switchThresh = switchThresholdProvider()
 
         val sample = PoseSample(
             timestampMs = nowMs,
@@ -191,7 +220,8 @@ class GravityMonitor(
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     companion object {
-        private const val SAMPLE_PERIOD_US = 100_000 // 10 Hz
+        private const val GRAVITY_SAMPLE_PERIOD_US = 50_000 // 20 Hz for instant tilt pre-lock
+        private const val ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz for 3D quaternion stillness
         private const val MIN_FEED_INTERVAL_MS = 80L
         private const val QUAT_WARMUP_MS = 300L
     }

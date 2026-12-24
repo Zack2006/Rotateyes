@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -70,6 +71,7 @@ fun DebugDiagnosticScreen(
     onRequestCamera: () -> Unit
 ) {
     val state by container.stateMachine.state.collectAsStateWithLifecycle()
+    val passThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastWindowDiag by LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle()
@@ -87,7 +89,7 @@ fun DebugDiagnosticScreen(
     val sysRotSnapshot = remember(lastReport?.timestampMs, diagRefreshTick) {
         container.readSystemRotationSnapshot()
     }
-    val backendLabel = remember(lastReport?.timestampMs, diagRefreshTick) {
+    val backendLabel = remember(lastReport?.timestampMs, diagRefreshTick, passThroughActive) {
         container.currentActiveBackendLabel()
     }
 
@@ -98,94 +100,101 @@ fun DebugDiagnosticScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        Text(
-            text = "真机视觉校准与折叠屏旋转诊断（V0.5.0）",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace 锚框解码 + 478 点 FaceMesh 局部解剖校验，并支持暗光提亮与半脸/边缘残缺镜像补全（Pass 3）。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        // Strict RAM-only privacy & zero-persistence deletion guarantee card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 800.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "真机视觉校准与折叠屏旋转诊断（V0.6.0）",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "执行全 4 方向（0°/90°/180°/270°）联合评估：ncnn YuNet（5点）+ BlazeFace 锚框解码 + 478 点 FaceMesh 局部解剖校验，并支持暗光提亮与半脸/边缘残缺镜像补全（Pass 3）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            // Strict RAM-only privacy & zero-persistence deletion guarantee card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "零落盘隐私与自动销毁机制",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                     Text(
-                        text = "零落盘隐私与自动销毁机制",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
+                        text = "• 本页预览帧仅临时存放于运行内存（RAM），绝不写入相册、缓存目录或本地文件，且应用无存储与联网权限。\n" +
+                            "• 自动清零时机：① 点击下方「立即销毁预览帧」立刻覆写清零；② 再次抓拍时自动清零旧帧；③ 切换标签页或应用退到后台时立即执行 ByteArray.fill(0) 覆写清零并释放内存。\n" +
+                            "• 日常后台自动旋转模式全程不生成预览图，推理结束即刻销毁。",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
                 }
-                Text(
-                    text = "• 本页预览帧仅临时存放于运行内存（RAM），绝不写入相册、缓存目录或本地文件，且应用无存储与联网权限。\n" +
-                        "• 自动清零时机：① 点击下方「立即销毁预览帧」立刻覆写清零；② 再次抓拍时自动清零旧帧；③ 切换标签页或应用退到后台时立即执行 ByteArray.fill(0) 覆写清零并释放内存。\n" +
-                        "• 日常后台自动旋转模式全程不生成预览图，推理结束即刻销毁。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                )
             }
-        }
 
-        // Live Foldable Display Geometry & Rotation Controller Diagnostics (for Xiaomi 18 Fold / HyperOS verification)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "屏幕几何与旋转通道实时诊断",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    OutlinedButton(
-                        onClick = { diagRefreshTick++ },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            // Live Foldable Display Geometry & Rotation Controller Diagnostics (for Xiaomi 18 Fold / HyperOS verification)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("刷新", style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            text = "屏幕几何与旋转通道实时诊断",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        OutlinedButton(
+                            onClick = { diagRefreshTick++ },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("刷新", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
-                }
-                MetricLine(
-                    "逻辑屏尺寸 / swDp",
-                    "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
-                )
-                MetricLine(
-                    "折叠形态 / 自然方向",
-                    "${displayGeo.foldProfile.labelZh} · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}${if (displayGeo.isLargeScreen) " (≥600dp)" else ""}"
-                )
-                MetricLine(
-                    "当前 Display.rotation",
-                    "${displayGeo.currentOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (rot=${displayGeo.currentOrientation.surfaceRotation})"
-                )
-                MetricLine(
-                    "System AUTO / USER_ROT",
-                    "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
-                )
-                MetricLine("当前接管通道", backendLabel)
-                MetricLine("桌面防乱序无障碍", if (accessibilityLive) "运行中" else "未开启")
-                MetricLine("最近窗口感知", lastWindowDiag)
+                    MetricLine(
+                        "逻辑屏尺寸 / swDp",
+                        "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
+                    )
+                    MetricLine(
+                        "折叠形态 / 自然方向",
+                        "${displayGeo.foldProfile.labelZh} · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}${if (displayGeo.isLargeScreen) " (≥600dp)" else ""}"
+                    )
+                    MetricLine(
+                        "当前 Display.rotation",
+                        "${displayGeo.currentOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (rot=${displayGeo.currentOrientation.surfaceRotation})"
+                    )
+                    MetricLine(
+                        "System AUTO / USER_ROT",
+                        "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
+                    )
+                    MetricLine("当前接管通道", backendLabel)
+                    MetricLine("同向原生放行", if (passThroughActive) "放行中（AUTO=1 · 倾角 ≥26° 预锁）" else "人脸锁向（AUTO=0）")
+                    MetricLine("桌面防乱序无障碍", if (accessibilityLive) "运行中" else "未开启")
+                    MetricLine("最近窗口感知", lastWindowDiag)
 
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
@@ -465,6 +474,7 @@ fun DebugDiagnosticScreen(
                 }
             }
         }
+    }
     }
 }
 
