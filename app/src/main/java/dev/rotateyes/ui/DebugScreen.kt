@@ -80,9 +80,11 @@ fun DebugDiagnosticScreen(
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastWindowDiag by LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle()
+    val recoveryTrace by container.recoveryTrace.collectAsStateWithLifecycle()
     val capturingDebug by container.stateMachine.isDebugCaptureRunning.collectAsStateWithLifecycle()
     val busy = capturingDebug || state == ServiceState.CAPTURING || state == ServiceState.INFERRING
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     var diagRefreshTick by remember { mutableIntStateOf(0) }
 
@@ -102,6 +104,9 @@ fun DebugDiagnosticScreen(
     }
     val sensorDiag = remember(state, lastReport?.timestampMs, diagRefreshTick) {
         container.currentSensorDiagnosticSummary()
+    }
+    val hyperOsPopup = remember(diagRefreshTick) {
+        dev.rotateyes.service.OemBackgroundStartHelper.isHyperOsBackgroundPopupAllowed(context)
     }
 
     // Automatically scrub and free any RAM-only diagnostic preview image when leaving this tab
@@ -201,6 +206,10 @@ fun DebugDiagnosticScreen(
                     MetricLine("接管通道", backendLabel)
                     MetricLine("同向放行", if (passThroughActive) "放行中" else "未放行")
                     MetricLine("窗口无障碍", if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启")
+                    if (hyperOsPopup != null) {
+                        MetricLine("后台弹出界面", if (hyperOsPopup) "已允许（澎湃 OS）" else "未允许（重启无法无感拉起）")
+                    }
+                    MetricLine("自启诊断", recoveryTrace)
 
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(

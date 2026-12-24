@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.2-beta/Rotateyes-v0.8.2-beta-release.apk">Direct APK</a> ·
     <a href="#download">Download</a> ·
     <a href="#features">Features</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
@@ -25,7 +25,7 @@
 </div>
 
 > [!NOTE]
-> **Current Public Beta: [v0.8.1-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — Verified end-to-end on real devices including Xiaomi 18 Fold (HyperOS / Android 17), with ongoing multi-device and OEM ROM refinement. All public releases are signed with the same permanent release key for seamless in-place upgrades.
+> **Current Public Beta: [v0.8.2-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — Verified end-to-end on real devices including Xiaomi 18 Fold (HyperOS / Android 17), with ongoing multi-device and OEM ROM refinement. All public releases are signed with the same permanent release key for seamless in-place upgrades.
 
 ## How It Works
 
@@ -107,8 +107,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.8.1-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.8.1-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk.sha256) | Verify APK integrity |
+| **Direct APK Download** | [Rotateyes-v0.8.2-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.2-beta/Rotateyes-v0.8.2-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.2-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.2-beta/Rotateyes-v0.8.2-beta-release.apk.sha256) | Verify APK integrity |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
 > **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.

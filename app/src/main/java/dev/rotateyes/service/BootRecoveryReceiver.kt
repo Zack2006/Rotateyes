@@ -7,13 +7,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import dev.rotateyes.app.RotateyesApplication
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Receives system boot and self-upgrade broadcasts so Rotateyes can restore monitoring
- * (via silent trampoline when eligible, unlock watcher while locked, or 1-tap recovery
- * notification) whenever the user had left Smart Rotation enabled.
+ * whenever the user had left Smart Rotation enabled.
+ *
+ * Keeps `goAsync()` alive up to 4.5s (safely under Android's 10s broadcast ANR budget) so
+ * aggressive OEM ROMs (e.g. HyperOS) do not freeze the newly booted process mid-handoff before
+ * ForegroundTrampolineActivity and SmartRotateService complete foreground promotion.
  */
 class BootRecoveryReceiver : BroadcastReceiver() {
 
@@ -25,12 +29,22 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         }
 
         val app = appContext as? RotateyesApplication ?: return
+        val container = app.container
         val pendingResult = goAsync()
-        app.container.appScope.launch {
+        container.appScope.launch {
             try {
-                withTimeoutOrNull(3_000L) {
-                    app.container.awaitSettings()
-                    app.container.attemptAutoRecovery(reason = action)
+                withTimeoutOrNull(4_500L) {
+                    container.awaitSettings()
+                    container.attemptAutoRecovery(reason = action)
+                    // Keep process priority alive during cold-boot trampoline -> FGS handoff.
+                    var waitedMs = 0L
+                    while (waitedMs < 3_200L &&
+                        container.settings.value.serviceDesiredEnabled &&
+                        !container.isServiceActive()
+                    ) {
+                        delay(200L)
+                        waitedMs += 200L
+                    }
                 }
             } finally {
                 SmartRotateService.requestTileRefresh(appContext)

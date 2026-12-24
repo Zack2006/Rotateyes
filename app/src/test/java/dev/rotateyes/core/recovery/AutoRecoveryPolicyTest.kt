@@ -18,7 +18,8 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = true,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = false,
                 nowMs = 10_000L,
                 lastTrampolineAttemptAtMs = 0L
             )
@@ -31,7 +32,8 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = true,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = false,
                 nowMs = 10_000L,
                 lastTrampolineAttemptAtMs = 0L
             )
@@ -44,7 +46,8 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = false,
                 isScreenInteractive = true,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = false,
                 nowMs = 10_000L,
                 lastTrampolineAttemptAtMs = 0L
             )
@@ -61,7 +64,8 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = false,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = false,
                 nowMs = 10_000L,
                 lastTrampolineAttemptAtMs = 0L
             )
@@ -74,7 +78,8 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = true,
                 isKeyguardLocked = true,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = false,
+                lastAttemptUsedAccessibility = false,
                 nowMs = 10_000L,
                 lastTrampolineAttemptAtMs = 0L
             )
@@ -82,7 +87,8 @@ class AutoRecoveryPolicyTest {
     }
 
     @Test
-    fun `unlocked eligible app launches silent trampoline once per cooldown window`() {
+    fun `unlocked boot attempts silent trampoline even before accessibility binds and retries once accessibility connects`() {
+        // 1. BOOT_COMPLETED fires before AccessibilityService binds -> still tries trampoline (OEM background pop-up)
         assertEquals(
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE,
             AutoRecoveryPolicy.decide(
@@ -91,11 +97,13 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = true,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = false,
+                lastAttemptUsedAccessibility = false,
                 nowMs = 15_000L,
                 lastTrampolineAttemptAtMs = 0L
             )
         )
+        // 2. Repeated unprivileged trigger inside cooldown -> falls back to notification
         assertEquals(
             RecoveryAction.POST_RECOVERY_NOTIFICATION,
             AutoRecoveryPolicy.decide(
@@ -104,11 +112,43 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = true,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
+                hasAccessibilityPrivilege = false,
+                lastAttemptUsedAccessibility = false,
+                nowMs = 18_000L,
+                lastTrampolineAttemptAtMs = 15_000L
+            )
+        )
+        // 3. Two seconds later AccessibilityService binds -> immediately earns 1 privileged retry!
+        assertEquals(
+            RecoveryAction.LAUNCH_SILENT_TRAMPOLINE,
+            AutoRecoveryPolicy.decide(
+                isServiceActive = false,
+                serviceDesiredEnabled = true,
+                hasRequiredPermissions = true,
+                isScreenInteractive = true,
+                isKeyguardLocked = false,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = false,
+                nowMs = 18_000L,
+                lastTrampolineAttemptAtMs = 15_000L
+            )
+        )
+        // 4. Further accessibility triggers inside cooldown do NOT spam trampoline
+        assertEquals(
+            RecoveryAction.POST_RECOVERY_NOTIFICATION,
+            AutoRecoveryPolicy.decide(
+                isServiceActive = false,
+                serviceDesiredEnabled = true,
+                hasRequiredPermissions = true,
+                isScreenInteractive = true,
+                isKeyguardLocked = false,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = true,
                 nowMs = 30_000L,
-                lastTrampolineAttemptAtMs = 15_000L
+                lastTrampolineAttemptAtMs = 18_000L
             )
         )
+        // 5. After cooldown expires -> allowed to retry once more
         assertEquals(
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE,
             AutoRecoveryPolicy.decide(
@@ -117,26 +157,10 @@ class AutoRecoveryPolicyTest {
                 hasRequiredPermissions = true,
                 isScreenInteractive = true,
                 isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = true,
-                nowMs = 76_000L,
-                lastTrampolineAttemptAtMs = 15_000L
-            )
-        )
-    }
-
-    @Test
-    fun `without BAL exemption posts recovery notification directly`() {
-        assertEquals(
-            RecoveryAction.POST_RECOVERY_NOTIFICATION,
-            AutoRecoveryPolicy.decide(
-                isServiceActive = false,
-                serviceDesiredEnabled = true,
-                hasRequiredPermissions = true,
-                isScreenInteractive = true,
-                isKeyguardLocked = false,
-                canLaunchBackgroundTrampoline = false,
-                nowMs = 15_000L,
-                lastTrampolineAttemptAtMs = 0L
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = true,
+                nowMs = 80_000L,
+                lastTrampolineAttemptAtMs = 18_000L
             )
         )
     }

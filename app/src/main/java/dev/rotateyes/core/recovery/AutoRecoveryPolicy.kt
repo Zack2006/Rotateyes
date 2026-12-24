@@ -11,13 +11,16 @@ enum class RecoveryAction {
     /** Already running, explicitly turned off by the user, or missing required permissions. */
     NOOP,
 
-    /** Screen is off or locked; wait for unlock (ACTION_USER_PRESENT) before launching trampoline. */
+    /** Screen is off or locked; wait for unlock (ACTION_USER_PRESENT / ACTION_SCREEN_ON). */
     WAIT_FOR_UNLOCK,
 
-    /** Screen is awake & unlocked and app holds a valid BAL exemption (Accessibility or Overlay). */
+    /**
+     * Screen is awake & unlocked: attempt launching the invisible ForegroundTrampolineActivity
+     * (succeeds via AccessibilityService, Overlay, or OEM "Background pop-up" permission).
+     */
     LAUNCH_SILENT_TRAMPOLINE,
 
-    /** No silent trampoline available (or cooldown active); surface a 1-tap recovery notification. */
+    /** Trampoline already tried within cooldown; surface a deduplicated 1-tap recovery notice. */
     POST_RECOVERY_NOTIFICATION
 }
 
@@ -43,7 +46,8 @@ object AutoRecoveryPolicy {
         hasRequiredPermissions: Boolean,
         isScreenInteractive: Boolean,
         isKeyguardLocked: Boolean,
-        canLaunchBackgroundTrampoline: Boolean,
+        hasAccessibilityPrivilege: Boolean,
+        lastAttemptUsedAccessibility: Boolean,
         nowMs: Long,
         lastTrampolineAttemptAtMs: Long,
         trampolineCooldownMs: Long = DEFAULT_TRAMPOLINE_COOLDOWN_MS
@@ -54,9 +58,13 @@ object AutoRecoveryPolicy {
         if (!isScreenInteractive || isKeyguardLocked) {
             return RecoveryAction.WAIT_FOR_UNLOCK
         }
+        // If an earlier BOOT_COMPLETED attempt ran before AccessibilityService finished binding,
+        // immediately grant one privileged retry once AccessibilityService connects.
+        val gainedAccessibilityPrivilege = hasAccessibilityPrivilege && !lastAttemptUsedAccessibility
         val cooldownSatisfied = lastTrampolineAttemptAtMs == 0L ||
-            (nowMs - lastTrampolineAttemptAtMs) >= trampolineCooldownMs
-        return if (canLaunchBackgroundTrampoline && cooldownSatisfied) {
+            (nowMs - lastTrampolineAttemptAtMs) >= trampolineCooldownMs ||
+            gainedAccessibilityPrivilege
+        return if (cooldownSatisfied) {
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE
         } else {
             RecoveryAction.POST_RECOVERY_NOTIFICATION

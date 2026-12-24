@@ -35,6 +35,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        liveServiceRef = java.lang.ref.WeakReference(this)
         refreshHomePackages()
         lastReportedPkg = null
         lastReportedCategory = null
@@ -143,6 +144,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun clearState() {
+        liveServiceRef = null
         _isRunning.value = false
         _lastWindowDiagnostic.value = "未运行"
         lastReportedPkg = null
@@ -172,6 +174,11 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     companion object {
         private val HOME_OR_RECENTS_HINTS = listOf("最近任务", "多任务", "recents", "overview", "主屏幕", "桌面")
+        @Volatile
+        private var liveServiceRef: java.lang.ref.WeakReference<LauncherGuardAccessibilityService>? = null
+
+        fun activeService(): LauncherGuardAccessibilityService? = liveServiceRef?.get()
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 

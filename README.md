@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.2-beta/Rotateyes-v0.8.2-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#核心特性">核心特性</a> ·
     <a href="CHANGELOG.md">更新日志</a> ·
@@ -25,7 +25,7 @@
 </div>
 
 > [!NOTE]
-> **当前公开测试版：[v0.8.1-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — 已在小米 18 Fold（澎湃 OS / Android 17）等真机跑通核心链路，持续打磨多机型与国产 ROM 兼容性。全部公开版本均使用同一永久正式签名密钥，后续更新支持直接覆盖升级。
+> **当前公开测试版：[v0.8.2-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — 已在小米 18 Fold（澎湃 OS / Android 17）等真机跑通核心链路，持续打磨多机型与国产 ROM 兼容性。全部公开版本均使用同一永久正式签名密钥，后续更新支持直接覆盖升级。
 
 ## 工作原理
 
@@ -94,7 +94,8 @@ flowchart LR
 
 ## 版本演进
 
-- **V0.8.1-beta**：修复重启与小米深度省电后无法自动拉起及控制中心磁贴假亮（持久化开关意愿 + `BOOT_COMPLETED` / 无障碍重连 / 进 App 三层恢复 + 磁贴改为被动实时状态）；补齐全量源码 `SPDX` 版权头与 `THIRD_PARTY_LICENSES.md`。详见 [CHANGELOG.md](CHANGELOG.md)。
+- **V0.8.2-beta**：根治 Android 14–17 冷启动相机前台服务竞态与澎湃 OS 后台拉起拦截（跳板保活至 `startForeground` 就绪、`BootRecoveryReceiver` 进程保活、无障碍特权拉起与即时重试、`RECEIVER_EXPORTED` 解锁监听、澎湃 OS「后台弹出界面」自动检测/直达及持久化「自启诊断」追踪）。详见 [CHANGELOG.md](CHANGELOG.md)。
+- **V0.8.1-beta**：修复重启与小米深度省电后无法自动拉起及控制中心磁贴假亮（持久化开关意愿 + `BOOT_COMPLETED` / 无障碍重连 / 进 App 三层恢复 + 磁贴改为被动实时状态）；补齐全量源码 `SPDX` 版权头与 `THIRD_PARTY_LICENSES.md`。
 - **V0.8.0-beta**：启用永久正式 RSA-4096 签名密钥与 GitHub Actions 自动化验证发版；修复 `GravityMonitor` 深睡后时钟域错位隐患，优化诊断页动态防截屏与 16 KiB 自动校验。
 
 <details>
@@ -126,8 +127,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.8.1-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.8.1-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.1-beta/Rotateyes-v0.8.1-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.8.2-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.2-beta/Rotateyes-v0.8.2-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.8.2-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.2-beta/Rotateyes-v0.8.2-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

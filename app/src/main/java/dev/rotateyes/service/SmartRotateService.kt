@@ -118,8 +118,9 @@ class SmartRotateService : Service() {
         }
 
         if (!startedForeground) {
-            val promoted = promoteToCameraForeground()
-            if (!promoted) {
+            val fgsError = promoteToCameraForeground()
+            if (fgsError != null) {
+                container.notifyForegroundStartResult(success = false, error = fgsError)
                 container.stateMachine.markDegraded()
                 postRecoveryNotification(this)
                 requestTileRefresh(this)
@@ -130,16 +131,20 @@ class SmartRotateService : Service() {
             try {
                 startMonitoringPipeline()
                 container.onServiceStartedForeground()
+                container.notifyForegroundStartResult(success = true)
                 requestTileRefresh(this)
             } catch (error: RuntimeException) {
                 android.util.Log.e("SmartRotateService", "Monitoring setup failed", error)
+                val msg = "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
                 stopMonitoringPipeline()
+                container.notifyForegroundStartResult(success = false, error = msg)
                 container.stateMachine.markDegraded()
                 postRecoveryNotification(this)
                 requestTileRefresh(this)
                 stopSelf(startId)
             }
         } else {
+            container.notifyForegroundStartResult(success = true)
             ensureActiveAndHealthy()
         }
 
@@ -155,7 +160,7 @@ class SmartRotateService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToCameraForeground(): Boolean {
+    private fun promoteToCameraForeground(): String? {
         return try {
             val notif = buildCurrentNotification(
                 state = ServiceState.IDLE_MONITORING,
@@ -169,9 +174,10 @@ class SmartRotateService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIF_ID_SERVICE, notif, fgsType)
-            true
-        } catch (_: RuntimeException) {
-            false
+            null
+        } catch (error: RuntimeException) {
+            android.util.Log.e("SmartRotateService", "promoteToCameraForeground failed", error)
+            "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
         }
     }
 

@@ -54,7 +54,8 @@ data class PermissionSnapshot(
     val writeSettingsGranted: Boolean,
     val overlayGranted: Boolean,
     val ignoringBatteryOptimizations: Boolean,
-    val accessibilityGuardEnabled: Boolean
+    val accessibilityGuardEnabled: Boolean,
+    val hyperOsBackgroundPopupAllowed: Boolean? = null
 )
 
 class MainActivity : ComponentActivity() {
@@ -67,7 +68,8 @@ class MainActivity : ComponentActivity() {
             writeSettingsGranted = false,
             overlayGranted = false,
             ignoringBatteryOptimizations = false,
-            accessibilityGuardEnabled = false
+            accessibilityGuardEnabled = false,
+            hyperOsBackgroundPopupAllowed = null
         )
     )
     private var selectedTab by mutableIntStateOf(0)
@@ -148,6 +150,7 @@ class MainActivity : ComponentActivity() {
                         if (runCatching { startActivity(intent) }.isFailure) openAppDetailsSettings()
                     },
                     onRequestAutoStart = { openOemAutoStartSettings() },
+                    onRequestBackgroundPopup = { openHyperOsBackgroundPopupSettings() },
                     onRequestAccessibilityGuard = { openAccessibilitySettings() },
                     onOpenAppDetails = { openAppDetailsSettings() }
                 )
@@ -270,6 +273,30 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    private fun openHyperOsBackgroundPopupSettings() {
+        for (intent in dev.rotateyes.service.OemBackgroundStartHelper.hyperOsPermissionEditorIntents(packageName)) {
+            val launched = runCatching {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) {
+                Toast.makeText(
+                    this,
+                    "请开启「后台弹出界面」（允许重启或深度省电后自动拉起）",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+        }
+        openAppDetailsSettings()
+        Toast.makeText(
+            this,
+            "请在「权限管理」中开启「后台弹出界面」",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun openAccessibilitySettings() {
         val ok = runCatching {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -355,6 +382,7 @@ class MainActivity : ComponentActivity() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
         val accessibilityGuard = LauncherGuardAccessibilityService.isEnabledInSettings(this)
+        val hyperOsPopup = dev.rotateyes.service.OemBackgroundStartHelper.isHyperOsBackgroundPopupAllowed(this)
 
         permissionSnapshot = PermissionSnapshot(
             cameraGranted = cameraGranted,
@@ -362,7 +390,8 @@ class MainActivity : ComponentActivity() {
             writeSettingsGranted = writeSettingsGranted,
             overlayGranted = overlayGranted,
             ignoringBatteryOptimizations = ignoringBattery,
-            accessibilityGuardEnabled = accessibilityGuard
+            accessibilityGuardEnabled = accessibilityGuard,
+            hyperOsBackgroundPopupAllowed = hyperOsPopup
         )
     }
 }

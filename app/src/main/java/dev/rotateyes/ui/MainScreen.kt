@@ -80,6 +80,7 @@ import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.service.LauncherGuardAccessibilityService
+import dev.rotateyes.service.OemBackgroundStartHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.round
@@ -99,6 +100,7 @@ fun RotateyesAppScaffold(
     onRequestOverlay: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onRequestAutoStart: () -> Unit,
+    onRequestBackgroundPopup: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
@@ -122,6 +124,7 @@ fun RotateyesAppScaffold(
                 onRequestOverlay = onRequestOverlay,
                 onRequestBatteryExemption = onRequestBatteryExemption,
                 onRequestAutoStart = onRequestAutoStart,
+                onRequestBackgroundPopup = onRequestBackgroundPopup,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onOpenAppDetails = onOpenAppDetails
             )
@@ -288,6 +291,7 @@ private fun MainControlScreen(
     onRequestOverlay: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onRequestAutoStart: () -> Unit,
+    onRequestBackgroundPopup: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
@@ -441,6 +445,7 @@ private fun MainControlScreen(
                 onRequestOverlay = onRequestOverlay,
                 onRequestBatteryExemption = onRequestBatteryExemption,
                 onRequestAutoStart = onRequestAutoStart,
+                onRequestBackgroundPopup = onRequestBackgroundPopup,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onOpenAppDetails = onOpenAppDetails
             )
@@ -866,6 +871,7 @@ private fun PermissionsCard(
     onRequestOverlay: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onRequestAutoStart: () -> Unit,
+    onRequestBackgroundPopup: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
@@ -914,10 +920,30 @@ private fun PermissionsCard(
 
             ActionJumpRow(
                 title = "后台自启动（防杀推荐）",
-                subtitle = "开启自启动（澎湃 OS 可一并允许后台弹出界面）便于重启/省电后自动恢复",
+                subtitle = "允许重启或深度省电后由系统唤醒本应用",
                 buttonLabel = "去设置",
                 onClick = onRequestAutoStart
             )
+
+            if (OemBackgroundStartHelper.isXiaomiOrHyperOs()) {
+                val popupAllowed = permissions.hyperOsBackgroundPopupAllowed
+                if (popupAllowed != null) {
+                    PermissionRow(
+                        title = "后台弹出界面（澎湃 OS 自启必需）",
+                        subtitle = "允许重启或退出深度省电后无感拉起核心服务",
+                        granted = popupAllowed,
+                        onGrant = onRequestBackgroundPopup,
+                        actionLabel = "去开启"
+                    )
+                } else {
+                    ActionJumpRow(
+                        title = "后台弹出界面（澎湃 OS 自启必需）",
+                        subtitle = "在权限管理中允许后台弹出界面，便于重启后自动拉起",
+                        buttonLabel = "去设置",
+                        onClick = onRequestBackgroundPopup
+                    )
+                }
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 PermissionRow(

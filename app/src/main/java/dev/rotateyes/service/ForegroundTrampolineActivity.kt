@@ -9,64 +9,94 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.ui.MainActivity
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * Start a while-in-use camera service only while this invisible trampoline activity is visible.
- * Supports both explicit user actions (QS tile / recovery notification) and silent background
- * auto-recovery (after reboot or OEM deep power saving) without popping MainActivity unexpectedly.
+ * Invisible foreground trampoline for starting Android 14–17 while-in-use camera FGS.
+ *
+ * CRITICAL ANDROID 14–17 INVARIANT:
+ * Calling `startForegroundService()` is asynchronous IPC. If this activity calls `finish()`
+ * immediately on the next line, the activity can be destroyed BEFORE `SmartRotateService`
+ * reaches `ServiceCompat.startForeground(FOREGROUND_SERVICE_TYPE_CAMERA)` on a busy cold boot,
+ * causing Android 14–17 to throw `SecurityException`.
+ *
+ * Therefore we:
+ * 1. Post one frame on `window.decorView` so the translucent window is attached & visible;
+ * 2. Dispatch `SmartRotateService.startFromForeground()`;
+ * 3. STAY RESUMED AND VISIBLE while awaiting `container.awaitForegroundStartResult(3_500L)`;
+ * 4. Finish silently with 0 animation the instant `startForeground(CAMERA)` confirms completion.
  */
 class ForegroundTrampolineActivity : ComponentActivity() {
-    private var startJob: Job? = null
+    private var launchedAttempt = false
 
     override fun onResume() {
         super.onResume()
+        if (launchedAttempt) return
+        launchedAttempt = true
+        val container = (application as RotateyesApplication).container
+        container.markTrampolineEntered()
         val silentAutoRecovery = intent?.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false) == true
-        startJob = lifecycleScope.launch {
-            val container = (application as RotateyesApplication).container
-            val settings = container.awaitSettings()
-            if (container.isServiceActive()) {
+
+        window.decorView.post {
+            if (isFinishing || isDestroyed) return@post
+            lifecycleScope.launch {
+                val settings = container.awaitSettings()
+                if (container.isServiceActive()) {
+                    finishSilently()
+                    return@launch
+                }
+                if (silentAutoRecovery && settings?.serviceDesiredEnabled != true) {
+                    finishSilently()
+                    return@launch
+                }
+                if (silentAutoRecovery) {
+                    container.recordRecoveryTrace("无感跳板已弹出，正在前台启动核心服务…")
+                }
+                val startWaiter = container.prepareForegroundStartWaiter()
+                val dispatched = settings != null &&
+                    SmartRotateService.startFromForeground(
+                        context = this@ForegroundTrampolineActivity,
+                        showToastOnFailure = !silentAutoRecovery
+                    )
+                val promoted = if (dispatched) {
+                    container.awaitForegroundStartResult(startWaiter, FOREGROUND_PROMOTE_TIMEOUT_MS)
+                } else {
+                    false
+                }
+
+                if (promoted) {
+                    container.setServiceDesiredEnabled(true)
+                    if (silentAutoRecovery) {
+                        container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
+                    }
+                } else if (silentAutoRecovery) {
+                    container.recordRecoveryTrace(
+                        "跳板启动超时或被系统拒绝（${container.lastFgsError ?: "未知原因"}），已转为恢复通知"
+                    )
+                    SmartRotateService.postRecoveryNotification(this@ForegroundTrampolineActivity)
+                    SmartRotateService.requestTileRefresh(this@ForegroundTrampolineActivity)
+                } else {
+                    startActivity(
+                        Intent(this@ForegroundTrampolineActivity, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    )
+                }
                 finishSilently()
-                return@launch
             }
-            if (silentAutoRecovery && settings?.serviceDesiredEnabled != true) {
-                finishSilently()
-                return@launch
-            }
-            val started = settings != null &&
-                SmartRotateService.startFromForeground(
-                    context = this@ForegroundTrampolineActivity,
-                    showToastOnFailure = !silentAutoRecovery
-                )
-            if (started) {
-                container.setServiceDesiredEnabled(true)
-            } else if (silentAutoRecovery) {
-                SmartRotateService.postRecoveryNotification(this@ForegroundTrampolineActivity)
-                SmartRotateService.requestTileRefresh(this@ForegroundTrampolineActivity)
-            } else {
-                startActivity(
-                    Intent(this@ForegroundTrampolineActivity, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                )
-            }
-            finishSilently()
         }
     }
 
-    override fun onPause() {
-        startJob?.cancel()
-        super.onPause()
-    }
-
     private fun finishSilently() {
-        finish()
+        if (!isFinishing) {
+            finish()
+        }
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
     }
 
     companion object {
         private const val EXTRA_SILENT_AUTO_RECOVERY = "dev.rotateyes.extra.SILENT_AUTO_RECOVERY"
+        private const val FOREGROUND_PROMOTE_TIMEOUT_MS = 3_500L
 
         fun createStartIntent(context: Context): Intent =
             Intent(context, ForegroundTrampolineActivity::class.java)

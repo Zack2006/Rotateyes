@@ -256,9 +256,70 @@ class AppContainer(private val appContext: Context) {
     private var pendingDesiredEnabled: Boolean? = null
     private var desiredEditGeneration: Long = 0L
     private var lastTrampolineAttemptAtMs: Long = 0L
+    private var lastAttemptUsedAccessibility: Boolean = false
     private var recoveryNotificationPosted: Boolean = false
     private var trampolineVerifyJob: Job? = null
+    private var unlockWatchJob: Job? = null
     private var unlockRecoveryReceiver: BroadcastReceiver? = null
+    private var foregroundStartWaiter: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    private var trampolineEntered: Boolean = false
+
+    @Volatile
+    var lastFgsError: String? = null
+        private set
+
+    fun markTrampolineEntered() {
+        trampolineEntered = true
+        trampolineVerifyJob?.cancel()
+        trampolineVerifyJob = null
+    }
+
+    private val diagPrefs by lazy {
+        appContext.getSharedPreferences("rotateyes_diag", Context.MODE_PRIVATE)
+    }
+    private val _recoveryTrace = MutableStateFlow(
+        appContext.getSharedPreferences("rotateyes_diag", Context.MODE_PRIVATE)
+            .getString(KEY_LAST_RECOVERY_TRACE, "尚无自启恢复记录")
+            .orEmpty()
+            .ifBlank { "尚无自启恢复记录" }
+    )
+    val recoveryTrace: StateFlow<String> = _recoveryTrace.asStateFlow()
+
+    fun recordRecoveryTrace(message: String) {
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val line = "$stamp $message"
+        _recoveryTrace.value = line
+        runCatching { diagPrefs.edit().putString(KEY_LAST_RECOVERY_TRACE, line).apply() }
+        android.util.Log.i("RotateyesRecovery", line)
+    }
+
+    fun prepareForegroundStartWaiter(): CompletableDeferred<Boolean> {
+        lastFgsError = null
+        val waiter = CompletableDeferred<Boolean>()
+        foregroundStartWaiter = waiter
+        return waiter
+    }
+
+    suspend fun awaitForegroundStartResult(
+        waiter: CompletableDeferred<Boolean>,
+        timeoutMs: Long
+    ): Boolean {
+        if (isServiceActive()) return true
+        val signaled = withTimeoutOrNull(timeoutMs) { waiter.await() }
+        return signaled == true || isServiceActive()
+    }
+
+    fun notifyForegroundStartResult(success: Boolean, error: String? = null) {
+        if (!success && !error.isNullOrBlank()) {
+            lastFgsError = error
+        } else if (success) {
+            lastFgsError = null
+        }
+        foregroundStartWaiter?.complete(success)
+        foregroundStartWaiter = null
+    }
 
     init {
         appScope.launch {
@@ -368,11 +429,14 @@ class AppContainer(private val appContext: Context) {
         setServiceDesiredEnabled(true)
         cancelPendingAutoRecovery()
         lastTrampolineAttemptAtMs = 0L
+        lastAttemptUsedAccessibility = false
     }
 
     fun cancelPendingAutoRecovery() {
         trampolineVerifyJob?.cancel()
         trampolineVerifyJob = null
+        unlockWatchJob?.cancel()
+        unlockWatchJob = null
         recoveryNotificationPosted = false
         unregisterUnlockRecoveryReceiver()
         SmartRotateService.cancelRecoveryNotification(appContext)
@@ -393,41 +457,63 @@ class AppContainer(private val appContext: Context) {
     fun attemptAutoRecovery(reason: String) {
         if (!hasLoadedSettings) return
         val nowMs = SystemClock.elapsedRealtime()
-        val canTrampoline = LauncherGuardAccessibilityService.isRunning.value || overlayController.hasPermission()
+        val liveAccessibility = LauncherGuardAccessibilityService.activeService()
+        val hasAccessibility = liveAccessibility != null
         val action = AutoRecoveryPolicy.decide(
             isServiceActive = isServiceActive(),
             serviceDesiredEnabled = settings.value.serviceDesiredEnabled,
             hasRequiredPermissions = hasPermissionsToStartService(),
             isScreenInteractive = powerManager.isInteractive,
             isKeyguardLocked = keyguardManager.isKeyguardLocked,
-            canLaunchBackgroundTrampoline = canTrampoline,
+            hasAccessibilityPrivilege = hasAccessibility,
+            lastAttemptUsedAccessibility = lastAttemptUsedAccessibility,
             nowMs = nowMs,
             lastTrampolineAttemptAtMs = lastTrampolineAttemptAtMs
         )
-        android.util.Log.i("RotateyesRecovery", "attemptAutoRecovery($reason) -> $action")
+        if (action == RecoveryAction.NOOP) return
+
         when (action) {
             RecoveryAction.NOOP -> Unit
             RecoveryAction.WAIT_FOR_UNLOCK -> {
+                recordRecoveryTrace("$reason → 屏幕未解锁，等待解锁后自动拉起")
                 registerUnlockRecoveryReceiver()
                 postRecoveryNotificationOnce()
             }
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE -> {
                 lastTrampolineAttemptAtMs = nowMs
+                lastAttemptUsedAccessibility = hasAccessibility
+                trampolineEntered = false
                 unregisterUnlockRecoveryReceiver()
+                unlockWatchJob?.cancel()
+                unlockWatchJob = null
+                val launchContext: Context = liveAccessibility ?: appContext
+                val channelTag = if (hasAccessibility) "无障碍通道" else "常规通道"
+                recordRecoveryTrace("$reason → 尝试经$channelTag 弹出无感跳板")
                 val launched = runCatching {
-                    appContext.startActivity(ForegroundTrampolineActivity.createAutoRecoveryIntent(appContext))
+                    launchContext.startActivity(ForegroundTrampolineActivity.createAutoRecoveryIntent(launchContext))
                     true
                 }.getOrDefault(false)
                 if (!launched) {
+                    recordRecoveryTrace("$reason → 后台跳板抛出异常，已转为一键恢复通知")
                     postRecoveryNotificationOnce()
                     return
                 }
-                // OEM ROMs (e.g. HyperOS without "Background pop-up") can silently drop background
-                // startActivity without throwing. Verify after 1.5s and surface a 1-tap notification.
+                // OEM ROMs (e.g. HyperOS without "后台弹出界面") can silently drop background
+                // startActivity without throwing. Verify after 2.5s if the trampoline never resumed.
                 trampolineVerifyJob?.cancel()
                 trampolineVerifyJob = appScope.launch {
                     delay(TRAMPOLINE_VERIFY_DELAY_MS)
-                    if (!isServiceActive() && settings.value.serviceDesiredEnabled) {
+                    if (!trampolineEntered && !isServiceActive() && settings.value.serviceDesiredEnabled) {
+                        val popupAllowed = dev.rotateyes.service.OemBackgroundStartHelper
+                            .isHyperOsBackgroundPopupAllowed(appContext)
+                        val hint = if (popupAllowed == false) {
+                            "澎湃 OS 拦截了后台跳板（未开启「后台弹出界面」）"
+                        } else if (!lastFgsError.isNullOrBlank()) {
+                            "核心服务启动失败（$lastFgsError）"
+                        } else {
+                            "系统拦截或延迟了后台跳板，请检查「后台弹出界面」与通知"
+                        }
+                        recordRecoveryTrace("$reason → $hint")
                         postRecoveryNotificationOnce()
                     }
                 }
@@ -442,14 +528,44 @@ class AppContainer(private val appContext: Context) {
         if (unlockRecoveryReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action != Intent.ACTION_USER_PRESENT) return
-                unregisterUnlockRecoveryReceiver()
-                attemptAutoRecovery(reason = "user_present_unlock")
+                when (intent?.action) {
+                    Intent.ACTION_USER_PRESENT -> {
+                        unregisterUnlockRecoveryReceiver()
+                        unlockWatchJob?.cancel()
+                        unlockWatchJob = null
+                        attemptAutoRecovery(reason = "user_present_unlock")
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        if (!keyguardManager.isKeyguardLocked) {
+                            unregisterUnlockRecoveryReceiver()
+                            unlockWatchJob?.cancel()
+                            unlockWatchJob = null
+                            attemptAutoRecovery(reason = "screen_on_unlocked")
+                        } else {
+                            // HyperOS biometric fast-unlock occasionally delays/omits USER_PRESENT.
+                            unlockWatchJob?.cancel()
+                            unlockWatchJob = appScope.launch {
+                                repeat(16) {
+                                    delay(300L)
+                                    if (!powerManager.isInteractive || isServiceActive()) return@launch
+                                    if (!keyguardManager.isKeyguardLocked) {
+                                        unregisterUnlockRecoveryReceiver()
+                                        attemptAutoRecovery(reason = "biometric_unlock_poll")
+                                        return@launch
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
         runCatching {
-            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
             unlockRecoveryReceiver = receiver
         }
     }
@@ -461,7 +577,8 @@ class AppContainer(private val appContext: Context) {
     }
 
     companion object {
-        private const val TRAMPOLINE_VERIFY_DELAY_MS = 1_500L
+        private const val TRAMPOLINE_VERIFY_DELAY_MS = 2_500L
+        private const val KEY_LAST_RECOVERY_TRACE = "last_recovery_trace"
     }
 
     private fun getControllerForEngine(engine: OuterRotationEngine): RotationController = when (engine) {
