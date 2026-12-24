@@ -54,7 +54,12 @@ class GravityMonitor(
 
     private var usingRawAccel = false
     private var hasRotationSensorRegistered = false
-    private var startedAtMs = 0L
+    private var startedAtWallMs = 0L
+
+    // Per-sensor hardware timestamps (ms on Sensor Hub clock, NEVER mixed with elapsedRealtime!)
+    private var lastGravitySensorMs = 0L
+    private var lastQuatSensorMs = 0L
+    private var lastGyroSensorMs = 0L
 
     // Low-pass filter state when falling back to raw accelerometer
     private var filteredX = 0f
@@ -74,14 +79,14 @@ class GravityMonitor(
     private var lastQw = 1f
     @Volatile
     private var hasQuat = false
-    private var lastQuatMs = 0L
+    private var lastQuatWallMs = 0L
 
     private var lastGyroX = 0f
     private var lastGyroY = 0f
     private var lastGyroZ = 0f
     @Volatile
     private var hasGyro = false
-    private var lastGyroMs = 0L
+    private var lastGyroWallMs = 0L
 
     private var lastFeedMs = 0L
 
@@ -97,10 +102,15 @@ class GravityMonitor(
         lastGyroX = 0f
         lastGyroY = 0f
         lastGyroZ = 0f
+        lastGravitySensorMs = 0L
+        lastQuatSensorMs = 0L
+        lastGyroSensorMs = 0L
+        lastQuatWallMs = 0L
+        lastGyroWallMs = 0L
         lastFeedMs = 0L
         lastSensorEventAtMs = 0L
         latestProposedOrientation = null
-        startedAtMs = SystemClock.elapsedRealtime()
+        startedAtWallMs = SystemClock.elapsedRealtime()
         tracker.reset()
 
         // Gravity is required. A working gyroscope alone cannot drive the tracker.
@@ -122,6 +132,11 @@ class GravityMonitor(
         hasRotationSensorRegistered = false
         hasQuat = false
         hasGyro = false
+        lastGravitySensorMs = 0L
+        lastQuatSensorMs = 0L
+        lastGyroSensorMs = 0L
+        lastQuatWallMs = 0L
+        lastGyroWallMs = 0L
         lastSensorEventAtMs = 0L
         latestProposedOrientation = null
         tracker.reset()
@@ -132,7 +147,7 @@ class GravityMonitor(
         maxSilenceMs: Long = SENSOR_STALE_MS
     ): Boolean {
         if (!isRegistered) return true
-        val ref = if (lastSensorEventAtMs > 0L) lastSensorEventAtMs else startedAtMs
+        val ref = if (lastSensorEventAtMs > 0L) lastSensorEventAtMs else startedAtWallMs
         return ref > 0L && (nowMs - ref) > maxSilenceMs
     }
 
@@ -160,21 +175,26 @@ class GravityMonitor(
 
     override fun onSensorChanged(event: SensorEvent) {
         if (!isRegistered || event.values.size < 3) return
-        // Sensor timestamps share elapsedRealtime's epoch. Callback arrival times can bunch up
-        // on the main thread, so use the actual sample interval for yaw integration.
-        val nowMs = event.timestamp / 1_000_000L
-        if (nowMs < startedAtMs || !event.values[0].isFinite() ||
-            !event.values[1].isFinite() || !event.values[2].isFinite()
-        ) return
+        if (!event.values[0].isFinite() || !event.values[1].isFinite() || !event.values[2].isFinite()) return
+
+        // Strictly separate clock domains:
+        // - wallNowMs (CLOCK_BOOTTIME via elapsedRealtime) drives heartbeat staleness, warmup & freshness.
+        // - sampleMs (Sensor Hub hardware timestamp, falling back to wallNowMs if HAL reports <= 0)
+        //   drives per-sensor monotonicity and MotionSettlementTracker dt — NEVER compared against
+        //   startedAtWallMs because many OEM Sensor Hubs run on CLOCK_MONOTONIC which lags behind
+        //   CLOCK_BOOTTIME after deep sleep!
+        val wallNowMs = SystemClock.elapsedRealtime()
+        val sampleMs = resolveSampleTimestampMs(event.timestamp, wallNowMs)
+
         when (event.sensor.type) {
             Sensor.TYPE_GRAVITY -> {
-                if (usingRawAccel || nowMs <= lastSensorEventAtMs) return
+                if (usingRawAccel || (lastGravitySensorMs != 0L && sampleMs <= lastGravitySensorMs)) return
                 lastGx = event.values[0]
                 lastGy = event.values[1]
                 lastGz = event.values[2]
             }
             Sensor.TYPE_ACCELEROMETER -> {
-                if (!usingRawAccel || nowMs <= lastSensorEventAtMs) return
+                if (!usingRawAccel || (lastGravitySensorMs != 0L && sampleMs <= lastGravitySensorMs)) return
                 if (!hasFilterInit) {
                     filteredX = event.values[0]
                     filteredY = event.values[1]
@@ -192,7 +212,7 @@ class GravityMonitor(
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
-                if (nowMs <= lastQuatMs) return
+                if (lastQuatSensorMs != 0L && sampleMs <= lastQuatSensorMs) return
                 SensorManager.getQuaternionFromVector(quatBuf, event.values)
                 val qx = quatBuf[1]
                 val qy = quatBuf[2]
@@ -209,17 +229,19 @@ class GravityMonitor(
                     lastQx = qx
                     lastQy = qy
                     lastQz = qz
-                    lastQuatMs = nowMs
+                    lastQuatSensorMs = sampleMs
+                    lastQuatWallMs = wallNowMs
                     hasQuat = true
                 }
                 return
             }
             Sensor.TYPE_GYROSCOPE -> {
-                if (nowMs <= lastGyroMs) return
+                if (lastGyroSensorMs != 0L && sampleMs <= lastGyroSensorMs) return
                 lastGyroX = event.values[0]
                 lastGyroY = event.values[1]
                 lastGyroZ = event.values[2]
-                lastGyroMs = nowMs
+                lastGyroSensorMs = sampleMs
+                lastGyroWallMs = wallNowMs
                 hasGyro = true
                 return
             }
@@ -230,9 +252,10 @@ class GravityMonitor(
         // must not mask a dead gravity stream or integrate a stale non-zero angular rate.
         val magnitudeSquared = lastGx * lastGx + lastGy * lastGy + lastGz * lastGz
         if (!magnitudeSquared.isFinite() || magnitudeSquared < 1e-6f) return
-        lastSensorEventAtMs = nowMs
-        if (nowMs - lastQuatMs > QUAT_MAX_AGE_MS) hasQuat = false
-        if (nowMs - lastGyroMs > GYRO_MAX_AGE_MS) hasGyro = false
+        lastGravitySensorMs = sampleMs
+        lastSensorEventAtMs = wallNowMs
+        if (hasQuat && (wallNowMs - lastQuatWallMs) > QUAT_MAX_AGE_MS) hasQuat = false
+        if (hasGyro && (wallNowMs - lastGyroWallMs) > GYRO_MAX_AGE_MS) hasGyro = false
         val curOrient = currentOrientationProvider()
         val allowRev = allowReversePortraitProvider()
         val switchThresh = switchThresholdProvider()
@@ -258,18 +281,18 @@ class GravityMonitor(
 
         // Wait briefly for the first quaternion sample when a rotation vector sensor is registered
         // so the initial 3D anchor includes full quaternion state.
-        if (hasRotationSensorRegistered && !hasQuat && (nowMs - startedAtMs) < QUAT_WARMUP_MS) {
+        if (hasRotationSensorRegistered && !hasQuat && (wallNowMs - startedAtWallMs) < QUAT_WARMUP_MS) {
             return
         }
 
         // Use the 20 Hz gravity stream as the clock, allowing for normal scheduling jitter.
-        if (lastFeedMs != 0L && (nowMs - lastFeedMs) < MIN_FEED_INTERVAL_MS) {
+        if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < MIN_FEED_INTERVAL_MS) {
             return
         }
-        lastFeedMs = nowMs
+        lastFeedMs = sampleMs
 
         val sample = PoseSample(
-            timestampMs = nowMs,
+            timestampMs = sampleMs,
             gx = lastGx,
             gy = lastGy,
             gz = lastGz,
@@ -297,9 +320,12 @@ class GravityMonitor(
         private const val GYRO_SAMPLE_PERIOD_US = 50_000 // 20 Hz for crisp flat-desk yaw integration
         private const val ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz for 3D quaternion stillness
         private const val MIN_FEED_INTERVAL_MS = 45L
-        private const val GYRO_MAX_AGE_MS = 150L
-        private const val QUAT_MAX_AGE_MS = 300L
+        private const val GYRO_MAX_AGE_MS = 400L
+        private const val QUAT_MAX_AGE_MS = 1_200L
         private const val QUAT_WARMUP_MS = 300L
         private const val SENSOR_STALE_MS = 4_500L
+
+        internal fun resolveSampleTimestampMs(eventTimestampNs: Long, wallFallbackMs: Long): Long =
+            if (eventTimestampNs > 0L) eventTimestampNs / 1_000_000L else wallFallbackMs
     }
 }

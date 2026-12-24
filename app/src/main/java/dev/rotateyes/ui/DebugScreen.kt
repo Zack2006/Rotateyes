@@ -147,7 +147,7 @@ fun DebugDiagnosticScreen(
                         )
                     }
                     Text(
-                        text = "预览仅在本页显示，禁止截屏。离开页面、退至后台、重新抓拍或点击销毁时清除预览。",
+                        text = "预览图显示期间禁止截屏；离开页面、退至后台、重新抓拍或点击销毁时立即清除。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )

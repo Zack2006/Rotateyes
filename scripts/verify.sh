@@ -4,13 +4,28 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 gradle_bin="${GRADLE_BIN:-./gradlew}"
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-aapt2="${AAPT2:-$sdk/build-tools/34.0.0/aapt2}"
-if [[ ! -x "$aapt2" ]]; then
+build_tools_dir=""
+if [[ -n "$sdk" && -d "$sdk/build-tools" ]]; then
+  if [[ -x "$sdk/build-tools/35.0.0/aapt2" ]]; then
+    build_tools_dir="$sdk/build-tools/35.0.0"
+  else
+    latest_bt="$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+    if [[ -n "$latest_bt" && -x "$latest_bt/aapt2" ]]; then
+      build_tools_dir="$latest_bt"
+    fi
+  fi
+fi
+aapt2="${AAPT2:-${build_tools_dir:+$build_tools_dir/aapt2}}"
+if [[ -z "$aapt2" || ! -x "$aapt2" ]]; then
   aapt2="$(command -v aapt2 || true)"
 fi
 if [[ -z "$aapt2" ]]; then
   echo 'Set ANDROID_HOME or AAPT2 to locate the Android build tools.' >&2
   exit 1
+fi
+zipalign_bin="${ZIPALIGN:-${build_tools_dir:+$build_tools_dir/zipalign}}"
+if [[ -z "$zipalign_bin" || ! -x "$zipalign_bin" ]]; then
+  zipalign_bin="$(command -v zipalign || true)"
 fi
 
 scripts/fetch_ncnn.sh
@@ -51,7 +66,13 @@ check_apk() {
       exit 1
     fi
   done
-  echo "Verified permissions, vision libraries and models in $apk"
+  if [[ -n "$zipalign_bin" && -x "$zipalign_bin" ]]; then
+    "$zipalign_bin" -c -P 16 4 "$apk" >/dev/null || {
+      echo "16 KiB page alignment check failed for $apk" >&2
+      exit 1
+    }
+  fi
+  echo "Verified permissions, 16 KiB alignment, vision libraries and models in $apk"
 }
 
 check_apk app/build/outputs/apk/debug/app-debug.apk

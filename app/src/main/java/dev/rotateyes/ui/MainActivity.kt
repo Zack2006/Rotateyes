@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
@@ -92,8 +93,11 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            // Prevent the system recents thumbnail and screen capture from persisting a face frame.
-            if (selectedTab == 1) {
+            val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
+            val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null
+            // Prevent recents thumbnail and screen capture from ever persisting a live face frame,
+            // while still letting users screenshot text-only sensor/score diagnostics for bug reports.
+            if (selectedTab == 1 && hasLiveDebugPreview) {
                 DisposableEffect(window) {
                     val secure = WindowManager.LayoutParams.FLAG_SECURE
                     val alreadySecure = window.attributes.flags and secure != 0

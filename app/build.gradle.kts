@@ -1,8 +1,31 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val localKeystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(envKey: String, propKey: String): String? =
+    providers.environmentVariable(envKey).orNull?.takeIf { it.isNotBlank() }
+        ?: localKeystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = signingProp("ROTATEYES_KEYSTORE_PATH", "storeFile")
+val releaseKeystorePassword = signingProp("ROTATEYES_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingProp("ROTATEYES_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingProp("ROTATEYES_KEY_PASSWORD", "keyPassword")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+    !releaseKeystorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank() &&
+    file(releaseKeystorePath).isFile
 
 android {
     namespace = "dev.rotateyes"
@@ -13,8 +36,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.7.0"
+        versionCode = 13
+        versionName = "0.8.0-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -37,6 +60,20 @@ android {
         noCompress += listOf("tflite", "bin", "param")
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -45,10 +82,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Production builds stay unsigned until the release owner signs them.
-            // Explicit opt-in keeps the minified local sideload workflow available.
-            if (providers.gradleProperty("sideloadWithDebugKey").orNull == "true") {
-                signingConfig = signingConfigs.getByName("debug")
+            // Priority: official release keystore (env or untracked keystore.properties) ->
+            // explicit local debug sideload opt-in -> unsigned APK for open-source verification.
+            when {
+                hasReleaseSigning -> signingConfig = signingConfigs.getByName("release")
+                providers.gradleProperty("sideloadWithDebugKey").orNull == "true" ->
+                    signingConfig = signingConfigs.getByName("debug")
             }
         }
         debug {
