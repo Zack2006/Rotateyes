@@ -17,6 +17,15 @@ add_library(rotateyes_vision SHARED
     jni_bridge.cpp
 )
 
+# Override AGP's trailing -O2 and hide non-JNI symbols so static ncnn/OpenMP/libc++ internals stay private
+target_compile_options(rotateyes_vision PRIVATE
+    -O3
+    -ffunction-sections
+    -fdata-sections
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+)
+
 target_link_libraries(rotateyes_vision
     PRIVATE
         ncnn
@@ -24,8 +33,9 @@ target_link_libraries(rotateyes_vision
         log
 )
 
-# Android 15/16 16 KB ELF page-size alignment + dead-code stripping
+# Android 15/16 16 KB ELF page-size alignment + dead-code stripping + private static deps
 target_link_options(rotateyes_vision PRIVATE
     "-Wl,-z,max-page-size=16384"
     "-Wl,--gc-sections"
+    "-Wl,--exclude-libs,ALL"
 )

@@ -1,5 +1,33 @@
 # 更新日志
 
+## 0.8.7-beta · 2026-12-25
+
+基于 `0.8.6-beta` 迭代，版本码升至 **20**（沿用同一永久 RSA-4096 正式签名密钥，支持直接覆盖升级）。
+
+### 根治「按应用自定义方向规则」不生效
+- **修复自 `v0.4.1` 遗留的无障碍服务元数据键名拼写缺陷**：`AndroidManifest.xml` 中误写为 `android.accessibilityservice.accessibilityservice`，导致 Android 系统忽略 `@xml/launcher_guard_accessibility`、将事件掩码置为 `0`，服务虽显示“运行中”却长期收不到任何前台窗口切换事件。现已更正为标准 `android.accessibilityservice`（`AccessibilityService.SERVICE_META_DATA`），并移除压制系统事件的 `flagDefault`，补齐 `onServiceConnected()` 运行时自检兜底与 `AccessibilityManifestContractTest` + `verify.sh` APK 元数据门禁。
+- **修复 Release 混淆与切应用追踪盲区**：在 `proguard-rules.pro` 中保留 `OverlayRotationController$OrientationOverlayView` 类名并同步 `LauncherGuardAccessibilityService` 过滤键；允许从 Rotateyes 自身直接切向已配置规则应用的内容事件立即触发规则；补齐 `$` 内部类规范化、澎湃 OS 桌面焦点识别与受限时钟域延迟校验。
+- **修复固定方向跨规则切换与权限提示**：修复全局模式下由「固定方向」直接切向「听 Rotateyes」未即时撤下固定悬浮窗的问题，修复 `RULES` 待命态误锁多任务为自然方向及系统锁定写入顺序；应用规则页与真机诊断页补齐「悬浮窗权限」实时核验，并在诊断页直接展示无障碍服务实时收到的原始窗口事件计数与切应用链路轨迹。
+
+### 「实时状态通知」开关绝对强控（默认关闭，关即彻底隐藏）
+- **双通知 ID 与 `IMPORTANCE_NONE` 静默保活通道彻底隔离**：关闭「实时状态通知」（新装默认关闭）后，前台服务仅绑定 `IMPORTANCE_NONE` + `VISIBILITY_SECRET` 的专用静默通道与独立通知 ID（`1004`），自动清理历史残留 `CHANNEL_MINIMAL` 通道与全部可见状态通知（`1003` / `1001`），在通知栏与锁屏真正做到零常驻卡片；开启开关后才显示实时状态卡片并随服务常驻，再次关闭立即清除。
+
+### 重构「真机诊断」页面布局
+- **紧凑分层卡片排版**：重构状态总览、系统控屏、传感器姿态、应用规则与最近窗口诊断、模型四向打分及手动抓拍区域，解决信息堆叠杂乱与错位；将系统设置与控屏后端读取移至后台线程（`Dispatchers.IO`），预览图缓存并仅在展示实时人脸画面时动态隔离 `FLAG_SECURE`，旋转屏幕不再误取消正在进行的诊断抓拍。
+
+### 全链路零妥协提效、提速与降耗
+- **原生 C++ 与离线视觉推理提速降耗**：
+  - `CMakeLists.txt` 强制目标级 `-O3 -ffunction-sections -fdata-sections -fvisibility=hidden` 与 `--exclude-libs,ALL`，剥离冗余导出符号（`librotateyes_vision.so` 仅保留 5 个 JNI 入口）；移除会污染 JVM/UI 线程亲和性的 `set_cpu_powersave(2)`，改用 `openmp_blocktime = 2` 降低单次推理后大核空转耗电。
+  - YuNet 预缓存输入输出 Blob 索引，并启用 **bbox / 关键点惰性提取**——仅当锚点得分越过阈值时才计算边界框与 5 点关键点（每次四向扫描中约 3/4 无脸方向直接跳过后半段头部计算）；`LiteRtAnatomyVerifier` 改用平铺 Direct `ByteBuffer` 一次整块拷贝替代 1,796 次逐行 JNI 读取，服务停止及 `onTrimMemory` 时自动释放闲置视觉引擎内存；关闭 `[0.35, 0.42)` FaceMesh 反 180° 校验盲区，极暗短路阈值精准定在 `1.2/255`（仅跳过被遮挡镜头，零暗光精度折损）；全链路缓冲区使用防编译器优化删除的 `secureZero` 退出即清零。
+- **Camera2 更短亮灯与零冗余帧**：修复自动曝光收敛帧计数差一问题（AE 收敛后第 2 帧即抓即关，减少 1–2 帧采集耗时与绿点停留）；抓拍显式关闭电子防抖（EIS）消除帧缓冲延迟并保住完整广角视场；按需直接关闭相机设备加速释放，缓存前摄列表减少 Binder 往返。
+- **传感器热路径零 GC 分配与低唤醒**：`MotionSettlementTracker` 与 `GravityMonitor` 改用原地复用槽位与基础类型热路径（亮屏常驻每秒 0 次堆对象分配），四元数与采样门控前置到姿态数学计算之前；`ScreenStateMonitor` 解锁探测改用阶梯退避（8 次替代 50 次高频轮询），看门狗合并系统电源/锁屏 IPC 并调整至 5 秒；`RULES` 待命进多任务时主动停传感器。
+- **Compose 渲染与包体优化**：提取 `MasterControlCard` 隔离高频状态重组；移除庞大的 `material-icons-extended` 改用按需矢量图标与多语言资源裁剪，Release APK 体积缩减约 876 KiB（`20.62 MiB → 19.77 MiB`），补齐深色启动主题与无障碍语义；删除历史废弃的旧枚举与死代码。
+
+### 验证结果
+- **243 项 JVM 单元测试**（22 个测试集）全量通过，**Android Lint 0 错误 / 0 代码警告**，**C++ ASan/UBSan 零内存错误**，Debug / Release 双包均通过严格 7 权限审计、无障碍元数据校验与 16 KiB 页对齐校验。
+
+---
+
 ## 0.8.6-beta · 2026-12-25
 
 基于 `0.8.5-beta` 迭代，版本码升至 **19**（沿用同一永久 RSA-4096 正式签名密钥，支持直接覆盖升级）。

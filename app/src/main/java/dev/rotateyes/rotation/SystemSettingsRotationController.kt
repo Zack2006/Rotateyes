@@ -122,6 +122,11 @@ class SystemSettingsRotationController internal constructor(
         if (actual == desiredOrientation) hasPulsedForTarget = false
     }
 
+    /** Re-arm pulse when a configured app transitions to a new Activity (e.g. Splash -> Game). */
+    internal fun resetPulseForNewWindow() {
+        hasPulsedForTarget = false
+    }
+
     private fun lock(orientation: ScreenOrientation, live: SystemRotationSnapshot) {
         val target = orientation.surfaceRotation
         val changed = desiredOrientation != orientation || passThroughActive
@@ -231,9 +236,16 @@ class SystemSettingsRotationController internal constructor(
         clearControl()
         if (saved == null || !settings.canWrite()) return
         // Restore both values, including when yielding to a whitelisted app or in dim light.
-        // Restore the lock direction after AUTO so a transition cannot leave our target behind.
-        saved.accelerometerRotation?.let(settings::writeAuto)
-        saved.userRotation?.let(settings::writeRotation)
+        // When restoring a locked snapshot (AUTO=0), pre-write USER_ROTATION before disabling AUTO
+        // so WindowManager never briefly observes a stale direction, then re-confirm after AUTO=0.
+        if (saved.accelerometerRotation == 0) {
+            saved.userRotation?.let(settings::writeRotation)
+            settings.writeAuto(0)
+            saved.userRotation?.let(settings::writeRotation)
+        } else {
+            saved.accelerometerRotation?.let(settings::writeAuto)
+            saved.userRotation?.let(settings::writeRotation)
+        }
     }
 
     override fun release() = yieldToSystem()

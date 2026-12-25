@@ -8,26 +8,32 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.floor
 import kotlin.random.Random
 
 class LiteRtFrameBuffersTest {
     @Test
     fun blazeClearsEveryAnchorOncePerDirtyFrame() {
         val buffers = FrameBuffers(2)
-        val scores = Array(896) { floatArrayOf(1f) }
-        val regressions = Array(896) { FloatArray(16) { Float.NaN } }
+        val scores = ByteBuffer.allocateDirect(896 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val regressions = ByteBuffer.allocateDirect(896 * 16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (i in 0 until 896) scores.put(i, 1f)
+        for (i in 0 until 896 * 16) regressions.put(i, Float.NaN)
         val input = buffers.stageBlaze(ByteArray(12), 2, 2, 1f, 0f, 0f)
         buffers.clearBlaze(scores, regressions)
         assertTrue(input.all { it == 0f })
-        assertTrue(scores.all { it.single() == 0f })
-        assertTrue(regressions.all { row -> row.all { it == 0f } })
+        assertTrue((0 until 896).all { scores.get(it) == 0f })
+        assertTrue((0 until 896 * 16).all { regressions.get(it) == 0f })
 
-        regressions.last()[15] = 1f
+        val lastRegIdx = 896 * 16 - 1
+        regressions.put(lastRegIdx, 1f)
         buffers.clearBlaze(scores, regressions)
-        assertEquals(1f, regressions.last()[15], 0f)
+        assertEquals(1f, regressions.get(lastRegIdx), 0f)
         buffers.stageBlaze(ByteArray(12), 2, 2, 1f, 0f, 0f)
         buffers.clearBlaze(scores, regressions)
-        assertEquals(0f, regressions.last()[15], 0f)
+        assertEquals(0f, regressions.get(lastRegIdx), 0f)
     }
 
     @Test
@@ -46,7 +52,7 @@ class LiteRtFrameBuffersTest {
         points[2] = 3f
         buffers.clearMesh(points, flag, auxiliary)
         assertEquals(3f, points[2], 0f)
-        val failure = runCatching { buffers.stageMesh(ByteArray(3) { 1 }, 2, 2, 1f, -0.5f, -0.5f) }
+        val failure = runCatching { buffers.stageMesh(ByteArray(3) { 1 }, 2, 2, 1f, 0f, 0f) }
         assertTrue(failure.exceptionOrNull() is IndexOutOfBoundsException)
         buffers.clearMesh(points, flag, auxiliary)
         assertTrue(input.all { it == 0f })
@@ -72,8 +78,8 @@ class LiteRtFrameBuffersTest {
             val padY = (side - h) * 0.5f
             val scale = side / 128f
             val expected = FloatArray(128 * 128 * 3) { i ->
-                val x = ((i / 3 % 128 + 0.5f) * scale - padX).toInt()
-                val y = ((i / 3 / 128 + 0.5f) * scale - padY).toInt()
+                val x = floor((i / 3 % 128 + 0.5f) * scale - padX).toInt()
+                val y = floor((i / 3 / 128 + 0.5f) * scale - padY).toInt()
                 val value = if (x in 0 until w && y in 0 until h) {
                     rgba[(y * w + x) * 4 + i % 3].toInt() and 255
                 } else 0
@@ -85,8 +91,8 @@ class LiteRtFrameBuffersTest {
                 val left = w * 0.35f - 128f * step
                 val top = h * 0.55f - 128f * step
                 val crop = FloatArray(256 * 256 * 3) { i ->
-                    val x = (left + (i / 3 % 256 + 0.5f) * step + 0.5f).toInt()
-                    val y = (top + (i / 3 / 256 + 0.5f) * step + 0.5f).toInt()
+                    val x = floor(left + (i / 3 % 256 + 0.5f) * step).toInt()
+                    val y = floor(top + (i / 3 / 256 + 0.5f) * step).toInt()
                     if (x in 0 until w && y in 0 until h) {
                         (rgba[(y * w + x) * 4 + i % 3].toInt() and 255) / 255f
                     } else 0f

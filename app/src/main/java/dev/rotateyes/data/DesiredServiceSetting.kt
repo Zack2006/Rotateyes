@@ -59,6 +59,11 @@ internal class DesiredServiceSetting(
                         return@launch
                     }
                     delay(250L shl attempt)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    writer = null
+                    onFailure()
+                    return@launch
                 }
             }
         }

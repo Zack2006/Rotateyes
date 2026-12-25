@@ -131,7 +131,9 @@ object CoordinateMapper {
         hasAnatomyVerifier: Boolean,
         minFusedScore: Float = 0.50f,
         minOppositeMargin: Float = 0.08f,
-        partialFaceMode: Boolean = false
+        partialFaceMode: Boolean = false,
+        confirmMaxRollDeg: Float = 35f,
+        deadzoneMaxRollDeg: Float = 55f
     ): Pair<FourWayCandidate?, ProbeOutcome> {
         if (candidates.isEmpty()) {
             return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
@@ -197,8 +199,12 @@ object CoordinateMapper {
 
         val effectiveDetection = winner.detection ?: synthesizeDetectionFromAnatomy(winner.anatomy!!, winCard.fusedScore)
         val effectiveRoll = winner.rollEvaluation?.residualRollDeg ?: winCard.rollDeg ?: 0f
+        val absEffectiveRoll = abs(effectiveRoll)
+        val inRollDeadzone = winner.rollEvaluation?.verdict == RollVerdict.DEADZONE ||
+            (winner.rollEvaluation == null && winCard.rollDeg != null &&
+                absEffectiveRoll > confirmMaxRollDeg && absEffectiveRoll <= deadzoneMaxRollDeg)
 
-        if (winner.rollEvaluation?.verdict == RollVerdict.DEADZONE) {
+        if (inRollDeadzone) {
             return winner to ProbeOutcome.InRollDeadzone(
                 candidateOrientation = winCard.orientation,
                 detection = effectiveDetection,
@@ -247,6 +253,59 @@ object CoordinateMapper {
         )
     }
 
+    /** Reusable zero-allocation output container for the 20 Hz sensor hot path. */
+    internal class MutableGravityReading {
+        var isFlat: Boolean = true
+        var continuousCcwDeg: Float = Float.NaN
+        var proposedOrientation: ScreenOrientation? = null
+    }
+
+    /**
+     * Allocation-free gravity orientation solver writing directly into [out].
+     */
+    internal fun computeGravityOrientationInto(
+        gx: Float,
+        gy: Float,
+        gz: Float,
+        currentOrientation: ScreenOrientation,
+        allowReversePortrait: Boolean,
+        out: MutableGravityReading,
+        switchThresholdDeg: Float = 55f,
+        flatZRatio: Float = 0.88f
+    ) {
+        val mag = sqrt(gx * gx + gy * gy + gz * gz)
+        if (!mag.isFinite() || mag < 1e-3f || abs(gz) / mag > flatZRatio) {
+            out.isFlat = true
+            out.continuousCcwDeg = Float.NaN
+            out.proposedOrientation = null
+            return
+        }
+
+        val rawDeg = Math.toDegrees(atan2(gx.toDouble(), gy.toDouble())).toFloat()
+        val alphaCcw = ((rawDeg % 360f) + 360f) % 360f
+        out.isFlat = false
+        out.continuousCcwDeg = alphaCcw
+
+        val distFromCurrent = ScreenOrientation.angularDistance(alphaCcw, currentOrientation.degrees.toFloat())
+        if (distFromCurrent < switchThresholdDeg) {
+            out.proposedOrientation = currentOrientation
+            return
+        }
+
+        val maxSnapDist = (90f - switchThresholdDeg).coerceIn(15f, 45f)
+        var proposed = currentOrientation
+        var bestDist = Float.POSITIVE_INFINITY
+        for (candidate in GRAVITY_CANDIDATES) {
+            if (!allowReversePortrait && candidate == ScreenOrientation.REVERSE_PORTRAIT) continue
+            val distance = ScreenOrientation.angularDistance(alphaCcw, candidate.degrees.toFloat())
+            if (distance <= maxSnapDist && distance < bestDist) {
+                proposed = candidate
+                bestDist = distance
+            }
+        }
+        out.proposedOrientation = proposed
+    }
+
     /**
      * Converts Android accelerometer/gravity vector (m/s^2, +X right, +Y top, +Z out of screen)
      * into a target [ScreenOrientation] with flat-surface guard and hysteresis.
@@ -260,42 +319,21 @@ object CoordinateMapper {
         switchThresholdDeg: Float = 55f,
         flatZRatio: Float = 0.88f
     ): GravityReading {
-        val mag = sqrt(gx * gx + gy * gy + gz * gz)
-        if (!mag.isFinite() || mag < 1e-3f) {
-            return GravityReading(isFlat = true, continuousCcwDeg = null, proposedOrientation = null)
-        }
-        if (abs(gz) / mag > flatZRatio) {
-            return GravityReading(isFlat = true, continuousCcwDeg = null, proposedOrientation = null)
-        }
-
-        val rawDeg = Math.toDegrees(atan2(gx.toDouble(), gy.toDouble())).toFloat()
-        val alphaCcw = ((rawDeg % 360f) + 360f) % 360f
-
-        val distFromCurrent = ScreenOrientation.angularDistance(alphaCcw, currentOrientation.degrees.toFloat())
-        if (distFromCurrent < switchThresholdDeg) {
-            return GravityReading(
-                isFlat = false,
-                continuousCcwDeg = alphaCcw,
-                proposedOrientation = currentOrientation
-            )
-        }
-
-        val maxSnapDist = (90f - switchThresholdDeg).coerceIn(15f, 45f)
-        // Preserve tie ordering without allocating a candidate list on every sensor event.
-        var proposed = currentOrientation
-        var bestDist = Float.POSITIVE_INFINITY
-        for (candidate in GRAVITY_CANDIDATES) {
-            if (!allowReversePortrait && candidate == ScreenOrientation.REVERSE_PORTRAIT) continue
-            val distance = ScreenOrientation.angularDistance(alphaCcw, candidate.degrees.toFloat())
-            if (distance <= maxSnapDist && distance < bestDist) {
-                proposed = candidate
-                bestDist = distance
-            }
-        }
+        val scratch = MutableGravityReading()
+        computeGravityOrientationInto(
+            gx = gx,
+            gy = gy,
+            gz = gz,
+            currentOrientation = currentOrientation,
+            allowReversePortrait = allowReversePortrait,
+            out = scratch,
+            switchThresholdDeg = switchThresholdDeg,
+            flatZRatio = flatZRatio
+        )
         return GravityReading(
-            isFlat = false,
-            continuousCcwDeg = alphaCcw,
-            proposedOrientation = proposed
+            isFlat = scratch.isFlat,
+            continuousCcwDeg = if (scratch.continuousCcwDeg.isNaN()) null else scratch.continuousCcwDeg,
+            proposedOrientation = scratch.proposedOrientation
         )
     }
 

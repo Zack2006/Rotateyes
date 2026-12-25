@@ -192,4 +192,49 @@ class ForegroundWindowTrackerTest {
         }
         assertEquals(WindowCategory.NORMAL_APP, report(game, "NewActivity", 2))
     }
+
+    @Test
+    fun ownAppComposeViewsAcceptedOwnOverlayIgnoredAndDirectGameContentAllowed() {
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "GameActivity", 10))
+        // Overlay view and trampoline must never displace the active game.
+        assertNull(report(own, "dev.rotateyes.rotation.OrientationOverlayView", 11))
+        assertNull(report(own, "android.view.View", 11))
+        assertNull(report(own, "dev.rotateyes.service.ForegroundTrampolineActivity", 11))
+        // Returning to Rotateyes Compose root (FrameLayout) MUST release the fixed game!
+        assertEquals(WindowCategory.NORMAL_APP, report(own, "android.widget.FrameLayout", 12))
+        // Direct jump from Rotateyes to a configured game via CONTENT must be accepted.
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "SurfaceView", 13, WindowSignal.CONTENT))
+    }
+
+    @Test
+    fun hyperOsHomeFocusViewsAndClockDomainJumpsNeverWedgeTracker() {
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "GameActivity", 10, time = 1_700_000_000_000L))
+        // Normal ImageView focus on launcher is still ignored.
+        assertNull(report(home, "android.widget.ImageView", 1, WindowSignal.FOCUS, time = 1_700_000_000_100L))
+        // HyperOS CellLayout focus restores HOME_DESKTOP, even after a wall-clock -> uptime clock-domain jump.
+        assertEquals(
+            WindowCategory.HOME_DESKTOP,
+            report(home, "com.miui.home.launcher.CellLayout", 1, WindowSignal.FOCUS, time = 50_000L)
+        )
+        assertEquals(
+            WindowCategory.NORMAL_APP,
+            report(game, "GameActivity", 10, WindowSignal.STATE, time = 50_100L)
+        )
+    }
+
+    @Test
+    fun obfuscatedOverlayViewClassNameNeverDisplacesConfiguredGame() {
+        val minifiedTracker = ForegroundWindowTracker(own, main, overlayViewClass = "p0.a")
+        assertEquals(
+            WindowCategory.NORMAL_APP,
+            minifiedTracker.accept(WindowSignal.STATE, 100L, 10, game, "GameActivity", setOf(home), rules) { "" }
+        )
+        assertNull(
+            minifiedTracker.accept(WindowSignal.STATE, 101L, 11, own, "p0.a", setOf(home), rules) { "" }
+        )
+        assertEquals(
+            WindowCategory.NORMAL_APP,
+            minifiedTracker.accept(WindowSignal.STATE, 102L, 12, own, "android.widget.FrameLayout", setOf(home), rules) { "" }
+        )
+    }
 }

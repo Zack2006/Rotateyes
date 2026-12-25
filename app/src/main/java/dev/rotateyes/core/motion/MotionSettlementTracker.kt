@@ -104,27 +104,50 @@ data class SettlementConfig(
 class MotionSettlementTracker(
     private val configProvider: () -> SettlementConfig = { SettlementConfig() }
 ) {
-    private data class SmoothedPose(
-        val ugx: Float,
-        val ugy: Float,
-        val ugz: Float,
-        val qx: Float,
-        val qy: Float,
-        val qz: Float,
-        val qw: Float,
-        val hasQuaternion: Boolean
+    private class PoseSlot(
+        var ugx: Float = 0f,
+        var ugy: Float = 1f,
+        var ugz: Float = 0f,
+        var qx: Float = 0f,
+        var qy: Float = 0f,
+        var qz: Float = 0f,
+        var qw: Float = 1f,
+        var hasQuaternion: Boolean = false
     ) {
         // Pitch is only reported at settlement, never needed while filtering live samples.
         val pitchDeg: Float get() = (asin(ugz.toDouble()) * 180.0 / PI).toFloat()
+
+        fun copyFrom(other: PoseSlot) {
+            ugx = other.ugx
+            ugy = other.ugy
+            ugz = other.ugz
+            qx = other.qx
+            qy = other.qy
+            qz = other.qz
+            qw = other.qw
+            hasQuaternion = other.hasQuaternion
+        }
+
+        fun copyQuatFrom(other: PoseSlot) {
+            qx = other.qx
+            qy = other.qy
+            qz = other.qz
+            qw = other.qw
+            hasQuaternion = other.hasQuaternion
+        }
     }
 
-    private var smoothedPose: SmoothedPose? = null
+    private val prevPose = PoseSlot()
+    private val currPose = PoseSlot()
+    private val rawPose = PoseSlot()
+    private val anchorPose = PoseSlot()
+    private val quietStartPose = PoseSlot()
+    private var hasSmoothedPose: Boolean = false
+    private var hasAnchorPose: Boolean = false
+    private var hasQuietStartPose: Boolean = false
     private var prevTimestampMs: Long = 0L
 
-    private var anchorPose: SmoothedPose? = null
     private var anchorGravityBucket: ScreenOrientation? = null
-
-    private var quietStartPose: SmoothedPose? = null
     private var quietStartMs: Long = 0L
     private var quietMaxSpeedDegPerSec: Float = 0f
 
@@ -138,8 +161,6 @@ class MotionSettlementTracker(
 
     private val pitchNudgeDetector = PitchNudgeDetector()
 
-    // Remember the latest settled pose so acknowledgeAnchor() locks onto the exact pose that was probed
-    private var latestSmoothedPose: SmoothedPose? = null
     private var latestGravityBucket: ScreenOrientation? = null
 
     @Volatile
@@ -158,11 +179,11 @@ class MotionSettlementTracker(
         get() = latestGravityBucket
 
     fun reset() {
-        smoothedPose = null
+        hasSmoothedPose = false
+        hasAnchorPose = false
+        hasQuietStartPose = false
         prevTimestampMs = 0L
-        anchorPose = null
         anchorGravityBucket = null
-        quietStartPose = null
         quietStartMs = 0L
         quietMaxSpeedDegPerSec = 0f
         integratedYawDeg = 0f
@@ -172,7 +193,6 @@ class MotionSettlementTracker(
         peakExcursionDeg = 0f
         settledEmittedForCurrentRest = false
         pitchNudgeDetector.reset()
-        latestSmoothedPose = null
         latestGravityBucket = null
         lastObservedDelta3DDeg = 0f
         lastObservedYawDeg = 0f
@@ -184,8 +204,9 @@ class MotionSettlementTracker(
      * preventing repeated probes while still.
      */
     fun acknowledgeAnchor() {
-        val current = latestSmoothedPose ?: return
-        anchorPose = current
+        if (!hasSmoothedPose) return
+        anchorPose.copyFrom(currPose)
+        hasAnchorPose = true
         anchorGravityBucket = latestGravityBucket
         peakExcursionDeg = 0f
         integratedYawDeg = 0f
@@ -193,7 +214,8 @@ class MotionSettlementTracker(
         quietMaxSpeedDegPerSec = 0f
         lastObservedYawDeg = 0f
         if (!inMotionEpisode) {
-            quietStartPose = current
+            quietStartPose.copyFrom(currPose)
+            hasQuietStartPose = true
             settledEmittedForCurrentRest = true
         }
     }
@@ -216,23 +238,57 @@ class MotionSettlementTracker(
     }
 
     /** The sensor monitor has already computed this sample's reading for early tilt pre-lock. */
-    internal fun onSample(sample: PoseSample, gravityReading: GravityReading): MotionEvent? {
-        val prev = smoothedPose
+    internal fun onSample(sample: PoseSample, gravityReading: GravityReading): MotionEvent? = onRawSample(
+        timestampMs = sample.timestampMs,
+        gx = sample.gx,
+        gy = sample.gy,
+        gz = sample.gz,
+        qx = sample.qx,
+        qy = sample.qy,
+        qz = sample.qz,
+        qw = sample.qw,
+        hasQuaternion = sample.hasQuaternion,
+        gyroXRadPerSec = sample.gyroXRadPerSec,
+        gyroYRadPerSec = sample.gyroYRadPerSec,
+        gyroZRadPerSec = sample.gyroZRadPerSec,
+        hasGyroscope = sample.hasGyroscope,
+        proposedOrientation = gravityReading.proposedOrientation
+    )
+
+    /** Zero-allocation primitive hot path driven by [dev.rotateyes.sensor.GravityMonitor]. */
+    internal fun onRawSample(
+        timestampMs: Long,
+        gx: Float,
+        gy: Float,
+        gz: Float,
+        qx: Float,
+        qy: Float,
+        qz: Float,
+        qw: Float,
+        hasQuaternion: Boolean,
+        gyroXRadPerSec: Float,
+        gyroYRadPerSec: Float,
+        gyroZRadPerSec: Float,
+        hasGyroscope: Boolean,
+        proposedOrientation: ScreenOrientation?
+    ): MotionEvent? {
         // Do not let invalid samples poison the filter or overwrite the anchor's gravity bucket.
-        if (prev != null && sample.timestampMs <= prevTimestampMs) return null
-        val rawNorm = normalizeSample(sample) ?: return null
+        if (hasSmoothedPose && timestampMs <= prevTimestampMs) return null
+        if (!normalizeIntoRaw(gx, gy, gz, qx, qy, qz, qw, hasQuaternion)) return null
         val cfg = configProvider()
-        val currentBucket = gravityReading.proposedOrientation
+        val currentBucket = proposedOrientation
         latestGravityBucket = currentBucket
 
-        if (prev == null) {
-            smoothedPose = rawNorm
-            latestSmoothedPose = rawNorm
-            prevTimestampMs = sample.timestampMs
-            anchorPose = rawNorm
+        if (!hasSmoothedPose) {
+            currPose.copyFrom(rawPose)
+            hasSmoothedPose = true
+            prevTimestampMs = timestampMs
+            anchorPose.copyFrom(rawPose)
+            hasAnchorPose = true
             anchorGravityBucket = currentBucket
-            quietStartPose = rawNorm
-            quietStartMs = sample.timestampMs
+            quietStartPose.copyFrom(rawPose)
+            hasQuietStartPose = true
+            quietStartMs = timestampMs
             quietMaxSpeedDegPerSec = 0f
             integratedYawDeg = 0f
             quietIntegratedYawDeg = 0f
@@ -240,38 +296,37 @@ class MotionSettlementTracker(
             motionEpisodeStartMs = 0L
             peakExcursionDeg = 0f
             settledEmittedForCurrentRest = false
-            lastObservedIsFlat = abs(rawNorm.ugz) >= cfg.faceUpFlatZRatio
+            lastObservedIsFlat = abs(rawPose.ugz) >= cfg.faceUpFlatZRatio
             return null
         }
 
-        val dtMs = sample.timestampMs - prevTimestampMs
-        prevTimestampMs = sample.timestampMs
+        val dtMs = timestampMs - prevTimestampMs
+        prevTimestampMs = timestampMs
 
-        val next = smoothPose(prev, rawNorm, dtMs)
-        smoothedPose = next
-        latestSmoothedPose = next
-        lastObservedIsFlat = abs(next.ugz) >= cfg.faceUpFlatZRatio
+        prevPose.copyFrom(currPose)
+        smoothIntoCurr(prevPose, rawPose, dtMs)
+        lastObservedIsFlat = abs(currPose.ugz) >= cfg.faceUpFlatZRatio
 
         // Critical fix: if the rotation-vector quaternion sensor finished warming up AFTER the
         // initial gravity-only anchor was created, immediately upgrade anchor & quietStart so
         // flat-desk quaternion rotations are never permanently stuck comparing gravity-only (0°)!
-        var anchor = anchorPose ?: next.also {
-            anchorPose = it
+        if (!hasAnchorPose) {
+            anchorPose.copyFrom(currPose)
+            hasAnchorPose = true
             anchorGravityBucket = currentBucket
         }
-        var qStart = quietStartPose ?: next.also {
-            quietStartPose = it
-            quietStartMs = sample.timestampMs
+        if (!hasQuietStartPose) {
+            quietStartPose.copyFrom(currPose)
+            hasQuietStartPose = true
+            quietStartMs = timestampMs
         }
-        if (!anchor.hasQuaternion && next.hasQuaternion) {
+        if (!anchorPose.hasQuaternion && currPose.hasQuaternion) {
             // Preserve gravity/pitch displacement accumulated while the quaternion warmed up.
-            anchor = anchor.copy(qx = next.qx, qy = next.qy, qz = next.qz, qw = next.qw, hasQuaternion = true)
-            anchorPose = anchor
+            anchorPose.copyQuatFrom(currPose)
         }
-        if (!qStart.hasQuaternion && next.hasQuaternion) {
-            qStart = next
-            quietStartPose = next
-            quietStartMs = sample.timestampMs
+        if (!quietStartPose.hasQuaternion && currPose.hasQuaternion) {
+            quietStartPose.copyFrom(currPose)
+            quietStartMs = timestampMs
         }
 
         val dtSec = (dtMs.coerceAtLeast(1L)) / 1000f
@@ -280,35 +335,37 @@ class MotionSettlementTracker(
         // 1) Deliberate "把手机顶一下" pitch-axis nod detection (fires immediately across ALL tiers)
         // 2) Horizontal-plane yaw integration around Earth's vertical axis (flat-desk & overhead spins)
         var gyroSpeedDegPerSec = 0f
-        if (sample.hasGyroscope && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
-            val wx = sample.gyroXRadPerSec
-            val wy = sample.gyroYRadPerSec
-            val wz = sample.gyroZRadPerSec
+        if (hasGyroscope && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
+            val wx = gyroXRadPerSec
+            val wy = gyroYRadPerSec
+            val wz = gyroZRadPerSec
             if (cfg.pitchNudge.enabled) {
                 val wxDeg = (wx * RAD_TO_DEG).toFloat()
                 val wyDeg = (wy * RAD_TO_DEG).toFloat()
                 val wzDeg = (wz * RAD_TO_DEG).toFloat()
                 val nudge = pitchNudgeDetector.onSample(
-                    timestampMs = sample.timestampMs,
+                    timestampMs = timestampMs,
                     dtSec = dtSec,
                     wxDegPerSec = wxDeg,
                     wyDegPerSec = wyDeg,
                     wzDegPerSec = wzDeg,
-                    ugx = next.ugx,
-                    ugy = next.ugy,
+                    ugx = currPose.ugx,
+                    ugy = currPose.ugy,
                     cfg = cfg.pitchNudge
                 )
                 if (nudge != null) {
-                    val isFaceUpFlat = next.ugz >= cfg.faceUpFlatZRatio
-                    val isFaceDownFlat = next.ugz <= cfg.faceDownFlatZRatio
-                    val isBedPosture = next.ugz <= cfg.bedPostureZRatio
+                    val isFaceUpFlat = currPose.ugz >= cfg.faceUpFlatZRatio
+                    val isFaceDownFlat = currPose.ugz <= cfg.faceDownFlatZRatio
+                    val isBedPosture = currPose.ugz <= cfg.bedPostureZRatio
                     inMotionEpisode = false
                     motionEpisodeStartMs = 0L
                     settledEmittedForCurrentRest = true
-                    anchorPose = next
+                    anchorPose.copyFrom(currPose)
+                    hasAnchorPose = true
                     anchorGravityBucket = currentBucket
-                    quietStartMs = sample.timestampMs
-                    quietStartPose = next
+                    quietStartMs = timestampMs
+                    quietStartPose.copyFrom(currPose)
+                    hasQuietStartPose = true
                     quietMaxSpeedDegPerSec = 0f
                     peakExcursionDeg = 0f
                     integratedYawDeg = 0f
@@ -331,7 +388,7 @@ class MotionSettlementTracker(
             if (gyroMagDeg.isFinite() && gyroMagDeg >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
                 gyroSpeedDegPerSec = gyroMagDeg
             }
-            val yawRateDeg = ((wx * next.ugx + wy * next.ugy + wz * next.ugz) * RAD_TO_DEG).toFloat()
+            val yawRateDeg = ((wx * currPose.ugx + wy * currPose.ugy + wz * currPose.ugz) * RAD_TO_DEG).toFloat()
             if (yawRateDeg.isFinite() && abs(yawRateDeg) >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
                 val stepYawDeg = yawRateDeg * dtSec
                 integratedYawDeg += stepYawDeg
@@ -342,15 +399,11 @@ class MotionSettlementTracker(
             pitchNudgeDetector.reset()
         }
 
-        val poseStepAngleDeg = angularDistance3DDeg(prev, next)
+        val poseStepAngleDeg = angularDistance3DDeg(prevPose, currPose)
         val poseSpeedDegPerSec = poseStepAngleDeg / dtSec
-        val poseDeltaFromAnchor = if (anchor === prev) poseStepAngleDeg else angularDistance3DDeg(anchor, next)
-        val poseRawDeltaFromAnchor = angularDistance3DDeg(anchor, rawNorm)
-        val poseDriftFromQuietStart = when {
-            qStart === anchor -> poseDeltaFromAnchor
-            qStart === prev -> poseStepAngleDeg
-            else -> angularDistance3DDeg(qStart, next)
-        }
+        val poseDeltaFromAnchor = angularDistance3DDeg(anchorPose, currPose)
+        val poseRawDeltaFromAnchor = angularDistance3DDeg(anchorPose, rawPose)
+        val poseDriftFromQuietStart = angularDistance3DDeg(quietStartPose, currPose)
 
         val speedDegPerSec = max(poseSpeedDegPerSec, gyroSpeedDegPerSec)
         val deltaFromAnchor = max(poseDeltaFromAnchor, abs(integratedYawDeg))
@@ -365,7 +418,7 @@ class MotionSettlementTracker(
         // ultra-slow stationary MEMS gyro bias (<2.5°/s throughout) is absorbed, never a real turn!
         quietMaxSpeedDegPerSec = max(quietMaxSpeedDegPerSec, speedDegPerSec)
 
-        val quietElapsedSoFarMs = (sample.timestampMs - quietStartMs).coerceAtLeast(0L)
+        val quietElapsedSoFarMs = (timestampMs - quietStartMs).coerceAtLeast(0L)
         val isSlowGyroBiasDrift = !inMotionEpisode &&
             !bucketChanged &&
             abs(quietIntegratedYawDeg) < 1.0f &&
@@ -375,12 +428,12 @@ class MotionSettlementTracker(
             (driftFromQuietStart / (quietElapsedSoFarMs / 1000f)) < GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC
 
         if (isSlowGyroBiasDrift) {
-            quietStartMs = sample.timestampMs
-            quietStartPose = next
+            quietStartMs = timestampMs
+            quietStartPose.copyFrom(currPose)
             quietMaxSpeedDegPerSec = 0f
             quietIntegratedYawDeg = 0f
             if (settledEmittedForCurrentRest || peakExcursionDeg < cfg.motionEpisodeStartDeg) {
-                anchorPose = next
+                anchorPose.copyFrom(currPose)
                 anchorGravityBucket = currentBucket
                 peakExcursionDeg = 0f
                 integratedYawDeg = 0f
@@ -398,13 +451,13 @@ class MotionSettlementTracker(
         // nudging the quiet window, settle cleanly once maxMotionHoldMs elapses and active spin subsides.
         val holdCapExceeded = inMotionEpisode &&
             !settledEmittedForCurrentRest &&
-            (sample.timestampMs - motionEpisodeStartMs) >= cfg.maxMotionHoldMs &&
+            (timestampMs - motionEpisodeStartMs) >= cfg.maxMotionHoldMs &&
             speedDegPerSec < cfg.maxHoldSettleSpeedDegPerSec &&
             (deltaFromAnchor >= cfg.settleTrigger3DDeg || bucketChanged)
 
         if (isMovingNow && !holdCapExceeded) {
-            quietStartMs = sample.timestampMs
-            quietStartPose = next
+            quietStartMs = timestampMs
+            quietStartPose.copyFrom(currPose)
             quietMaxSpeedDegPerSec = 0f
             quietIntegratedYawDeg = 0f
             settledEmittedForCurrentRest = false
@@ -415,7 +468,7 @@ class MotionSettlementTracker(
 
             if (significantMotion) {
                 if (!inMotionEpisode) {
-                    motionEpisodeStartMs = sample.timestampMs
+                    motionEpisodeStartMs = timestampMs
                 }
                 inMotionEpisode = true
                 return MotionEvent.Moving(
@@ -431,7 +484,7 @@ class MotionSettlementTracker(
             return null
         }
 
-        val quietElapsedMs = sample.timestampMs - quietStartMs
+        val quietElapsedMs = timestampMs - quietStartMs
         if (!holdCapExceeded && quietElapsedMs < cfg.stillnessWindowMs) {
             return null
         }
@@ -445,10 +498,10 @@ class MotionSettlementTracker(
             return null
         }
 
-        val isFaceUpFlat = next.ugz >= cfg.faceUpFlatZRatio
-        val isFaceDownFlat = next.ugz <= cfg.faceDownFlatZRatio
-        val isBedPosture = next.ugz <= cfg.bedPostureZRatio
-        val pitchDeltaDeg = abs(next.pitchDeg - anchor.pitchDeg)
+        val isFaceUpFlat = currPose.ugz >= cfg.faceUpFlatZRatio
+        val isFaceDownFlat = currPose.ugz <= cfg.faceDownFlatZRatio
+        val isBedPosture = currPose.ugz <= cfg.bedPostureZRatio
+        val pitchDeltaDeg = abs(currPose.pitchDeg - anchorPose.pitchDeg)
 
         val event = MotionEvent.Settled(
             proposedGravity = currentBucket,
@@ -464,14 +517,14 @@ class MotionSettlementTracker(
         inMotionEpisode = false
         motionEpisodeStartMs = 0L
         settledEmittedForCurrentRest = true
-        quietStartMs = sample.timestampMs
-        quietStartPose = next
+        quietStartMs = timestampMs
+        quietStartPose.copyFrom(currPose)
         quietMaxSpeedDegPerSec = 0f
         quietIntegratedYawDeg = 0f
         if (isFaceUpFlat &&
             (deltaFromAnchor >= cfg.settleTrigger3DDeg || peakExcursionDeg >= cfg.peakExcursionTriggerDeg)
         ) {
-            anchorPose = next
+            anchorPose.copyFrom(currPose)
             anchorGravityBucket = currentBucket
             peakExcursionDeg = 0f
             integratedYawDeg = 0f
@@ -486,47 +539,46 @@ class MotionSettlementTracker(
         return event
     }
 
-    private fun normalizeSample(sample: PoseSample): SmoothedPose? {
-        val gMag = sqrt(sample.gx * sample.gx + sample.gy * sample.gy + sample.gz * sample.gz)
-        if (!gMag.isFinite() || gMag < 1e-3f) return null
-        val ugx = sample.gx / gMag
-        val ugy = sample.gy / gMag
-        val ugz = (sample.gz / gMag).coerceIn(-1f, 1f)
+    private fun normalizeIntoRaw(
+        gx: Float,
+        gy: Float,
+        gz: Float,
+        qx: Float,
+        qy: Float,
+        qz: Float,
+        qw: Float,
+        hasQuaternion: Boolean
+    ): Boolean {
+        val gMag = sqrt(gx * gx + gy * gy + gz * gz)
+        if (!gMag.isFinite() || gMag < 1e-3f) return false
+        rawPose.ugx = gx / gMag
+        rawPose.ugy = gy / gMag
+        rawPose.ugz = (gz / gMag).coerceIn(-1f, 1f)
 
-        var qx = 0f
-        var qy = 0f
-        var qz = 0f
-        var qw = 1f
+        var nqx = 0f
+        var nqy = 0f
+        var nqz = 0f
+        var nqw = 1f
         var hasQ = false
-        if (sample.hasQuaternion) {
-            val qMag = sqrt(
-                sample.qx * sample.qx +
-                    sample.qy * sample.qy +
-                    sample.qz * sample.qz +
-                    sample.qw * sample.qw
-            )
+        if (hasQuaternion) {
+            val qMag = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
             if (qMag.isFinite() && qMag > 1e-4f) {
-                qx = sample.qx / qMag
-                qy = sample.qy / qMag
-                qz = sample.qz / qMag
-                qw = sample.qw / qMag
+                nqx = qx / qMag
+                nqy = qy / qMag
+                nqz = qz / qMag
+                nqw = qw / qMag
                 hasQ = true
             }
         }
-
-        return SmoothedPose(
-            ugx = ugx,
-            ugy = ugy,
-            ugz = ugz,
-            qx = qx,
-            qy = qy,
-            qz = qz,
-            qw = qw,
-            hasQuaternion = hasQ
-        )
+        rawPose.qx = nqx
+        rawPose.qy = nqy
+        rawPose.qz = nqz
+        rawPose.qw = nqw
+        rawPose.hasQuaternion = hasQ
+        return true
     }
 
-    private fun smoothPose(prev: SmoothedPose, raw: SmoothedPose, dtMs: Long): SmoothedPose {
+    private fun smoothIntoCurr(prev: PoseSlot, raw: PoseSlot, dtMs: Long) {
         // Fast ~35ms low-pass filter: rejects micro-vibration without lagging behind upright stops
         val alpha = (dtMs.toFloat() / (dtMs.toFloat() + 35f)).coerceIn(0.35f, 0.90f)
         val inv = 1f - alpha
@@ -535,9 +587,9 @@ class MotionSettlementTracker(
         val gy = inv * prev.ugy + alpha * raw.ugy
         val gz = inv * prev.ugz + alpha * raw.ugz
         val gMag = sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(1e-4f)
-        val ugx = gx / gMag
-        val ugy = gy / gMag
-        val ugz = (gz / gMag).coerceIn(-1f, 1f)
+        currPose.ugx = gx / gMag
+        currPose.ugy = gy / gMag
+        currPose.ugz = (gz / gMag).coerceIn(-1f, 1f)
 
         var qx = raw.qx
         var qy = raw.qy
@@ -558,20 +610,14 @@ class MotionSettlementTracker(
             qz = bz / qMag
             qw = bw / qMag
         }
-
-        return SmoothedPose(
-            ugx = ugx,
-            ugy = ugy,
-            ugz = ugz,
-            qx = qx,
-            qy = qy,
-            qz = qz,
-            qw = qw,
-            hasQuaternion = hasQ
-        )
+        currPose.qx = qx
+        currPose.qy = qy
+        currPose.qz = qz
+        currPose.qw = qw
+        currPose.hasQuaternion = hasQ
     }
 
-    private fun angularDistance3DDeg(a: SmoothedPose, b: SmoothedPose): Float {
+    private fun angularDistance3DDeg(a: PoseSlot, b: PoseSlot): Float {
         // Rotation cannot be smaller than the change of gravity direction. A delayed or frozen
         // virtual rotation vector must not suppress a physical tilt. Compare cosines before acos.
         var cosAngle = a.ugx * b.ugx + a.ugy * b.ugy + a.ugz * b.ugz

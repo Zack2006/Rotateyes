@@ -50,7 +50,7 @@ internal class FixedOrientationGuard(
         clear()
         val current = Watch(packageName, target, isEligible, needsReassert, reassert)
         watch = current
-        current.nextCheckMs = clockMs() + CHECK_INTERVAL_MS
+        current.nextCheckMs = clockMs() + CHECK_DELAYS_MS[0]
         schedule(current)
     }
 
@@ -76,6 +76,21 @@ internal class FixedOrientationGuard(
             }
             return false
         }
+        return handleHint(current)
+    }
+
+    /**
+     * Explicit new-Activity / new-window transition inside the same configured package
+     * (e.g. portrait SplashActivity -> landscape UnityPlayerActivity) gets a fresh verification
+     * budget instead of being suppressed by a prior splash screen's 6 s backoff.
+     */
+    fun onNewWindow(): Boolean {
+        val current = watch ?: return false
+        current.attempts = 0
+        current.retryAfterMs = Long.MIN_VALUE
+        current.nextCheckMs = Long.MIN_VALUE
+        trailingHint?.cancel()
+        trailingHint = null
         return handleHint(current)
     }
 

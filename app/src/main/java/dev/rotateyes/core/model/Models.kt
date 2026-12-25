@@ -67,17 +67,6 @@ enum class ScreenOrientation(
     }
 }
 
-enum class RotationMode(val labelZh: String, val descZh: String) {
-    SYSTEM_SETTINGS(
-        labelZh = "温和模式（推荐）",
-        descZh = "通过系统 USER_ROTATION 控制方向，不干扰视频全屏按钮与游戏横屏"
-    ),
-    OVERLAY_FORCE(
-        labelZh = "强力悬浮窗模式",
-        descZh = "通过 0×0 透明悬浮窗全局接管方向，可覆盖锁死竖屏的应用（可能压制视频手动全屏）"
-    )
-}
-
 enum class DisplayFoldProfile(val labelZh: String) {
     OUTER_OR_SLAB("外屏/直板"),
     INNER_UNFOLDED("展开内屏")
@@ -305,21 +294,6 @@ enum class InnerLauncherPolicy(val labelZh: String, val descZh: String) {
     )
 }
 
-enum class LauncherRotationPolicy(val labelZh: String, val descZh: String) {
-    RESPECT_SYSTEM_AUTO(
-        labelZh = "智能遵循系统桌面规则（推荐）",
-        descZh = "外屏防桌面乱序，展开内屏自由旋转"
-    ),
-    ALWAYS_LOCK_NATURAL(
-        labelZh = "始终禁止桌面与多任务旋转",
-        descZh = "内外屏进入桌面均锁回 0°"
-    ),
-    ALLOW_FOLLOW_FACE(
-        labelZh = "允许桌面与多任务跟随旋转",
-        descZh = "不对桌面与多任务做保护"
-    )
-}
-
 enum class AppRuleCategory(val titleZh: String) {
     FOLLOW("动态方向"),
     SYSTEM_OR_LOCK("旧版规则"),
@@ -424,36 +398,15 @@ enum class DeviceFormFactor(val labelZh: String) {
 }
 
 /** Legacy v41 storage scope. Runtime screen selection uses [AppScreenRules.ruleFor]. */
-enum class RuleScreenScope(
-    val labelZh: String,
-    val shortPrefixZh: String,
-    val descZh: String
-) {
-    BOTH(
-        labelZh = "内外屏通用",
-        shortPrefixZh = "",
-        descZh = "外屏与展开内屏均生效"
-    ),
-    OUTER_ONLY(
-        labelZh = "仅外屏生效",
-        shortPrefixZh = "外屏·",
-        descZh = "仅外屏生效，展开内屏恢复默认"
-    ),
-    INNER_ONLY(
-        labelZh = "仅内屏生效",
-        shortPrefixZh = "内屏·",
-        descZh = "仅展开内屏生效，外屏恢复默认"
-    );
+enum class RuleScreenScope {
+    BOTH,
+    OUTER_ONLY,
+    INNER_ONLY;
 
     fun matches(foldProfile: DisplayFoldProfile): Boolean = when (this) {
         BOTH -> true
         OUTER_ONLY -> foldProfile == DisplayFoldProfile.OUTER_OR_SLAB
         INNER_ONLY -> foldProfile == DisplayFoldProfile.INNER_UNFOLDED
-    }
-
-    companion object {
-        fun fromNameOrBoth(raw: String?): RuleScreenScope =
-            entries.firstOrNull { it.name == raw } ?: BOTH
     }
 }
 
@@ -461,15 +414,9 @@ data class AppSettings(
     val outerRotationEngine: OuterRotationEngine = OuterRotationEngine.SYSTEM_COHERENT,
     val outerLauncherPolicy: OuterLauncherRecentsPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
     val innerLauncherPolicy: InnerLauncherPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
-    val rotationMode: RotationMode = if (outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) {
-        RotationMode.OVERLAY_FORCE
-    } else {
-        RotationMode.SYSTEM_SETTINGS
-    },
     val sensitivityProfile: SensitivityProfile = SensitivityProfile.RESPONSIVE,
     val cameraBusyPolicy: CameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
-    val launcherRotationPolicy: LauncherRotationPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
     val perAppRules: Map<String, AppScreenRules> = emptyMap(),
     val gravityAlignedPassThroughEnabled: Boolean = true,
     val allowReversePortrait: Boolean = false,

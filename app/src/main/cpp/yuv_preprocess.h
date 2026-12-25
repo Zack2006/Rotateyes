@@ -5,9 +5,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace rotateyes {
+
+/**
+ * Compiler-barrier memory scrub (API 29+ safe; avoids dead-store elimination on Clang/GCC).
+ */
+inline void secureZero(void* ptr, std::size_t len) noexcept {
+    if (!ptr || len == 0) return;
+    std::memset(ptr, 0, len);
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : "r"(ptr) : "memory");
+#endif
+}
 
 struct PreprocessedFrame {
     std::vector<uint8_t> bgr;   // Packed BGR uint8 [dstW * dstH * 3]

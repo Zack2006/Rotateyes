@@ -243,6 +243,7 @@ class OneShotCameraCapture(context: Context) {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
             }.build()
 
             // Both frame and AE callbacks use the same handler. Don't count HAL startup as AE time.
@@ -257,8 +258,10 @@ class OneShotCameraCapture(context: Context) {
                         val copied = r.acquireLatestImage()?.use { image ->
                             frameCount++
                             val now = SystemClock.elapsedRealtime()
-                            val shouldTake = readyToGrab || frameCount >= aeMaxFrames ||
-                                (frameCount >= 2 && now - sessionStartMs >= aeMaxWaitMs)
+                            // Always skip frame #1 for sensor warm-up; grab frame #2 immediately
+                            // once AE converges (saving 1-2 frames / 33-200ms of camera green dot).
+                            val shouldTake = frameCount >= aeMaxFrames ||
+                                (frameCount >= 2 && (readyToGrab || now - sessionStartMs >= aeMaxWaitMs))
                             if (!shouldTake) return@setOnImageAvailableListener
                             copyYuvImage(frontId, image, sensorOrientation, now - startMs)
                                 .also(onFrameCopied)
@@ -278,7 +281,7 @@ class OneShotCameraCapture(context: Context) {
                         request: CaptureRequest,
                         result: TotalCaptureResult
                     ) {
-                        if (frameResult.isCompleted || frameCount < 2) return
+                        if (frameResult.isCompleted) return
                         val ae = result.get(CaptureResult.CONTROL_AE_STATE)
                         if (ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
                             ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
@@ -292,8 +295,14 @@ class OneShotCameraCapture(context: Context) {
         } finally {
             closed = true
             frameResult.cancel()
-            runCatching { captureSession?.close() }
-            runCatching { cameraDevice?.close() }
+            // CameraDevice.close() implicitly tears down any active session without waiting for
+            // captureSession.close()'s extra synchronous flush (~20-100ms faster camera release).
+            val dev = cameraDevice
+            if (dev != null) {
+                runCatching { dev.close() }
+            } else {
+                runCatching { captureSession?.close() }
+            }
             synchronized(readerLock) { runCatching { imageReader?.close() } }
             frameWorker.release(handler)
         }
@@ -334,7 +343,8 @@ class OneShotCameraCapture(context: Context) {
         private const val FRAME_WORKER_IDLE_MS = 3_000L
 
         /**
-         * Chooses the smallest YUV_420_888 size with short edge >= 180 and closest to 320x240.
+         * Chooses the smallest YUV_420_888 size with short edge >= 180 and closest to 320x240,
+         * mildly penalizing ultra-wide/tall aspect ratios (> 3:2) so 4:3 outputs stay preferred.
          */
         fun chooseOptimalLowResSize(sizes: Array<Size>): Size {
             if (sizes.isEmpty()) return Size(320, 240)
@@ -342,8 +352,13 @@ class OneShotCameraCapture(context: Context) {
             val candidates = viable.ifEmpty { sizes.toList() }
             return candidates.minBy { size ->
                 val longEdge = maxOf(size.width, size.height)
-                val shortEdge = minOf(size.width, size.height)
-                abs(longEdge - 320) * 2 + abs(shortEdge - 240) * 2 + (longEdge * shortEdge) / 50000
+                val shortEdge = minOf(size.width, size.height).coerceAtLeast(1)
+                val aspectPenalty = if (longEdge * 2 > shortEdge * 3) {
+                    ((longEdge * 100) / shortEdge - 150) * 2
+                } else {
+                    0
+                }
+                abs(longEdge - 320) * 2 + abs(shortEdge - 240) * 2 + (longEdge * shortEdge) / 50000 + aspectPenalty
             }
         }
     }

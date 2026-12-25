@@ -13,9 +13,48 @@
 
 namespace {
 constexpr const char* kTag = "RotateyesNative";
-}
+jclass gOutputClass = nullptr;
+jmethodID gOutputCtor = nullptr;
+
+struct BgrScrubGuard {
+    std::vector<uint8_t>& buf;
+    ~BgrScrubGuard() {
+        if (!buf.empty()) {
+            rotateyes::secureZero(buf.data(), buf.size());
+        }
+    }
+};
+} // namespace
 
 extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /* reserved */) {
+    JNIEnv* env = nullptr;
+    if (!vm || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        return JNI_ERR;
+    }
+    jclass localCls = env->FindClass("dev/rotateyes/vision/impl/NativeProbeOutput");
+    if (localCls) {
+        gOutputClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
+        gOutputCtor = env->GetMethodID(localCls, "<init>", "([FIIF[B)V");
+        env->DeleteLocalRef(localCls);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* /* reserved */) {
+    JNIEnv* env = nullptr;
+    if (vm && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env) {
+        if (gOutputClass) {
+            env->DeleteGlobalRef(gOutputClass);
+            gOutputClass = nullptr;
+        }
+        gOutputCtor = nullptr;
+    }
+}
 
 JNIEXPORT jlong JNICALL
 Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeInit(
@@ -117,6 +156,8 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         enhanceLowLight == JNI_TRUE,
         expandPartialFaceCanvas == JNI_TRUE
     );
+    // Guarantee pre.bgr is scrubbed on EVERY exit path (including OOM / JNI exceptions).
+    BgrScrubGuard bgrScrub{pre.bgr};
 
     env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);
     env->ReleaseByteArrayElements(uPlaneArr, uBytes, JNI_ABORT);
@@ -167,16 +208,21 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         if (env->ExceptionCheck()) return nullptr;
     }
 
-    jclass outputCls = env->FindClass("dev/rotateyes/vision/impl/NativeProbeOutput");
-    if (!outputCls) {
-        return nullptr;
-    }
-    jmethodID ctor = env->GetMethodID(outputCls, "<init>", "([FIIF[B)V");
-    if (!ctor) {
-        return nullptr;
+    jclass outputCls = gOutputClass;
+    jmethodID ctor = gOutputCtor;
+    jclass fallbackLocalCls = nullptr;
+    if (!outputCls || !ctor) {
+        fallbackLocalCls = env->FindClass("dev/rotateyes/vision/impl/NativeProbeOutput");
+        if (!fallbackLocalCls) return nullptr;
+        ctor = env->GetMethodID(fallbackLocalCls, "<init>", "([FIIF[B)V");
+        if (!ctor) {
+            env->DeleteLocalRef(fallbackLocalCls);
+            return nullptr;
+        }
+        outputCls = fallbackLocalCls;
     }
 
-    return env->NewObject(
+    jobject result = env->NewObject(
         outputCls,
         ctor,
         flatArr,
@@ -185,6 +231,10 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         static_cast<jfloat>(pre.meanLuma),
         bgrArr
     );
+    if (fallbackLocalCls) {
+        env->DeleteLocalRef(fallbackLocalCls);
+    }
+    return result;
 }
 
 JNIEXPORT void JNICALL

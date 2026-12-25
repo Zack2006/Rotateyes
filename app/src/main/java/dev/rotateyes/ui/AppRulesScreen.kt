@@ -3,9 +3,6 @@
 
 package dev.rotateyes.ui
 
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
@@ -84,9 +81,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,8 +98,6 @@ import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.rotation.RuleStatus
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Independent per-app overrides. Foldables maintain a separate choice for each display. */
@@ -124,40 +118,46 @@ fun AppRulesScreen(
     val settings by container.settings.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val ruleTrace by container.ruleTrace.collectAsStateWithLifecycle()
+    val installedApps by container.launchableApps.collectAsStateWithLifecycle()
+    val loadingApps by container.launchableAppsLoading.collectAsStateWithLifecycle()
+    val loadFailed by container.launchableAppsFailed.collectAsStateWithLifecycle()
 
     val geometry = remember(LocalConfiguration.current) { container.currentDisplayGeometry() }
     val hasRotationPerm = permissions.writeSettingsGranted || permissions.overlayGranted
     val formFactor = remember(geometry) { container.currentDeviceFormFactor(geometry) }
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
+    val iconPx = with(LocalDensity.current) { 38.dp.roundToPx().coerceIn(72, 160) }
 
-    var installedApps by remember { mutableStateOf<List<RuleApp>>(emptyList()) }
-    var loadingApps by remember { mutableStateOf(true) }
-    var loadFailed by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var onlyConfigured by rememberSaveable { mutableStateOf(false) }
     var editingPackage by rememberSaveable { mutableStateOf<String?>(null) }
     var editingLabel by rememberSaveable { mutableStateOf("") }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
-    val iconCache = remember { LruCache<String, ImageBitmap>(32) }
+    val iconCache = container.appIconCache
 
-    LaunchedEffect(loadingApps) {
-        if (!loadingApps) return@LaunchedEffect
-        val apps = withContext(Dispatchers.IO) { loadLaunchableApps(context) }
-        loadFailed = apps == null
-        installedApps = apps.orEmpty()
-        loadingApps = false
+    LaunchedEffect(container) {
+        container.ensureLaunchableAppsLoaded()
     }
 
     val rules = settings.perAppRules
     val configuredCount = rules.size
-    val needsGravityPermission = remember(rules, geometry, permissions.writeSettingsGranted) {
-        geometry.isLargeScreen && !permissions.writeSettingsGranted &&
-            rules.values.any { it.ruleFor(geometry.foldProfile) == AppRotationRule.SYSTEM_AUTO_ROTATE }
+    val needsOverlayForFixed = remember(rules, isFoldable, geometry.foldProfile, permissions.overlayGranted) {
+        !permissions.overlayGranted && rules.values.any { entry ->
+            if (isFoldable) entry.outer.isFixedDirection() || entry.inner.isFixedDirection()
+            else entry.ruleFor(geometry.foldProfile).isFixedDirection()
+        }
+    }
+    val needsGravityPermission = remember(rules, isFoldable, geometry, permissions.writeSettingsGranted) {
+        !permissions.writeSettingsGranted && rules.values.any { entry ->
+            (geometry.isLargeScreen && entry.ruleFor(geometry.foldProfile) == AppRotationRule.SYSTEM_AUTO_ROTATE) ||
+                (isFoldable && entry.inner == AppRotationRule.SYSTEM_AUTO_ROTATE)
+        }
     }
     val needsCameraPermission = remember(rules, isFoldable, geometry.foldProfile, permissions.cameraGranted) {
         !permissions.cameraGranted && rules.values.any { it.needsCamera(isFoldable, geometry.foldProfile) }
     }
-    val showPermissions = !accessibilityLive || !hasRotationPerm || needsGravityPermission || needsCameraPermission
+    val showPermissions = !accessibilityLive || !hasRotationPerm || needsOverlayForFixed ||
+        needsGravityPermission || needsCameraPermission
     val latest = remember(ruleTrace.packageName, ruleTrace.status, installedApps) {
         RecentRuleResult.from(ruleTrace, installedApps)
     }
@@ -197,8 +197,9 @@ fun AppRulesScreen(
                                     !accessibilityLive && permissions.accessibilityGuardEnabled ->
                                         "无障碍服务已断开，请在系统设置中重新开关"
                                     !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
-                                    needsGravityPermission -> "大屏听陀螺仪需允许修改系统设置"
                                     !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
+                                    needsOverlayForFixed -> "固定方向规则需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略系统设置"
+                                    needsGravityPermission -> "大屏/内屏听陀螺仪需允许修改系统设置"
                                     else -> "「听 Rotateyes」需要相机权限"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
@@ -212,10 +213,12 @@ fun AppRulesScreen(
                                     if (!permissions.accessibilityGuardEnabled) {
                                         OutlinedButton(onClick = onOpenAppDetails) { Text("受限设置") }
                                     }
-                                } else if (!hasRotationPerm || needsGravityPermission) {
-                                    FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
-                                    if (!hasRotationPerm && !needsGravityPermission) {
-                                        OutlinedButton(onClick = onRequestOverlay) { Text("悬浮窗权限") }
+                                } else {
+                                    if (!hasRotationPerm || needsGravityPermission) {
+                                        FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
+                                    }
+                                    if (needsOverlayForFixed || (!hasRotationPerm && !needsGravityPermission)) {
+                                        FilledTonalButton(onClick = onRequestOverlay) { Text("授予悬浮窗权限") }
                                     }
                                 }
                                 if (needsCameraPermission) {
@@ -274,12 +277,12 @@ fun AppRulesScreen(
 
             if (loadFailed && !loadingApps) {
                 item(key = "state_failure") {
-                    OutlinedButton(onClick = { loadingApps = true }, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = { container.reloadLaunchableApps() }, modifier = Modifier.fillMaxWidth()) {
                         Text("读取应用列表失败，点击重试")
                     }
                 }
             }
-            if (loadingApps) {
+            if (loadingApps && installedApps.isEmpty()) {
                 item(key = "state_loading") {
                     Box(
                         modifier = Modifier
@@ -306,10 +309,15 @@ fun AppRulesScreen(
                     }
                 }
             } else {
-                items(filteredApps, key = { it.packageName }) { app ->
+                items(
+                    items = filteredApps,
+                    key = { it.packageName },
+                    contentType = { "app_rule_row" }
+                ) { app ->
                     AppRuleRow(
                         app = app,
                         iconCache = iconCache,
+                        iconPx = iconPx,
                         summary = summaries[app.packageName],
                         onClick = {
                             editingPackage = app.packageName
@@ -378,7 +386,11 @@ fun AppRulesScreen(
 
 @Composable
 private fun RecentRuleRow(result: RecentRuleResult, onOpenDiagnostics: () -> Unit) {
-    val action = if (result.showDiagnostics) Modifier.clickable(onClick = onOpenDiagnostics) else Modifier
+    val action = if (result.showDiagnostics) {
+        Modifier.clickable(role = Role.Button, onClick = onOpenDiagnostics).heightIn(min = 48.dp)
+    } else {
+        Modifier
+    }
     Row(
         modifier = Modifier.fillMaxWidth().then(action).padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -413,20 +425,21 @@ private fun RecentRuleRow(result: RecentRuleResult, onOpenDiagnostics: () -> Uni
 private fun AppRuleRow(
     app: RuleApp,
     iconCache: LruCache<String, ImageBitmap>,
+    iconPx: Int,
     summary: String?,
     onClick: () -> Unit
 ) {
-    // Decode only visible rows; scrolling back reuses a bounded screen-local cache.
+    // Decode only visible rows; scrolling back reuses the shared container-level icon cache.
     val context = LocalContext.current
-    var icon by remember(app, iconCache) {
+    var icon by remember(app.packageName, iconCache) {
         mutableStateOf(if (app.launchable) iconCache.get(app.packageName) else null)
     }
-    LaunchedEffect(app, iconCache) {
+    LaunchedEffect(app.packageName, iconPx, iconCache) {
         if (!app.launchable || icon != null) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
                 val drawable = context.packageManager.getApplicationIcon(app.packageName)
-                drawableToSmallBitmap(drawable, 76)?.asImageBitmap()
+                drawableToSmallBitmap(drawable, iconPx)?.asImageBitmap()
             }.getOrNull()
         }
         if (loaded != null) {
@@ -436,9 +449,8 @@ private fun AppRuleRow(
     }
     val isCustom = summary != null
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = if (isCustom) {
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
@@ -630,17 +642,27 @@ private fun AppRulePickerDialog(
                 if (removedScreen != null) {
                     Text("保存后将删除${removedScreen}规则。", style = MaterialTheme.typography.bodySmall)
                 }
+                val needsInnerGravityPerm = selection.rule == AppRotationRule.SYSTEM_AUTO_ROTATE &&
+                    !writeSettingsGranted && (
+                    (geometry.isLargeScreen && draft.editing == geometry.foldProfile) ||
+                        (isFoldable && draft.editing == DisplayFoldProfile.INNER_UNFOLDED)
+                    )
                 if (selection.needsCamera && !cameraGranted) {
                     FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
-                } else if (selection.rule == AppRotationRule.SYSTEM_AUTO_ROTATE && geometry.isLargeScreen &&
-                    !writeSettingsGranted && draft.editing == geometry.foldProfile
-                ) {
-                    TextButton(onClick = onRequestWriteSettings, contentPadding = PaddingValues(0.dp)) {
-                        Text("大屏听陀螺仪需允许修改系统设置", style = MaterialTheme.typography.labelSmall)
+                } else if (needsInnerGravityPerm) {
+                    FilledTonalButton(onClick = onRequestWriteSettings) {
+                        Text("授予修改系统设置（大屏/内屏必需）")
                     }
                 } else if (selection.rule?.isFixedDirection() == true && suggestOverlay) {
-                    TextButton(onClick = onRequestOverlay, contentPadding = PaddingValues(0.dp)) {
-                        Text("应用限制方向时，可尝试授权悬浮窗", style = MaterialTheme.typography.labelSmall)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "固定方向需要「悬浮窗权限」，否则锁死竖屏或横屏的应用和游戏会忽略系统方向设置。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        FilledTonalButton(onClick = onRequestOverlay) {
+                            Text("授予悬浮窗权限")
+                        }
                     }
                 }
             }
@@ -712,7 +734,10 @@ private fun FixedDirectionChoices(rule: AppRotationRule?, onSelect: (AppRotation
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         val minCardWidth = maxOf(48.dp, (30 * LocalConfiguration.current.fontScale).dp)
         val columns = if (maxWidth >= minCardWidth * 4 + 18.dp) 4 else 2
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            modifier = Modifier.selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             fixedChoices.chunked(columns).forEach { choices ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     choices.forEach { (direction, title) ->
@@ -773,8 +798,9 @@ private fun FixedDirectionVisualCard(
     }
 
     Surface(
-        onClick = onClick,
-        modifier = modifier.semantics { this.selected = selected },
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
         shape = RoundedCornerShape(12.dp),
         color = containerColor,
         border = BorderStroke(if (selected) 1.8.dp else 1.dp, borderColor)
@@ -896,27 +922,6 @@ private fun PhoneOrientationDiagram(
             )
         }
     }
-}
-
-private suspend fun loadLaunchableApps(context: Context): List<RuleApp>? {
-    val pm = context.packageManager
-    val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-    val resolved = runCatching {
-        pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-    }.getOrNull() ?: return null
-
-    val seen = HashSet<String>(resolved.size)
-    val entries = ArrayList<RuleApp>(resolved.size)
-    for (info in resolved) {
-        currentCoroutineContext().ensureActive()
-        val pkg = info.activityInfo?.packageName ?: continue
-        if (pkg == context.packageName || !seen.add(pkg)) continue
-        val label = runCatching { info.loadLabel(pm)?.toString().orEmpty() }.getOrDefault(pkg)
-            .ifBlank { pkg }
-        entries += RuleApp(pkg, label)
-    }
-    entries.sortWith(compareBy({ it.normalizedLabel }, { it.packageName }))
-    return entries
 }
 
 private fun drawableToSmallBitmap(drawable: Drawable?, sizePx: Int): Bitmap? {

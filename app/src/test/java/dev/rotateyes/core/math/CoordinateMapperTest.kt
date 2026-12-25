@@ -461,4 +461,53 @@ class CoordinateMapperTest {
         )
         assertTrue("Expected Ambiguous180 guard in partialFaceMode, got $ambigOutcome", ambigOutcome is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180)
     }
+
+    @Test
+    fun arbitrateFourWay_anatomyOnlyRollDeadzoneIsRespected() {
+        val anatomy = dev.rotateyes.core.model.AnatomyLandmarks(
+            forehead = Point2D(100f, 40f),
+            rightEyeOuter = Point2D(70f, 80f),
+            leftEyeOuter = Point2D(130f, 120f),
+            noseTip = Point2D(100f, 115f),
+            upperLip = Point2D(100f, 145f),
+            lowerLip = Point2D(100f, 155f),
+            chin = Point2D(100f, 190f),
+            rightEar = Point2D(50f, 110f),
+            leftEar = Point2D(150f, 110f)
+        )
+        val tiltedMeshOnly = FourWayCandidate(
+            scoreCard = OrientationScoreCard(
+                orientation = ScreenOrientation.PORTRAIT,
+                cwRotateDeg = 270,
+                yunetScore = 0f,
+                blazeScore = 0.85f,
+                meshLogit = 12f,
+                meshProb = 0.92f,
+                fusedScore = 0.56f,
+                rollDeg = 44f,
+                anatomyOrderValid = true
+            ),
+            detection = null,
+            rollEvaluation = null,
+            anatomy = anatomy,
+            rotatedWidth = 240,
+            rotatedHeight = 320
+        )
+        val candidates = listOf(
+            tiltedMeshOnly,
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.1f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.1f, -15f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.1f, -50f, false)
+        )
+        val (_, outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = candidates,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            confirmMaxRollDeg = 35f,
+            deadzoneMaxRollDeg = 55f
+        )
+        assertTrue("Expected InRollDeadzone for 44° FaceMesh-only candidate, got $outcome", outcome is dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone)
+    }
 }

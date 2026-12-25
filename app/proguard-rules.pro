@@ -7,3 +7,6 @@
 # Preserve LiteRT (TFLite) JNI bindings
 -keep class org.tensorflow.lite.** { *; }
 -dontwarn org.tensorflow.lite.**
+
+# Keep Rotateyes overlay view name readable for accessibility diagnostics and filtering
+-keepnames class dev.rotateyes.rotation.OverlayRotationController$OrientationOverlayView

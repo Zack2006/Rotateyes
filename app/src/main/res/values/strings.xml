@@ -1,8 +1,8 @@
 <resources>
     <string name="app_name">Rotateyes</string>
     <string name="tile_label">智能旋转</string>
-    <string name="notif_channel_minimal_name">后台静默保活（关闭可彻底隐藏）</string>
-    <string name="notif_channel_minimal_desc">Android 前台相机服务占位通道；在系统设置中关闭此通道可彻底隐藏常驻通知，不影响后台运行与其他提醒</string>
+    <string name="notif_channel_minimal_name">后台静默保活（默认隐藏）</string>
+    <string name="notif_channel_minimal_desc">Android 前台相机服务静默占位通道，默认静默隐藏不打扰通知中心</string>
     <string name="notif_channel_status_name">实时状态与识别详情（可选）</string>
     <string name="notif_channel_status_desc">可选常驻通知，实时显示当前运行状态、激活前摄、四向判定与识别耗时</string>
     <string name="notif_channel_alert_name">服务恢复提醒</string>

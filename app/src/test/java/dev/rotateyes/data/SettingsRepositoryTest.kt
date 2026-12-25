@@ -16,7 +16,6 @@ import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.OuterRotationEngine
-import dev.rotateyes.core.model.RotationMode
 import dev.rotateyes.core.model.SensitivityProfile
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -70,7 +69,7 @@ class SettingsRepositoryTest {
     @Test
     fun modeAndSensitivityDeriveAllRuntimeParameters() = runTest {
         val repository = SettingsRepository(Store())
-        repository.setRotationMode(RotationMode.OVERLAY_FORCE)
+        repository.setOuterRotationEngine(OuterRotationEngine.OVERLAY_APP_ONLY)
         for (profile in SensitivityProfile.entries) {
             repository.setSensitivityProfile(profile)
             assertEquals(

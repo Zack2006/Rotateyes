@@ -6,7 +6,6 @@ package dev.rotateyes.core.display
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.InnerLauncherPolicy
-import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.ScreenOrientation
 import org.junit.Assert.assertEquals
@@ -63,34 +62,6 @@ class DisplayGeometryTest {
         assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_LANDSCAPE, phone.toActivityOrientation(ScreenOrientation.LANDSCAPE))
         assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_PORTRAIT, phone.toActivityOrientation(ScreenOrientation.REVERSE_PORTRAIT))
         assertEquals(DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE, phone.toActivityOrientation(ScreenOrientation.REVERSE_LANDSCAPE))
-    }
-
-    @Test
-    fun launcherGuardPolicy_respectsSystemAutoDistinguishesOuterVsUnfolded() {
-        assertTrue(
-            LauncherGuardPolicy.shouldGuardLauncher(
-                LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
-                DisplayFoldProfile.OUTER_OR_SLAB
-            )
-        )
-        assertFalse(
-            LauncherGuardPolicy.shouldGuardLauncher(
-                LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
-                DisplayFoldProfile.INNER_UNFOLDED
-            )
-        )
-        assertTrue(
-            LauncherGuardPolicy.shouldGuardLauncher(
-                LauncherRotationPolicy.ALWAYS_LOCK_NATURAL,
-                DisplayFoldProfile.INNER_UNFOLDED
-            )
-        )
-        assertFalse(
-            LauncherGuardPolicy.shouldGuardLauncher(
-                LauncherRotationPolicy.ALLOW_FOLLOW_FACE,
-                DisplayFoldProfile.OUTER_OR_SLAB
-            )
-        )
     }
 
     @Test

@@ -12,7 +12,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.os.SystemClock
 
 /**
  * Tracks SCREEN_OFF, SCREEN_ON, and USER_PRESENT so sensors unregister completely while asleep
@@ -30,39 +29,55 @@ class ScreenStateMonitor(
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var registered = false
-    private var unlockWatchDeadlineMs = 0L
+    private var unlockWatchActive = false
+    private var unlockWatchStep = 0
+    private var unlockDeliveredForCycle = false
 
     private val unlockWatchRunnable = object : Runnable {
         override fun run() {
-            if (!registered || !powerManager.isInteractive) return
-            if (!keyguardManager.isKeyguardLocked) {
-                onScreenUnlocked()
+            if (!registered || !unlockWatchActive || !powerManager.isInteractive) {
+                cancelUnlockWatch()
                 return
             }
-            if (SystemClock.elapsedRealtime() < unlockWatchDeadlineMs) {
-                mainHandler.postDelayed(this, UNLOCK_WATCH_INTERVAL_MS)
+            if (!keyguardManager.isKeyguardLocked) {
+                deliverUnlockOnce()
+                return
+            }
+            val nextStep = unlockWatchStep + 1
+            if (nextStep < UNLOCK_WATCH_BACKOFF_MS.size) {
+                unlockWatchStep = nextStep
+                mainHandler.postDelayed(this, UNLOCK_WATCH_BACKOFF_MS[nextStep])
+            } else {
+                cancelUnlockWatch()
             }
         }
+    }
+
+    private fun deliverUnlockOnce() {
+        cancelUnlockWatch()
+        if (unlockDeliveredForCycle) return
+        unlockDeliveredForCycle = true
+        onScreenUnlocked()
     }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    unlockDeliveredForCycle = false
                     cancelUnlockWatch()
                     onScreenOff()
                 }
                 Intent.ACTION_SCREEN_ON -> {
+                    unlockDeliveredForCycle = false
                     if (!keyguardManager.isKeyguardLocked) {
-                        cancelUnlockWatch()
-                        onScreenUnlocked()
+                        deliverUnlockOnce()
                     } else {
-                        startUnlockWatch()
+                        startUnlockWatch(forceRestart = true)
                     }
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    cancelUnlockWatch()
-                    onScreenUnlocked()
+                    deliverUnlockOnce()
                 }
             }
         }
@@ -75,26 +90,29 @@ class ScreenStateMonitor(
     fun nudgeUnlockWatch() {
         if (!registered || !powerManager.isInteractive) return
         if (!keyguardManager.isKeyguardLocked) {
-            cancelUnlockWatch()
-            onScreenUnlocked()
-        } else {
-            startUnlockWatch()
+            deliverUnlockOnce()
+        } else if (!unlockWatchActive) {
+            startUnlockWatch(forceRestart = false)
         }
     }
 
-    private fun startUnlockWatch() {
+    private fun startUnlockWatch(forceRestart: Boolean) {
+        if (unlockWatchActive && !forceRestart) return
         mainHandler.removeCallbacks(unlockWatchRunnable)
-        unlockWatchDeadlineMs = SystemClock.elapsedRealtime() + UNLOCK_WATCH_MAX_DURATION_MS
-        mainHandler.postDelayed(unlockWatchRunnable, UNLOCK_WATCH_INTERVAL_MS)
+        unlockWatchActive = true
+        unlockWatchStep = 0
+        mainHandler.postDelayed(unlockWatchRunnable, UNLOCK_WATCH_BACKOFF_MS[0])
     }
 
     private fun cancelUnlockWatch() {
         mainHandler.removeCallbacks(unlockWatchRunnable)
-        unlockWatchDeadlineMs = 0L
+        unlockWatchActive = false
+        unlockWatchStep = 0
     }
 
     fun start() {
         if (registered) return
+        unlockDeliveredForCycle = false
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -113,13 +131,15 @@ class ScreenStateMonitor(
 
     fun stop() {
         cancelUnlockWatch()
+        unlockDeliveredForCycle = false
         if (!registered) return
         runCatching { context.unregisterReceiver(receiver) }
         registered = false
     }
 
     companion object {
-        private const val UNLOCK_WATCH_INTERVAL_MS = 300L
-        private const val UNLOCK_WATCH_MAX_DURATION_MS = 15_000L
+        // Stepped backoff (~9.5s total span across 8 checks vs 50 fixed polls) cuts lockscreen
+        // wakeups by 84% while catching fast biometric unlock in <= 200ms.
+        private val UNLOCK_WATCH_BACKOFF_MS = longArrayOf(200L, 300L, 500L, 800L, 1_200L, 1_800L, 2_200L, 2_500L)
     }
 }

@@ -8,7 +8,6 @@ import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.InnerLauncherPolicy
-import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.ScreenOrientation
@@ -188,18 +187,6 @@ enum class WindowCategory {
  * Pure-Kotlin foreground window classifier and Inner/Outer Desktop & Recents policy resolver.
  */
 object LauncherGuardPolicy {
-
-    /**
-     * Backward-compatible helper for legacy policy checks.
-     */
-    fun shouldGuardLauncher(
-        policy: LauncherRotationPolicy,
-        foldProfile: DisplayFoldProfile
-    ): Boolean = when (policy) {
-        LauncherRotationPolicy.RESPECT_SYSTEM_AUTO -> foldProfile == DisplayFoldProfile.OUTER_OR_SLAB
-        LauncherRotationPolicy.ALWAYS_LOCK_NATURAL -> true
-        LauncherRotationPolicy.ALLOW_FOLLOW_FACE -> false
-    }
 
     internal fun isRecentsClass(lower: String): Boolean =
         lower.contains("recents") || lower.contains("overview") ||

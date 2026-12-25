@@ -3723,4 +3723,180 @@ class RotationStateMachineTest {
         assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
     }
+
+    @Test
+    fun globalMode_enteringAndLeavingFollowRotateyes_doesNotYieldOrFlashSystem() = runTest {
+        val actions = mutableListOf<String>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = applier(
+                onApply = { actions += "ai-${it.degrees}" },
+                onYield = { actions += "yield" }
+            ),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf("reader" to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES)),
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false
+            ),
+            restrictToFaceRules = false
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("other", false)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        actions.clear()
+
+        // Entering and leaving an explicit FOLLOW_ROTATEYES app while GLOBAL mode is already active
+        // must never yield back to system auto-rotate and flash the screen.
+        fsm.onForegroundAppChanged("reader", false)
+        runCurrent()
+        fsm.onForegroundAppChanged("other", false)
+        runCurrent()
+
+        assertFalse("GLOBAL mode must not yield on FOLLOW_ROTATEYES transitions: $actions", "yield" in actions)
+        assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+    }
+
+    @Test
+    fun splashToGameSamePackageReassert_resetsFixedGuardBackoffImmediately() = runTest {
+        var display = ScreenOrientation.PORTRAIT
+        val actions = mutableListOf<String>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("Fixed rule must not probe camera") },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) { actions += "fixed-${orientation.degrees}" }
+                override fun reassertForceFixedOrientation(orientation: ScreenOrientation) { actions += "reassert-${orientation.degrees}" }
+                override fun needsForceFixedReassert(orientation: ScreenOrientation) = display != orientation
+                override fun yieldToSystem() { actions += "yield" }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { display }
+        )
+        fsm.updateSettings(
+            AppSettings(perAppRules = mapOf("game" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))),
+            restrictToFaceRules = false
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("game", false)
+        // Exhaust splash-screen retries (display stubbornly stays PORTRAIT).
+        advanceTimeBy(1_500L)
+        runCurrent()
+        val countAfterSplashBackoff = actions.count { it == "reassert-270" }
+        assertTrue(countAfterSplashBackoff >= 1)
+
+        // Display hint during backoff is suppressed, but a real Splash -> GameActivity transition
+        // (same-package onForegroundAppChanged) MUST immediately clear backoff and reassert!
+        fsm.onForegroundAppChanged("game", false)
+        advanceTimeBy(200L)
+        runCurrent()
+        assertTrue(
+            "Same-package Splash->GameActivity transition must trigger fresh reassert: $actions",
+            actions.count { it == "reassert-270" } > countAfterSplashBackoff
+        )
+    }
+
+    @Test
+    fun standbyMode_fixedGameToRecents_preservesCoherentOverlayWithdraw() = runTest {
+        val calls = RecentsApplier()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("No probe expected") },
+            rotationApplier = calls,
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(perAppRules = mapOf("game" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))),
+            restrictToFaceRules = true
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        calls.actions.clear()
+
+        fsm.onForegroundAppChanged("game", false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        assertEquals(listOf("fixed-270", "withdraw"), calls.actions)
+
+        // Leaving Recents to Home Desktop finishes cleanup cleanly.
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        assertEquals("release", calls.actions.last())
+    }
+
+    @Test
+    fun globalMode_forceFixedToFollowRotateyes_withdrawsFixedOverlayImmediately() = runTest {
+        val calls = RecentsApplier()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.PORTRAIT) },
+            rotationApplier = calls,
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf(
+                    "game" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT),
+                    "reader" to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES)
+                ),
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false
+            ),
+            restrictToFaceRules = false
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("other", false)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        calls.actions.clear()
+
+        fsm.onForegroundAppChanged("game", false)
+        runCurrent()
+        assertEquals(listOf("fixed-270"), calls.actions)
+        calls.actions.clear()
+
+        // Directly switching from ForceFixed -> FOLLOW_ROTATEYES in GLOBAL mode must drop the fixed overlay.
+        fsm.onForegroundAppChanged("reader", false)
+        runCurrent()
+        assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+        assertTrue(
+            "Expected AI/release call to withdraw ForceFixed overlay on FOLLOW_ROTATEYES entry: ${calls.actions}",
+            calls.actions.any { it.startsWith("ai-") || it == "release" }
+        )
+    }
+
+    @Test
+    fun standbyMode_lockDesktopAndRecentsPolicy_doesNotLockRecentsToNatural() = runTest {
+        val calls = RecentsApplier()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("No probe expected") },
+            rotationApplier = calls,
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                outerLauncherPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS,
+                perAppRules = mapOf("game" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))
+            ),
+            restrictToFaceRules = true
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        calls.actions.clear()
+
+        fsm.onForegroundAppChanged("game", false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        assertEquals(
+            "RULES standby must yield rather than force-lock Recents to 0°",
+            listOf("fixed-270", "release"),
+            calls.actions
+        )
+    }
 }

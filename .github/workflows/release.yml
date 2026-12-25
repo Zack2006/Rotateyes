@@ -40,6 +40,12 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache prebuilt ncnn SDK
+        uses: actions/cache@v4
+        with:
+          path: third_party/ncnn-*
+          key: ncnn-${{ hashFiles('scripts/fetch_ncnn.sh') }}
+
       - name: Decode Release Keystore (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -51,7 +57,8 @@ jobs:
             echo "ROTATEYES_KEYSTORE_PATH=$RUNNER_TEMP/rotateyes-release.jks" >> "$GITHUB_ENV"
             echo "HAS_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
           else
-            echo "HAS_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "Missing ROTATEYES_KEYSTORE_BASE64 secret on release tag ${GITHUB_REF_NAME}" >&2
+            exit 1
           fi
 
       - name: Run C++ ASan/UBSan & full verification suite
@@ -74,13 +81,18 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
           RELEASE_DIR="app/build/outputs/apk/release"
-          APK_FILE="$(sed -n 's/.*"outputFile": *"\([^"]*\.apk\)".*/\1/p' "$RELEASE_DIR/output-metadata.json")"
+          APK_FILE="$(sed -n 's/.*"outputFile": *"\([^"]*\.apk\)".*/\1/p' "$RELEASE_DIR/output-metadata.json" | head -n 1)"
           if [[ -z "$APK_FILE" || "$APK_FILE" == *unsigned* ]]; then
             echo "Refusing to publish unsigned release APK: ${APK_FILE:-<missing>}" >&2
             exit 1
           fi
           OUT_APK="Rotateyes-${TAG}-release.apk"
           cp "$RELEASE_DIR/$APK_FILE" "$OUT_APK"
+          BADGING="$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$OUT_APK")"
+          if ! grep -Fq "versionName='${VER}'" <<<"$BADGING"; then
+            echo "APK versionName does not match tag ${TAG} (expected versionName='${VER}')" >&2
+            exit 1
+          fi
           CERT_OUT="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$OUT_APK")"
           echo "$CERT_OUT"
           CERT_SHA256="$(printf '%s\n' "$CERT_OUT" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1)"

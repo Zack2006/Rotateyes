@@ -15,7 +15,8 @@ internal enum class WindowSignal { STATE, FOCUS, CONTENT, ANNOUNCEMENT }
  */
 internal class ForegroundWindowTracker(
     private val ownPackage: String,
-    private val mainActivityClass: String
+    private val mainActivityClass: String,
+    private val overlayViewClass: String = ""
 ) {
     private var lastPackage: String? = null
     private var lastCategory: WindowCategory? = null
@@ -35,8 +36,11 @@ internal class ForegroundWindowTracker(
         announcement: () -> String
     ): WindowCategory? {
         // Accessibility can batch events of different types independently. A delayed
-        // launcher animation must not undo a newer game window.
-        if (pkg.isBlank() || (eventTime > 0L && eventTime < lastEventTime)) return null
+        // launcher animation must not undo a newer game window, while bounding the
+        // lag window prevents a mixed clock domain from permanently wedging the tracker.
+        if (pkg.isBlank() || (eventTime > 0L && lastEventTime > 0L && eventTime < lastEventTime &&
+                (lastEventTime - eventTime) < 10_000L)
+        ) return null
         val systemWindow = pkg == "com.android.systemui" || pkg in homePackages
         val sameApp = pkg == lastPackage
         val confirming = sameApp && needsConfirmation &&
@@ -53,23 +57,38 @@ internal class ForegroundWindowTracker(
             }
             // On a cold connection settings may still be loading. Keep the first
             // window so the settings collector can resolve its rule when ready.
-            // Home/Recents may resume a task with just a content event. Between
-            // regular apps, a background update from a configured app (including
+            // Home/Recents (or leaving Rotateyes itself) may resume a task with just a content event.
+            // Between other regular apps, a background update from a configured app (including
             // a visible split-screen pane) must not steal the current lock.
             val previous = lastPackage
             if (previous != null && lastCategory?.isHomeOrRecents() != true) {
-                if (signal != WindowSignal.FOCUS || (pkg !in rules && previous !in rules)) return null
+                val leavingOwnApp = previous == ownPackage && signal == WindowSignal.CONTENT
+                if (!leavingOwnApp && (signal != WindowSignal.FOCUS || (pkg !in rules && previous !in rules))) {
+                    return null
+                }
             }
         }
         val cls = className?.toString().orEmpty()
-        // The invisible 1x1 rotation window and FGS trampoline belong to Rotateyes.
-        // Neither should replace a game as foreground when a rule is first attached.
-        if (pkg == ownPackage && cls != mainActivityClass) return null
+        // Only ignore Rotateyes's invisible 1x1 overlay and FGS trampoline so neither replaces a game,
+        // while still recognizing MainActivity, Compose views, and dialogs when Rotateyes is foreground.
+        if (pkg == ownPackage) {
+            val ownSimple = cls.substringAfterLast('.').substringAfterLast('$').lowercase()
+            if (cls == "android.view.View" ||
+                (overlayViewClass.isNotEmpty() && cls == overlayViewClass) ||
+                ownSimple == "orientationoverlayview" ||
+                ownSimple == "foregroundtrampolineactivity" ||
+                (cls.isEmpty() && signal != WindowSignal.STATE)
+            ) return null
+        }
         if (systemWindow && (signal == WindowSignal.CONTENT || signal == WindowSignal.FOCUS)) {
             val lower = cls.lowercase()
             val recents = LauncherGuardPolicy.isRecentsClass(lower)
-            val homeFocus = signal == WindowSignal.FOCUS && pkg in homePackages &&
-                (lower.endsWith("launcher") || lower.contains("workspace"))
+            val homeFocus = signal == WindowSignal.FOCUS && pkg in homePackages && (
+                lower.endsWith("launcher") || lower.contains("workspace") ||
+                    lower.contains("celllayout") || lower.contains("screenview") ||
+                    lower.contains("hotseat") || lower.contains("draglayer") ||
+                    lower.contains("shortcuticon") || lower.contains("miui.home.")
+                )
             if (!recents && !homeFocus) return null
         }
         // Only launcher/SystemUI announcements need a text hint. In particular,
@@ -96,7 +115,7 @@ internal class ForegroundWindowTracker(
             if (transition || newWindow || activityClass != null) {
                 lastActivityClass = if (state) activityClass else null
             }
-            lastEventTime = maxOf(lastEventTime, eventTime)
+            if (eventTime > 0L) lastEventTime = eventTime
         }
         if (!transition && !reassert && !confirming) return null
         // A mixed pair may use the content hint for its fixed panel, but must wait

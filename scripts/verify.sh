@@ -51,14 +51,17 @@ build/host/yuv_test
 check_apk() {
   local apk="$1" permissions files abi model unexpected
   permissions="$("$aapt2" dump permissions "$apk")"
-  # Check the merged application, including any permissions added by dependencies.
+  # Check the merged application, including any permissions (Android or vendor/SDK) added by dependencies.
   unexpected="$(awk -F"'" '
-    /^uses-permission/ && $2 ~ /^android[.]permission[.]/ {
-      sub(/^android[.]permission[.]/, "", $2)
-      if ($2 !~ /^(CAMERA|FOREGROUND_SERVICE|FOREGROUND_SERVICE_CAMERA|POST_NOTIFICATIONS|RECEIVE_BOOT_COMPLETED|WRITE_SETTINGS|SYSTEM_ALERT_WINDOW)$/) print $2
+    /^uses-permission/ && NF >= 2 {
+      perm = $2
+      if (perm !~ /^android\.permission\.(CAMERA|FOREGROUND_SERVICE|FOREGROUND_SERVICE_CAMERA|POST_NOTIFICATIONS|RECEIVE_BOOT_COMPLETED|WRITE_SETTINGS|SYSTEM_ALERT_WINDOW)$/ &&
+          perm !~ /^dev\.rotateyes(\.debug)?\.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION$/) {
+        print perm
+      }
     }' <<<"$permissions")"
   if [[ -n "$unexpected" ]]; then
-    printf 'Unexpected Android permission in %s\n%s\n' "$apk" "$unexpected" >&2
+    printf 'Unexpected permission in %s\n%s\n' "$apk" "$unexpected" >&2
     exit 1
   fi
   grep -Fq "name='android.permission.CAMERA'" <<<"$permissions" || {
@@ -79,6 +82,54 @@ check_apk() {
       exit 1
     fi
   done
+  local manifest_tree resources_dump xml_res_id xml_path xml_tree
+  manifest_tree="$("$aapt2" dump xmltree "$apk" --file AndroidManifest.xml)"
+  grep -Fq 'A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.accessibilityservice"' <<<"$manifest_tree" || {
+    echo "Missing or misspelled AccessibilityService SERVICE_META_DATA (android.accessibilityservice) in $apk" >&2
+    exit 1
+  }
+  xml_res_id="$(awk '
+    /"android\.accessibilityservice"/ { found = 1; next }
+    found && /android:resource\(/ {
+      if (match($0, /@0x[0-9a-fA-F]+/)) {
+        print substr($0, RSTART + 1, RLENGTH - 1)
+        exit
+      }
+    }
+  ' <<<"$manifest_tree")"
+  [[ -n "$xml_res_id" ]] || {
+    echo "Could not resolve android.accessibilityservice meta-data resource ID in $apk" >&2
+    exit 1
+  }
+  resources_dump="$("$aapt2" dump resources "$apk")"
+  xml_path="$(awk -v id="$xml_res_id" '
+    $1 == "resource" && $2 == id { found = 1; next }
+    found && /\(file\)/ {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "(file)" && (i + 1) <= NF) {
+          print $(i + 1)
+          exit
+        }
+      }
+    }
+  ' <<<"$resources_dump")"
+  [[ -n "$xml_path" ]] || {
+    echo "Could not resolve accessibility XML path for $xml_res_id in $apk" >&2
+    exit 1
+  }
+  xml_tree="$("$aapt2" dump xmltree "$apk" --file "$xml_path")"
+  grep -Fq 'android:accessibilityEventTypes(' <<<"$xml_tree" || {
+    echo "Missing accessibilityEventTypes in $xml_path ($apk)" >&2
+    exit 1
+  }
+  grep -Fq 'android:canRetrieveWindowContent(0x01010385)=false' <<<"$xml_tree" || {
+    echo "Expected canRetrieveWindowContent=false in $xml_path ($apk)" >&2
+    exit 1
+  }
+  if grep -Fq 'accessibilityFlags' <<<"$xml_tree"; then
+    echo "Unexpected accessibilityFlags (e.g. flagDefault) in $xml_path ($apk)" >&2
+    exit 1
+  fi
   python3 scripts/check_apk_alignment.py "$apk"
   if [[ -n "$zipalign_bin" ]]; then
     "$zipalign_bin" "${zipalign_args[@]}" 4 "$apk" >/dev/null || {
@@ -86,11 +137,15 @@ check_apk() {
       exit 1
     }
   fi
-  echo "Verified permissions, 16 KiB alignment, vision libraries and models in $apk"
+  echo "Verified permissions, accessibility meta-data, 16 KiB alignment, vision libraries and models in $apk"
 }
 
 check_apk app/build/outputs/apk/debug/app-debug.apk
 # Read the variant metadata so a stale signed APK cannot mask a missing unsigned release.
 release_dir=app/build/outputs/apk/release
-release_file="$(sed -n 's/.*"outputFile": *"\([^"]*\.apk\)".*/\1/p' "$release_dir/output-metadata.json")"
+release_file="$(sed -n 's/.*"outputFile": *"\([^"]*\.apk\)".*/\1/p' "$release_dir/output-metadata.json" | head -n 1)"
+[[ -n "$release_file" && -f "$release_dir/$release_file" ]] || {
+  echo "Missing release APK from $release_dir/output-metadata.json" >&2
+  exit 1
+}
 check_apk "$release_dir/$release_file"

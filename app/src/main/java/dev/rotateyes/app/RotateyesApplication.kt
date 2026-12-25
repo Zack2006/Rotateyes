@@ -7,6 +7,7 @@ import android.Manifest
 import android.app.Application
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -21,8 +22,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.LruCache
 import android.view.Display
 import android.widget.Toast
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.core.content.ContextCompat
 import dev.rotateyes.camera.CameraAvailabilityTracker
 import dev.rotateyes.camera.OneShotCameraCapture
@@ -61,6 +64,7 @@ import dev.rotateyes.sensor.ScreenStateMonitor
 import dev.rotateyes.service.ForegroundTrampolineActivity
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.SmartRotateService
+import dev.rotateyes.ui.RuleApp
 import dev.rotateyes.vision.OrientationProbePipeline
 import dev.rotateyes.vision.impl.LiteRtAnatomyVerifier
 import dev.rotateyes.vision.impl.NcnnYuNetDetector
@@ -69,13 +73,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 
@@ -86,6 +93,13 @@ class RotateyesApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::container.isInitialized) {
+            container.onTrimMemory(level)
+        }
     }
 }
 
@@ -132,9 +146,11 @@ class AppContainer(private val appContext: Context) {
         detector = faceDetector,
         anatomyVerifier = anatomyVerifier,
         canProbeDisplay = { profile ->
-            foreground.allowsAutomaticCapture(settings.value, profile) &&
+            val liveGeo = displayGeometryReader.read()
+            liveGeo.foldProfile == profile &&
+                foreground.allowsAutomaticCapture(settings.value, profile) &&
                 powerManager.isInteractive && !keyguardManager.isKeyguardLocked &&
-                displayGeometryReader.defaultDisplay() != null && hasRotationPermission(controllerDisplay)
+                displayGeometryReader.defaultDisplay() != null && hasRotationPermission(liveGeo)
         }
     )
 
@@ -155,7 +171,7 @@ class AppContainer(private val appContext: Context) {
     @Volatile private var foreground = ForegroundWindow()
     private val lastForegroundPackage get() = foreground.pkg
     private val lastForegroundCategory get() = foreground.category
-    private var controllerDisplay = displayGeometryReader.read()
+    @Volatile private var controllerDisplay = displayGeometryReader.read()
     private val controllerProfile get() = controllerDisplay.foldProfile
 
     private fun changedPanel(geometry: DisplayGeometry): Boolean =
@@ -426,11 +442,17 @@ class AppContainer(private val appContext: Context) {
         runCatching { displays?.unregisterDisplayListener(standaloneDisplay) }
     }
 
-    private fun applyFixedRule(target: ScreenOrientation) {
+    private fun applyFixedRule(
+        target: ScreenOrientation,
+        isNaturalLandscape: Boolean = controllerDisplay.isNaturalLandscape
+    ) {
         previousCheck = null
         // The fixed backend also owns the system fallback when overlays are unavailable.
         overlayController.applyForceFixedOrientation(target)
-        recordRuleTrace(RuleStatus.PENDING, "$lastForegroundPackage · 已请求固定 ${target.degrees}°，等待屏幕反馈")
+        recordRuleTrace(
+            RuleStatus.PENDING,
+            "$lastForegroundPackage · 已请求固定 ${target.shortLabelForDisplay(isNaturalLandscape)}，等待屏幕反馈"
+        )
     }
 
     private fun checkFixedRule(target: ScreenOrientation): Boolean {
@@ -450,12 +472,12 @@ class AppContainer(private val appContext: Context) {
     }
 
     private fun recordRuleTrace(status: RuleStatus, message: String) {
-        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val stamp = java.time.LocalTime.now().format(TRACE_TIME_FORMATTER)
         _ruleTrace.value = RuleTrace(lastForegroundPackage, status, "$stamp $message")
     }
 
     fun recordRecoveryTrace(message: String) {
-        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val stamp = java.time.LocalTime.now().format(TRACE_TIME_FORMATTER)
         val line = "$stamp $message"
         _recoveryTrace.value = line
         runCatching { diagPrefs.edit().putString(KEY_LAST_RECOVERY_TRACE, line).apply() }
@@ -501,7 +523,16 @@ class AppContainer(private val appContext: Context) {
                 val engineChanged = previous.outerRotationEngine != newSettings.outerRotationEngine
                 if (engineChanged) endDiagnosticSession()
                 val active = isServiceActive()
+                if (!newSettings.statusNotificationEnabled && !active) {
+                    SmartRotateService.cancelVisibleStatusNotifications(appContext)
+                }
                 val pkg = lastForegroundPackage
+                if (!active && pkg.isNotEmpty()) {
+                    val liveGeo = currentDisplayGeometry()
+                    if (changedPanel(liveGeo)) {
+                        onFoldProfileChanged(liveGeo, resumeStandalone = false)
+                    }
+                }
                 val foregroundChanged = pkg.isNotEmpty() &&
                     previous.perAppRules[pkg]?.ruleFor(controllerProfile) !=
                     newSettings.perAppRules[pkg]?.ruleFor(controllerProfile)
@@ -631,8 +662,8 @@ class AppContainer(private val appContext: Context) {
      * Multi-path recovery invoked after BOOT_COMPLETED, MY_PACKAGE_REPLACED, AccessibilityService
      * reconnect (e.g. after exiting HyperOS deep power saving), or unlock after reboot.
      */
-    fun attemptAutoRecovery(reason: String) {
-        if (!needsAutoRecoveryFastCheck()) return
+    fun attemptAutoRecovery(reason: String): Boolean {
+        if (!needsAutoRecoveryFastCheck()) return false
         val nowMs = SystemClock.elapsedRealtime()
         val liveAccessibility = LauncherGuardAccessibilityService.activeService()
         val hasAccessibility = liveAccessibility != null
@@ -647,18 +678,20 @@ class AppContainer(private val appContext: Context) {
             nowMs = nowMs,
             lastTrampolineAttemptAtMs = lastTrampolineAttemptAtMs
         )
-        if (action == RecoveryAction.NOOP) return
+        if (action == RecoveryAction.NOOP) return false
 
         when (action) {
-            RecoveryAction.NOOP -> Unit
+            RecoveryAction.NOOP -> return false
             RecoveryAction.WAIT_FOR_UNLOCK -> {
                 recordRecoveryTrace("$reason → 屏幕未解锁，等待解锁后自动拉起")
                 registerUnlockRecoveryReceiver()
                 postRecoveryNotificationOnce()
+                return false
             }
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE -> {
                 lastTrampolineAttemptAtMs = nowMs
                 lastAttemptUsedAccessibility = hasAccessibility
+                recoveryNotificationPosted = false
                 trampolineEntered = false
                 unregisterUnlockRecoveryReceiver()
                 unlockWatchJob?.cancel()
@@ -673,7 +706,7 @@ class AppContainer(private val appContext: Context) {
                 if (!launched) {
                     recordRecoveryTrace("$reason → 后台跳板抛出异常，已转为一键恢复通知")
                     postRecoveryNotificationOnce()
-                    return
+                    return false
                 }
                 // OEM ROMs (e.g. HyperOS without "后台弹出界面") can silently drop background
                 // startActivity without throwing. Verify after 2.5s if the trampoline never resumed.
@@ -694,9 +727,11 @@ class AppContainer(private val appContext: Context) {
                         postRecoveryNotificationOnce()
                     }
                 }
+                return true
             }
             RecoveryAction.POST_RECOVERY_NOTIFICATION -> {
                 postRecoveryNotificationOnce()
+                return false
             }
         }
     }
@@ -756,6 +791,8 @@ class AppContainer(private val appContext: Context) {
     companion object {
         private const val TRAMPOLINE_VERIFY_DELAY_MS = 2_500L
         private const val KEY_LAST_RECOVERY_TRACE = "last_recovery_trace"
+        private val TRACE_TIME_FORMATTER: java.time.format.DateTimeFormatter =
+            java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss", java.util.Locale.US)
     }
 
     private fun getControllerForEngine(engine: OuterRotationEngine): RotationController = when (engine) {
@@ -784,7 +821,9 @@ class AppContainer(private val appContext: Context) {
         endDiagnosticSession()
         // A running per-app controller and the service share one system snapshot.
         // Restoring the snapshot between owners can flash the exact opposite direction.
-        releaseStandaloneController(transfer = standaloneGuard.isWatching)
+        releaseStandaloneController(
+            transfer = standaloneController != null && powerManager.isInteractive && !keyguardManager.isKeyguardLocked
+        )
         val desired = getControllerForEngine(settings.value.outerRotationEngine)
         if (activeController != desired) {
             activeController?.release()
@@ -831,7 +870,9 @@ class AppContainer(private val appContext: Context) {
         if (changedPanel(geometry)) onFoldProfileChanged(geometry, resumeStandalone = false)
         endDiagnosticSession()
         val saved = settings.value.perAppRules[lastForegroundPackage]?.ruleFor(controllerProfile)
-        if ((saved?.isFixedDirection() == true || ruleSession.overrideFor(lastForegroundPackage) != null) &&
+        if ((saved?.isFixedDirection() == true ||
+                saved == AppRotationRule.SYSTEM_AUTO_ROTATE ||
+                ruleSession.overrideFor(lastForegroundPackage) != null) &&
             powerManager.isInteractive && !keyguardManager.isKeyguardLocked
         ) {
             standaloneController = overlayController
@@ -860,6 +901,9 @@ class AppContainer(private val appContext: Context) {
         if (!samePackage) {
             previousCheck = null
             lastStandaloneOrientation = null
+        } else if (windowCategory == WindowCategory.NORMAL_APP && packageName.isNotEmpty()) {
+            // Re-arm USER_ROTATION pulse when a configured app transitions to a new Activity (Splash -> Game).
+            overlayController.resetPulseForNewWindow()
         }
         // An accessibility event can precede both DisplayListener and configuration
         // delivery on foldables. Never restore the old panel's snapshot on the new one.
@@ -885,7 +929,7 @@ class AppContainer(private val appContext: Context) {
             // Wake with the NEW package so a whitelisted app cannot trigger a stale unlock probe.
             ensureInteractiveResumeIfNeeded()
         } else {
-            applyStandaloneRuleForCurrentApp(packageName, windowCategory, geometry)
+            applyStandaloneRuleForCurrentApp(packageName, windowCategory, geometry, newWindowReassert = samePackage)
         }
     }
 
@@ -897,11 +941,19 @@ class AppContainer(private val appContext: Context) {
             AppRotationRule.FOLLOW_ROTATEYES -> {
                 if (isServiceActive() && foreground.confirmed && hasPermissionsToStartService()) {
                     recordRuleTrace(RuleStatus.ROTATEYES, "$pkg · 听 Rotateyes")
-                } else recordRuleTrace(RuleStatus.INACTIVE, "$pkg · 按应用识别未就绪，请检查相机、方向控制权限和服务状态")
+                } else if (isServiceActive() && !foreground.confirmed && hasPermissionsToStartService()) {
+                    recordRuleTrace(RuleStatus.PENDING, "$pkg · 听 Rotateyes（等待前台窗口确认）")
+                } else {
+                    recordRuleTrace(RuleStatus.INACTIVE, "$pkg · 按应用识别未就绪，请检查相机、方向控制权限和服务状态")
+                }
             }
             AppRotationRule.SYSTEM_NATIVE -> recordRuleTrace(RuleStatus.SYSTEM, "$pkg · 听系统控制中心设置")
             AppRotationRule.SYSTEM_AUTO_ROTATE -> if (isServiceActive()) {
-                recordRuleTrace(RuleStatus.GRAVITY, "$pkg · 听陀螺仪")
+                if (controllerDisplay.isLargeScreen && !systemSettingsController.hasPermission()) {
+                    recordRuleTrace(RuleStatus.MISSING_PERMISSION, "$pkg · 大屏听陀螺仪缺少修改系统设置权限")
+                } else {
+                    recordRuleTrace(RuleStatus.GRAVITY, "$pkg · 听陀螺仪")
+                }
             }
             else -> Unit // Fixed directions have their own display-based diagnostic.
         }
@@ -910,7 +962,8 @@ class AppContainer(private val appContext: Context) {
     private fun applyStandaloneRuleForCurrentApp(
         packageName: String,
         windowCategory: WindowCategory,
-        sample: DisplayGeometry? = null
+        sample: DisplayGeometry? = null,
+        newWindowReassert: Boolean = false
     ) {
         val activeSettings = settings.value
         val saved = activeSettings.perAppRules[packageName]
@@ -977,15 +1030,18 @@ class AppContainer(private val appContext: Context) {
             EffectiveForegroundOverride.LockCurrent -> {
                 val cur = currentDisplayOrientation()
                 controller.applyOrientation(cur)
-                recordRuleTrace(RuleStatus.KEEP_CURRENT, "$packageName → 独立规则(纯锁定 ${cur.degrees}°)")
+                recordRuleTrace(
+                    RuleStatus.KEEP_CURRENT,
+                    "$packageName → 独立规则(纯锁定 ${cur.shortLabelForDisplay(geometry.isNaturalLandscape)})"
+                )
             }
             is EffectiveForegroundOverride.ForceFixed -> {
                 val target = override.orientation
                 if (standaloneGuard.owns(packageName, target)) {
-                    standaloneGuard.checkNow()
+                    if (newWindowReassert) standaloneGuard.onNewWindow() else standaloneGuard.checkNow()
                     return
                 }
-                applyFixedRule(target)
+                applyFixedRule(target, geometry.isNaturalLandscape)
                 standaloneGuard.start(
                     packageName, target,
                     isEligible = {
@@ -1055,5 +1111,76 @@ class AppContainer(private val appContext: Context) {
             includeDebugImage = true,
             bypassCooldown = true
         )
+    }
+
+    internal val appIconCache = LruCache<String, ImageBitmap>(192)
+    private val _launchableApps = MutableStateFlow<List<RuleApp>>(emptyList())
+    internal val launchableApps: StateFlow<List<RuleApp>> = _launchableApps.asStateFlow()
+    private val _launchableAppsLoading = MutableStateFlow(false)
+    internal val launchableAppsLoading: StateFlow<Boolean> = _launchableAppsLoading.asStateFlow()
+    private val _launchableAppsFailed = MutableStateFlow(false)
+    internal val launchableAppsFailed: StateFlow<Boolean> = _launchableAppsFailed.asStateFlow()
+    private var launchableAppsLoaded = false
+    private var launchableAppsJob: Job? = null
+
+    internal fun ensureLaunchableAppsLoaded() {
+        if (launchableAppsLoaded || launchableAppsJob?.isActive == true) return
+        reloadLaunchableApps()
+    }
+
+    internal fun reloadLaunchableApps() {
+        launchableAppsJob?.cancel()
+        _launchableAppsLoading.value = true
+        _launchableAppsFailed.value = false
+        launchableAppsJob = appScope.launch {
+            val loaded = withContext(Dispatchers.IO) { queryLaunchableApps() }
+            if (loaded != null) {
+                _launchableApps.value = loaded
+                launchableAppsLoaded = true
+                _launchableAppsFailed.value = false
+            } else {
+                _launchableAppsFailed.value = true
+            }
+            _launchableAppsLoading.value = false
+        }
+    }
+
+    private suspend fun queryLaunchableApps(): List<RuleApp>? {
+        val pm = appContext.packageManager
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching {
+            pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+        }.getOrNull() ?: return null
+
+        val seen = HashSet<String>(resolved.size)
+        val entries = ArrayList<RuleApp>(resolved.size)
+        for (info in resolved) {
+            currentCoroutineContext().ensureActive()
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg == appContext.packageName || !seen.add(pkg)) continue
+            val label = runCatching { info.loadLabel(pm)?.toString().orEmpty() }.getOrDefault(pkg)
+                .ifBlank { pkg }
+            entries += RuleApp(pkg, label)
+        }
+        entries.sortWith(compareBy({ it.normalizedLabel }, { it.packageName }))
+        return entries
+    }
+
+    fun releaseIdleVisionEnginesAsync() {
+        if (isServiceActive() || probePipeline.isProbing()) return
+        appScope.launch(Dispatchers.IO) {
+            if (isServiceActive() || probePipeline.isProbing()) return@launch
+            runCatching { faceDetector.close() }
+            runCatching { anatomyVerifier.close() }
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            appIconCache.evictAll()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            releaseIdleVisionEnginesAsync()
+        }
     }
 }

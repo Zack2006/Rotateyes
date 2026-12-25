@@ -20,10 +20,8 @@ import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.InnerLauncherPolicy
-import dev.rotateyes.core.model.LauncherRotationPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
-import dev.rotateyes.core.model.RotationMode
 import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.SensitivityProfile
 import kotlinx.coroutines.delay
@@ -58,7 +56,6 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val SENSITIVITY_PROFILE = stringPreferencesKey("sensitivity_profile_v4")
         val CAMERA_BUSY_POLICY = stringPreferencesKey("camera_busy_policy_v4")
         val FALLBACK_POLICY_V4 = stringPreferencesKey("fallback_policy_v4")
-        val LAUNCHER_ROTATION_POLICY = stringPreferencesKey("launcher_rotation_policy_v41")
         val PER_APP_RULES = stringPreferencesKey("per_app_rules_v41")
         val PER_APP_INNER_RULES = stringPreferencesKey("per_app_inner_rules_v1")
         val LEGACY_LAUNCH_ONLY = stringSetPreferencesKey("per_app_launch_only_v1")
@@ -98,7 +95,6 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 sensitivityProfile = readSensitivityProfile(prefs),
                 cameraBusyPolicy = prefs.readEnum(Keys.CAMERA_BUSY_POLICY, defaults.cameraBusyPolicy),
                 fallbackPolicy = prefs.readEnum(Keys.FALLBACK_POLICY_V4, defaults.fallbackPolicy),
-                launcherRotationPolicy = prefs.readEnum(Keys.LAUNCHER_ROTATION_POLICY, defaults.launcherRotationPolicy),
                 perAppRules = prefs.readAppRules(),
                 gravityAlignedPassThroughEnabled = prefs.read(Keys.GRAVITY_ALIGNED_PASS_THROUGH)
                     ?: defaults.gravityAlignedPassThroughEnabled,
@@ -138,15 +134,6 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         store.edit { it[Keys.INNER_LAUNCHER_POLICY_V5] = policy.name }
     }
 
-    suspend fun setRotationMode(mode: RotationMode) {
-        val engine = if (mode == RotationMode.OVERLAY_FORCE) {
-            OuterRotationEngine.OVERLAY_APP_ONLY
-        } else {
-            OuterRotationEngine.SYSTEM_COHERENT
-        }
-        setOuterRotationEngine(engine)
-    }
-
     suspend fun setSensitivityProfile(profile: SensitivityProfile) {
         store.edit { it[Keys.SENSITIVITY_PROFILE] = profile.name }
     }
@@ -157,10 +144,6 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setFallbackPolicy(policy: FallbackPolicy) {
         store.edit { it[Keys.FALLBACK_POLICY_V4] = policy.name }
-    }
-
-    suspend fun setLauncherRotationPolicy(policy: LauncherRotationPolicy) {
-        store.edit { it[Keys.LAUNCHER_ROTATION_POLICY] = policy.name }
     }
 
     private fun Preferences.readAppRules(): Map<String, AppScreenRules> {

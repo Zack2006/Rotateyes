@@ -135,4 +135,23 @@ class DesiredServiceSettingTest {
         assertEquals(listOf(true, false), committed)
         assertFalse(setting.resolve(true))
     }
+
+    @Test
+    fun nonIoStorageExceptionReportsFailureAndAllowsSubsequentWrites() = runTest {
+        val writes = mutableListOf<Boolean>()
+        var failures = 0
+        val setting = DesiredServiceSetting(this, { enabled ->
+            writes += enabled
+            if (writes.size == 1) throw IllegalStateException("corrupt datastore")
+        }, { failures++ })
+        setting.request(true)
+        advanceUntilIdle()
+        assertEquals(1, failures)
+
+        // Writer must NOT remain permanently wedged after a non-IOException.
+        setting.request(false)
+        advanceUntilIdle()
+        assertEquals(listOf(true, false), writes)
+        assertFalse(setting.resolve(true))
+    }
 }

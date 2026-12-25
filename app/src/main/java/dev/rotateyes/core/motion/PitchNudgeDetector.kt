@@ -83,6 +83,11 @@ class PitchNudgeDetector {
     private var lastTriggerMs: Long = Long.MIN_VALUE / 4
 
     fun reset() {
+        resetImpulse()
+        lastTriggerMs = Long.MIN_VALUE / 4
+    }
+
+    private fun resetImpulse() {
         phase = Phase.IDLE
         forwardAngleDeg = 0f
         offOtherDeg = 0f
@@ -117,7 +122,7 @@ class PitchNudgeDetector {
             !wzDegPerSec.isFinite() || !ugx.isFinite() || !ugy.isFinite() ||
             !dtSec.isFinite() || dtSec <= 0f || dtSec > MAX_DT_SEC
         ) {
-            reset()
+            resetImpulse()
             return null
         }
 
@@ -178,7 +183,7 @@ class PitchNudgeDetector {
                         purity >= cfg.minAxisPurity
 
                     if (!qualified) {
-                        reset()
+                        resetImpulse()
                         return null
                     }
 
@@ -201,7 +206,7 @@ class PitchNudgeDetector {
                     offZDeg > cfg.maxRollZDeg ||
                     offAxisNow > cfg.maxOffAxisDeg
                 ) {
-                    reset()
+                    resetImpulse()
                     return null
                 }
 
@@ -212,7 +217,7 @@ class PitchNudgeDetector {
                 ) {
                     val purity = forwardAngleDeg / (forwardAngleDeg + offAxisNow).coerceAtLeast(1e-3f)
                     if (purity < cfg.minAxisPurity) {
-                        reset()
+                        resetImpulse()
                         return null
                     }
                     if (isCalm()) {
@@ -236,7 +241,7 @@ class PitchNudgeDetector {
                 if (absWz > ABORT_SETTLE_Z_SPEED_DEG_PER_SEC ||
                     settleOffAxisDeg > cfg.maxOffAxisDeg * 1.5f
                 ) {
-                    reset()
+                    resetImpulse()
                     return null
                 }
                 val settleElapsedMs = timestampMs - settleStartMs
@@ -269,7 +274,7 @@ class PitchNudgeDetector {
             axisPurity = axisPurity
         )
         lastTriggerMs = timestampMs
-        reset()
+        resetImpulse()
         return result
     }
 

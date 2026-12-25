@@ -110,14 +110,14 @@
         <!-- Optional lightweight Launcher/Recents guard (no view tree, local launcher/SystemUI hints) -->
         <service
             android:name=".service.LauncherGuardAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_launcher_guard_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
             <meta-data
-                android:name="android.accessibilityservice.accessibilityservice"
+                android:name="android.accessibilityservice"
                 android:resource="@xml/launcher_guard_accessibility" />
         </service>
     </application>

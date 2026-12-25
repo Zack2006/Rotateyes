@@ -80,6 +80,7 @@ class GravityMonitor(
     private var lastGz = 0f
 
     private val quatBuf = FloatArray(4) // [w, x, y, z] from SensorManager.getQuaternionFromVector
+    private val gravityScratch = CoordinateMapper.MutableGravityReading()
     private var lastQx = 0f
     private var lastQy = 0f
     private var lastQz = 0f
@@ -94,7 +95,11 @@ class GravityMonitor(
     @Volatile
     private var hasGyro = false
     private var lastGyroWallMs = 0L
+    private var gyroSeq = 0L
+    private var lastConsumedGyroSeq = 0L
+    private var gyroReuseCount = 0
 
+    private var lastAccelMs = 0L
     private var lastFeedMs = 0L
 
     @Volatile
@@ -115,6 +120,10 @@ class GravityMonitor(
         lastGyroX = 0f
         lastGyroY = 0f
         lastGyroZ = 0f
+        gyroSeq = 0L
+        lastConsumedGyroSeq = 0L
+        gyroReuseCount = 0
+        lastAccelMs = 0L
         gravityClock.reset()
         quatClock.reset()
         gyroClock.reset()
@@ -150,6 +159,10 @@ class GravityMonitor(
         hasRotationSensorRegistered = false
         hasQuat = false
         hasGyro = false
+        gyroSeq = 0L
+        lastConsumedGyroSeq = 0L
+        gyroReuseCount = 0
+        lastAccelMs = 0L
         gravityClock.reset()
         quatClock.reset()
         gyroClock.reset()
@@ -200,7 +213,7 @@ class GravityMonitor(
         val qTag = if (hasQuat) "四元数✓" else "四元数✗"
         val gTag = if (hasGyro) "陀螺仪✓" else "陀螺仪✗"
         val flatTag = if (tracker.lastObservedIsFlat) "平放" else "立持"
-        return "$liveTag($rateTag) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(tracker.lastObservedYawDeg)}°"
+        return "$liveTag($rateTag) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(java.util.Locale.US, tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(java.util.Locale.US, tracker.lastObservedYawDeg)}°"
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -223,23 +236,31 @@ class GravityMonitor(
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 if (!usingRawAccel || !gravityClock.advance(event.timestamp, wallNowMs)) return
+                val sampleTime = gravityClock.timeMs
                 if (!hasFilterInit) {
                     filteredX = event.values[0]
                     filteredY = event.values[1]
                     filteredZ = event.values[2]
                     hasFilterInit = true
                 } else {
-                    val alpha = 0.8f
+                    // dt-aware low-pass filter keeps cutoff frequency invariant even when another app
+                    // raises accelerometer delivery to 200-400 Hz.
+                    val dtMs = (sampleTime - lastAccelMs).coerceIn(1L, 500L).toFloat()
+                    val alpha = (RAW_ACCEL_LPF_TAU_MS / (RAW_ACCEL_LPF_TAU_MS + dtMs)).coerceIn(0.45f, 0.96f)
                     filteredX = alpha * filteredX + (1f - alpha) * event.values[0]
                     filteredY = alpha * filteredY + (1f - alpha) * event.values[1]
                     filteredZ = alpha * filteredZ + (1f - alpha) * event.values[2]
                 }
+                lastAccelMs = sampleTime
                 lastGx = filteredX
                 lastGy = filteredY
                 lastGz = filteredZ
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
+                // Co-subscriber guard: throttle 100-400 Hz game/AR streams before quaternion math.
+                val minQuatMs = if (activeLowPowerCadence) LOW_POWER_QUAT_MIN_INTERVAL_MS else QUAT_MIN_INTERVAL_MS
+                if (hasQuat && (wallNowMs - lastQuatWallMs) < minQuatMs) return
                 if (!quatClock.advance(event.timestamp, wallNowMs)) return
                 SensorManager.getQuaternionFromVector(quatBuf, event.values)
                 val qx = quatBuf[1]
@@ -268,6 +289,8 @@ class GravityMonitor(
                 lastGyroY = event.values[1]
                 lastGyroZ = event.values[2]
                 lastGyroWallMs = wallNowMs
+                gyroSeq++
+                gyroReuseCount = 0
                 hasGyro = true
                 return
             }
@@ -280,30 +303,40 @@ class GravityMonitor(
         if (!magnitudeSquared.isFinite() || magnitudeSquared < 1e-6f) return
         val sampleMs = gravityClock.timeMs
         lastSensorEventAtMs = wallNowMs
+
+        // Pre-throttle BEFORE orientation math & FSM callback so 100-400 Hz co-subscribers
+        // cannot multiply CPU wakeups or main-thread work.
+        val minFeedIntervalMs = if (activeLowPowerCadence) LOW_POWER_MIN_FEED_INTERVAL_MS else MIN_FEED_INTERVAL_MS
+        if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < minFeedIntervalMs) {
+            return
+        }
+
         if (hasQuat && (wallNowMs - lastQuatWallMs) > QUAT_MAX_AGE_MS) hasQuat = false
         if (hasGyro && (wallNowMs - lastGyroWallMs) > GYRO_MAX_AGE_MS) hasGyro = false
+
         val curOrient = currentOrientationProvider()
         val allowRev = allowReversePortraitProvider()
         val switchThresh = switchThresholdProvider()
 
-        val liveReading = CoordinateMapper.computeGravityOrientation(
+        CoordinateMapper.computeGravityOrientationInto(
             gx = lastGx,
             gy = lastGy,
             gz = lastGz,
             currentOrientation = curOrient,
             allowReversePortrait = allowRev,
+            out = gravityScratch,
             switchThresholdDeg = switchThresh
         )
-        latestProposedOrientation = liveReading.proposedOrientation
-        val tiltFromCurrentDeg = if (liveReading.isFlat || liveReading.continuousCcwDeg == null) {
+        latestProposedOrientation = gravityScratch.proposedOrientation
+        val tiltFromCurrentDeg = if (gravityScratch.isFlat || gravityScratch.continuousCcwDeg.isNaN()) {
             0f
         } else {
             ScreenOrientation.angularDistance(
-                liveReading.continuousCcwDeg,
+                gravityScratch.continuousCcwDeg,
                 curOrient.degrees.toFloat()
             )
         }
-        onLiveGravitySample(tiltFromCurrentDeg, liveReading.isFlat, liveReading.proposedOrientation)
+        onLiveGravitySample(tiltFromCurrentDeg, gravityScratch.isFlat, gravityScratch.proposedOrientation)
 
         // Wait briefly for the first quaternion sample when a rotation vector sensor is registered
         // so the initial 3D anchor includes full quaternion state.
@@ -311,14 +344,26 @@ class GravityMonitor(
             return
         }
 
-        // Use the gravity stream as the clock (20 Hz normal / 12.5 Hz power-saver), allowing for scheduling jitter.
-        val minFeedIntervalMs = if (activeLowPowerCadence) LOW_POWER_MIN_FEED_INTERVAL_MS else MIN_FEED_INTERVAL_MS
-        if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < minFeedIntervalMs) {
-            return
-        }
         lastFeedMs = sampleMs
 
-        val sample = PoseSample(
+        // Never repeatedly integrate a stalled non-zero gyro sample across multiple ticks,
+        // while tolerating a single-tick delivery phase beat between 20 Hz gravity & gyro.
+        val freshGyro = if (hasGyro) {
+            if (gyroSeq != lastConsumedGyroSeq) {
+                lastConsumedGyroSeq = gyroSeq
+                gyroReuseCount = 0
+                true
+            } else if (gyroReuseCount < 1) {
+                gyroReuseCount++
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+
+        val motionEvent = tracker.onRawSample(
             timestampMs = sampleMs,
             gx = lastGx,
             gy = lastGy,
@@ -331,10 +376,9 @@ class GravityMonitor(
             gyroXRadPerSec = lastGyroX,
             gyroYRadPerSec = lastGyroY,
             gyroZRadPerSec = lastGyroZ,
-            hasGyroscope = hasGyro
+            hasGyroscope = freshGyro,
+            proposedOrientation = gravityScratch.proposedOrientation
         )
-
-        val motionEvent = tracker.onSample(sample, liveReading)
         if (motionEvent != null) {
             onMotionEvent(motionEvent)
         }
@@ -351,7 +395,10 @@ class GravityMonitor(
         private const val LOW_POWER_ROTATION_SAMPLE_PERIOD_US = 150_000 // ~6.7 Hz power-saver quaternion cadence
         private const val MIN_FEED_INTERVAL_MS = 45L
         private const val LOW_POWER_MIN_FEED_INTERVAL_MS = 70L
-        private const val GYRO_MAX_AGE_MS = 500L
+        private const val QUAT_MIN_INTERVAL_MS = 85L
+        private const val LOW_POWER_QUAT_MIN_INTERVAL_MS = 130L
+        private const val RAW_ACCEL_LPF_TAU_MS = 180f
+        private const val GYRO_MAX_AGE_MS = 180L
         private const val QUAT_MAX_AGE_MS = 1_200L
         private const val QUAT_WARMUP_MS = 300L
         private const val SENSOR_STALE_MS = 4_500L

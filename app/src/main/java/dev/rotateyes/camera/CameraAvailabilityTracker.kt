@@ -67,6 +67,7 @@ class CameraAvailabilityTracker(context: Context) {
     // Characteristics may change with posture (especially SENSOR_ORIENTATION on API 32+).
     // Keep only the current profile's immutable metadata. Never cache availability or failed reads.
     private class MetadataCache(val profile: DisplayFoldProfile) {
+        @Volatile var cameraIds: Array<String>? = null
         val byId = ConcurrentHashMap<String, Metadata>()
     }
 
@@ -77,7 +78,10 @@ class CameraAvailabilityTracker(context: Context) {
 
     private val availabilityById = ConcurrentHashMap<String, Boolean>()
     private val learnedWinnerByProfile = ConcurrentHashMap<DisplayFoldProfile, String>()
+    @Volatile
     private var registered = false
+
+    val isTrackingAvailability: Boolean get() = registered
     // Keep the cheap availability map current even while paused, but defer enumeration
     // and fold-aware ranking until the camera is relevant again.
     private var paused = false
@@ -112,10 +116,16 @@ class CameraAvailabilityTracker(context: Context) {
         refresh = { if (registered) evaluateExternalBusyTransition() }
     )
 
+    private fun isKnownNonFrontCamera(cameraId: String): Boolean {
+        val meta = metadataCache?.byId?.get(cameraId) ?: return false
+        return meta.front == null
+    }
+
     private val callback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
             if (!registered) return
             val previous = availabilityById.put(cameraId, true)
+            if (isKnownNonFrontCamera(cameraId)) return
             // Camera2 sends one initial callback per lens at registration. A new available
             // lens cannot make a previously available camera busy.
             // A new app may have seen our old capture as busy even though the tracker
@@ -126,7 +136,9 @@ class CameraAvailabilityTracker(context: Context) {
 
         override fun onCameraUnavailable(cameraId: String) {
             if (!registered) return
-            if (availabilityById.put(cameraId, false) != false) evaluateExternalBusyTransition()
+            val changed = availabilityById.put(cameraId, false) != false
+            if (isKnownNonFrontCamera(cameraId)) return
+            if (changed) evaluateExternalBusyTransition()
         }
     }
 
@@ -211,7 +223,8 @@ class CameraAvailabilityTracker(context: Context) {
         val cache = metadataCache?.takeIf { it.profile == profile }
             ?: MetadataCache(profile).also { metadataCache = it }
         return runCatching {
-            cameraManager.cameraIdList.mapNotNull { id ->
+            val ids = cache.cameraIds ?: cameraManager.cameraIdList.also { cache.cameraIds = it }
+            ids.mapNotNull { id ->
                 val info = runCatching {
                     cache.byId.getOrPut(id) {
                         val chars = cameraManager.getCameraCharacteristics(id)

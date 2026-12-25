@@ -5,6 +5,7 @@ package dev.rotateyes.ui
 
 import android.Manifest
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Window
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -32,6 +34,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -82,11 +85,25 @@ class MainActivity : ComponentActivity() {
 
     private val requestCameraLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { refreshPermissions() }
+    ) { granted ->
+        refreshPermissions()
+        if (!granted && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            openAppDetailsSettings()
+            Toast.makeText(this, "请在应用权限中允许「相机」权限", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val requestNotificationLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { refreshPermissions() }
+    ) { granted ->
+        refreshPermissions()
+        if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            openAppNotificationSettings()
+            Toast.makeText(this, "请在系统通知设置中允许通知权限", Toast.LENGTH_LONG).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,18 +120,12 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-            val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null
-            // Prevent recents thumbnail and screen capture from ever persisting a live face frame,
-            // while still letting users screenshot text-only sensor/score diagnostics for bug reports.
-            if (selectedTab == 1 && hasLiveDebugPreview) {
-                DisposableEffect(window) {
-                    val secure = WindowManager.LayoutParams.FLAG_SECURE
-                    val alreadySecure = window.attributes.flags and secure != 0
-                    window.addFlags(secure)
-                    onDispose { if (!alreadySecure) window.clearFlags(secure) }
-                }
-            }
+            // Isolate live-report subscription so background probe updates never recompose root UI.
+            DebugPreviewFlagSecureGuard(
+                container = container,
+                selectedTab = selectedTab,
+                window = window
+            )
             RotateyesTheme {
                 RotateyesAppScaffold(
                     container = container,
@@ -127,6 +138,7 @@ class MainActivity : ComponentActivity() {
                         }
                         selectedTab = newTab
                     },
+                    onRefreshPermissions = ::refreshPermissions,
                     onToggleService = { enabled ->
                         if (enabled) {
                             autoResumeAttemptedInSession = false
@@ -140,8 +152,13 @@ class MainActivity : ComponentActivity() {
                         requestCameraLauncher.launch(Manifest.permission.CAMERA)
                     },
                     onRequestNotifications = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) {
                             requestNotificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else if (!nm.areNotificationsEnabled()) {
+                            openAppNotificationSettings()
                         }
                     },
                     onRequestWriteSettings = { openPermissionSettings(Settings.ACTION_MANAGE_WRITE_SETTINGS) },
@@ -201,10 +218,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        // Immediately scrub and drop any RAM-only diagnostic preview image when app goes to background
-        container.stateMachine.cancelDebugCapture()
-        // Applying a diagnostic orientation can itself recreate this Activity.
-        if (selectedTab == 1 && !isChangingConfigurations) container.endDiagnosticSession()
+        // Immediately scrub RAM-only diagnostic preview when truly backgrounding (not during rotation).
+        if (!isChangingConfigurations) {
+            container.stateMachine.cancelDebugCapture()
+            if (selectedTab == 1) container.endDiagnosticSession()
+        }
         super.onStop()
     }
 
@@ -382,23 +400,28 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    private fun openAppNotificationSettings() {
+        val appNotifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        if (runCatching { startActivity(appNotifIntent) }.isFailure) {
+            openAppDetailsSettings()
+        }
+    }
+
     private fun openMinimalNotificationChannelSettings() {
         SmartRotateService.ensureNotificationChannels(this)
         val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
             putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-            putExtra(Settings.EXTRA_CHANNEL_ID, SmartRotateService.CHANNEL_MINIMAL)
+            putExtra(Settings.EXTRA_CHANNEL_ID, SmartRotateService.CHANNEL_SILENT_HIDDEN)
         }
-        val appNotifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-        }
-        val launched = runCatching { startActivity(channelIntent); true }.getOrDefault(false) ||
-            runCatching { startActivity(appNotifIntent); true }.getOrDefault(false)
+        val launched = runCatching { startActivity(channelIntent); true }.getOrDefault(false)
         if (!launched) {
-            openAppDetailsSettings()
+            openAppNotificationSettings()
         }
         Toast.makeText(
             this,
-            "关闭「后台静默保活」通知开关即可彻底隐藏常驻通知，不影响后台运行",
+            "关闭「${getString(R.string.notif_channel_minimal_name)}」通道即可隐藏系统强制占位通知，不影响后台运行",
             Toast.LENGTH_LONG
         ).show()
     }
@@ -408,7 +431,8 @@ class MainActivity : ComponentActivity() {
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-        val notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val runtimeNotifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
@@ -416,6 +440,7 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
+        val notificationsGranted = runtimeNotifGranted && nm.areNotificationsEnabled()
         val writeSettingsGranted = Settings.System.canWrite(this)
         val overlayGranted = Settings.canDrawOverlays(this)
         val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -438,25 +463,47 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun DebugPreviewFlagSecureGuard(
+    container: AppContainer,
+    selectedTab: Int,
+    window: Window
+) {
+    val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
+    val hasLiveDebugPreview = selectedTab == 1 && latestReport?.debugRgbaBytes != null
+    // Prevent recents thumbnail and screen capture from ever persisting a live face frame,
+    // while still letting users screenshot text-only sensor/score diagnostics for bug reports.
+    if (hasLiveDebugPreview) {
+        DisposableEffect(window) {
+            val secure = WindowManager.LayoutParams.FLAG_SECURE
+            val alreadySecure = window.attributes.flags and secure != 0
+            window.addFlags(secure)
+            onDispose { if (!alreadySecure) window.clearFlags(secure) }
+        }
+    }
+}
+
+@Composable
 fun RotateyesTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    val colorScheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val colorScheme = remember(darkTheme, context) {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }
+            darkTheme -> darkColorScheme(
+                primary = Color(0xFF38BDF8),
+                secondary = Color(0xFF818CF8),
+                background = Color(0xFF0B1120),
+                surface = Color(0xFF111827)
+            )
+            else -> lightColorScheme(
+                primary = Color(0xFF0284C7),
+                secondary = Color(0xFF4F46E5)
+            )
         }
-        darkTheme -> darkColorScheme(
-            primary = Color(0xFF38BDF8),
-            secondary = Color(0xFF818CF8),
-            background = Color(0xFF0B1120),
-            surface = Color(0xFF111827)
-        )
-        else -> lightColorScheme(
-            primary = Color(0xFF0284C7),
-            secondary = Color(0xFF4F46E5)
-        )
     }
     MaterialTheme(colorScheme = colorScheme, content = content)
 }

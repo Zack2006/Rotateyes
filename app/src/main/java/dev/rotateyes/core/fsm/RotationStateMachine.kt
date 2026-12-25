@@ -539,7 +539,11 @@ class RotationStateMachine(
         if (windowCategory == WindowCategory.IGNORE) return
         if (currentForegroundPackage == packageName && currentWindowCategory == windowCategory) {
             if (currentRule() == AppRotationRule.FOLLOW_ROTATEYES) syncForegroundOverrideState()
-            onDisplayChangeHint()
+            if (_activeForegroundOverride.value is EffectiveForegroundOverride.ForceFixed) {
+                fixedGuard.onNewWindow()
+            } else {
+                onDisplayChangeHint()
+            }
             return
         }
         val pkgChanged = currentForegroundPackage != packageName
@@ -585,45 +589,85 @@ class RotationStateMachine(
         val sampled = if (rule == AppRotationRule.LOCK_CURRENT) {
             foregroundRuleProvider?.invoke(currentForegroundPackage)
         } else null
+        val resolvedPolicyOverride = sampled ?: LauncherGuardPolicy.resolveForegroundOverride(
+            rule = rule,
+            windowCategory = currentWindowCategory,
+            outerPolicy = settings.outerLauncherPolicy,
+            innerPolicy = settings.innerLauncherPolicy,
+            foldProfile = currentFoldProfile,
+            isNaturalLandscape = currentIsNaturalLandscape
+        )
+        val keepFixedRecents = restrictToFaceRules &&
+            currentWindowCategory == WindowCategory.RECENTS_OVERVIEW &&
+            beforeFixed != null &&
+            resolvedPolicyOverride == EffectiveForegroundOverride.LauncherWithdrawOverlayOnly
         val desiredOverride = when {
-            restrictToFaceRules && (!ordinaryApp || rule == AppRotationRule.DEFAULT) ->
+            restrictToFaceRules && (!ordinaryApp || rule == AppRotationRule.DEFAULT) && !keepFixedRecents ->
                 EffectiveForegroundOverride.SystemNative
             explicitFace && !canUseFaceRule -> EffectiveForegroundOverride.SystemNative
-            else -> sampled ?: LauncherGuardPolicy.resolveForegroundOverride(
-                rule = rule,
-                windowCategory = currentWindowCategory,
-                outerPolicy = settings.outerLauncherPolicy,
-                innerPolicy = settings.innerLauncherPolicy,
-                foldProfile = currentFoldProfile,
-                isNaturalLandscape = currentIsNaturalLandscape
-            )
+            else -> resolvedPolicyOverride
         }
         val prevOverride = _activeForegroundOverride.value
         val newOwner = currentForegroundPackage.takeIf { canUseFaceRule }
         if (newOwner != faceRuleOwner) {
             faceRuleOwner = newOwner
-            val releasePrevious = hasAppliedControl || prevOverride == EffectiveForegroundOverride.ForceSystemAutoRotate ||
-                prevOverride == EffectiveForegroundOverride.LockCurrent || prevOverride is EffectiveForegroundOverride.ForceFixed ||
-                prevOverride.isLauncherGuard()
-            // Cancel old inference and cooldown even if both packages use face control.
-            leaveFixedRule()
-            cancelPendingWork()
-            clearSuspendedMotion()
-            _state.value = ServiceState.IDLE_MONITORING
-            clearPassThrough()
-            _isYieldedToSystem.value = false
-            hasAppliedControl = false
-            if (desiredOverride == EffectiveForegroundOverride.None) {
-                if (releasePrevious) rotationApplier.yieldToSystem()
-                displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
-                _isLauncherGuarded.value = false
-                _activeForegroundOverride.value = desiredOverride
-                if (newOwner != null && calibrateFaceEntry) {
-                    pendingFoldRecheck = false
-                    pendingFoldGravity = null
-                    triggerManualProbe(TriggerReason.APP_RULE)
+            if (!restrictToFaceRules) {
+                // In GLOBAL mode, leaving FOLLOW_ROTATEYES for a normal DEFAULT app keeps the
+                // verified face orientation seamlessly without flashing back to system auto-rotate.
+                if (newOwner == null) {
+                    if (desiredOverride == EffectiveForegroundOverride.None && prevOverride == EffectiveForegroundOverride.None) {
+                        return
+                    }
+                } else {
+                    val releaseSuspended = prevOverride.suspendsFaceProbes() || prevOverride.isLauncherGuard()
+                    leaveFixedRule()
+                    cancelPendingWork()
+                    clearSuspendedMotion()
+                    _state.value = ServiceState.IDLE_MONITORING
+                    _isLauncherGuarded.value = false
+                    _activeForegroundOverride.value = desiredOverride
+                    if (releaseSuspended) {
+                        clearPassThrough()
+                        _isYieldedToSystem.value = false
+                        // Always restore control or yield so a prior ForceFixed 1x1 overlay or
+                        // ForceSystemAutoRotate (AUTO=1) is never leaked into the new app.
+                        if (hasAppliedControl && !externalCameraBusy) {
+                            applyVerifiedLock()
+                        } else {
+                            rotationApplier.yieldToSystem()
+                        }
+                    }
+                    if (calibrateFaceEntry) {
+                        pendingFoldRecheck = false
+                        pendingFoldGravity = null
+                        triggerManualProbe(TriggerReason.APP_RULE)
+                    }
+                    return
                 }
-                return
+            } else {
+                val releasePrevious = hasAppliedControl || prevOverride == EffectiveForegroundOverride.ForceSystemAutoRotate ||
+                    prevOverride == EffectiveForegroundOverride.LockCurrent || prevOverride is EffectiveForegroundOverride.ForceFixed ||
+                    prevOverride.isLauncherGuard()
+                // Cancel old inference and cooldown even if both packages use face control.
+                leaveFixedRule()
+                cancelPendingWork()
+                clearSuspendedMotion()
+                _state.value = ServiceState.IDLE_MONITORING
+                clearPassThrough()
+                _isYieldedToSystem.value = false
+                hasAppliedControl = false
+                if (desiredOverride == EffectiveForegroundOverride.None) {
+                    if (releasePrevious) rotationApplier.yieldToSystem()
+                    displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
+                    _isLauncherGuarded.value = false
+                    _activeForegroundOverride.value = desiredOverride
+                    if (newOwner != null && calibrateFaceEntry) {
+                        pendingFoldRecheck = false
+                        pendingFoldGravity = null
+                        triggerManualProbe(TriggerReason.APP_RULE)
+                    }
+                    return
+                }
             }
         }
         // Home and Recents can belong to the same launcher and resolve to the same

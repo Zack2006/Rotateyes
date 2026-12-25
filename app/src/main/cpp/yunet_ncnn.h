@@ -66,11 +66,17 @@ public:
 
 private:
     void configureOptions(int numThreads);
+    bool cacheBlobIndices();
     static float computeIoU(const YuNetFace& a, const YuNetFace& b);
 
     ncnn::Net net_;
     bool loaded_ = false;
     int numThreads_ = 2;
+    int inBlobIdx_ = -1;
+    int clsBlobIdx_[3] = {-1, -1, -1};
+    int objBlobIdx_[3] = {-1, -1, -1};
+    int bboxBlobIdx_[3] = {-1, -1, -1};
+    int kpsBlobIdx_[3] = {-1, -1, -1};
 };
 
 } // namespace rotateyes

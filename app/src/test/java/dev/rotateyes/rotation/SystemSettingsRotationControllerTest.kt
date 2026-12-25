@@ -148,4 +148,19 @@ class SystemSettingsRotationControllerTest {
         repeat(100) { ctrl.applyForceFixedOrientation(REVERSE_LANDSCAPE) }
         assertEquals(listOf("rotation=1", "rotation=3"), store.writes)
     }
+
+    @Test fun yieldToLockedSnapshotWritesRotationBeforeDisablingAuto() {
+        store.auto = 0
+        store.rotation = 0
+        controller.forceSystemAutoRotate()
+        store.rotation = 1
+        store.writes.clear()
+
+        controller.yieldToSystem()
+        val autoIdx = store.writes.indexOf("auto=0")
+        val firstRotIdx = store.writes.indexOf("rotation=0")
+        assertTrue("Expected rotation=0 before auto=0, got ${store.writes}", firstRotIdx in 0 until autoIdx)
+        assertEquals(0, store.auto)
+        assertEquals(0, store.rotation)
+    }
 }

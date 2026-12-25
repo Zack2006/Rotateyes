@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
 
 #include "yunet_ncnn.h"
-
-#include "cpu.h"
+#include "yuv_preprocess.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,10 +12,20 @@ namespace rotateyes {
 namespace {
 constexpr int kDivisor = 32;
 constexpr int kStrides[3] = {8, 16, 32};
+constexpr const char* kInputName = "in0";
 constexpr const char* kClsNames[3] = {"out0", "out1", "out2"};
 constexpr const char* kObjNames[3] = {"out3", "out4", "out5"};
 constexpr const char* kBboxNames[3] = {"out6", "out7", "out8"};
 constexpr const char* kKpsNames[3] = {"out9", "out10", "out11"};
+
+struct MatScrubGuard {
+    ncnn::Mat& mat;
+    ~MatScrubGuard() {
+        if (!mat.empty() && mat.data) {
+            secureZero(mat.data, mat.total() * mat.elemsize);
+        }
+    }
+};
 } // namespace
 
 YuNetNcnnEngine::~YuNetNcnnEngine() {
@@ -26,15 +35,42 @@ YuNetNcnnEngine::~YuNetNcnnEngine() {
 
 void YuNetNcnnEngine::configureOptions(int numThreads) {
     numThreads_ = std::clamp(numThreads, 1, 4);
-    // Pin tiny single-shot models to big cores on Android big.LITTLE SoCs to avoid sync stalls
-    ncnn::set_cpu_powersave(2);
     net_.opt.num_threads = numThreads_;
+    // Short OpenMP spin window avoids burning big cores for 20ms after each ~4ms one-shot inference,
+    // without calling process-wide set_cpu_powersave() which leaks affinity onto JVM/UI threads.
+    net_.opt.openmp_blocktime = 2;
     net_.opt.use_vulkan_compute = false;
     net_.opt.use_fp16_packed = true;
     net_.opt.use_fp16_storage = true;
     net_.opt.use_fp16_arithmetic = true;
     net_.opt.use_packing_layout = true;
     net_.opt.lightmode = true;
+}
+
+bool YuNetNcnnEngine::cacheBlobIndices() {
+    const auto& blobs = net_.blobs();
+    auto findBlob = [&blobs](const char* name) -> int {
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            if (blobs[i].name == name) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+
+    inBlobIdx_ = findBlob(kInputName);
+    if (inBlobIdx_ < 0) return false;
+    for (int s = 0; s < 3; ++s) {
+        clsBlobIdx_[s] = findBlob(kClsNames[s]);
+        objBlobIdx_[s] = findBlob(kObjNames[s]);
+        bboxBlobIdx_[s] = findBlob(kBboxNames[s]);
+        kpsBlobIdx_[s] = findBlob(kKpsNames[s]);
+        if (clsBlobIdx_[s] < 0 || objBlobIdx_[s] < 0 ||
+            bboxBlobIdx_[s] < 0 || kpsBlobIdx_[s] < 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 #ifdef __ANDROID__
@@ -51,7 +87,7 @@ bool YuNetNcnnEngine::loadFromAssets(
     if (net_.load_param(assetManager, paramPath) != 0) {
         return false;
     }
-    if (net_.load_model(assetManager, binPath) != 0) {
+    if (net_.load_model(assetManager, binPath) != 0 || !cacheBlobIndices()) {
         net_.clear();
         return false;
     }
@@ -72,7 +108,7 @@ bool YuNetNcnnEngine::loadFromFiles(
     if (net_.load_param(paramPath) != 0) {
         return false;
     }
-    if (net_.load_model(binPath) != 0) {
+    if (net_.load_model(binPath) != 0 || !cacheBlobIndices()) {
         net_.clear();
         return false;
     }
@@ -113,8 +149,11 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     // YuNet expects float32 BGR in [0, 255] with no mean/std normalization
     ncnn::Mat in = ncnn::Mat::from_pixels(bgr, ncnn::Mat::PIXEL_BGR, width, height);
     if (in.empty()) return results;
+    MatScrubGuard inGuard{in};
+
     ncnn::Mat inPad;
-    if (padW != width || padH != height) {
+    const bool needsPad = (padW != width || padH != height);
+    if (needsPad) {
         ncnn::copy_make_border(
             in,
             inPad,
@@ -128,36 +167,60 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     } else {
         inPad = in;
     }
+    // Scrub padded copy separately only when it owns a distinct buffer.
+    ncnn::Mat padToScrub = needsPad ? inPad : ncnn::Mat();
+    MatScrubGuard padGuard{padToScrub};
 
     ncnn::Extractor ex = net_.create_extractor();
-    if (inPad.empty() || ex.input("in0", inPad) != 0) return results;
+    if (inPad.empty() || ex.input(inBlobIdx_, inPad) != 0) return results;
 
+    const float clampedThreshold = std::max(0.0f, scoreThreshold);
+    const float threshSq = clampedThreshold * clampedThreshold;
     std::vector<YuNetFace> candidates;
+
     for (int sIdx = 0; sIdx < 3; ++sIdx) {
-        ncnn::Mat clsMat, objMat, bboxMat, kpsMat;
-        if (ex.extract(kClsNames[sIdx], clsMat) != 0) continue;
-        if (ex.extract(kObjNames[sIdx], objMat) != 0) continue;
-        if (ex.extract(kBboxNames[sIdx], bboxMat) != 0) continue;
-        if (ex.extract(kKpsNames[sIdx], kpsMat) != 0) continue;
+        ncnn::Mat clsMat, objMat;
+        if (ex.extract(clsBlobIdx_[sIdx], clsMat) != 0) continue;
+        if (ex.extract(objBlobIdx_[sIdx], objMat) != 0) continue;
 
         const int stride = kStrides[sIdx];
         const int cols = padW / stride;
         const int rows = padH / stride;
         const int anchors = rows * cols;
 
-        if (clsMat.h < anchors || objMat.h < anchors || bboxMat.h < anchors || kpsMat.h < anchors ||
-            clsMat.w < 1 || objMat.w < 1 || bboxMat.w < 4 || kpsMat.w < 10) {
+        if (clsMat.h < anchors || objMat.h < anchors || clsMat.w < 1 || objMat.w < 1) {
             continue;
         }
+
+        // Lazily extract bbox & landmark heads only when at least one anchor clears threshSq.
+        // On non-face orientations (3 of 4 in every probe), bbox/kps heads are never evaluated!
+        bool headsLoaded = false;
+        bool headsValid = false;
+        ncnn::Mat bboxMat, kpsMat;
 
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < cols; ++c) {
                 const int idx = r * cols + c;
 
-                const float clsScore = std::clamp(clsMat.row(idx)[0], 0.0f, 1.0f);
-                const float objScore = std::clamp(objMat.row(idx)[0], 0.0f, 1.0f);
-                const float score = std::sqrt(clsScore * objScore);
-                if (!std::isfinite(score) || score < scoreThreshold) continue;
+                const float clsRaw = clsMat.row(idx)[0];
+                const float objRaw = objMat.row(idx)[0];
+                if (!std::isfinite(clsRaw) || !std::isfinite(objRaw)) continue;
+                const float clsScore = std::clamp(clsRaw, 0.0f, 1.0f);
+                const float objScore = std::clamp(objRaw, 0.0f, 1.0f);
+                const float scoreSq = clsScore * objScore;
+                if (scoreSq < threshSq) continue;
+
+                const float score = std::sqrt(scoreSq);
+                if (!std::isfinite(score) || score < clampedThreshold) continue;
+
+                if (!headsLoaded) {
+                    headsLoaded = true;
+                    headsValid = ex.extract(bboxBlobIdx_[sIdx], bboxMat) == 0 &&
+                        ex.extract(kpsBlobIdx_[sIdx], kpsMat) == 0 &&
+                        bboxMat.h >= anchors && kpsMat.h >= anchors &&
+                        bboxMat.w >= 4 && kpsMat.w >= 10;
+                }
+                if (!headsValid) break;
 
                 const float* bRow = bboxMat.row(idx);
                 const float cx = (static_cast<float>(c) + bRow[0]) * stride;
@@ -184,6 +247,7 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
                     return std::isfinite(value);
                 })) candidates.push_back(face);
             }
+            if (headsLoaded && !headsValid) break;
         }
     }
 

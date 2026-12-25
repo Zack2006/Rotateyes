@@ -13,12 +13,16 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -28,15 +32,13 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,14 +69,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.display.AdaptiveNavigationPolicy
+import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DeviceFormFactor
@@ -89,6 +97,7 @@ import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.OemBackgroundStartHelper
+import dev.rotateyes.service.SmartRotateService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -99,6 +108,7 @@ fun RotateyesAppScaffold(
     permissions: PermissionSnapshot,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
+    onRefreshPermissions: () -> Unit,
     onToggleService: (Boolean) -> Unit,
     onRequestAddQuickSettingsTile: () -> Unit,
     onRequestCamera: () -> Unit,
@@ -116,7 +126,18 @@ fun RotateyesAppScaffold(
     val readFailed by container.settingsRepository.readFailed.collectAsStateWithLifecycle()
     val tabState = rememberSaveableStateHolder()
     val customRuleCount = settings.perAppRules.size
-    val rulesLabel = if (customRuleCount > 0) "应用规则($customRuleCount)" else "应用规则"
+
+    val appsIcon: @Composable () -> Unit = {
+        BadgedBox(
+            badge = {
+                if (customRuleCount > 0) {
+                    Badge { Text(if (customRuleCount > 99) "99+" else customRuleCount.toString()) }
+                }
+            }
+        ) {
+            Icon(painter = painterResource(R.drawable.ic_nav_apps), contentDescription = null)
+        }
+    }
 
     val tabContent: @Composable (Modifier) -> Unit = { contentModifier ->
         when (selectedTab) {
@@ -151,7 +172,8 @@ fun RotateyesAppScaffold(
             else -> DebugDiagnosticScreen(
                 modifier = contentModifier,
                 container = container,
-                cameraGranted = permissions.cameraGranted,
+                permissions = permissions,
+                onRefreshPermissions = onRefreshPermissions,
                 onRequestCamera = onRequestCamera
             )
         }
@@ -176,35 +198,38 @@ fun RotateyesAppScaffold(
             Row(modifier = Modifier.fillMaxSize()) {
                 NavigationRail(
                     modifier = Modifier.fillMaxHeight(),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
                 ) {
                     Spacer(modifier = Modifier.height(16.dp))
                     NavigationRailItem(
                         selected = selectedTab == 0,
                         onClick = { onSelectTab(0) },
-                        icon = { Icon(Icons.Default.Home, contentDescription = "控制") },
-                        label = { Text("控制") }
+                        icon = { Icon(Icons.Default.Home, contentDescription = null) },
+                        label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     NavigationRailItem(
                         selected = selectedTab == 2,
                         onClick = { onSelectTab(2) },
-                        icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
-                        label = { Text(rulesLabel) }
+                        icon = appsIcon,
+                        label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     NavigationRailItem(
                         selected = selectedTab == 1,
                         onClick = { onSelectTab(1) },
-                        icon = { Icon(Icons.Default.BugReport, contentDescription = "诊断") },
-                        label = { Text("诊断") }
+                        icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
+                        label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                 }
                 VerticalDivider(modifier = Modifier.fillMaxHeight())
                 Scaffold(
                     modifier = Modifier.weight(1f),
+                    contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.End),
                     topBar = {
                         TopAppBar(
+                            windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End),
                             title = {
                                 Column {
                                     Text("Rotateyes", fontWeight = FontWeight.Bold)
@@ -227,8 +252,10 @@ fun RotateyesAppScaffold(
             }
         } else {
             Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = {
                     TopAppBar(
+                        windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                         title = {
                             Column {
                                 Text("Rotateyes", fontWeight = FontWeight.Bold)
@@ -242,24 +269,26 @@ fun RotateyesAppScaffold(
                     )
                 },
                 bottomBar = {
-                    NavigationBar {
+                    NavigationBar(
+                        windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                    ) {
                         NavigationBarItem(
                             selected = selectedTab == 0,
                             onClick = { onSelectTab(0) },
-                            icon = { Icon(Icons.Default.Home, contentDescription = "控制") },
-                            label = { Text("控制") }
+                            icon = { Icon(Icons.Default.Home, contentDescription = null) },
+                            label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 2,
                             onClick = { onSelectTab(2) },
-                            icon = { Icon(Icons.Default.Apps, contentDescription = "应用规则") },
-                            label = { Text(rulesLabel) }
+                            icon = appsIcon,
+                            label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 1,
                             onClick = { onSelectTab(1) },
-                            icon = { Icon(Icons.Default.BugReport, contentDescription = "诊断") },
-                            label = { Text("诊断") }
+                            icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
+                            label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
                     }
                 }
@@ -291,6 +320,131 @@ internal fun rememberFrontCameras(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun MasterControlCard(
+    container: AppContainer,
+    settings: AppSettings,
+    displayGeometry: DisplayGeometry,
+    isFoldable: Boolean,
+    accessibilityLive: Boolean,
+    canStart: Boolean,
+    missingForStart: List<String>,
+    onToggleService: (Boolean) -> Unit,
+    onRequestAddQuickSettingsTile: () -> Unit
+) {
+    // Isolate live FSM flows here so posture/probe updates never recompose the settings cards below.
+    val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
+    val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
+    val isYielded by container.stateMachine.isYieldedToSystem.collectAsStateWithLifecycle()
+    val isPassThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
+    val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
+
+    val serviceReady = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
+    val isRunning = serviceReady && settings.serviceDesiredEnabled
+    val switchEnabled = settings.serviceDesiredEnabled || canStart
+    val displayProfile = displayGeometry.foldProfile
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isRunning) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            }
+        )
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .toggleable(
+                        value = settings.serviceDesiredEnabled,
+                        enabled = switchEnabled,
+                        role = Role.Switch,
+                        onValueChange = onToggleService
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = when {
+                            isRunning -> "全局智能旋转已开启"
+                            settings.serviceDesiredEnabled -> "全局智能旋转待恢复"
+                            else -> "全局智能旋转已关闭"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    val shownOrientation = if (isRunning) currentOrientation else displayGeometry.currentOrientation
+                    val controlStatus = activeOverride.controlLabel(
+                        shownOrientation, displayGeometry.isNaturalLandscape, isYielded, isPassThroughActive
+                    )
+                    val screenPrefix = if (isFoldable) "${displayProfile.labelZh} · " else ""
+                    Text(
+                        text = when {
+                            isRunning -> "${screenPrefix}${serviceState.labelZh} · $controlStatus"
+                            settings.serviceDesiredEnabled -> "服务未运行，可关闭自动恢复或检查权限"
+                            settings.hasFaceRules && canStart && serviceReady && accessibilityLive ->
+                                "仅在指定应用和屏幕上识别人脸"
+                            settings.hasFaceRules && canStart && accessibilityLive ->
+                                "按应用识别待恢复，可重新打开本页自动拉起"
+                            settings.hasFaceRules -> "按应用识别未就绪，请检查权限"
+                            settings.perAppRules.isNotEmpty() && accessibilityLive -> "已配置的应用仍按各自规则旋转"
+                            else -> "${screenPrefix}$controlStatus"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Switch(
+                    checked = settings.serviceDesiredEnabled,
+                    enabled = switchEnabled,
+                    onCheckedChange = null
+                )
+            }
+
+            if (!canStart) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "请在下方开启${missingForStart.joinToString("和")}权限",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isRunning) {
+                    FilledTonalButton(
+                        onClick = {
+                            container.stateMachine.triggerManualProbe(
+                                reason = TriggerReason.MANUAL_TILE,
+                                bypassCooldown = true
+                            )
+                        }
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("立即校准")
+                    }
+                }
+                OutlinedButton(onClick = onRequestAddQuickSettingsTile) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("添加控制中心开关")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun MainControlScreen(
     modifier: Modifier,
     container: AppContainer,
@@ -308,15 +462,11 @@ private fun MainControlScreen(
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
+    val context = LocalContext.current
     val settings by container.settings.collectAsStateWithLifecycle()
-    val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
-    val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
-    val isYielded by container.stateMachine.isYieldedToSystem.collectAsStateWithLifecycle()
-    val isPassThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
-    val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
 
-    val displayGeometry = remember(LocalConfiguration.current, currentOrientation) {
+    val displayGeometry = remember(LocalConfiguration.current) {
         container.currentDisplayGeometry()
     }
     val displayProfile = displayGeometry.foldProfile
@@ -326,8 +476,6 @@ private fun MainControlScreen(
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
     val isTablet = formFactor == DeviceFormFactor.TABLET
 
-    val serviceReady = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
-    val isRunning = serviceReady && settings.serviceDesiredEnabled
     val rotationPermReady = settings.outerRotationEngine.hasRotationPermission(
         displayGeometry.isLargeScreen, permissions.writeSettingsGranted, permissions.overlayGranted
     )
@@ -352,94 +500,17 @@ private fun MainControlScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Master switch card
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isRunning) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    }
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = when {
-                                    isRunning -> "全局智能旋转已开启"
-                                    settings.serviceDesiredEnabled -> "全局智能旋转待恢复"
-                                    else -> "全局智能旋转已关闭"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            val shownOrientation = if (isRunning) currentOrientation else displayGeometry.currentOrientation
-                            val controlStatus = activeOverride.controlLabel(
-                                shownOrientation, displayGeometry.isNaturalLandscape, isYielded, isPassThroughActive
-                            )
-                            val screenPrefix = if (isFoldable) "${displayProfile.labelZh} · " else ""
-                            Text(
-                                text = when {
-                                    isRunning -> "${screenPrefix}${serviceState.labelZh} · $controlStatus"
-                                    settings.serviceDesiredEnabled -> "服务未运行，可关闭自动恢复或检查权限"
-                                    settings.hasFaceRules && serviceReady && accessibilityLive -> "仅在指定应用和屏幕上识别人脸"
-                                    settings.hasFaceRules -> "按应用识别未就绪，请检查权限"
-                                    settings.perAppRules.isNotEmpty() && accessibilityLive -> "已配置的应用仍按各自规则旋转"
-                                    else -> "${screenPrefix}$controlStatus"
-                                },
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        Switch(
-                            checked = settings.serviceDesiredEnabled,
-                            enabled = settings.serviceDesiredEnabled || canStart,
-                            onCheckedChange = { checked -> onToggleService(checked) }
-                        )
-                    }
-
-                    if (!canStart) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "请在下方开启${missingForStart.joinToString("和")}权限",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (isRunning) {
-                            FilledTonalButton(
-                                onClick = {
-                                    container.stateMachine.triggerManualProbe(
-                                        reason = TriggerReason.MANUAL_TILE,
-                                        bypassCooldown = true
-                                    )
-                                }
-                            ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null)
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("立即校准")
-                            }
-                        }
-                        OutlinedButton(onClick = onRequestAddQuickSettingsTile) {
-                            Icon(Icons.Default.Add, contentDescription = null)
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("添加控制中心开关")
-                        }
-                    }
-                }
-            }
+            MasterControlCard(
+                container = container,
+                settings = settings,
+                displayGeometry = displayGeometry,
+                isFoldable = isFoldable,
+                accessibilityLive = accessibilityLive,
+                canStart = canStart,
+                missingForStart = missingForStart,
+                onToggleService = onToggleService,
+                onRequestAddQuickSettingsTile = onRequestAddQuickSettingsTile
+            )
 
             PermissionsCard(
                 settings = settings,
@@ -475,13 +546,15 @@ private fun MainControlScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    InnerLauncherPolicy.entries.forEach { innerPolicy ->
-                        PolicyOption(
-                            label = innerPolicy.labelZh,
-                            description = innerPolicy.descZh,
-                            selected = settings.innerLauncherPolicy == innerPolicy,
-                            onSelect = { container.saveSetting { setInnerLauncherPolicy(innerPolicy) } }
-                        )
+                    Column(modifier = Modifier.selectableGroup()) {
+                        InnerLauncherPolicy.entries.forEach { innerPolicy ->
+                            PolicyOption(
+                                label = innerPolicy.labelZh,
+                                description = innerPolicy.descZh,
+                                selected = settings.innerLauncherPolicy == innerPolicy,
+                                onSelect = { container.saveSetting { setInnerLauncherPolicy(innerPolicy) } }
+                            )
+                        }
                     }
                     HorizontalDivider()
                 }
@@ -494,13 +567,15 @@ private fun MainControlScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    OuterRotationEngine.entries.forEach { engine ->
-                        PolicyOption(
-                            label = engine.labelZh,
-                            description = engine.descZh,
-                            selected = settings.outerRotationEngine == engine,
-                            onSelect = { container.saveSetting { setOuterRotationEngine(engine) } }
-                        )
+                    Column(modifier = Modifier.selectableGroup()) {
+                        OuterRotationEngine.entries.forEach { engine ->
+                            PolicyOption(
+                                label = engine.labelZh,
+                                description = engine.descZh,
+                                selected = settings.outerRotationEngine == engine,
+                                onSelect = { container.saveSetting { setOuterRotationEngine(engine) } }
+                            )
+                        }
                     }
                     if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
                         Text(
@@ -519,13 +594,15 @@ private fun MainControlScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    OuterLauncherRecentsPolicy.entries.forEach { policy ->
-                        PolicyOption(
-                            label = policy.labelZh,
-                            description = policy.descZh,
-                            selected = settings.outerLauncherPolicy == policy,
-                            onSelect = { container.saveSetting { setOuterLauncherPolicy(policy) } }
-                        )
+                    Column(modifier = Modifier.selectableGroup()) {
+                        OuterLauncherRecentsPolicy.entries.forEach { policy ->
+                            PolicyOption(
+                                label = policy.labelZh,
+                                description = policy.descZh,
+                                selected = settings.outerLauncherPolicy == policy,
+                                onSelect = { container.saveSetting { setOuterLauncherPolicy(policy) } }
+                            )
+                        }
                     }
 
                     HorizontalDivider()
@@ -551,13 +628,15 @@ private fun MainControlScreen(
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary
                 )
-                CameraBusyPolicy.entries.forEach { busyPolicy ->
-                    PolicyOption(
-                        label = busyPolicy.labelZh,
-                        description = busyPolicy.descZh,
-                        selected = settings.cameraBusyPolicy == busyPolicy,
-                        onSelect = { container.saveSetting { setCameraBusyPolicy(busyPolicy) } }
-                    )
+                Column(modifier = Modifier.selectableGroup()) {
+                    CameraBusyPolicy.entries.forEach { busyPolicy ->
+                        PolicyOption(
+                            label = busyPolicy.labelZh,
+                            description = busyPolicy.descZh,
+                            selected = settings.cameraBusyPolicy == busyPolicy,
+                            onSelect = { container.saveSetting { setCameraBusyPolicy(busyPolicy) } }
+                        )
+                    }
                 }
 
                 HorizontalDivider()
@@ -568,13 +647,15 @@ private fun MainControlScreen(
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary
                 )
-                FallbackPolicy.entries.forEach { policy ->
-                    PolicyOption(
-                        label = policy.labelZh,
-                        description = policy.descZh,
-                        selected = settings.fallbackPolicy == policy,
-                        onSelect = { container.saveSetting { setFallbackPolicy(policy) } }
-                    )
+                Column(modifier = Modifier.selectableGroup()) {
+                    FallbackPolicy.entries.forEach { policy ->
+                        PolicyOption(
+                            label = policy.labelZh,
+                            description = policy.descZh,
+                            selected = settings.fallbackPolicy == policy,
+                            onSelect = { container.saveSetting { setFallbackPolicy(policy) } }
+                        )
+                    }
                 }
             }
 
@@ -598,12 +679,15 @@ private fun MainControlScreen(
                             settings.statusNotificationEnabled ->
                                 "在通知栏显示实时判定与快捷校准按钮"
                             permissions.minimalNotifChannelHidden ->
-                                "已隐藏常驻通知"
+                                "已关闭，不在通知中心显示常驻通知"
                             else ->
-                                "系统会保留一条占位通知，可在下方隐藏"
+                                "当前系统强制显示后台占位通知，可点下方关闭该通道"
                         },
                         checked = settings.statusNotificationEnabled,
                         onCheckedChange = { enabled ->
+                            if (!enabled) {
+                                SmartRotateService.cancelVisibleStatusNotifications(context)
+                            }
                             container.saveSetting { setStatusNotificationEnabled(enabled) }
                             if (enabled && !permissions.notificationsGranted) {
                                 onRequestNotifications()
@@ -619,7 +703,7 @@ private fun MainControlScreen(
                                 onClick = onHideMinimalNotification,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text("隐藏常驻占位通知", style = MaterialTheme.typography.labelSmall)
+                                Text("关闭系统占位通道", style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -636,7 +720,7 @@ private fun MainControlScreen(
 
                 HorizontalDivider()
                 PermissionRow(
-                    title = "通知权限（可选）",
+                    title = if (settings.statusNotificationEnabled) "通知权限（实时状态必需）" else "通知权限（可选）",
                     subtitle = "用于实时状态与服务恢复提醒",
                     granted = permissions.notificationsGranted,
                     onGrant = onRequestNotifications
@@ -779,7 +863,10 @@ private fun SettingsGroup(
     needsAttention: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    var expanded by rememberSaveable(needsAttention) { mutableStateOf(needsAttention) }
+    var expanded by rememberSaveable { mutableStateOf(needsAttention) }
+    LaunchedEffect(needsAttention) {
+        if (needsAttention) expanded = true
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth()
@@ -799,7 +886,10 @@ private fun SettingsGroup(
                     color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+            Icon(
+                painter = painterResource(if (expanded) R.drawable.ic_expand_less else R.drawable.ic_expand_more),
+                contentDescription = null
+            )
         }
         if (expanded) {
             Column(
@@ -943,20 +1033,24 @@ private fun CameraChoiceRow(
         Text("未找到前摄 #$selectedId，暂时自动选择", style = MaterialTheme.typography.bodySmall)
     }
     FlowRow(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         val options = listOf("" to "自动") + cameras.map { it.id to "前摄 #${it.id}" }
         options.forEach { (id, label) ->
-            if (selectedId == id) {
+            val isSelected = selectedId == id
+            val semMod = Modifier.semantics { selected = isSelected }
+            if (isSelected) {
                 FilledTonalButton(
-                    onClick = { onSelect(id) }
+                    onClick = { onSelect(id) },
+                    modifier = semMod
                 ) {
                     Text(label, style = MaterialTheme.typography.labelSmall)
                 }
             } else {
                 OutlinedButton(
-                    onClick = { onSelect(id) }
+                    onClick = { onSelect(id) },
+                    modifier = semMod
                 ) {
                     Text(label, style = MaterialTheme.typography.labelSmall)
                 }
@@ -989,11 +1083,21 @@ private fun PermissionsCard(
     val needsAccessibility = !accessibilityLive && (
         permissions.accessibilityGuardEnabled || settings.perAppRules.isNotEmpty() || needsOuterGuard || needsInnerGuard
         )
+    val hasFixedAppRules = settings.perAppRules.values.any { rules ->
+        if (isFoldable) rules.outer.isFixedDirection() || rules.inner.isFixedDirection()
+        else if (isTablet) rules.inner.isFixedDirection()
+        else rules.outer.isFixedDirection()
+    }
     val gaps = missingForStart + listOfNotNull(
         "窗口感知无障碍".takeIf { needsAccessibility },
         "外屏悬浮窗".takeIf {
             isFoldable && isLargeScreen && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY &&
                 !permissions.overlayGranted
+        },
+        "固定方向悬浮窗".takeIf {
+            hasFixedAppRules && !permissions.overlayGranted &&
+                !(settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !isLargeScreen) &&
+                !(isFoldable && isLargeScreen && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY)
         }
     )
     SettingsGroup(
@@ -1020,11 +1124,14 @@ private fun PermissionsCard(
             onGrant = onRequestWriteSettings
         )
 
-        if (!isTablet) {
+        if (!isTablet || hasFixedAppRules) {
             PermissionRow(
-                title = "悬浮窗权限" +
-                    if (usesOverlay) (if (isFoldable) "（外屏必需）" else "（当前模式必需）") else "（可选）",
-                subtitle = "用于强锁固定方向游戏，回桌面自动撤除",
+                title = "悬浮窗权限" + when {
+                    usesOverlay && !isTablet -> if (isFoldable) "（外屏必需）" else "（当前模式必需）"
+                    hasFixedAppRules -> "（固定方向规则必需）"
+                    else -> "（可选）"
+                },
+                subtitle = "用于强锁固定方向游戏或应用，回桌面自动撤除",
                 granted = permissions.overlayGranted,
                 onGrant = onRequestOverlay
             )

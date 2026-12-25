@@ -39,21 +39,20 @@ class HingeAngleMonitor(
     private var pendingAngleDeg: Float = 0f
     private var pendingRunnable: Runnable? = null
 
-    val isSupported: Boolean
-        get() = hingeSensor != null
-
     fun start() {
         val sensor = hingeSensor ?: return
         if (registered) return
         lastCommittedOpen = null
         cancelPending()
-        registered = sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        registered = runCatching {
+            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        }.getOrDefault(false)
     }
 
     fun stop() {
         cancelPending()
         if (!registered) return
-        sensorManager.unregisterListener(this)
+        runCatching { sensorManager.unregisterListener(this) }
         registered = false
         lastCommittedOpen = null
     }

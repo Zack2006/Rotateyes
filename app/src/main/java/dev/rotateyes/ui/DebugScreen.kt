@@ -4,78 +4,101 @@
 package dev.rotateyes.ui
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.BuildConfig
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.model.AnatomyLandmarks
+import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
+import dev.rotateyes.rotation.SystemRotationSnapshot
 import dev.rotateyes.service.LauncherGuardAccessibilityService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
+import java.util.Locale
 
 @Composable
 fun DebugDiagnosticScreen(
     modifier: Modifier,
     container: AppContainer,
-    cameraGranted: Boolean,
+    permissions: PermissionSnapshot,
+    onRefreshPermissions: () -> Unit,
     onRequestCamera: () -> Unit
 ) {
     val state by container.stateMachine.state.collectAsStateWithLifecycle()
+    val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
+    val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
     val passThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
     val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
@@ -85,37 +108,43 @@ fun DebugDiagnosticScreen(
     val capturingDebug by container.stateMachine.isDebugCaptureRunning.collectAsStateWithLifecycle()
     val busy = capturingDebug || state == ServiceState.CAPTURING || state == ServiceState.INFERRING
     val scope = rememberCoroutineScope()
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val configuration = LocalConfiguration.current
 
     var diagRefreshTick by remember { mutableIntStateOf(0) }
 
-    val frontCameras = rememberFrontCameras(container, cameraGranted, lastReport?.timestampMs to diagRefreshTick)
-    val displayGeo = remember(lastReport?.timestampMs, diagRefreshTick) {
+    val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, Triple(lastReport?.timestampMs, configuration, diagRefreshTick))
+    val displayGeo = remember(configuration, currentOrientation, lastReport?.timestampMs, diagRefreshTick) {
         container.currentDisplayGeometry()
     }
     val formFactor = remember(displayGeo, diagRefreshTick) {
         container.currentDeviceFormFactor(displayGeo)
     }
-    val isFoldable = formFactor == dev.rotateyes.core.model.DeviceFormFactor.FOLDABLE
-    val sysRotSnapshot = remember(lastReport?.timestampMs, diagRefreshTick) {
-        container.readSystemRotationSnapshot()
-    }
-    val backendLabel = remember(lastReport?.timestampMs, diagRefreshTick, passThroughActive) {
-        container.currentActiveBackendLabel()
-    }
-    val sensorDiag = remember(state, lastReport?.timestampMs, diagRefreshTick) {
-        container.currentSensorDiagnosticSummary()
-    }
-    val hyperOsPopup = remember(diagRefreshTick) {
-        dev.rotateyes.service.OemBackgroundStartHelper.isHyperOsBackgroundPopupAllowed(context)
+    val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
+    val isTrackingCameraAvailability = remember(state, diagRefreshTick) {
+        container.cameraAvailabilityTracker.isTrackingAvailability
     }
 
-    // Automatically scrub and free any RAM-only diagnostic preview image when leaving this tab
-    DisposableEffect(Unit) {
-        onDispose {
-            container.stateMachine.cancelDebugCapture()
-        }
+    var sysRotSnapshot by remember {
+        mutableStateOf(
+            SystemRotationSnapshot(
+                canWrite = permissions.writeSettingsGranted,
+                accelerometerRotation = null,
+                userRotation = null
+            )
+        )
     }
+    var backendLabel by remember { mutableStateOf("读取中...") }
+    LaunchedEffect(configuration, currentOrientation, activeOverride, lastReport?.timestampMs, diagRefreshTick, passThroughActive) {
+        val (snap, backend) = withContext(Dispatchers.IO) {
+            container.readSystemRotationSnapshot() to container.currentActiveBackendLabel()
+        }
+        sysRotSnapshot = snap
+        backendLabel = backend
+    }
+    val sensorDiag = remember(state, activeOverride, lastReport?.timestampMs, diagRefreshTick) {
+        container.currentSensorDiagnosticSummary()
+    }
+    val hyperOsPopup = permissions.hyperOsBackgroundPopupAllowed
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -126,384 +155,622 @@ fun DebugDiagnosticScreen(
                 .widthIn(max = 800.dp)
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "真机诊断（V${BuildConfig.VERSION_NAME}）",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
-
-            // Strict RAM-only privacy & zero-persistence deletion guarantee card
-            Card(
+            // Compact screen header with version badge
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "真机诊断",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = "V${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // Strict RAM-only privacy & zero-persistence deletion guarantee banner
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(16.dp)
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "仅驻内存 · 零落盘",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
+                        Text(
+                            text = "预览图显示期间禁止截屏；离开页面、退至后台、重新抓拍或点击销毁时立即清除。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f)
+                        )
                     }
-                    Text(
-                        text = "预览图显示期间禁止截屏；离开页面、退至后台、重新抓拍或点击销毁时立即清除。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
                 }
             }
 
             // Live Display Geometry & Rotation Controller Diagnostics
             Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "实时状态与旋转通道",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
                         )
-                        OutlinedButton(
-                            onClick = { diagRefreshTick++ },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null)
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("刷新", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                    MetricLine(
-                        "设备形态",
-                        "${formFactor.labelZh}" +
-                            (if (isFoldable) " · ${displayGeo.foldProfile.labelZh}" else "") +
-                            " · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}"
-                    )
-                    MetricLine(
-                        "逻辑尺寸",
-                        "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
-                    )
-                    MetricLine(
-                        "当前方向",
-                        "${displayGeo.currentOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (rot=${displayGeo.currentOrientation.surfaceRotation})"
-                    )
-                    MetricLine("姿态传感器", sensorDiag)
-                    MetricLine(
-                        "系统旋转",
-                        "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
-                    )
-                    MetricLine("接管通道", backendLabel)
-                    MetricLine("同向放行", if (passThroughActive) "放行中" else "未放行")
-                    MetricLine("窗口无障碍", if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启")
-                    MetricLine("最近应用规则", ruleTrace.details)
-                    if (hyperOsPopup != null) {
-                        MetricLine("后台弹出界面", if (hyperOsPopup) "已允许（澎湃 OS）" else "未允许（重启无法无感拉起）")
-                    }
-                    MetricLine("自启诊断", recoveryTrace)
-
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "直测方向通道：",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    ScreenOrientation.entries.forEach { target ->
-                        OutlinedButton(
+                        CompactActionButton(
+                            label = "刷新",
+                            icon = Icons.Default.Refresh,
                             onClick = {
+                                onRefreshPermissions()
+                                diagRefreshTick++
+                            }
+                        )
+                    }
+
+                    // Subsection 1: Display & Sensors
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        SectionSubheader("屏幕与传感器")
+                        MetricLine(
+                            label = "设备形态",
+                            value = "${formFactor.labelZh}" +
+                                (if (isFoldable) " · ${displayGeo.foldProfile.labelZh}" else "") +
+                                " · ${if (displayGeo.isNaturalLandscape) "自然横屏" else "自然竖屏"}"
+                        )
+                        MetricLine(
+                            label = "逻辑尺寸",
+                            value = "${displayGeo.widthPx}×${displayGeo.heightPx} · sw${displayGeo.smallestWidthDp.toInt()}dp"
+                        )
+                        MetricLine(
+                            label = "当前方向",
+                            value = "${displayGeo.currentOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (rot=${displayGeo.currentOrientation.surfaceRotation})"
+                        )
+                        DiagnosticBlock(
+                            label = "姿态传感器",
+                            value = sensorDiag
+                        )
+                    }
+
+                    SubtleDivider()
+
+                    // Subsection 2: Rotation Channel & App Rules
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        SectionSubheader("旋转通道与规则")
+                        MetricLine(
+                            label = "系统旋转",
+                            value = "AUTO=${sysRotSnapshot.accelerometerRotation ?: "?"} · USER=${sysRotSnapshot.userRotation ?: "?"} · 写权限=${if (sysRotSnapshot.canWrite) "✓" else "✗"}"
+                        )
+                        MetricLine(label = "接管通道", value = backendLabel)
+                        MetricLine(
+                            label = "同向放行",
+                            value = if (passThroughActive) "放行中" else "未放行",
+                            valueColor = if (passThroughActive) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                        MetricLine(
+                            label = "窗口无障碍",
+                            value = if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启"
+                        )
+                        DiagnosticBlock(
+                            label = "最近应用规则",
+                            value = ruleTrace.details
+                        )
+                    }
+
+                    SubtleDivider()
+
+                    // Subsection 3: Auto-start & Permissions
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        SectionSubheader("自启与权限")
+                        val overlayGranted = permissions.overlayGranted
+                        MetricLine(
+                            label = "悬浮窗权限",
+                            value = if (overlayGranted) "已允许（固定方向强锁可用）" else "未允许（锁死方向的应用将无法强锁）",
+                            valueColor = if (overlayGranted) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                        if (hyperOsPopup != null) {
+                            MetricLine(
+                                label = "后台弹出界面",
+                                value = if (hyperOsPopup) "已允许（澎湃 OS）" else "未允许（重启无法无感拉起）",
+                                valueColor = if (hyperOsPopup) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                }
+                            )
+                        }
+                        DiagnosticBlock(
+                            label = "自启诊断",
+                            value = recoveryTrace,
+                            monospace = false
+                        )
+                    }
+
+                    SubtleDivider()
+
+                    // Subsection 4: Direct Channel Test Controls
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SectionSubheader("直测方向通道")
+                        DirectOrientationControls(
+                            currentOrientation = displayGeo.currentOrientation,
+                            onSelectOrientation = { target ->
                                 container.applyDiagnosticOrientation(target)
                                 scope.launch {
                                     delay(350L)
                                     diagRefreshTick++
                                 }
                             },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
-                        ) {
-                            Text("${target.degrees}°", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            container.yieldDiagnosticRotation()
-                            scope.launch {
-                                delay(250L)
-                                diagRefreshTick++
+                            onYield = {
+                                container.yieldDiagnosticRotation()
+                                scope.launch {
+                                    delay(250L)
+                                    diagRefreshTick++
+                                }
                             }
-                        },
-                        modifier = Modifier.weight(1.2f),
-                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
-                    ) {
-                        Text("交还", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-        }
-
-        // Front-camera hardware status
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = if (isFoldable) {
-                        "前摄硬件状态（当前：${displayGeo.foldProfile.labelZh}）"
-                    } else {
-                        "前摄硬件状态"
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (frontCameras.isEmpty()) {
-                    Text(
-                        text = "未发现可用前置摄像头",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                } else {
-                    frontCameras.forEach { cam ->
-                        val status = if (cam.isAvailable) "空闲可用" else "不可用/占用中"
-                        Text(
-                            text = "• 前摄 #${cam.id} · 安装角 ${cam.sensorOrientationDeg}° · $status",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
                         )
                     }
                 }
             }
-        }
 
-        if (!cameraGranted) {
-            Button(onClick = onRequestCamera, modifier = Modifier.fillMaxWidth()) {
-                Text("先授予相机权限")
-            }
-        } else {
-            Button(
-                onClick = {
-                    container.stateMachine.clearDebugPreview()
-                    container.runDebugCapture()
-                },
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(if (busy) "抓拍与三模型四向识别中..." else "立即单次抓拍并诊断")
-            }
-        }
-
-        val report = lastReport
-        if (report != null) {
-            val rgba = report.debugRgbaBytes
-            val imgW = report.debugWidth
-            val imgH = report.debugHeight
-            val winningOrientation: ScreenOrientation? = when (val o = report.outcome) {
-                is ProbeOutcome.FaceMatched -> o.orientation
-                is ProbeOutcome.InRollDeadzone -> o.candidateOrientation
-                is ProbeOutcome.Ambiguous180 -> o.bestOrientation
-                is ProbeOutcome.DisallowedOrientation -> o.detectedOrientation
-                else -> null
-            }
-
-            if (rgba != null && imgW > 0 && imgH > 0 && rgba.size == imgW * imgH * 4) {
-                val bitmap = remember(rgba, imgW, imgH) {
-                    Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).apply {
-                        copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-                    }
-                }
-                // Compose keeps its own ARGB copy. Clearing the report byte array alone
-                // leaves this bitmap alive while lifecycle-aware collection is stopped.
-                LifecycleStartEffect(bitmap) {
-                    onStopOrDispose { bitmap.eraseColor(android.graphics.Color.TRANSPARENT) }
-                }
-                val detection: FaceDetection? = when (val o = report.outcome) {
-                    is ProbeOutcome.FaceMatched -> o.detection
-                    is ProbeOutcome.InRollDeadzone -> o.detection
-                    else -> null
-                }
-                val anatomy: AnatomyLandmarks? = when (val o = report.outcome) {
-                    is ProbeOutcome.FaceMatched -> o.anatomy
-                    is ProbeOutcome.InRollDeadzone -> o.anatomy
-                    else -> null
-                }
-
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "内存预览帧（${imgW}×${imgH}，未落盘）",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            OutlinedButton(
-                                onClick = { container.stateMachine.clearDebugPreview() }
+            // Front-camera hardware status
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "前摄硬件状态",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (isFoldable) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                             ) {
-                                Icon(Icons.Default.Delete, contentDescription = null)
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("立即销毁预览帧", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = "当前：${displayGeo.foldProfile.labelZh}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
                             }
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color.Black),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .heightIn(max = 360.dp)
-                                    .aspectRatio(imgW.toFloat() / imgH.toFloat()),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = "抓拍调试帧",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.FillBounds
-                                )
-                                if (detection != null || anatomy != null) {
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val sx = size.width / imgW.toFloat()
-                                        val sy = size.height / imgH.toFloat()
-
-                                        if (detection != null) {
-                                            drawRect(
-                                                color = Color(0xFF22C55E),
-                                                topLeft = Offset(detection.x * sx, detection.y * sy),
-                                                size = Size(detection.width * sx, detection.height * sy),
-                                                style = Stroke(width = 3.5f)
-                                            )
-
-                                            val re = Offset(detection.rightEye.x * sx, detection.rightEye.y * sy)
-                                            val le = Offset(detection.leftEye.x * sx, detection.leftEye.y * sy)
-                                            val nose = Offset(detection.nose.x * sx, detection.nose.y * sy)
-                                            val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
-                                            val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
-
-                                            drawLine(
-                                                color = Color(0xFF38BDF8),
-                                                start = re,
-                                                end = le,
-                                                strokeWidth = 5f
-                                            )
-                                            drawCircle(color = Color(0xFFEF4444), radius = 7f, center = re)
-                                            drawCircle(color = Color(0xFF3B82F6), radius = 7f, center = le)
-                                            drawCircle(color = Color(0xFFFACC15), radius = 6f, center = nose)
-                                            drawCircle(color = Color(0xFFE879F9), radius = 6f, center = rm)
-                                            drawCircle(color = Color(0xFFE879F9), radius = 6f, center = lm)
+                    }
+                    if (frontCameras.isEmpty()) {
+                        Text(
+                            text = "未发现可用前置摄像头",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            frontCameras.forEach { cam ->
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "前摄 #${cam.id} · 安装角 ${cam.sensorOrientationDeg}°",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        val statusLabel = when {
+                                            !isTrackingCameraAvailability -> "未监听占用"
+                                            cam.isAvailable -> "空闲可用"
+                                            else -> "不可用/占用中"
                                         }
-
-                                        if (anatomy != null) {
-                                            val fh = Offset(anatomy.forehead.x * sx, anatomy.forehead.y * sy)
-                                            val ch = Offset(anatomy.chin.x * sx, anatomy.chin.y * sy)
-                                            val rEar = Offset(anatomy.rightEar.x * sx, anatomy.rightEar.y * sy)
-                                            val lEar = Offset(anatomy.leftEar.x * sx, anatomy.leftEar.y * sy)
-                                            val lip = Offset(
-                                                ((anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f) * sx,
-                                                ((anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f) * sy
+                                        val badgeContainer = when {
+                                            !isTrackingCameraAvailability -> MaterialTheme.colorScheme.surfaceVariant
+                                            cam.isAvailable -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                            else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                                        }
+                                        val badgeText = when {
+                                            !isTrackingCameraAvailability -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            cam.isAvailable -> MaterialTheme.colorScheme.onPrimaryContainer
+                                            else -> MaterialTheme.colorScheme.onErrorContainer
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = badgeContainer
+                                        ) {
+                                            Text(
+                                                text = statusLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = badgeText,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                             )
-
-                                            drawLine(
-                                                color = Color(0xFF10B981),
-                                                start = ch,
-                                                end = fh,
-                                                strokeWidth = 4f
-                                            )
-                                            drawCircle(color = Color(0xFF10B981), radius = 9f, center = fh)
-                                            drawCircle(color = Color(0xFFF97316), radius = 9f, center = ch)
-                                            drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = rEar)
-                                            drawCircle(color = Color(0xFF14B8A6), radius = 7f, center = lEar)
-                                            drawCircle(color = Color(0xFFF43F5E), radius = 6f, center = lip)
                                         }
                                     }
                                 }
                             }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "翠绿大点=额头 · 橙色大点=下巴 · 绿轴=正立方向 · 青绿点=双耳廓 · 红/蓝=双眼 · 粉/紫=嘴唇",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
 
-            if (report.orientationScores.isNotEmpty()) {
-                FourWayScoreboardCard(
-                    scores = report.orientationScores,
-                    winningOrientation = winningOrientation,
-                    isNaturalLandscape = displayGeo.isNaturalLandscape
-                )
+            if (!permissions.cameraGranted) {
+                Button(
+                    onClick = onRequestCamera,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                ) {
+                    Text("先授予相机权限")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        container.stateMachine.clearDebugPreview()
+                        container.runDebugCapture()
+                    },
+                    enabled = !busy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(if (busy) "抓拍与三模型四向识别中..." else "立即单次抓拍并诊断")
+                }
             }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("诊断指标", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    MetricLine("判定结论", report.decisionSummary)
-                    MetricLine("触发来源", report.triggerReason.labelZh)
-                    MetricLine(
-                        "使用屏幕 / 前摄",
-                        "${report.displayProfile.labelZh} / " +
-                            if (report.cameraId.isNotBlank()) "前摄 #${report.cameraId}" else "默认前摄"
+            val report = lastReport
+            if (report != null) {
+                val rgba = report.debugRgbaBytes
+                val imgW = report.debugWidth
+                val imgH = report.debugHeight
+                val winningOrientation: ScreenOrientation? = when (val o = report.outcome) {
+                    is ProbeOutcome.FaceMatched -> o.orientation
+                    is ProbeOutcome.InRollDeadzone -> o.candidateOrientation
+                    is ProbeOutcome.Ambiguous180 -> o.bestOrientation
+                    is ProbeOutcome.DisallowedOrientation -> o.detectedOrientation
+                    else -> null
+                }
+
+                if (rgba != null && imgW > 0 && imgH > 0 && rgba.size == imgW * imgH * 4) {
+                    val bitmap = remember(rgba, imgW, imgH) {
+                        Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).apply {
+                            copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+                        }
+                    }
+                    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+                    // Compose keeps its own ARGB copy. Clearing the report byte array alone
+                    // leaves this bitmap alive while lifecycle-aware collection is stopped.
+                    LifecycleStartEffect(bitmap) {
+                        onStopOrDispose { bitmap.eraseColor(android.graphics.Color.TRANSPARENT) }
+                    }
+                    val detection: FaceDetection? = when (val o = report.outcome) {
+                        is ProbeOutcome.FaceMatched -> o.detection
+                        is ProbeOutcome.InRollDeadzone -> o.detection
+                        else -> null
+                    }
+                    val anatomy: AnatomyLandmarks? = when (val o = report.outcome) {
+                        is ProbeOutcome.FaceMatched -> o.anatomy
+                        is ProbeOutcome.InRollDeadzone -> o.anatomy
+                        else -> null
+                    }
+
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "内存预览帧",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "${imgW}×${imgH} · 未落盘",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                CompactActionButton(
+                                    label = "立即销毁预览帧",
+                                    icon = Icons.Default.Delete,
+                                    onClick = { container.stateMachine.clearDebugPreview() },
+                                    isDestructive = true
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.Black),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .heightIn(max = 360.dp)
+                                        .aspectRatio(imgW.toFloat() / imgH.toFloat()),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = imageBitmap,
+                                        contentDescription = "抓拍调试帧",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.FillBounds
+                                    )
+                                    if (detection != null || anatomy != null) {
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            val sx = size.width / imgW.toFloat()
+                                            val sy = size.height / imgH.toFloat()
+
+                                            if (detection != null) {
+                                                drawRect(
+                                                    color = Color(0xFF22C55E),
+                                                    topLeft = Offset(detection.x * sx, detection.y * sy),
+                                                    size = Size(detection.width * sx, detection.height * sy),
+                                                    style = Stroke(width = 1.5.dp.toPx())
+                                                )
+
+                                                val re = Offset(detection.rightEye.x * sx, detection.rightEye.y * sy)
+                                                val le = Offset(detection.leftEye.x * sx, detection.leftEye.y * sy)
+                                                val nose = Offset(detection.nose.x * sx, detection.nose.y * sy)
+                                                val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
+                                                val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
+
+                                                drawLine(
+                                                    color = Color(0xFF38BDF8),
+                                                    start = re,
+                                                    end = le,
+                                                    strokeWidth = 2.dp.toPx()
+                                                )
+                                                drawCircle(color = Color(0xFFEF4444), radius = 3.dp.toPx(), center = re)
+                                                drawCircle(color = Color(0xFF3B82F6), radius = 3.dp.toPx(), center = le)
+                                                drawCircle(color = Color(0xFFFACC15), radius = 2.5.dp.toPx(), center = nose)
+                                                drawCircle(color = Color(0xFFE879F9), radius = 2.5.dp.toPx(), center = rm)
+                                                drawCircle(color = Color(0xFFE879F9), radius = 2.5.dp.toPx(), center = lm)
+                                            }
+
+                                            if (anatomy != null) {
+                                                val fh = Offset(anatomy.forehead.x * sx, anatomy.forehead.y * sy)
+                                                val ch = Offset(anatomy.chin.x * sx, anatomy.chin.y * sy)
+                                                val rEar = Offset(anatomy.rightEar.x * sx, anatomy.rightEar.y * sy)
+                                                val lEar = Offset(anatomy.leftEar.x * sx, anatomy.leftEar.y * sy)
+                                                val lip = Offset(
+                                                    ((anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f) * sx,
+                                                    ((anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f) * sy
+                                                )
+
+                                                drawLine(
+                                                    color = Color(0xFF10B981),
+                                                    start = ch,
+                                                    end = fh,
+                                                    strokeWidth = 1.8.dp.toPx()
+                                                )
+                                                drawCircle(color = Color(0xFF10B981), radius = 3.8.dp.toPx(), center = fh)
+                                                drawCircle(color = Color(0xFFF97316), radius = 3.8.dp.toPx(), center = ch)
+                                                drawCircle(color = Color(0xFF14B8A6), radius = 3.dp.toPx(), center = rEar)
+                                                drawCircle(color = Color(0xFF14B8A6), radius = 3.dp.toPx(), center = lEar)
+                                                drawCircle(color = Color(0xFFF43F5E), radius = 2.5.dp.toPx(), center = lip)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "翠绿大点=额头 · 橙色大点=下巴 · 绿轴=正立方向 · 青绿点=双耳廓 · 红/蓝=双眼 · 粉/紫=嘴唇",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (report.orientationScores.isNotEmpty()) {
+                    FourWayScoreboardCard(
+                        scores = report.orientationScores,
+                        winningOrientation = winningOrientation,
+                        isNaturalLandscape = displayGeo.isNaturalLandscape
                     )
-                    MetricLine("前摄 SENSOR_ORIENTATION", "${report.sensorOrientationDeg}°")
-                    MetricLine("Camera2 抓拍耗时", "${report.captureMs} ms")
-                    MetricLine("三模型四向推理总耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
-                    MetricLine("画面平均亮度 (Y)", "${"%.1f".format(report.meanLuma)} / 255")
-                    MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
-                    MetricLine("半脸/边缘局部补全", if (report.usedPartialFaceExpansion) "已启用（Pass 3 镜像补全）" else "未触发（常规直出）")
-                    when (val o = report.outcome) {
-                        is ProbeOutcome.FaceMatched -> {
+                }
+
+                // Diagnostic metrics card with prominent conclusion banner & grouped rows
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "诊断指标",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        val isFailedOutcome = report.outcome is ProbeOutcome.Failed
+                        DiagnosticBlock(
+                            label = "判定结论",
+                            value = report.decisionSummary,
+                            containerColor = if (isFailedOutcome) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            },
+                            labelColor = if (isFailedOutcome) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            valueColor = if (isFailedOutcome) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            monospace = false
+                        )
+
+                        // Group 1: Capture & Hardware
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            SectionSubheader("抓拍与设备")
+                            MetricLine("触发来源", report.triggerReason.labelZh)
                             MetricLine(
-                                "胜出方向 / 旋转角",
-                                "${o.orientation.labelForDisplay(displayGeo.isNaturalLandscape)} / ${o.cwRotateDeg}°"
+                                "使用屏幕 / 前摄",
+                                "${report.displayProfile.labelZh} / " +
+                                    if (report.cameraId.isNotBlank()) "前摄 #${report.cameraId}" else "默认前摄"
                             )
-                            MetricLine("综合分 / 领先180°优势", "${"%.3f".format(o.fusedScore)} / +${"%.3f".format(o.marginVsOpposite)}")
-                            MetricLine("残余歪头角 (Roll)", "${"%.2f".format(o.residualRollDeg)}°")
+                            MetricLine("前摄 SENSOR_ORIENTATION", "${report.sensorOrientationDeg}°")
+                            MetricLine("Camera2 抓拍耗时", "${report.captureMs} ms")
                         }
-                        is ProbeOutcome.InRollDeadzone -> {
+
+                        SubtleDivider()
+
+                        // Group 2: Inference & Image Quality
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            SectionSubheader("推理与画面")
+                            MetricLine("三模型四向推理总耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
+                            MetricLine("画面平均亮度 (Y)", "${"%.1f".format(Locale.US, report.meanLuma)} / 255")
+                            MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
                             MetricLine(
-                                "死区候选方向",
-                                "${o.candidateOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} / ${o.cwRotateDeg}°"
-                            )
-                            MetricLine("残余歪头角 (Roll)", "${"%.2f".format(o.residualRollDeg)}°")
-                        }
-                        is ProbeOutcome.Ambiguous180 -> {
-                            MetricLine(
-                                "正反冲突防护",
-                                "${o.bestOrientation.shortLabel}(${"%.2f".format(o.bestFusedScore)}) vs ${o.oppositeOrientation.shortLabel}(${"%.2f".format(o.oppositeFusedScore)})"
+                                "半脸/边缘局部补全",
+                                if (report.usedPartialFaceExpansion) "已启用（Pass 3 镜像补全）" else "未触发（常规直出）"
                             )
                         }
-                        is ProbeOutcome.DisallowedOrientation -> {
-                            MetricLine("检测方向（已禁）", "${o.detectedOrientation.labelZh} (${"%.2f".format(o.fusedScore)})")
+
+                        SubtleDivider()
+
+                        // Group 3: Outcome Details
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            SectionSubheader("判定明细")
+                            when (val o = report.outcome) {
+                                is ProbeOutcome.FaceMatched -> {
+                                    MetricLine(
+                                        "胜出方向 / 旋转角",
+                                        "${o.orientation.labelForDisplay(displayGeo.isNaturalLandscape)} / ${o.cwRotateDeg}°"
+                                    )
+                                    MetricLine(
+                                        "综合分 / 领先180°优势",
+                                        "${"%.3f".format(Locale.US, o.fusedScore)} / +${"%.3f".format(Locale.US, o.marginVsOpposite)}"
+                                    )
+                                    MetricLine("残余歪头角 (Roll)", "${"%.2f".format(Locale.US, o.residualRollDeg)}°")
+                                }
+                                is ProbeOutcome.InRollDeadzone -> {
+                                    MetricLine(
+                                        "死区候选方向",
+                                        "${o.candidateOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} / ${o.cwRotateDeg}°"
+                                    )
+                                    MetricLine("残余歪头角 (Roll)", "${"%.2f".format(Locale.US, o.residualRollDeg)}°")
+                                }
+                                is ProbeOutcome.Ambiguous180 -> {
+                                    MetricLine(
+                                        "正反冲突防护",
+                                        "${o.bestOrientation.shortLabelForDisplay(displayGeo.isNaturalLandscape)}(${"%.2f".format(Locale.US, o.bestFusedScore)}) vs ${o.oppositeOrientation.shortLabelForDisplay(displayGeo.isNaturalLandscape)}(${"%.2f".format(Locale.US, o.oppositeFusedScore)})"
+                                    )
+                                }
+                                is ProbeOutcome.DisallowedOrientation -> {
+                                    MetricLine(
+                                        "检测方向（已禁）",
+                                        "${o.detectedOrientation.labelForDisplay(displayGeo.isNaturalLandscape)} (${"%.2f".format(Locale.US, o.fusedScore)})"
+                                    )
+                                }
+                                is ProbeOutcome.NoFaceFound -> {
+                                    MetricLine("检测结果", if (o.isDark) "暗光无人脸" else "未检测到人脸")
+                                }
+                                is ProbeOutcome.Skipped -> {
+                                    DiagnosticBlock(
+                                        label = "跳过原因",
+                                        value = o.reason,
+                                        monospace = false
+                                    )
+                                }
+                                is ProbeOutcome.Failed -> {
+                                    DiagnosticBlock(
+                                        label = "错误信息",
+                                        value = o.error,
+                                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                                        labelColor = MaterialTheme.colorScheme.error,
+                                        valueColor = MaterialTheme.colorScheme.onErrorContainer,
+                                        monospace = false
+                                    )
+                                }
+                            }
                         }
-                        is ProbeOutcome.NoFaceFound -> {
-                            MetricLine("检测结果", if (o.isDark) "暗光无人脸" else "未检测到人脸")
-                        }
-                        is ProbeOutcome.Skipped -> MetricLine("跳过原因", o.reason)
-                        is ProbeOutcome.Failed -> MetricLine("错误信息", o.error)
                     }
                 }
             }
         }
-    }
     }
 }
 
@@ -513,69 +780,296 @@ private fun FourWayScoreboardCard(
     winningOrientation: ScreenOrientation?,
     isNaturalLandscape: Boolean
 ) {
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "四方向三模型对比得分（防 180° 倒置）",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("方向", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1.3f))
-                Text("YuNet", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.9f))
-                Text("Blaze", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.9f))
-                Text("Mesh", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1.0f))
-                Text("综合", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.9f))
-            }
-            HorizontalDivider()
-            scores.forEach { card ->
-                val isWin = card.orientation == winningOrientation
-                val color = if (isWin) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                val weight = if (isWin) FontWeight.Bold else FontWeight.Normal
-                val meshStr = if (card.meshLogit <= -40f) {
-                    "--"
-                } else {
-                    "${"%+.1f".format(card.meshLogit)}${if (card.anatomyOrderValid) "✓" else "✗"}"
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "四方向三模型对比得分",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                ) {
+                    Text(
+                        text = "防 180° 倒置",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(
-                        text = (if (isWin) "★ " else "   ") + card.orientation.shortLabelForDisplay(isNaturalLandscape),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = color,
-                        fontWeight = weight,
-                        modifier = Modifier.weight(1.3f)
+            }
+
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val minTableWidth = (292f * fontScale).dp
+                val needsScroll = maxWidth < minTableWidth
+
+                val tableContent: @Composable (Modifier) -> Unit = { tableModifier ->
+                    Column(
+                        modifier = tableModifier,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "方向",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .weight(1.55f)
+                                    .padding(start = 18.dp)
+                            )
+                            ScoreHeaderCell("YuNet", Modifier.weight(0.85f))
+                            ScoreHeaderCell("Blaze", Modifier.weight(0.85f))
+                            ScoreHeaderCell("Mesh", Modifier.weight(1.05f))
+                            ScoreHeaderCell("综合", Modifier.weight(0.75f))
+                        }
+                        SubtleDivider()
+                        scores.forEach { card ->
+                            val isWin = card.orientation == winningOrientation
+                            val rowColor = if (isWin) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                            val weight = if (isWin) FontWeight.Bold else FontWeight.Normal
+                            val meshMissing = card.meshLogit <= -40f
+                            val meshStr = if (meshMissing) {
+                                "--"
+                            } else {
+                                "${"%+.1f".format(Locale.US, card.meshLogit)}${if (card.anatomyOrderValid) "✓" else "✗"}"
+                            }
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isWin) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                } else {
+                                    Color.Transparent
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1.55f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.width(14.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isWin) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Star,
+                                                    contentDescription = "胜出方向",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = card.orientation.shortLabelForDisplay(isNaturalLandscape),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = rowColor,
+                                            fontWeight = weight,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    ScoreValueCell(
+                                        text = "%.2f".format(Locale.US, card.yunetScore),
+                                        color = rowColor,
+                                        fontWeight = weight,
+                                        modifier = Modifier.weight(0.85f)
+                                    )
+                                    ScoreValueCell(
+                                        text = "%.2f".format(Locale.US, card.blazeScore),
+                                        color = rowColor,
+                                        fontWeight = weight,
+                                        modifier = Modifier.weight(0.85f)
+                                    )
+                                    ScoreValueCell(
+                                        text = meshStr,
+                                        color = if (meshMissing && !isWin) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        } else {
+                                            rowColor
+                                        },
+                                        fontWeight = weight,
+                                        modifier = Modifier.weight(1.05f)
+                                    )
+                                    ScoreValueCell(
+                                        text = "%.2f".format(Locale.US, card.fusedScore),
+                                        color = rowColor,
+                                        fontWeight = if (isWin) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.weight(0.75f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (needsScroll) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        tableContent(Modifier.width(minTableWidth))
+                    }
+                } else {
+                    tableContent(Modifier.fillMaxWidth())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScoreHeaderCell(label: String, modifier: Modifier) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.End,
+        maxLines = 1,
+        softWrap = false,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun ScoreValueCell(
+    text: String,
+    color: Color,
+    fontWeight: FontWeight,
+    modifier: Modifier
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        fontFamily = FontFamily.Monospace,
+        color = color,
+        fontWeight = fontWeight,
+        textAlign = TextAlign.End,
+        maxLines = 1,
+        softWrap = false,
+        modifier = modifier
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DirectOrientationControls(
+    currentOrientation: ScreenOrientation,
+    onSelectOrientation: (ScreenOrientation) -> Unit,
+    onYield: () -> Unit
+) {
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val effectiveWidthDp = maxWidth.value / fontScale
+        when {
+            effectiveWidthDp >= 300f -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ScreenOrientation.entries.forEach { target ->
+                        DirectionChannelButton(
+                            label = "${target.degrees}°",
+                            active = target == currentOrientation,
+                            monospace = true,
+                            onClick = { onSelectOrientation(target) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    DirectionChannelButton(
+                        label = "交还",
+                        active = false,
+                        isSecondaryAction = true,
+                        monospace = false,
+                        onClick = onYield,
+                        modifier = Modifier.weight(1.15f)
                     )
-                    Text(
-                        text = "%.2f".format(card.yunetScore),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = color,
-                        fontWeight = weight,
-                        modifier = Modifier.weight(0.9f)
+                }
+            }
+            effectiveWidthDp >= 210f -> {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ScreenOrientation.entries.forEach { target ->
+                            DirectionChannelButton(
+                                label = "${target.degrees}°",
+                                active = target == currentOrientation,
+                                monospace = true,
+                                onClick = { onSelectOrientation(target) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    DirectionChannelButton(
+                        label = "交还",
+                        active = false,
+                        isSecondaryAction = true,
+                        monospace = false,
+                        onClick = onYield,
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    Text(
-                        text = "%.2f".format(card.blazeScore),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = color,
-                        fontWeight = weight,
-                        modifier = Modifier.weight(0.9f)
-                    )
-                    Text(
-                        text = meshStr,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = color,
-                        fontWeight = weight,
-                        modifier = Modifier.weight(1.0f)
-                    )
-                    Text(
-                        text = "%.2f".format(card.fusedScore),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = color,
-                        fontWeight = weight,
-                        modifier = Modifier.weight(0.9f)
+                }
+            }
+            else -> {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ScreenOrientation.entries.forEach { target ->
+                        DirectionChannelButton(
+                            label = "${target.degrees}°",
+                            active = target == currentOrientation,
+                            monospace = true,
+                            onClick = { onSelectOrientation(target) },
+                            modifier = Modifier.widthIn(min = 64.dp)
+                        )
+                    }
+                    DirectionChannelButton(
+                        label = "交还",
+                        active = false,
+                        isSecondaryAction = true,
+                        monospace = false,
+                        onClick = onYield,
+                        modifier = Modifier.widthIn(min = 64.dp)
                     )
                 }
             }
@@ -584,21 +1078,196 @@ private fun FourWayScoreboardCard(
 }
 
 @Composable
-private fun MetricLine(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
+private fun DirectionChannelButton(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isSecondaryAction: Boolean = false,
+    monospace: Boolean = true
+) {
+    val containerColor = when {
+        active -> MaterialTheme.colorScheme.primaryContainer
+        isSecondaryAction -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f)
+        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+    }
+    val contentColor = when {
+        active -> MaterialTheme.colorScheme.onPrimaryContainer
+        isSecondaryAction -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val borderColor = when {
+        active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+        isSecondaryAction -> MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor)
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+        Box(
+            modifier = Modifier
+                .clickable(role = Role.Button, onClick = onClick)
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                fontWeight = if (active || isSecondaryAction) FontWeight.SemiBold else FontWeight.Medium,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactActionButton(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isDestructive: Boolean = false
+) {
+    val containerColor = if (isDestructive) {
+        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+    } else {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+    }
+    val contentColor = if (isDestructive) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val borderColor = if (isDestructive) {
+        MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Row(
+            modifier = Modifier
+                .clickable(role = Role.Button, onClick = onClick)
+                .heightIn(min = 34.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+@Composable
+private fun SectionSubheader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary
+    )
+}
+
+@Composable
+private fun SubtleDivider() {
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    )
+}
+
+@Composable
+private fun MetricLine(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface
+) {
+    val fontScale = LocalDensity.current.fontScale
+    val shouldStack = value.contains('\n') || (fontScale >= 1.35f && label.length + value.length > 22)
+    if (shouldStack) {
+        DiagnosticBlock(
+            label = label,
+            value = value,
+            valueColor = valueColor
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium
-        )
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                color = valueColor,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticBlock(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+    labelColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    monospace: Boolean = true
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = labelColor
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                fontWeight = FontWeight.Medium,
+                color = valueColor
+            )
+        }
     }
 }

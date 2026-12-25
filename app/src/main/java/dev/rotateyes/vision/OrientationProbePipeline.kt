@@ -44,17 +44,28 @@ class OrientationProbePipeline(
     private val canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true }
 ) : ProbeExecutor {
 
+    private val activeProbes = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun isProbing(): Boolean = activeProbes.get() > 0
+
     private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null) =
         requireProbeDisplay(reason, target, cameraTracker::currentDisplayProfile, canProbeDisplay)
 
-    override suspend fun execute(request: ProbeRequest): ProbeExecutionResult = ProbeImages().use { images ->
-        val target = authorizedDisplay(request.reason)
-        val result = runProbe(request, images, target)
-        // A panel swap or rule change during inference invalidates even a successful match.
-        authorizedDisplay(request.reason, target)
-        if (result.outcome.sawDefiniteFace()) cameraTracker.recordCameraSuccess(target, result.cameraId)
-        images.transfer(result.debugRgbaBytes)
-        result
+    override suspend fun execute(request: ProbeRequest): ProbeExecutionResult {
+        activeProbes.incrementAndGet()
+        return try {
+            ProbeImages().use { images ->
+                val target = authorizedDisplay(request.reason)
+                val result = runProbe(request, images, target)
+                // A panel swap or rule change during inference invalidates even a successful match.
+                authorizedDisplay(request.reason, target)
+                if (result.outcome.sawDefiniteFace()) cameraTracker.recordCameraSuccess(target, result.cameraId)
+                images.transfer(result.debugRgbaBytes)
+                result
+            }
+        } finally {
+            activeProbes.decrementAndGet()
+        }
     }
 
     private fun ProbeOutcome.sawDefiniteFace(): Boolean = this is ProbeOutcome.FaceMatched ||
@@ -310,7 +321,7 @@ class OrientationProbePipeline(
                     val oppProbe = perOrientation[opp]
                     if (oppProbe != null &&
                         oppProbe.primaryFace == null &&
-                        oppProbe.blazeBox == null &&
+                        (oppProbe.blazeBox == null || oppProbe.blazeScore < 0.42f) &&
                         !meshBoxes.containsKey(opp)
                     ) {
                         meshBoxes[opp] = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
@@ -387,7 +398,9 @@ class OrientationProbePipeline(
                 allowReversePortrait = allow180,
                 isDarkFrame = isDark,
                 hasAnatomyVerifier = verifierReady,
-                partialFaceMode = partialFaceExpand
+                partialFaceMode = partialFaceExpand,
+                confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg
             )
 
             val displayProbe = if (request.includeDebugImage) {
@@ -417,9 +430,12 @@ class OrientationProbePipeline(
         var eval = evaluatePass(enhanceLowLight = false, partialFaceExpand = false)
         var usedBoost = false
         var usedPartial = false
+        val isPitchBlack = eval.meanLuma < PITCH_BLACK_LUMA_THRESHOLD
 
         // Pass 2: Adaptive dim-bedroom boost on full frame when Pass 1 was uncertain and scene is dim
-        if ((eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) &&
+        // Skip in pitch-black / covered-lens frames (< 3.5 luma) where amplifying sensor noise wastes CPU.
+        if (!isPitchBlack &&
+            (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) &&
             request.settings.lowLightBoostEnabled &&
             eval.isDark
         ) {
@@ -440,7 +456,9 @@ class OrientationProbePipeline(
         // Pass 3: Partial-face / half-face / edge-cropped / close-up edge-completion recovery:
         // Horizontal mirror reflection (+38% L/R, strictly preserving upright vertical polarity!) +
         // dark vertical canvas padding (+30% T/B for forehead+eyes / eyes+nose / nose+mouth crops).
-        if (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) {
+        if (!isPitchBlack &&
+            (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180)
+        ) {
             val needPartialBoost = request.settings.lowLightBoostEnabled && (eval.isDark || eval.meanLuma < 85f)
             val partialEval = evaluatePass(
                 enhanceLowLight = needPartialBoost,
@@ -504,6 +522,9 @@ class OrientationProbePipeline(
 
     companion object {
         const val LOW_LIGHT_LUMA_THRESHOLD = 55f
+        // Only short-circuit truly pitch-black/covered lenses (< 1.2/255 mean luma);
+        // ultra-dim OLED bedrooms (mean luma ~2-6) still run full Pass 2/3 recovery.
+        const val PITCH_BLACK_LUMA_THRESHOLD = 1.2f
         private val NO_MESH = MeshVerificationResult(-50f, 0f, false, null, null)
     }
 }

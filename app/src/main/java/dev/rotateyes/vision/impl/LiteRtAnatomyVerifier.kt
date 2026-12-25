@@ -21,6 +21,7 @@ import java.nio.FloatBuffer
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.atan2
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -30,9 +31,9 @@ import kotlin.math.min
  * - face_landmarks_detector.tflite (2.5 MB): 256x256 478-pt 3D FaceMesh (forehead, eyes, nose, lips, chin, ears)
  *
  * Hot-path efficiency design:
- * - Lazily allocated reusable staging arrays, FloatBuffers, index LUTs, and output maps.
+ * - Lazily allocated reusable staging arrays, direct FloatBuffers, index LUTs, and flat BlazeFace output buffers.
  * - Precomputed 256-entry normalization LUTs + bulk FloatBuffer.put() instead of 196k per-pixel putFloat().
- * - mmap zero-copy model loading from uncompressed APK assets.
+ * - mmap zero-copy model loading from uncompressed APK assets; full buffer release on [close].
  */
 class LiteRtAnatomyVerifier(
     private val context: Context,
@@ -54,7 +55,7 @@ class LiteRtAnatomyVerifier(
     private var meshLandmarksOutputIdx: Int = 0
     private var meshFlagOutputIdx: Int = 1
 
-    // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode.
+    // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode and release on close().
     internal class FrameBuffers(private val size: Int) {
         private val staging = FloatArray(size * size * 3)
         private val columns = IntArray(size)
@@ -65,14 +66,14 @@ class LiteRtAnatomyVerifier(
 
         fun stageBlaze(bgr: ByteArray, width: Int, height: Int, scale: Float, padX: Float, padY: Float) =
             stagePixels(bgr, width, height, BLAZE_NORM_LUT, -1f,
-                sourceX = { ((it + 0.5f) * scale - padX).toInt() },
-                sourceY = { ((it + 0.5f) * scale - padY).toInt() }
+                sourceX = { floor((it + 0.5f) * scale - padX).toInt() },
+                sourceY = { floor((it + 0.5f) * scale - padY).toInt() }
             )
 
         fun stageMesh(bgr: ByteArray, width: Int, height: Int, step: Float, cropX: Float, cropY: Float) =
             stagePixels(bgr, width, height, UNIT_NORM_LUT, 0f,
-                sourceX = { (cropX + (it + 0.5f) * step + 0.5f).toInt() },
-                sourceY = { (cropY + (it + 0.5f) * step + 0.5f).toInt() }
+                sourceX = { floor(cropX + (it + 0.5f) * step).toInt() },
+                sourceY = { floor(cropY + (it + 0.5f) * step).toInt() }
             )
 
         private inline fun stagePixels(
@@ -138,10 +139,22 @@ class LiteRtAnatomyVerifier(
             return true
         }
 
-        fun clearBlaze(scores: Array<FloatArray>, regressions: Array<FloatArray>) {
+        fun clearBlaze(scores: FloatBuffer?, regressions: FloatBuffer?) {
             if (!clearInput()) return
-            for (score in scores) score[0] = 0f
-            for (regression in regressions) regression.fill(0f)
+            zeroFloatBuffer(scores)
+            zeroFloatBuffer(regressions)
+        }
+
+        private fun zeroFloatBuffer(buf: FloatBuffer?) {
+            if (buf == null) return
+            buf.clear()
+            var remaining = buf.capacity()
+            while (remaining > 0) {
+                val n = min(remaining, ZERO_CHUNK.size)
+                buf.put(ZERO_CHUNK, 0, n)
+                remaining -= n
+            }
+            buf.rewind()
         }
 
         fun clearMesh(points: FloatArray, flag: FloatArray, auxiliary: FloatArray) {
@@ -152,10 +165,14 @@ class LiteRtAnatomyVerifier(
         }
     }
 
-    private val blazeInput = lazy { FrameBuffers(BLAZE_SIZE) }
-    private val meshInput = lazy { FrameBuffers(MESH_SIZE) }
-    private lateinit var blazeScoresOut: Array<Array<FloatArray>>
-    private lateinit var blazeRegOut: Array<Array<FloatArray>>
+    private var blazeInput: FrameBuffers? = null
+    private var meshInput: FrameBuffers? = null
+
+    // Flat direct ByteBuffers avoid 1,796 nested Java float[][] JNI copies per BlazeFace inference.
+    private var blazeScoresBytes: ByteBuffer? = null
+    private var blazeScoresFloats: FloatBuffer? = null
+    private var blazeRegBytes: ByteBuffer? = null
+    private var blazeRegFloats: FloatBuffer? = null
     private val blazeOutputsMap = HashMap<Int, Any>(2)
 
     private val meshPtsOut: Array<Array<Array<FloatArray>>> = Array(1) { Array(1) { Array(1) { FloatArray(478 * 3) } } }
@@ -181,19 +198,28 @@ class LiteRtAnatomyVerifier(
             blaze = Interpreter(loadMappedAsset(blazeAssetPath), opts)
             mesh = Interpreter(loadMappedAsset(meshAssetPath), opts)
 
+            var regOutputIdx = -1
             for (i in 0 until blaze.outputTensorCount) {
                 val shape = blaze.getOutputTensor(i).shape()
                 if (shape.size == 3 && shape[2] == 1) {
                     blazeScoreOutputIdx = i
                     blazeNumAnchors = shape[1]
-                    blazeScoresOut = Array(1) { Array(blazeNumAnchors) { FloatArray(1) } }
+                    val bytes = ByteBuffer.allocateDirect(blazeNumAnchors * 4).order(ByteOrder.nativeOrder())
+                    blazeScoresBytes = bytes
+                    blazeScoresFloats = bytes.asFloatBuffer()
                 } else if (shape.size == 3 && shape[2] == 16) {
-                    blazeRegOut = Array(1) { Array(shape[1]) { FloatArray(16) } }
+                    regOutputIdx = i
+                    val bytes = ByteBuffer.allocateDirect(shape[1] * 16 * 4).order(ByteOrder.nativeOrder())
+                    blazeRegBytes = bytes
+                    blazeRegFloats = bytes.asFloatBuffer()
                 }
             }
+            val scoreBuf = blazeScoresBytes ?: throw IllegalStateException("Missing BlazeFace score tensor")
+            val regBuf = blazeRegBytes ?: throw IllegalStateException("Missing BlazeFace regression tensor")
+            if (regOutputIdx < 0) regOutputIdx = if (blazeScoreOutputIdx == 0) 1 else 0
             blazeOutputsMap.clear()
-            blazeOutputsMap[blazeScoreOutputIdx] = blazeScoresOut
-            blazeOutputsMap[if (blazeScoreOutputIdx == 0) 1 else 0] = blazeRegOut
+            blazeOutputsMap[blazeScoreOutputIdx] = scoreBuf
+            blazeOutputsMap[regOutputIdx] = regBuf
 
             for (i in 0 until mesh.outputTensorCount) {
                 val shape = mesh.getOutputTensor(i).shape()
@@ -231,20 +257,25 @@ class LiteRtAnatomyVerifier(
 
         synchronized(runLock) {
             val interp = blazeInterpreter ?: return BlazeFaceDetection(0f, null)
-            val input = blazeInput.value
+            val scoreBytes = blazeScoresBytes ?: return BlazeFaceDetection(0f, null)
+            val scoreFloats = blazeScoresFloats ?: return BlazeFaceDetection(0f, null)
+            val regBytes = blazeRegBytes ?: return BlazeFaceDetection(0f, null)
+            val regFloats = blazeRegFloats ?: return BlazeFaceDetection(0f, null)
+            val input = blazeInput ?: FrameBuffers(BLAZE_SIZE).also { blazeInput = it }
             val side = max(width, height)
             val padX = (side - width) * 0.5f
             val padY = (side - height) * 0.5f
             val scale = side.toFloat() / BLAZE_SIZE.toFloat()
 
+            scoreBytes.rewind()
+            regBytes.rewind()
             input.stageBlaze(bgr, width, height, scale, padX, padY)
             input.run(interp, blazeOutputsMap)
 
             var maxLogit = -80f
             var bestIdx = -1
-            val scores = blazeScoresOut[0]
             for (i in 0 until blazeNumAnchors) {
-                val v = scores[i][0]
+                val v = scoreFloats.get(i)
                 if (v > maxLogit) {
                     maxLogit = v
                     bestIdx = i
@@ -269,21 +300,30 @@ class LiteRtAnatomyVerifier(
                 anchorY = ((cell / 8) + 0.5f) / 8f
             }
 
-            val reg = blazeRegOut[0][bestIdx]
+            val regBase = bestIdx * 16
             val invSize = 1f / BLAZE_SIZE.toFloat()
             fun toPxX(normX: Float): Float = normX * side - padX
             fun toPxY(normY: Float): Float = normY * side - padY
 
-            val cx = toPxX(anchorX + reg[0] * invSize)
-            val cy = toPxY(anchorY + reg[1] * invSize)
-            val bw = (reg[2] * invSize * side).coerceIn(12f, side * 1.4f)
-            val bh = (reg[3] * invSize * side).coerceIn(12f, side * 1.4f)
+            val cx = toPxX(anchorX + regFloats.get(regBase) * invSize)
+            val cy = toPxY(anchorY + regFloats.get(regBase + 1) * invSize)
+            val bw = (regFloats.get(regBase + 2) * invSize * side).coerceIn(12f, side * 1.4f)
+            val bh = (regFloats.get(regBase + 3) * invSize * side).coerceIn(12f, side * 1.4f)
 
-            val rEye = Point2D(toPxX(anchorX + reg[4] * invSize), toPxY(anchorY + reg[5] * invSize))
-            val lEye = Point2D(toPxX(anchorX + reg[6] * invSize), toPxY(anchorY + reg[7] * invSize))
-            val nose = Point2D(toPxX(anchorX + reg[8] * invSize), toPxY(anchorY + reg[9] * invSize))
-            val mouthX = toPxX(anchorX + reg[10] * invSize)
-            val mouthY = toPxY(anchorY + reg[11] * invSize)
+            val rEye = Point2D(
+                toPxX(anchorX + regFloats.get(regBase + 4) * invSize),
+                toPxY(anchorY + regFloats.get(regBase + 5) * invSize)
+            )
+            val lEye = Point2D(
+                toPxX(anchorX + regFloats.get(regBase + 6) * invSize),
+                toPxY(anchorY + regFloats.get(regBase + 7) * invSize)
+            )
+            val nose = Point2D(
+                toPxX(anchorX + regFloats.get(regBase + 8) * invSize),
+                toPxY(anchorY + regFloats.get(regBase + 9) * invSize)
+            )
+            val mouthX = toPxX(anchorX + regFloats.get(regBase + 10) * invSize)
+            val mouthY = toPxY(anchorY + regFloats.get(regBase + 11) * invSize)
             val mouthHalf = bw * 0.14f
 
             val det = FaceDetection(
@@ -314,7 +354,7 @@ class LiteRtAnatomyVerifier(
 
         synchronized(runLock) {
             val interp = meshInterpreter ?: return MeshVerificationResult(-50f, 0f, false, null, null)
-            val input = meshInput.value
+            val input = meshInput ?: FrameBuffers(MESH_SIZE).also { meshInput = it }
             val cx = faceBox.centerX
             val cy = faceBox.centerY
             val cropSide = max(faceBox.width, faceBox.height).coerceAtLeast(16f) * 1.45f
@@ -395,12 +435,8 @@ class LiteRtAnatomyVerifier(
 
     override fun clearFrameBuffers() {
         synchronized(runLock) {
-            if (blazeInput.isInitialized()) {
-                blazeInput.value.clearBlaze(blazeScoresOut[0], blazeRegOut[0])
-            }
-            if (meshInput.isInitialized()) {
-                meshInput.value.clearMesh(meshPtsOut[0][0][0], meshFlagOut[0][0][0], meshAuxOut[0])
-            }
+            blazeInput?.clearBlaze(blazeScoresFloats, blazeRegFloats)
+            meshInput?.clearMesh(meshPtsOut[0][0][0], meshFlagOut[0][0][0], meshAuxOut[0])
         }
     }
 
@@ -411,6 +447,14 @@ class LiteRtAnatomyVerifier(
             runCatching { meshInterpreter?.close() }
             blazeInterpreter = null
             meshInterpreter = null
+            blazeInput = null
+            meshInput = null
+            blazeScoresBytes = null
+            blazeScoresFloats = null
+            blazeRegBytes = null
+            blazeRegFloats = null
+            blazeOutputsMap.clear()
+            meshOutputsMap.clear()
         }
     }
 
@@ -429,6 +473,7 @@ class LiteRtAnatomyVerifier(
     companion object {
         private const val BLAZE_SIZE = 128
         private const val MESH_SIZE = 256
+        private val ZERO_CHUNK = FloatArray(1024)
         private val BLAZE_NORM_LUT = FloatArray(256) { (it - 127.5f) / 127.5f }
         private val UNIT_NORM_LUT = FloatArray(256) { it / 255.0f }
     }

@@ -378,4 +378,22 @@ class PitchNudgeDetectorTest {
         for (step in 1..3) sample(250L + step * 50L, 1.6f)
         assertTrue(sample(450L, 0f) is MotionEvent.PitchNudge)
     }
+
+    @Test
+    fun resetClearsCooldownSoImmediateReTriggerWorks() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.RESPONSIVE)
+        val nodSteps = listOf(
+            Triple(60f, 1f, 0f),
+            Triple(120f, 2f, 1f),
+            Triple(110f, 1f, 0f),
+            Triple(5f, 0f, 0f)
+        )
+        assertNotNull(feedImpulse(detector, cfg, 0f, 1f, nodSteps, startMs = 1_000L))
+        // Without reset, another nod within cooldown (t=1250ms) is blocked.
+        assertNull(feedImpulse(detector, cfg, 0f, 1f, nodSteps, startMs = 1_250L))
+        // After reset(), cooldown is cleared and an immediate nod triggers cleanly.
+        detector.reset()
+        assertNotNull(feedImpulse(detector, cfg, 0f, 1f, nodSteps, startMs = 1_250L))
+    }
 }

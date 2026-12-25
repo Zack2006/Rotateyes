@@ -125,6 +125,7 @@ void expandCanvasForPartialFaces(PreprocessedFrame& frame) {
         }
     }
 
+    secureZero(frame.bgr.data(), frame.bgr.size());
     frame.bgr = std::move(expanded);
     frame.dstWidth = newW;
     frame.dstHeight = newH;
@@ -195,7 +196,14 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         return Offsets{src * (row ? yRowStride : 1), (src >> 1) * (row ? uvRowStride : uvPixelStride)};
     };
     const bool transposed = rot == 90 || rot == 270;
-    std::vector<Offsets> columns(dstW);
+    constexpr int kStackColLimit = 512;
+    Offsets stackColumns[kStackColLimit];
+    std::vector<Offsets> heapColumns;
+    Offsets* columns = stackColumns;
+    if (dstW > kStackColLimit) {
+        heapColumns.resize(static_cast<size_t>(dstW));
+        columns = heapColumns.data();
+    }
     for (int dx = 0; dx < dstW; ++dx) {
         columns[dx] = sample(dx, rotSrcW, scaleX, rot == 90 || rot == 180, transposed);
     }

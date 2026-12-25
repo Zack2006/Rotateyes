@@ -36,19 +36,62 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private var tracker: ForegroundWindowTracker? = null
     private var connectionJob: Job? = null
     private var delayedContent: Job? = null
+    private var rawEventCount: Long = 0L
+    private var lastRawPkg: String = ""
+    private var hasAcceptedTransition: Boolean = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         liveServiceRef = java.lang.ref.WeakReference(this)
+        ensureServiceInfoConfigured()
         refreshHomePackages()
-        tracker = ForegroundWindowTracker(packageName, MainActivity::class.java.name)
+        tracker = ForegroundWindowTracker(
+            ownPackage = packageName,
+            mainActivityClass = MainActivity::class.java.name,
+            overlayViewClass = dev.rotateyes.rotation.OverlayRotationController.OVERLAY_VIEW_CLASS_NAME
+        )
+        rawEventCount = 0L
+        lastRawPkg = ""
+        hasAcceptedTransition = false
+        _lastWindowDiagnostic.value = "尚未感知到窗口切换"
         _isRunning.value = true
         val app = application as? RotateyesApplication ?: return
+        app.container.onDisplayConfigurationChanged()
         connectionJob?.cancel()
         connectionJob = app.container.appScope.launch {
             app.container.awaitInitialSettings()
             if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
                 app.container.attemptAutoRecovery(reason = "accessibility_connected")
+            }
+        }
+    }
+
+    /**
+     * Re-applies non-default event subscription on connect so an in-place APK upgrade on
+     * HyperOS/Android cannot retain a stale XML `flagDefault` configuration that starves events
+     * whenever another accessibility service is enabled.
+     */
+    private fun ensureServiceInfoConfigured() {
+        runCatching {
+            val info = serviceInfo ?: android.accessibilityservice.AccessibilityServiceInfo()
+            val desiredEvents = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_FOCUSED or
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                AccessibilityEvent.TYPE_ANNOUNCEMENT
+            val cleanedFlags = info.flags and
+                android.accessibilityservice.AccessibilityServiceInfo.DEFAULT.inv()
+            if (info.eventTypes != desiredEvents ||
+                info.flags != cleanedFlags ||
+                info.feedbackType != android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_GENERIC ||
+                info.notificationTimeout != 40L ||
+                info.packageNames != null
+            ) {
+                info.eventTypes = desiredEvents
+                info.flags = cleanedFlags
+                info.feedbackType = android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_GENERIC
+                info.notificationTimeout = 40L
+                info.packageNames = null
+                serviceInfo = info
             }
         }
     }
@@ -71,7 +114,15 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
         val app = application as? RotateyesApplication ?: return
         val pkg = event.packageName?.toString()?.trim() ?: return
+        rawEventCount++
+        if (!hasAcceptedTransition && (rawEventCount <= 5L || pkg != lastRawPkg)) {
+            lastRawPkg = pkg
+            val shortCls = event.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
+            _lastWindowDiagnostic.value = "已收 ${rawEventCount} 条事件，待切换（最近: $pkg/$shortCls）"
+        }
         if (signal == WindowSignal.CONTENT && !app.container.hasLoadedSettings) {
+            // Do not let background SystemUI/clock ticks clobber a real foreground app's delayed hint.
+            if (pkg == "android" || pkg == "com.android.systemui") return
             // Copy metadata only, never retain a recycled AccessibilityEvent. The tracker
             // discards delayed hints if a newer window arrived during settings load.
             val time = event.eventTime
@@ -107,6 +158,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             }
         } ?: return
 
+        hasAcceptedTransition = true
         val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
         val catLabel = when (category) {
             WindowCategory.HOME_DESKTOP -> "系统桌面"

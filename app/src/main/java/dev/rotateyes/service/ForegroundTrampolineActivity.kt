@@ -28,6 +28,17 @@ import kotlinx.coroutines.launch
  */
 class ForegroundTrampolineActivity : ComponentActivity() {
     private var launchedAttempt = false
+    private var escalatedToInteractive = false
+    private var escalatedToUserStart = false
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val silent = intent.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
+        val restoreOnly = intent.getBooleanExtra(EXTRA_RESTORE_ONLY, silent)
+        if (!silent) escalatedToInteractive = true
+        if (!restoreOnly) escalatedToUserStart = true
+    }
 
     override fun onResume() {
         super.onResume()
@@ -35,18 +46,22 @@ class ForegroundTrampolineActivity : ComponentActivity() {
         launchedAttempt = true
         val container = (application as RotateyesApplication).container
         container.markTrampolineEntered()
-        val silentAutoRecovery = intent?.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false) == true
+        val initialSilent = intent?.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false) == true
+        val initialRestoreOnly = intent?.getBooleanExtra(EXTRA_RESTORE_ONLY, initialSilent) == true
 
         window.decorView.post {
             if (isFinishing || isDestroyed) return@post
             lifecycleScope.launch {
                 val settings = container.awaitSettings()
+                val silentAutoRecovery = initialSilent && !escalatedToInteractive
+                val restoreOnly = initialRestoreOnly && !escalatedToUserStart
                 if (container.isServiceActive()) {
-                    if (!silentAutoRecovery) SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)
+                    if (!restoreOnly) SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)
                     finishSilently()
                     return@launch
                 }
-                if (silentAutoRecovery && (settings == null || !container.wantsFaceService())) {
+                if (restoreOnly && (settings == null || !container.wantsFaceService())) {
+                    if (!silentAutoRecovery) openMainActivity()
                     finishSilently()
                     return@launch
                 }
@@ -58,19 +73,24 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                     SmartRotateService.startFromForeground(
                         context = this@ForegroundTrampolineActivity,
                         showToastOnFailure = !silentAutoRecovery,
-                        restoreOnly = silentAutoRecovery
+                        restoreOnly = restoreOnly
                     )
                 val promoted = if (dispatched) {
                     container.awaitForegroundStartResult(startWaiter, FOREGROUND_PROMOTE_TIMEOUT_MS)
                 } else {
                     false
                 }
+                val finalSilent = initialSilent && !escalatedToInteractive
+                val finalRestoreOnly = initialRestoreOnly && !escalatedToUserStart
 
                 if (promoted) {
-                    if (silentAutoRecovery) {
+                    if (!finalRestoreOnly && !container.settings.value.serviceDesiredEnabled) {
+                        container.setServiceDesiredEnabled(true)
+                    }
+                    if (finalSilent) {
                         container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
                     }
-                } else if (silentAutoRecovery) {
+                } else if (finalSilent) {
                     if (!container.wantsFaceService()) {
                         finishSilently()
                         return@launch
@@ -81,14 +101,18 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                     SmartRotateService.postRecoveryNotification(this@ForegroundTrampolineActivity)
                     SmartRotateService.requestTileRefresh(this@ForegroundTrampolineActivity)
                 } else {
-                    startActivity(
-                        Intent(this@ForegroundTrampolineActivity, MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    )
+                    openMainActivity()
                 }
                 finishSilently()
             }
         }
+    }
+
+    private fun openMainActivity() {
+        startActivity(
+            Intent(this@ForegroundTrampolineActivity, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        )
     }
 
     private fun finishSilently() {
@@ -101,15 +125,30 @@ class ForegroundTrampolineActivity : ComponentActivity() {
 
     companion object {
         private const val EXTRA_SILENT_AUTO_RECOVERY = "dev.rotateyes.extra.SILENT_AUTO_RECOVERY"
+        private const val EXTRA_RESTORE_ONLY = "dev.rotateyes.extra.RESTORE_ONLY"
         private const val FOREGROUND_PROMOTE_TIMEOUT_MS = 3_500L
 
         fun createStartIntent(context: Context): Intent =
             Intent(context, ForegroundTrampolineActivity::class.java)
+                .putExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
+                .putExtra(EXTRA_RESTORE_ONLY, false)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
 
         fun createAutoRecoveryIntent(context: Context): Intent =
             Intent(context, ForegroundTrampolineActivity::class.java)
                 .putExtra(EXTRA_SILENT_AUTO_RECOVERY, true)
+                .putExtra(EXTRA_RESTORE_ONLY, true)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                )
+
+        /** Interactive tap on the recovery notification: restores existing mode, or opens UI on failure. */
+        fun createRecoveryTapIntent(context: Context): Intent =
+            Intent(context, ForegroundTrampolineActivity::class.java)
+                .putExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
+                .putExtra(EXTRA_RESTORE_ONLY, true)
                 .addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_NO_ANIMATION or

@@ -36,13 +36,16 @@ class BootRecoveryReceiver : BroadcastReceiver() {
             try {
                 withTimeoutOrNull(4_500L) {
                     val saved = container.awaitSettings() ?: return@withTimeoutOrNull
-                    if (!saved.serviceDesiredEnabled || container.isServiceActive()) return@withTimeoutOrNull
-                    container.attemptAutoRecovery(reason = action)
-                    // Retain process priority during promotion without waking every 200 ms.
-                    withTimeoutOrNull(3_200L) {
-                        combine(container.stateMachine.state, container.settings) { _, settings ->
-                            container.isServiceActive() || !settings.serviceDesiredEnabled
-                        }.first { it }
+                    if ((!saved.serviceDesiredEnabled && !container.wantsFaceService()) || container.isServiceActive()) {
+                        return@withTimeoutOrNull
+                    }
+                    if (container.attemptAutoRecovery(reason = action)) {
+                        // Retain process priority during promotion without waking every 200 ms.
+                        withTimeoutOrNull(3_200L) {
+                            combine(container.stateMachine.state, container.settings) { _, _ ->
+                                container.isServiceActive() || !container.wantsFaceService()
+                            }.first { it }
+                        }
                     }
                 }
             } finally {
