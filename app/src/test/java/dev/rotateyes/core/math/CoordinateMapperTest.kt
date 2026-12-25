@@ -12,6 +12,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -91,6 +92,43 @@ class CoordinateMapperTest {
         )
         assertTrue(flat.isFlat)
         assertNull(flat.proposedOrientation)
+    }
+
+    @Test
+    fun liveTiltAndHeadingMatchPrelockAndSwitchBoundariesBitForBit() {
+        val out = CoordinateMapper.MutableGravityReading()
+        for (current in ScreenOrientation.entries) {
+            for (boundary in intArrayOf(0, 16, 26, 55, 90, 180)) {
+                for (side in intArrayOf(-1, 1)) {
+                    for (offset in doubleArrayOf(-0.0001, 0.0, 0.0001)) {
+                        val angle = Math.toRadians(current.degrees + side * (boundary + offset))
+                        val x = sin(angle).toFloat()
+                        val y = cos(angle).toFloat()
+                        CoordinateMapper.computeGravityOrientationInto(x, y, 0f, current, true, out)
+                        // Reference the original Float wrap, including rounding near north.
+                        val raw = Math.toDegrees(atan2(x.toDouble(), y.toDouble())).toFloat()
+                        val heading = ((raw % 360f) + 360f) % 360f
+                        val tilt = ScreenOrientation.angularDistance(heading, current.degrees.toFloat())
+                        assertEquals(heading.toRawBits(), out.continuousCcwDeg.toRawBits())
+                        assertEquals(tilt.toRawBits(), out.tiltFromCurrentDeg.toRawBits())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun reusedReadingClearsTiltOnBothFlatFacesAndInvalidGravity() {
+        val out = CoordinateMapper.MutableGravityReading()
+        for (z in floatArrayOf(9.81f, -9.81f, 0f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            CoordinateMapper.computeGravityOrientationInto(9.81f, 0f, 0f, ScreenOrientation.PORTRAIT, false, out)
+            assertEquals(90f, out.tiltFromCurrentDeg, 0f)
+            CoordinateMapper.computeGravityOrientationInto(0f, 0f, z, ScreenOrientation.PORTRAIT, false, out)
+            assertEquals(0f, out.tiltFromCurrentDeg, 0f)
+            assertTrue(out.isFlat)
+            assertTrue(out.continuousCcwDeg.isNaN())
+            assertNull(out.proposedOrientation)
+        }
     }
 
     @Test

@@ -3,6 +3,7 @@
 
 package dev.rotateyes.camera
 
+import android.hardware.camera2.CaptureResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -224,35 +225,180 @@ class CameraCaptureTest {
     @Test
     fun timestampedAeTrackerOnlyHonorsExactConvergedOrLockedFrameTimestamps() {
         val tracker = TimestampedAeTracker()
-        assertFalse(tracker.isConvergedForImage(1000L))
-        assertFalse(tracker.isConvergedForImage(0L))
+        assertNull(tracker.convergenceForImage(1000L))
+        assertEquals(false, tracker.convergenceForImage(0L))
 
         // Non-converged states (SEARCHING, FLASH_REQUIRED, INACTIVE, null) must NEVER authorize early stop.
-        tracker.recordResult(1000L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_SEARCHING)
-        tracker.recordResult(1001L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
-        tracker.recordResult(1002L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_PRECAPTURE)
+        tracker.recordResult(1000L, CaptureResult.CONTROL_AE_STATE_SEARCHING)
+        tracker.recordResult(1001L, CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+        tracker.recordResult(1002L, CaptureResult.CONTROL_AE_STATE_PRECAPTURE)
         tracker.recordResult(1003L, null)
-        tracker.recordResult(null, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED)
-        assertFalse(tracker.isConvergedForImage(1000L))
-        assertFalse(tracker.isConvergedForImage(1001L))
-        assertFalse(tracker.isConvergedForImage(1002L))
-        assertFalse(tracker.isConvergedForImage(1003L))
+        tracker.recordResult(null, CaptureResult.CONTROL_AE_STATE_CONVERGED)
+        for (stamp in 1000L..1003L) assertEquals(false, tracker.convergenceForImage(stamp))
 
         // Exact CONVERGED / LOCKED timestamp matches ONLY its own image timestamp (immune to cross-frame race).
-        tracker.recordResult(2000L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED)
-        tracker.recordResult(3000L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_LOCKED)
-        assertTrue(tracker.isConvergedForImage(2000L))
-        assertTrue(tracker.isConvergedForImage(3000L))
-        assertFalse(tracker.isConvergedForImage(2001L))
-        assertFalse(tracker.isConvergedForImage(4000L))
+        tracker.recordResult(2000L, CaptureResult.CONTROL_AE_STATE_CONVERGED)
+        tracker.recordResult(3000L, CaptureResult.CONTROL_AE_STATE_LOCKED)
+        assertEquals(true, tracker.convergenceForImage(2000L))
+        assertEquals(true, tracker.convergenceForImage(3000L))
+        assertNull(tracker.convergenceForImage(2001L))
+        assertNull(tracker.convergenceForImage(4000L))
 
         // Ring evicts oldest entries cleanly after 8 converged timestamps.
         for (i in 1..8) {
-            tracker.recordResult(10_000L + i, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED)
+            tracker.recordResult(10_000L + i, CaptureResult.CONTROL_AE_STATE_CONVERGED)
         }
-        assertFalse(tracker.isConvergedForImage(2000L))
-        assertTrue(tracker.isConvergedForImage(10_001L))
-        assertTrue(tracker.isConvergedForImage(10_008L))
+        assertNull(tracker.convergenceForImage(2000L))
+        assertEquals(true, tracker.convergenceForImage(10_001L))
+        assertEquals(true, tracker.convergenceForImage(10_008L))
+    }
+
+    private class TestImage(val stamp: Long, val luma: Float = 10f) : AutoCloseable {
+        val planes = Any()
+        var reads = 0
+        var samples = 0
+        var closes = 0
+        override fun close() {
+            check(++closes == 1) { "Image closed twice" }
+        }
+    }
+
+    private inner class TestSelector : AeFrameSelector<TestImage, Any>(maxFrames = 5, maxWaitMs = 260L) {
+        val copies = mutableListOf<TestImage>()
+        var failCopy = false
+        override fun timestamp(image: TestImage) = image.stamp
+        override fun readPlanes(image: TestImage): Any {
+            check(++image.reads == 1 && image.closes == 0)
+            return image.planes
+        }
+        override fun sampleLuma(image: TestImage, planes: Any): Float {
+            assertSame(image.planes, planes)
+            image.samples++
+            return image.luma
+        }
+        override fun copyFrame(image: TestImage, planes: Any): CapturedYuvFrame {
+            check(image.closes == 0)
+            assertSame(image.planes, planes)
+            copies.add(image)
+            if (failCopy) error("copy failed")
+            return copyTestFrame()
+        }
+    }
+
+    private fun warmedSelector() = TestSelector().apply {
+        val first = TestImage(10, 120f)
+        assertNull(onResult(first.stamp, CaptureResult.CONTROL_AE_STATE_CONVERGED))
+        assertNull(onImage(first, 33))
+        assertEquals(0, first.reads)
+        assertEquals(1, first.closes)
+    }
+
+    @Test
+    fun exactAeStopsOnSecondImageInEitherOrderWithoutCopyingBeforeConfirmation() {
+        for (state in listOf(CaptureResult.CONTROL_AE_STATE_CONVERGED, CaptureResult.CONTROL_AE_STATE_LOCKED)) {
+            for (luma in listOf(10f, 245f)) for (imageFirst in listOf(false, true)) {
+                val image = TestImage(20, luma)
+                warmedSelector().use { selector ->
+                    val delivered = if (imageFirst) {
+                        assertNull(selector.onImage(image, 66))
+                        assertTrue(selector.copies.isEmpty())
+                        assertEquals(0, image.closes)
+                        assertNull(selector.onResult(19, state))
+                        assertNull(selector.onResult(null, state))
+                        selector.onResult(20, state)
+                    } else {
+                        assertNull(selector.onResult(20, state))
+                        selector.onImage(image, 66)
+                    }
+                    checkNotNull(delivered).clear()
+                    assertNull(selector.onResult(20, state))
+                    assertEquals(listOf(image), selector.copies)
+                }
+                assertEquals(1, image.reads)
+                assertEquals(if (imageFirst) 1 else 0, image.samples)
+                assertEquals(1, image.closes)
+            }
+        }
+    }
+
+    @Test
+    fun rejectedOrSupersededImagesAreReleasedAndCannotAuthorizeANewerFrame() {
+        for (imageFirst in listOf(false, true)) warmedSelector().use { selector ->
+            val rejected = TestImage(20)
+            if (imageFirst) assertNull(selector.onImage(rejected, 66))
+            assertNull(selector.onResult(20, CaptureResult.CONTROL_AE_STATE_SEARCHING))
+            if (!imageFirst) assertNull(selector.onImage(rejected, 66))
+            assertEquals(1, rejected.closes)
+            val old = TestImage(30)
+            val current = TestImage(40)
+            assertNull(selector.onImage(old, 99))
+            assertNull(selector.onImage(current, 132))
+            assertEquals(1, old.closes)
+            assertNull(selector.onResult(30, CaptureResult.CONTROL_AE_STATE_CONVERGED))
+            assertEquals(0, current.closes)
+            assertTrue(selector.copies.isEmpty())
+            checkNotNull(selector.onResult(40, CaptureResult.CONTROL_AE_STATE_LOCKED)).clear()
+            assertEquals(listOf(current), selector.copies)
+            assertEquals(1, current.closes)
+        }
+    }
+
+    @Test
+    fun stalledMetadataNeverDelaysHealthyImagesOrFrameAndTimeCaps() {
+        for (last in listOf(2, 3, 5)) warmedSelector().use { selector ->
+            val images = (2..last).map { index ->
+                TestImage(index * 10L, if (last == 2) 120f else 245f)
+            }
+            for (image in images.dropLast(1)) assertNull(selector.onImage(image, 99))
+            val target = images.last()
+            checkNotNull(selector.onImage(target, if (last == 3) 260 else 165)).clear()
+            assertEquals(listOf(target), selector.copies)
+            assertTrue(images.all { it.closes == 1 })
+            assertEquals(if (last == 2) 1 else 0, target.samples)
+        }
+    }
+
+    @Test
+    fun pendingImageIsReleasedOnWatchdogAndLateResultsCannotResurrectIt() = runTest {
+        val selector = warmedSelector()
+        val pending = TestImage(30)
+        val failure = runCatching {
+            withCameraWatchdog(100) {
+                selector.use {
+                    val invalid = TestImage(0)
+                    assertNull(it.onImage(invalid, 66))
+                    assertEquals(1, invalid.closes)
+                    assertNull(it.onImage(pending, 99))
+                    delay(200)
+                }
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is TimeoutException)
+        selector.close()
+        assertEquals(1, pending.closes)
+        assertNull(selector.onResult(30, CaptureResult.CONTROL_AE_STATE_CONVERGED))
+        val late = TestImage(40, 120f)
+        assertNull(selector.onImage(late, 132))
+        assertEquals(1, late.closes)
+        assertTrue(selector.copies.isEmpty())
+    }
+
+    @Test
+    fun failedCopyClosesTheSelectedImageExactlyOnceInBothCallbackOrders() {
+        for (imageFirst in listOf(false, true)) {
+            val image = TestImage(20)
+            val selector = warmedSelector().apply { failCopy = true }
+            val failure = runCatching {
+                selector.use {
+                    if (imageFirst) it.onImage(image, 66)
+                    it.onResult(20, CaptureResult.CONTROL_AE_STATE_CONVERGED)
+                    if (!imageFirst) it.onImage(image, 66)
+                }
+            }.exceptionOrNull()
+            assertEquals("copy failed", failure?.message)
+            assertEquals(1, image.closes)
+            assertEquals(listOf(image), selector.copies)
+        }
     }
 
     @Test

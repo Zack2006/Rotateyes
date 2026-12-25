@@ -52,6 +52,7 @@ import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.recovery.AutoRecoveryPolicy
+import dev.rotateyes.core.recovery.ForegroundStartGate
 import dev.rotateyes.core.recovery.RecoveryAction
 import dev.rotateyes.data.DesiredServiceSetting
 import dev.rotateyes.data.SettingsRepository
@@ -164,12 +165,10 @@ class AppContainer(private val appContext: Context) {
         cameraTracker = cameraAvailabilityTracker,
         detector = faceDetector,
         anatomyVerifier = anatomyVerifier,
-        canProbeDisplay = { profile ->
-            val liveGeo = displayGeometryReader.read()
-            liveGeo.foldProfile == profile &&
-                foreground.allowsAutomaticCapture(effectiveSettings.value, profile) &&
+        canProbeDisplay = { liveGeo ->
+            foreground.allowsAutomaticCapture(effectiveSettings.value, liveGeo.foldProfile) &&
                 powerManager.isInteractive && !keyguardManager.isKeyguardLocked &&
-                displayGeometryReader.defaultDisplay() != null && hasRotationPermission(liveGeo)
+                hasRotationPermission(liveGeo)
         }
     )
 
@@ -233,11 +232,9 @@ class AppContainer(private val appContext: Context) {
     internal fun stopUnusedFaceService() {
         if (wantsFaceService()) return
         cancelPendingAutoRecovery()
-        // stopService alone keeps the FSM "active" until onDestroy. Detach it now so an
-        // immediate restart (including restoring the last face rule) cannot be swallowed.
-        val session = monitoringSession
-        if (session != null) session.shutdown()
-        else appContext.stopService(Intent(appContext, SmartRotateService::class.java))
+        // A command in transit must still perform Android's foreground handshake.
+        // onStartCommand consults the latest effective state before enabling the camera.
+        monitoringSession?.shutdown?.invoke()
     }
 
     @Volatile
@@ -252,12 +249,8 @@ class AppContainer(private val appContext: Context) {
      * sensor listeners registered, and has no stalled probe or stale camera-busy flag.
      */
     fun ensureInteractiveResumeIfNeeded() {
-        if (isServiceActive() &&
-            powerManager.isInteractive &&
-            !keyguardManager.isKeyguardLocked
-        ) {
-            monitoringSession?.onResume?.invoke()
-        }
+        // The service checks interactive and keyguard state immediately before resuming.
+        monitoringSession?.onResume?.invoke()
     }
 
     val stateMachine = RotationStateMachine(
@@ -370,7 +363,7 @@ class AppContainer(private val appContext: Context) {
     private var trampolineVerifyJob: Job? = null
     private var unlockWatchJob: Job? = null
     private var unlockRecoveryReceiver: BroadcastReceiver? = null
-    private var foregroundStartWaiter: CompletableDeferred<Boolean>? = null
+    internal val foregroundStart = ForegroundStartGate(SystemClock::elapsedRealtime)
 
     @Volatile
     private var trampolineEntered: Boolean = false
@@ -585,30 +578,14 @@ class AppContainer(private val appContext: Context) {
         android.util.Log.i("RotateyesRecovery", line)
     }
 
-    fun prepareForegroundStartWaiter(): CompletableDeferred<Boolean> {
-        lastFgsError = null
-        val waiter = CompletableDeferred<Boolean>()
-        foregroundStartWaiter = waiter
-        return waiter
-    }
-
-    suspend fun awaitForegroundStartResult(
-        waiter: CompletableDeferred<Boolean>,
-        timeoutMs: Long
-    ): Boolean {
-        if (isServiceActive()) return true
-        val signaled = withTimeoutOrNull(timeoutMs) { waiter.await() }
-        return signaled == true || isServiceActive()
-    }
-
-    fun notifyForegroundStartResult(success: Boolean, error: String? = null) {
+    fun notifyForegroundStartResult(id: Long, success: Boolean, error: String? = null) {
+        if (!foregroundStart.owns(id)) return
         if (!success && !error.isNullOrBlank()) {
             lastFgsError = error
         } else if (success) {
             lastFgsError = null
         }
-        foregroundStartWaiter?.complete(success)
-        foregroundStartWaiter = null
+        foregroundStart.complete(id, success)
     }
 
     private fun registerPowerSaveModeReceiver() {
@@ -634,14 +611,14 @@ class AppContainer(private val appContext: Context) {
      * Re-reads live OS Battery Saver state and reconciles runtime effective settings without ever
      * mutating persisted user preferences. Safe to call across reboots, deep-sleep kills, or rapid toggles.
      */
-    fun refreshSystemPowerSaveMode(reason: String = "refresh"): Boolean {
-        val live = runCatching { powerManager.isPowerSaveMode }.getOrDefault(false)
+    fun refreshSystemPowerSaveMode(reason: String, allowBackgroundRecovery: Boolean = true): Boolean {
+        val live = runCatching { powerManager.isPowerSaveMode }.getOrDefault(_systemPowerSaveMode.value)
         if (live != _systemPowerSaveMode.value) {
             _systemPowerSaveMode.value = live
             recomputeEffectiveState(
                 reason = reason,
                 forceReapplyForeground = false,
-                allowBackgroundRecovery = true
+                allowBackgroundRecovery = allowBackgroundRecovery
             )
         }
         return live
@@ -656,19 +633,23 @@ class AppContainer(private val appContext: Context) {
         val next = PowerSavePolicyResolver.resolve(currentSettings.value, _systemPowerSaveMode.value)
         currentEffectivePowerSaveState.value = next
         currentEffectiveSettings.value = next.effectiveSettings
-        stateMachine.updateSettings(
-            next.effectiveSettings,
-            forceReapplyForeground = forceReapplyForeground,
-            restrictToFaceRules = !next.effectiveSettings.serviceDesiredEnabled
-        )
+        if (!hasLoadedSettings || forceReapplyForeground || prev.effectiveSettings != next.effectiveSettings) {
+            stateMachine.updateSettings(
+                next.effectiveSettings,
+                forceReapplyForeground = forceReapplyForeground,
+                restrictToFaceRules = !next.effectiveSettings.serviceDesiredEnabled
+            )
+        }
         if (hasLoadedSettings) {
-            if (!wantsFaceService() && isServiceActive()) {
-                stopUnusedFaceService()
+            if (!wantsFaceService()) {
+                if (isServiceActive() || foregroundStart.inFlight) stopUnusedFaceService()
+                else if (prev.effectiveSettings.serviceDesiredEnabled || prev.effectiveSettings.hasFaceRules) {
+                    cancelPendingAutoRecovery()
+                }
             } else if (allowBackgroundRecovery &&
                 !prev.effectiveSettings.serviceDesiredEnabled &&
                 next.effectiveSettings.serviceDesiredEnabled &&
-                !isServiceActive() &&
-                wantsFaceService()
+                !isServiceActive()
             ) {
                 attemptAutoRecovery(reason = reason)
             }
@@ -692,12 +673,18 @@ class AppContainer(private val appContext: Context) {
                     else rawSettings.copy(serviceDesiredEnabled = desired)
                 val previous = settings.value
                 currentSettings.value = newSettings
-                _systemPowerSaveMode.value = runCatching { powerManager.isPowerSaveMode }.getOrDefault(false)
+                val saving = runCatching { powerManager.isPowerSaveMode }.getOrDefault(_systemPowerSaveMode.value)
+                val saverExited = _systemPowerSaveMode.value && !saving
+                _systemPowerSaveMode.value = saving
+                if (hasLoadedSettings && previous == newSettings &&
+                    currentEffectivePowerSaveState.value.isSystemPowerSaveMode == saving
+                ) return@collect
                 val engineChanged = previous.outerRotationEngine != newSettings.outerRotationEngine
                 if (engineChanged) endDiagnosticSession()
                 val active = isServiceActive()
-                if (!newSettings.statusNotificationEnabled && !active) {
-                    SmartRotateService.cancelVisibleStatusNotifications(appContext)
+                if (!newSettings.statusNotificationEnabled && (!hasLoadedSettings || previous.statusNotificationEnabled)) {
+                    recoveryNotificationPosted = false
+                    if (!active) SmartRotateService.cancelVisibleStatusNotifications(appContext)
                 }
                 val pkg = lastForegroundPackage
                 if (!active && pkg.isNotEmpty()) {
@@ -718,12 +705,8 @@ class AppContainer(private val appContext: Context) {
                 recomputeEffectiveState(
                     reason = "settings_updated",
                     forceReapplyForeground = engineChanged || foregroundChanged,
-                    allowBackgroundRecovery = false
+                    allowBackgroundRecovery = saverExited
                 )
-                if (!wantsFaceService() && isServiceActive()) {
-                    // Removing the last face rule or pausing under Battery Saver must retire an idle camera FGS.
-                    stopUnusedFaceService()
-                }
                 if (!active && pkg.isNotEmpty() && (engineChanged || foregroundChanged)) {
                     applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
                 }
@@ -785,6 +768,8 @@ class AppContainer(private val appContext: Context) {
                 forceReapplyForeground = false,
                 allowBackgroundRecovery = false
             )
+        } else if (!enabled) {
+            stopUnusedFaceService()
         }
     }
 
@@ -803,13 +788,10 @@ class AppContainer(private val appContext: Context) {
             hasRotationPermission(currentDisplayGeometry())
 
     fun needsAutoRecoveryFastCheck(): Boolean =
-        hasLoadedSettings && !isServiceActive() && wantsFaceService()
+        hasLoadedSettings && !isServiceActive() && !foregroundStart.inFlight && wantsFaceService()
 
-    fun wantsFaceService(): Boolean = when (FaceServiceMode.forSettings(effectiveSettings.value)) {
-        FaceServiceMode.GLOBAL -> true
-        FaceServiceMode.RULES -> LauncherGuardAccessibilityService.isRunning.value
-        FaceServiceMode.OFF -> false
-    }
+    fun wantsFaceService(): Boolean = FaceServiceMode.forSettings(effectiveSettings.value)
+        .needsService(LauncherGuardAccessibilityService.isRunning.value)
 
     fun onServiceStartedForeground() {
         cancelPendingAutoRecovery()
@@ -829,10 +811,11 @@ class AppContainer(private val appContext: Context) {
     }
 
     private fun postRecoveryNotificationOnce() {
-        if (!recoveryNotificationPosted) {
-            recoveryNotificationPosted = true
-            SmartRotateService.postRecoveryNotification(appContext)
-            SmartRotateService.requestTileRefresh(appContext)
+        if (!recoveryNotificationPosted && trampolineVerifyJob?.isActive != true &&
+            settings.value.statusNotificationEnabled
+        ) {
+            recoveryNotificationPosted = SmartRotateService.postRecoveryNotification(appContext)
+            if (recoveryNotificationPosted) SmartRotateService.requestTileRefresh(appContext)
         }
     }
 
@@ -841,7 +824,8 @@ class AppContainer(private val appContext: Context) {
      * reconnect (e.g. after exiting HyperOS deep power saving), Battery Saver exit, or unlock.
      */
     fun attemptAutoRecovery(reason: String): Boolean {
-        refreshSystemPowerSaveMode(reason = reason)
+        // This caller owns recovery. Saver exit must not recursively launch another attempt.
+        refreshSystemPowerSaveMode(reason, allowBackgroundRecovery = false)
         if (!needsAutoRecoveryFastCheck()) return false
         val nowMs = SystemClock.elapsedRealtime()
         val liveAccessibility = LauncherGuardAccessibilityService.activeService()
@@ -893,6 +877,7 @@ class AppContainer(private val appContext: Context) {
                 trampolineVerifyJob?.cancel()
                 trampolineVerifyJob = appScope.launch {
                     delay(TRAMPOLINE_VERIFY_DELAY_MS)
+                    trampolineVerifyJob = null
                     if (!trampolineEntered && needsAutoRecoveryFastCheck()) {
                         val popupAllowed = dev.rotateyes.service.OemBackgroundStartHelper
                             .isHyperOsBackgroundPopupAllowed(appContext)
@@ -1348,34 +1333,45 @@ class AppContainer(private val appContext: Context) {
         )
     }
 
-    internal val appIconCache = LruCache<String, ImageBitmap>(192)
-    private val _launchableApps = MutableStateFlow<List<RuleApp>>(emptyList())
-    internal val launchableApps: StateFlow<List<RuleApp>> = _launchableApps.asStateFlow()
+    // Keep rows and their icons in the same generation. A late icon load from a removed
+    // package may complete in its old cache, but cannot overwrite the new application's icon.
+    internal class AppCatalog(val apps: List<RuleApp>, val sequence: Int, val locales: String) {
+        val icons = object : LruCache<String, ImageBitmap>(6 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+        }
+    }
+
+    private val _catalog = MutableStateFlow(AppCatalog(emptyList(), -1, ""))
+    internal val catalog = _catalog.asStateFlow()
     private val _launchableAppsLoading = MutableStateFlow(false)
     internal val launchableAppsLoading: StateFlow<Boolean> = _launchableAppsLoading.asStateFlow()
     private val _launchableAppsFailed = MutableStateFlow(false)
     internal val launchableAppsFailed: StateFlow<Boolean> = _launchableAppsFailed.asStateFlow()
-    private var launchableAppsLoaded = false
     private var launchableAppsJob: Job? = null
 
     internal fun ensureLaunchableAppsLoaded() {
-        if (launchableAppsLoaded || launchableAppsJob?.isActive == true) return
-        reloadLaunchableApps()
+        if (launchableAppsJob?.isActive != true) reloadLaunchableApps(force = false)
     }
 
-    internal fun reloadLaunchableApps() {
+    internal fun reloadLaunchableApps(force: Boolean = true) {
         launchableAppsJob?.cancel()
-        _launchableAppsLoading.value = true
+        val last = _catalog.value
+        val locales = appContext.resources.configuration.locales.toLanguageTags()
+        _launchableAppsLoading.value = last.apps.isEmpty()
         _launchableAppsFailed.value = false
         launchableAppsJob = appScope.launch {
-            val loaded = withContext(Dispatchers.IO) { queryLaunchableApps() }
-            if (loaded != null) {
-                _launchableApps.value = loaded
-                launchableAppsLoaded = true
-                _launchableAppsFailed.value = false
-            } else {
-                _launchableAppsFailed.value = true
+            val loaded = withContext(Dispatchers.IO) {
+                // Check once when the picker becomes visible. No permanent package receiver,
+                // and no full scan just for switching tabs or returning from permission settings.
+                val sequence = runCatching {
+                    appContext.packageManager.getChangedPackages(last.sequence.coerceAtLeast(0))
+                        ?.sequenceNumber ?: last.sequence.coerceAtLeast(0)
+                }.getOrDefault(-1)
+                if (!force && sequence >= 0 && sequence == last.sequence && locales == last.locales) last
+                else queryLaunchableApps()?.let { AppCatalog(it, sequence, locales) }
             }
+            if (loaded != null) _catalog.value = loaded
+            _launchableAppsFailed.value = loaded == null
             _launchableAppsLoading.value = false
         }
     }
@@ -1413,7 +1409,7 @@ class AppContainer(private val appContext: Context) {
 
     fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            appIconCache.evictAll()
+            _catalog.value.icons.evictAll()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             releaseIdleVisionEnginesAsync(deferIfBusy = false)

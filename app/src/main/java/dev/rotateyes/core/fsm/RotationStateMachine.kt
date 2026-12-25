@@ -139,7 +139,9 @@ class RotationStateMachine(
         val totalDelayMs: Long,
         val reason: TriggerReason,
         val nextContext: SettleContext,
-        val retryVisit: Long? = null
+        val retryVisit: Long? = null,
+        val sourceOutcome: ProbeOutcome? = null,
+        val meanLuma: Float = 0f
     )
 
     private sealed class DecisionAction {
@@ -193,6 +195,9 @@ class RotationStateMachine(
      */
     @Volatile
     var onAnchorAcknowledged: (() -> Unit)? = null
+
+    /** Read only at calibration time. Missing or stale evidence keeps ordinary retries. */
+    internal var isFaceUpDesk: (() -> Boolean)? = null
 
     /** Original LOCK_CURRENT sample for this app and panel, shared with standalone mode. */
     internal var foregroundRuleProvider: ((String) -> EffectiveForegroundOverride?)? = null
@@ -249,6 +254,7 @@ class RotationStateMachine(
     private var unlockDeferProposedGravity: ScreenOrientation? = null
     private var darkBackoffUntilMs: Long = 0L
     private var movedDuringExternalCameraBusy: Boolean = false
+    private var cameraRecoveryAtMs = 0L
     private var gravityBeforeExternalCameraBusy: ScreenOrientation? = null
     private var flatBeforeExternalCameraBusy: Boolean = false
     private var lastKnownGravity: ScreenOrientation? = null
@@ -332,9 +338,10 @@ class RotationStateMachine(
         val previousOverride = _activeForegroundOverride.value
         settings = newSettings
         if (!newSettings.recheckOnUnlock && pendingUnlockRecheck) {
+            cameraRecoveryAtMs = 0L
             cancelUnlockDeferral()
-            cancelObsoleteFollowUp()
         }
+        cancelObsoleteFollowUp()
         if (!newSettings.pitchNudgeEnabled) pendingNudge = null
         // Clamp or clear any in-flight dark backoff window when switching to a shorter-backoff tier.
         val newDarkBackoffMs = newSettings.sensitivityProfile.darkBackoffMs
@@ -448,6 +455,8 @@ class RotationStateMachine(
             pendingGravityCandidate = null
             if (_state.value == ServiceState.DEBOUNCING) _state.value = ServiceState.IDLE_MONITORING
         }
+        // A fresh tracker cannot emit the old motion episode's settlement.
+        if (cameraRecoveryAtMs != 0L && scheduledFollowUp == null) resumeCameraRecovery(null)
     }
 
     fun start(
@@ -554,6 +563,7 @@ class RotationStateMachine(
         if (!preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) return
         clearDarkBackoff()
         cancelUnlockDeferral()
+        cameraRecoveryAtMs = 0L
         isDeviceMoving = false
         lastKnownGravity = proposedGravity
         _state.value = ServiceState.IDLE_MONITORING
@@ -731,20 +741,22 @@ class RotationStateMachine(
     }
 
     private fun scheduleFoldRecheckFollowUp(proposedGravity: ScreenOrientation?) {
-        val foldPlan = FollowUpPlan(
-            totalDelayMs = FOLD_TRANSITION_RECHECK_DELAY_MS,
-            reason = TriggerReason.FOLD_STATE_CHANGED,
+        scheduleCalibration(TriggerReason.FOLD_STATE_CHANGED, proposedGravity, FOLD_TRANSITION_RECHECK_DELAY_MS)
+    }
+
+    private fun scheduleCalibration(reason: TriggerReason, gravity: ScreenOrientation?, delayMs: Long) {
+        val plan = FollowUpPlan(
+            totalDelayMs = delayMs,
+            reason = reason,
             nextContext = SettleContext(
-                proposedGravity = proposedGravity,
+                proposedGravity = gravity,
                 delta3DDeg = 0f,
                 pitchDeltaDeg = 0f,
                 isBedPosture = false,
-                allowConfirmation = false,
-                attempt = 0,
-                isConfirmation = false
+                allowConfirmation = false
             )
         )
-        scheduleFollowUp(foldPlan, delayMs = FOLD_TRANSITION_RECHECK_DELAY_MS)
+        scheduleFollowUp(plan, delayMs)
     }
 
     /**
@@ -1398,12 +1410,13 @@ class RotationStateMachine(
             if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) return
             // A live unlock timer already owns this release. After it fires, an
             // interrupted capture must still be resumed even on a stationary phone.
-            if (isDeviceMoving || unlockDeferJob != null) return
+            if (unlockDeferJob != null) return
 
             val curOrient = _currentOrientation.value
             val effectiveGravityNow = proposedGravity ?: lastKnownGravity
             val postureChanged = flatBeforeBusy != lastKnownIsFlat || gravityBeforeBusy != effectiveGravityNow
-            val canSkipStationaryRecovery = activeSettings.sensitivityProfile != SensitivityProfile.EXTREME &&
+            val canSkipStationaryRecovery = !isDeviceMoving &&
+                activeSettings.sensitivityProfile != SensitivityProfile.EXTREME &&
                 !pendingFoldRecheck &&
                 !pendingUnlockRecheck &&
                 !_isYieldedToSystem.value &&
@@ -1430,26 +1443,21 @@ class RotationStateMachine(
                 return
             }
 
-            val recoveryReason = when {
-                pendingFoldRecheck -> TriggerReason.FOLD_STATE_CHANGED
-                pendingUnlockRecheck -> TriggerReason.UNLOCK_RECHECK
-                else -> TriggerReason.CAMERA_RELEASED_RECHECK
-            }
-            val recoveryPlan = FollowUpPlan(
-                totalDelayMs = CAMERA_RELEASE_RECHECK_DELAY_MS,
-                reason = recoveryReason,
-                nextContext = SettleContext(
-                    proposedGravity = proposedGravity ?: pendingFoldGravity,
-                    delta3DDeg = 0f,
-                    pitchDeltaDeg = 0f,
-                    isBedPosture = false,
-                    allowConfirmation = false,
-                    attempt = 0,
-                    isConfirmation = false
-                )
-            )
-            scheduleFollowUp(recoveryPlan, delayMs = CAMERA_RELEASE_RECHECK_DELAY_MS)
+            // Keep the original release deadline through motion. A turn can supply its own
+            // calibration, but a small return-to-start gesture cannot erase the recovery.
+            cameraRecoveryAtMs = clockMs() + CAMERA_RELEASE_RECHECK_DELAY_MS
+            if (!isDeviceMoving) resumeCameraRecovery(effectiveGravityNow)
         }
+    }
+
+    private fun resumeCameraRecovery(gravity: ScreenOrientation?) {
+        val reason = when {
+            pendingFoldRecheck -> TriggerReason.FOLD_STATE_CHANGED
+            pendingUnlockRecheck -> TriggerReason.UNLOCK_RECHECK
+            else -> TriggerReason.CAMERA_RELEASED_RECHECK
+        }
+        val remaining = (cameraRecoveryAtMs - clockMs()).coerceAtLeast(0L)
+        scheduleCalibration(reason, gravity ?: pendingFoldGravity, remaining)
     }
 
     /**
@@ -1714,6 +1722,10 @@ class RotationStateMachine(
                 )
 
                 if (!decision.shouldTrigger) {
+                    if (cameraRecoveryAtMs != 0L) {
+                        resumeCameraRecovery(event.proposedGravity)
+                        return
+                    }
                     if (decision.shouldAcknowledgeAnchor) {
                         onAnchorAcknowledged?.invoke()
                     }
@@ -1900,6 +1912,8 @@ class RotationStateMachine(
         val curOrientation = _currentOrientation.value
         val requestSettings = settings
         val isDebug = reason == TriggerReason.MANUAL_DEBUG
+        val recoveringCamera = cameraRecoveryAtMs != 0L
+        cameraRecoveryAtMs = 0L
         val standaloneDiagnostic = isDebug && (prevState == ServiceState.STOPPED ||
             prevState == ServiceState.DEGRADED || prevState == ServiceState.PAUSED_SCREEN_OFF)
 
@@ -1931,9 +1945,8 @@ class RotationStateMachine(
                 // Switching apps can cancel our own capture before Camera2 has released the
                 // lens. Its release callback may be suppressed as self-capture. Let the
                 // existing interactive health check recover this entry even when stationary.
-                val busyRule = faceRuleOwner != null &&
-                    (reason == TriggerReason.APP_RULE || reason == TriggerReason.CAMERA_RELEASED_RECHECK)
-                if (cameraBusyOnly && (busyRule || reason == TriggerReason.PITCH_NUDGE)) {
+                val busyRule = faceRuleOwner != null && reason == TriggerReason.APP_RULE
+                if (cameraBusyOnly && (busyRule || recoveringCamera || reason == TriggerReason.PITCH_NUDGE)) {
                     externalCameraBusy = true
                     movedDuringExternalCameraBusy = true
                 }
@@ -2014,6 +2027,13 @@ class RotationStateMachine(
         }
 
         probeJob?.cancel()
+        // A timed calibration may run before any settlement. Freeze the signed gravity
+        // evidence at capture time so a later movement cannot reclassify this frame.
+        val contextAtStart = if (settleContext != null && !settleContext.isFaceUpFlat &&
+            !isDeviceMoving && (reason == TriggerReason.UNLOCK_RECHECK ||
+                reason == TriggerReason.CAMERA_RELEASED_RECHECK || reason == TriggerReason.FOLD_STATE_CHANGED) &&
+            isFaceUpDesk?.invoke() == true
+        ) settleContext.copy(isFaceUpFlat = true, proposedGravity = null) else settleContext
         val startVisit = foregroundVisit
         if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = true
         val startMotionGen = motionGeneration
@@ -2107,7 +2127,7 @@ class RotationStateMachine(
                 currentOrientation = curOrientation,
                 proposedGravity = proposedGravity,
                 policy = activeSettings.fallbackPolicy,
-                isFaceUpFlat = settleContext?.isFaceUpFlat == true,
+                isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
                 usedTwoModelFastPath = execResult.totalPasses == 2
             )
 
@@ -2120,7 +2140,7 @@ class RotationStateMachine(
                     is DecisionAction.Apply -> {
                         beforeFixed = null
                         val activeOv = _activeForegroundOverride.value
-                        val effectiveIsFlat = lastKnownIsFlat || (settleContext?.isFaceUpFlat == true)
+                        val effectiveIsFlat = lastKnownIsFlat || (contextAtStart?.isFaceUpFlat == true)
                         val effectiveGravity = if (effectiveIsFlat) null else (proposedGravity ?: lastKnownGravity)
                         val isFaceMatch = execResult.outcome is ProbeOutcome.FaceMatched
                         val usePassThrough = isFaceMatch &&
@@ -2320,7 +2340,7 @@ class RotationStateMachine(
             }
 
             val followUpPlan = if (activeSettings.postSettleRecheckEnabled &&
-                settleContext != null &&
+                contextAtStart != null &&
                 deferredSettledEvent == null &&
                 motionGeneration == startMotionGen &&
                 !isDeviceMoving
@@ -2329,13 +2349,16 @@ class RotationStateMachine(
                     outcome = execResult.outcome,
                     appliedOrientation = decision.targetOrientation,
                     meanLuma = execResult.meanLuma,
-                    context = settleContext,
+                    context = contextAtStart,
                     settings = activeSettings
                 )
             } else {
                 null
             }
 
+            // Settings and window changes can retract the plan during cooldown as well
+            // as during the subsequent delay, without cancelling the cooldown itself.
+            scheduledFollowUp = followUpPlan
             val cooldownMs = activeSettings.cooldownMs
             cooldownUntilMs = clockMs() + cooldownMs
             _state.value = ServiceState.COOLDOWN
@@ -2357,7 +2380,7 @@ class RotationStateMachine(
                 return@launch
             }
 
-            if (followUpPlan != null && motionGeneration == startMotionGen) {
+            if (followUpPlan != null && scheduledFollowUp === followUpPlan && motionGeneration == startMotionGen) {
                 val remainingMs = (followUpPlan.totalDelayMs - cooldownMs).coerceAtLeast(100L)
                 scheduleFollowUp(followUpPlan, delayMs = remainingMs)
                 return@launch
@@ -2376,9 +2399,25 @@ class RotationStateMachine(
         scheduledFollowUp = null
     }
 
-    private fun FollowUpPlan.isObsolete(): Boolean =
-        (retryVisit != null && retryVisit != foregroundVisit) ||
-            (reason == TriggerReason.UNLOCK_RECHECK && !pendingUnlockRecheck)
+    private fun FollowUpPlan.isObsolete(): Boolean {
+        if (retryVisit != null && retryVisit != foregroundVisit) return true
+        if (reason == TriggerReason.UNLOCK_RECHECK && !pendingUnlockRecheck) return true
+        // Primary calibrations have independent controls. Only reconsider a second shot.
+        if (reason != TriggerReason.POST_SETTLE_RETRY && reason != TriggerReason.POST_SETTLE_CONFIRM) return false
+        if (!settings.postSettleRecheckEnabled) return true
+        val source = sourceOutcome ?: return false
+        if (reason == TriggerReason.POST_SETTLE_RETRY) {
+            return nextContext.attempt > MotionTriggerPolicy.maxRetriesForOutcome(
+                settings.sensitivityProfile, settings.fallbackPolicy, source, meanLuma, nextContext.isFaceUpFlat
+            )
+        }
+        return !MotionTriggerPolicy.shouldScheduleConfirmation(
+            settings.sensitivityProfile, source,
+            (source as? ProbeOutcome.FaceMatched)?.orientation ?: _currentOrientation.value,
+            nextContext.proposedGravity, nextContext.delta3DDeg, nextContext.pitchDeltaDeg,
+            nextContext.isBedPosture, nextContext.isFaceUpFlat
+        )
+    }
 
     /** Cancel the timer as soon as its window or user preference no longer permits a retry. */
     private fun cancelObsoleteFollowUp() {
@@ -2440,6 +2479,8 @@ class RotationStateMachine(
                 totalDelayMs = delayMs,
                 reason = TriggerReason.POST_SETTLE_RETRY,
                 retryVisit = foregroundVisit,
+                sourceOutcome = outcome,
+                meanLuma = meanLuma,
                 nextContext = context.copy(
                     attempt = nextAttempt,
                     isConfirmation = false
@@ -2463,6 +2504,7 @@ class RotationStateMachine(
             return FollowUpPlan(
                 totalDelayMs = settings.settleConfirmDelayMs,
                 reason = TriggerReason.POST_SETTLE_CONFIRM,
+                sourceOutcome = outcome,
                 nextContext = context.copy(
                     attempt = 1,
                     isConfirmation = true
@@ -2609,6 +2651,7 @@ class RotationStateMachine(
 
     private fun cancelPendingWork(preserveUnlock: Boolean = false) {
         if (!preserveUnlock) cancelUnlockDeferral()
+        cameraRecoveryAtMs = 0L
         pendingNudge = null
         debounceJob?.cancel()
         debounceJob = null

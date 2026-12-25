@@ -20,6 +20,7 @@ import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.core.model.OrientationScoreCard
+import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.TriggerReason
@@ -64,6 +65,16 @@ internal fun canShortCircuitOppositePair(
 
 private fun isCleanBlazeScore(score: Float) = score >= 0f && score < 0.30f
 
+private fun BlazeFaceDetection.isUsable(): Boolean {
+    if (score !in 0f..1f) return false
+    val box = detection ?: return true
+    fun Point2D.valid() = x.isFinite() && y.isFinite()
+    return box.score in 0f..1f && box.centerX.isFinite() && box.centerY.isFinite() &&
+        box.width > 0f && box.height > 0f &&
+        box.rightEye.valid() && box.leftEye.valid() && box.nose.valid() &&
+        box.rightMouth.valid() && box.leftMouth.valid()
+}
+
 // Avoid treating two strong detections of different people as model agreement.
 private fun boxesAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
     if (a == null || b == null) return false
@@ -86,8 +97,7 @@ private fun boxesAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
  */
 class OrientationProbePipeline private constructor(
     private val captureFrame: suspend (cameraId: String, displayProfile: DisplayFoldProfile, onCameraClosed: () -> Unit) -> CapturedYuvFrame,
-    private val currentDisplayProfile: () -> DisplayFoldProfile,
-    private val currentDisplayGeometry: () -> DisplayGeometry,
+    private val currentDisplayGeometry: () -> DisplayGeometry?,
     private val getRankedFrontCameras: (AppSettings, DisplayFoldProfile) -> List<FrontCameraInfo>,
     private val isLearnedWinner: (DisplayFoldProfile, String) -> Boolean,
     private val recordCameraSuccess: (DisplayFoldProfile, String) -> Unit,
@@ -95,7 +105,7 @@ class OrientationProbePipeline private constructor(
     private val markSelfCaptureEnded: () -> Unit,
     private val detector: FaceOrientationDetector,
     private val anatomyVerifier: AnatomicalOrientationVerifier?,
-    private val canProbeDisplay: (DisplayFoldProfile) -> Boolean,
+    private val canProbeDisplay: (DisplayGeometry) -> Boolean,
     private val ioDispatcher: CoroutineDispatcher,
     private val inferDispatcher: CoroutineDispatcher,
     private val elapsedRealtimeMs: () -> Long
@@ -106,7 +116,7 @@ class OrientationProbePipeline private constructor(
         cameraTracker: CameraAvailabilityTracker,
         detector: FaceOrientationDetector,
         anatomyVerifier: AnatomicalOrientationVerifier? = null,
-        canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true }
+        canProbeDisplay: (DisplayGeometry) -> Boolean = { true }
     ) : this(
         captureFrame = { camId, profile, onClosed ->
             cameraCapture.captureSingleFrame(
@@ -115,7 +125,6 @@ class OrientationProbePipeline private constructor(
                 onCameraClosed = onClosed
             )
         },
-        currentDisplayProfile = cameraTracker::currentDisplayProfile,
         currentDisplayGeometry = cameraTracker::currentDisplayGeometry,
         getRankedFrontCameras = cameraTracker::getRankedFrontCameras,
         isLearnedWinner = cameraTracker::isLearnedWinner,
@@ -162,7 +171,7 @@ class OrientationProbePipeline private constructor(
     }
 
     private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null) =
-        requireProbeDisplay(reason, target, currentDisplayProfile, canProbeDisplay)
+        requireProbeDisplay(reason, target, currentDisplayGeometry, canProbeDisplay)
 
     override suspend fun execute(request: ProbeRequest): ProbeExecutionResult {
         engineLifecycleMutex.withLock {
@@ -354,7 +363,7 @@ class OrientationProbePipeline private constructor(
     ): ProbeExecutionResult {
         val context = currentCoroutineContext()
         val display = currentDisplayGeometry()
-        if (display.foldProfile != displayProfile) throw CancellationException("Display changed during capture")
+        if (display?.foldProfile != displayProfile) throw CancellationException("Display changed during capture")
         val allow180 = display.shouldAllowRotation180(request.settings.allowReversePortrait)
         val inferStartMs = elapsedRealtimeMs()
         val orientations = CoordinateMapper.buildAllFourOrientations(
@@ -438,9 +447,8 @@ class OrientationProbePipeline private constructor(
                 if (probe.blaze != null) return
                 val bgr = probe.bgr ?: return
                 context.ensureActive()
-                perOrientation[ori] = probe.copy(
-                    blaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
-                )
+                val blaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
+                perOrientation[ori] = probe.copy(blaze = if (blaze.isUsable()) blaze else INVALID_BLAZE)
             }
 
             val allowShortcut = !request.includeDebugImage && !partialFaceExpand &&
@@ -465,18 +473,19 @@ class OrientationProbePipeline private constructor(
 
             // Screen the remaining directions directly from the first BGR. No extra
             // YUV conversion, rotated image or YuNet pass on an unambiguous face.
-            fun screenSide(probe: RawOrientationProbe, clockwise: Boolean): RawOrientationProbe? {
+            fun screenSide(probe: RawOrientationProbe, clockwise: Boolean): Boolean {
                 context.ensureActive()
                 val blaze = anatomyVerifier!!.detectQuarterTurnBlazeFace(
-                    probe.bgr ?: return null, probe.width, probe.height, clockwise
-                ) ?: return null
-                if (!isCleanBlazeScore(blaze.score) || blaze.detection != null) return null
+                    probe.bgr ?: return false, probe.width, probe.height, clockwise
+                ) ?: return false
+                if (!blaze.isUsable()) return false
                 val offset = if (clockwise) 90 else 270
                 val ori = orientations.first { it.degrees == (probe.orientation.degrees + offset) % 360 }
-                return RawOrientationProbe(
+                perOrientation[ori] = RawOrientationProbe(
                     ori, (probe.cwRotateDeg + offset) % 360, probe.height, probe.width,
                     bgr = null, primaryFace = null, rollEval = null, detectionCount = null, blaze = blaze
                 )
+                return isCleanBlazeScore(blaze.score) && blaze.detection == null
             }
 
             var needsFullVerification = false
@@ -499,15 +508,8 @@ class OrientationProbePipeline private constructor(
                         runBlazeIfNeeded(opposite)
                         val probe = perOrientation.getValue(first)
                         if (pairAgrees(probe)) {
-                            val cw = screenSide(probe, clockwise = true)
-                            val ccw = if (cw != null) screenSide(probe, clockwise = false) else null
-                            if (cw != null && ccw != null) {
-                                perOrientation[cw.orientation] = cw
-                                perOrientation[ccw.orientation] = ccw
-                            } else {
-                                // On conflict, use the full independent sampling grids.
-                                needsFullVerification = true
-                            }
+                            needsFullVerification = !screenSide(probe, clockwise = true) ||
+                                !screenSide(probe, clockwise = false)
                         }
                     }
                 }
@@ -515,8 +517,14 @@ class OrientationProbePipeline private constructor(
 
             // Step A: Ultra-fast ncnn FP16 YuNet scan for any orientations not yet evaluated
             for (orientation in orientations) {
-                if (perOrientation.containsKey(orientation)) continue
-                perOrientation[orientation] = scanOrientation(orientation)
+                val previous = perOrientation[orientation]
+                if (previous != null && (!needsFullVerification || previous.detectionCount != null)) continue
+                val scanned = scanOrientation(orientation)
+                // A conflict still requires independent YuNet/FaceMesh. Only the Blaze
+                // result can survive, and only if it saw precisely these rotated pixels.
+                perOrientation[orientation] = if (previous != null &&
+                    scanned.isQuarterTurnOf(perOrientation.getValue(orientations.first()))
+                ) scanned.copy(blaze = previous.blaze) else scanned
             }
 
             // Step B: Keep the original orientation order, including opposite-pair verification.
@@ -633,6 +641,16 @@ class OrientationProbePipeline private constructor(
                     anatomy = meshRes.anatomy,
                     rotatedWidth = probe.width,
                     rotatedHeight = probe.height
+                )
+            }
+
+            // NaN would bypass the opposite-margin comparison. A failed independent
+            // verification must never be counted as evidence for a rotation.
+            if (candidates.any { !it.scoreCard.blazeScore.isFinite() || !it.scoreCard.fusedScore.isFinite() }) {
+                perOrientation.values.forEach { images.discard(it.bgr) }
+                return PassEvaluation(
+                    meanLuma, isDark, ProbeOutcome.Failed("离线视觉模型输出无效"),
+                    emptyList(), null, 0, 0
                 )
             }
 
@@ -755,6 +773,36 @@ class OrientationProbePipeline private constructor(
     ) {
         val blazeScore get() = blaze?.score ?: 0f
         val blazeBox get() = blaze?.detection
+
+        // Rotating after nearest-neighbour scaling is not always equivalent to
+        // rotating the YUV sampling grid (e.g. 512×384 → 256×192). Compare in place
+        // only on conflict; no new frame or model-specific sampling assumptions.
+        fun isQuarterTurnOf(source: RawOrientationProbe): Boolean {
+            val src = source.bgr ?: return false
+            val dst = bgr ?: return false
+            if (width != source.height || height != source.width || width <= 0 || height <= 0 ||
+                src.size != dst.size || width.toLong() * height * 3 != dst.size.toLong()
+            ) return false
+            val clockwise = when ((cwRotateDeg - source.cwRotateDeg + 360) % 360) {
+                90 -> true
+                270 -> false
+                else -> return false
+            }
+            val rowBytes = source.width * 3
+            val step = if (clockwise) -rowBytes else rowBytes
+            var output = 0
+            for (y in 0 until height) {
+                var input = if (clockwise) src.size - rowBytes + y * 3 else rowBytes - 3 - y * 3
+                repeat(width) {
+                    if (src[input] != dst[output] || src[input + 1] != dst[output + 1] ||
+                        src[input + 2] != dst[output + 2]
+                    ) return false
+                    input += step
+                    output += 3
+                }
+            }
+            return true
+        }
     }
 
     private data class PassEvaluation(
@@ -773,6 +821,7 @@ class OrientationProbePipeline private constructor(
         // ultra-dim OLED bedrooms (mean luma ~2-6) still run full Pass 2/3 recovery.
         const val PITCH_BLACK_LUMA_THRESHOLD = 1.2f
         private val NO_MESH = MeshVerificationResult(-50f, 0f, false, null, null)
+        private val INVALID_BLAZE = BlazeFaceDetection(Float.NaN, null)
 
         internal fun createForTest(
             captureFrame: suspend (cameraId: String, onCameraClosed: () -> Unit) -> CapturedYuvFrame,
@@ -788,13 +837,12 @@ class OrientationProbePipeline private constructor(
             recordCameraSuccess: (DisplayFoldProfile, String) -> Unit = { _, _ -> },
             markSelfCaptureStarted: () -> Unit = {},
             markSelfCaptureEnded: () -> Unit = {},
-            canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true },
+            canProbeDisplay: (DisplayGeometry) -> Boolean = { true },
             ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
             inferDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
             elapsedRealtimeMs: () -> Long = { 0L }
         ): OrientationProbePipeline = OrientationProbePipeline(
             captureFrame = { camId, _, onClosed -> captureFrame(camId, onClosed) },
-            currentDisplayProfile = { displayGeometry().foldProfile },
             currentDisplayGeometry = displayGeometry,
             getRankedFrontCameras = rankedFrontCameras,
             isLearnedWinner = isLearnedWinner,
@@ -815,15 +863,15 @@ class OrientationProbePipeline private constructor(
 internal suspend inline fun requireProbeDisplay(
     reason: TriggerReason,
     target: DisplayFoldProfile?,
-    readDisplay: () -> DisplayFoldProfile,
-    canProbeDisplay: (DisplayFoldProfile) -> Boolean
+    readDisplay: () -> DisplayGeometry?,
+    canProbeDisplay: (DisplayGeometry) -> Boolean
 ): DisplayFoldProfile {
     currentCoroutineContext().ensureActive()
     val live = readDisplay()
-    if ((target != null && live != target) ||
+    if (live == null || (target != null && live.foldProfile != target) ||
         (reason != TriggerReason.MANUAL_DEBUG && !canProbeDisplay(live))
     ) throw CancellationException("Probe display or foreground rule changed")
-    return live
+    return live.foldProfile
 }
 
 /** Own all BGR frames and RGBA previews until the selected debug preview is handed over to the state machine. */

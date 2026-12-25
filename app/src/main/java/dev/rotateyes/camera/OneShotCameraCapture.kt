@@ -153,35 +153,31 @@ internal fun estimateYPlaneLuma(
 internal fun isHealthyEarlyStopLuma(luma: Float): Boolean = luma in 42f..220f
 
 /**
- * Single-threaded fixed-capacity ring of `CaptureResult.SENSOR_TIMESTAMP` values whose hardware
- * AE state was strictly `CONVERGED` or `LOCKED`. Allows exact timestamp matching against
- * `Image.timestamp` so an earlier frame's AE result can NEVER prematurely authorize a newer image,
- * while still letting legitimately dark-bedroom (`luma < 42`) or backlit (`luma > 220`) scenes
- * stop on frame #2/#3 once hardware AE settles.
+ * Fixed-capacity history for metadata delivered before the image. Remember negative
+ * results too, so an already rejected frame never occupies an ImageReader slot.
  */
 internal class TimestampedAeTracker {
-    private val convergedTimestamps = LongArray(RING_SIZE)
+    private val timestamps = LongArray(RING_SIZE)
+    private val converged = BooleanArray(RING_SIZE)
     private var writeIndex = 0
-    private var count = 0
 
-    fun recordResult(sensorTimestampNs: Long?, aeState: Int?) {
-        if (sensorTimestampNs == null || sensorTimestampNs <= 0L) return
-        if (aeState != CaptureResult.CONTROL_AE_STATE_CONVERGED &&
-            aeState != CaptureResult.CONTROL_AE_STATE_LOCKED
-        ) {
-            return
-        }
-        convergedTimestamps[writeIndex] = sensorTimestampNs
+    fun recordResult(sensorTimestampNs: Long?, aeState: Int?): Boolean {
+        if (sensorTimestampNs == null || sensorTimestampNs <= 0L) return false
+        val settled = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+        timestamps[writeIndex] = sensorTimestampNs
+        converged[writeIndex] = settled
         writeIndex = (writeIndex + 1) % RING_SIZE
-        if (count < RING_SIZE) count++
+        return settled
     }
 
-    fun isConvergedForImage(imageTimestampNs: Long): Boolean {
-        if (imageTimestampNs <= 0L || count == 0) return false
-        for (i in 0 until count) {
-            if (convergedTimestamps[i] == imageTimestampNs) return true
+    /** null = no matching result yet. An unusable timestamp can never be matched. */
+    fun convergenceForImage(imageTimestampNs: Long): Boolean? {
+        if (imageTimestampNs <= 0L) return false
+        for (i in timestamps.indices) {
+            if (timestamps[i] == imageTimestampNs) return converged[i]
         }
-        return false
+        return null
     }
 
     companion object {
@@ -190,10 +186,80 @@ internal class TimestampedAeTracker {
 }
 
 /**
- * Skip warm-up frame #1 without materializing planes. Starting at frame #2, stop early when either
- * hardware AE explicitly converged for THIS exact image timestamp (fast dim/backlit stop) or the
- * current image's 8x8 interior luma grid is already well-exposed, capped by [maxFrames]/[maxWaitMs].
+ * Both callbacks and teardown are serialized by the reader lock. Keep at most one
+ * image, only until its exact metadata arrives, a newer image supersedes it or the
+ * shot ends. No delayed work, extra frame copy or wait for metadata on a usable image.
  */
+internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
+    private val maxFrames: Int,
+    private val maxWaitMs: Long
+) : AutoCloseable {
+    protected abstract fun timestamp(image: I): Long
+    protected abstract fun readPlanes(image: I): P
+    protected abstract fun sampleLuma(image: I, planes: P): Float
+    protected abstract fun copyFrame(image: I, planes: P): CapturedYuvFrame?
+
+    private val tracker = TimestampedAeTracker()
+    private var frameNumber = 0
+    private var finished = false
+    private var pending: I? = null
+    private var pendingPlanes: P? = null
+    private var pendingTimestamp = 0L
+
+    /** Takes ownership immediately, including failures while reading image metadata. */
+    fun onImage(image: I, elapsedMs: Long): CapturedYuvFrame? {
+        try {
+            if (finished) return null
+            discardPending()
+            val stamp = if (++frameNumber > 1) timestamp(image) else 0L
+            val settled = tracker.convergenceForImage(stamp)
+            val planes = selectCapturePlanes(
+                frameNumber, elapsedMs, maxFrames, maxWaitMs, settled == true,
+                readPlanes = { readPlanes(image) },
+                sampleLuma = { sampleLuma(image, it) },
+                onUnsettled = {
+                    if (settled == null) {
+                        pendingTimestamp = stamp
+                        pendingPlanes = it
+                        pending = image
+                    }
+                }
+            ) ?: return null
+            finished = true
+            return copyFrame(image, planes)
+        } finally {
+            if (image !== pending) image.close()
+        }
+    }
+
+    fun onResult(sensorTimestampNs: Long?, aeState: Int?): CapturedYuvFrame? {
+        if (finished) return null
+        val settled = tracker.recordResult(sensorTimestampNs, aeState)
+        val image = pending ?: return null
+        if (sensorTimestampNs != pendingTimestamp) return null
+        try {
+            if (!settled) return null
+            finished = true
+            return copyFrame(image, checkNotNull(pendingPlanes))
+        } finally {
+            discardPending()
+        }
+    }
+
+    private fun discardPending() {
+        val image = pending ?: return
+        pending = null
+        pendingPlanes = null
+        image.close()
+    }
+
+    override fun close() {
+        finished = true
+        discardPending()
+    }
+}
+
+/** Keep the warm-up, luma and hard frame/time caps independent of callback order. */
 internal inline fun <T : Any> selectCapturePlanes(
     frameNumber: Int,
     elapsedMs: Long,
@@ -201,12 +267,16 @@ internal inline fun <T : Any> selectCapturePlanes(
     maxWaitMs: Long,
     isAeConvergedForImage: Boolean = false,
     readPlanes: () -> T,
-    sampleLuma: (T) -> Float
+    sampleLuma: (T) -> Float,
+    onUnsettled: (T) -> Unit = {}
 ): T? {
     if (frameNumber < 2) return null
     val planes = readPlanes()
-    if (frameNumber >= maxFrames || elapsedMs >= maxWaitMs || isAeConvergedForImage) return planes
-    return if (isHealthyEarlyStopLuma(sampleLuma(planes))) planes else null
+    if (frameNumber >= maxFrames || elapsedMs >= maxWaitMs || isAeConvergedForImage ||
+        isHealthyEarlyStopLuma(sampleLuma(planes))
+    ) return planes
+    onUnsettled(planes)
+    return null
 }
 
 /** Consume the image's buffers before closing it. Never leave a partially copied frame behind. */
@@ -484,18 +554,36 @@ class OneShotCameraCapture(context: Context) {
         var closed = false
         var succeeded = false
         val readerLock = Any()
+        val frames = object : AeFrameSelector<Image, Array<out Image.Plane>>(aeMaxFrames, aeMaxWaitMs) {
+            override fun timestamp(image: Image) = image.timestamp
+            override fun readPlanes(image: Image) = image.planes
+            override fun sampleLuma(image: Image, planes: Array<out Image.Plane>): Float {
+                val y = planes[0]
+                return estimateYPlaneLuma(y.buffer, image.width, image.height, y.rowStride, y.pixelStride)
+            }
+            override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
+                if (frameResult.isCompleted) return null
+                return copyYuvImage(frontId, image, planes, sensorOrientation, startMs).also(onFrameCopied)
+            }
+        }
         val handler = frameWorker.acquire()
+
+        fun releasePendingImage() {
+            synchronized(readerLock) { runCatching { frames.close() } }
+        }
 
         fun fail(reason: String) {
             val error = IllegalStateException(reason)
             openedDevice.completeExceptionally(error)
             configuredSession.completeExceptionally(error)
             frameResult.completeExceptionally(error)
+            releasePendingImage()
         }
 
         try {
+            // acquireLatestImage needs two free slots even while one image awaits AE.
             val reader = ImageReader.newInstance(
-                captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 2
+                captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 3
             ).also { imageReader = it }
 
             currentCoroutineContext().ensureActive()
@@ -510,13 +598,13 @@ class OneShotCameraCapture(context: Context) {
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    runCatching { camera.close() }
                     fail("前摄已断开")
+                    runCatching { camera.close() }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    runCatching { camera.close() }
                     fail("前摄打开失败 (code=$error)")
+                    runCatching { camera.close() }
                 }
             })
 
@@ -560,20 +648,25 @@ class OneShotCameraCapture(context: Context) {
             }.build()
 
             // Don't count HAL startup as AE time.
-            var frameCount = 0
             val sessionStartMs = SystemClock.elapsedRealtime()
-            val aeTracker = TimestampedAeTracker()
             val captureCallback = object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
-                    if (frameResult.isCompleted) return
-                    aeTracker.recordResult(
-                        sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP),
-                        aeState = result.get(CaptureResult.CONTROL_AE_STATE)
-                    )
+                    synchronized(readerLock) {
+                        if (frameResult.isCompleted) return
+                        try {
+                            val copied = frames.onResult(
+                                result.get(CaptureResult.SENSOR_TIMESTAMP),
+                                result.get(CaptureResult.CONTROL_AE_STATE)
+                            ) ?: return
+                            frameResult.publishFrame(copied)
+                        } catch (e: Exception) {
+                            frameResult.completeExceptionally(e)
+                        }
+                    }
                 }
             }
             reader.setOnImageAvailableListener({ r ->
@@ -581,30 +674,9 @@ class OneShotCameraCapture(context: Context) {
                 synchronized(readerLock) {
                     if (frameResult.isCompleted) return@setOnImageAvailableListener
                     try {
-                        val copied = r.acquireLatestImage()?.use { image ->
-                            frameCount++
-                            val planes = selectCapturePlanes(
-                                frameNumber = frameCount,
-                                elapsedMs = SystemClock.elapsedRealtime() - sessionStartMs,
-                                maxFrames = aeMaxFrames,
-                                maxWaitMs = aeMaxWaitMs,
-                                isAeConvergedForImage = aeTracker.isConvergedForImage(image.timestamp),
-                                readPlanes = { image.planes },
-                                sampleLuma = { candidate ->
-                                    val y = candidate[0]
-                                    estimateYPlaneLuma(
-                                        yBuffer = y.buffer,
-                                        width = image.width,
-                                        height = image.height,
-                                        rowStride = y.rowStride,
-                                        pixelStride = y.pixelStride
-                                    )
-                                }
-                            ) ?: return@setOnImageAvailableListener
-                            if (frameResult.isCompleted) return@setOnImageAvailableListener
-                            copyYuvImage(frontId, image, planes, sensorOrientation, startMs)
-                                .also(onFrameCopied)
-                        } ?: return@setOnImageAvailableListener
+                        val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        val copied = frames.onImage(image, SystemClock.elapsedRealtime() - sessionStartMs)
+                            ?: return@setOnImageAvailableListener
                         frameResult.publishFrame(copied)
                     } catch (e: Exception) {
                         frameResult.completeExceptionally(e)
@@ -622,6 +694,7 @@ class OneShotCameraCapture(context: Context) {
             // CameraDevice.close() implicitly tears down any active session without waiting for
             // captureSession.close()'s extra synchronous flush (~20-100ms faster camera release).
             val teardown: () -> Unit = {
+                releasePendingImage()
                 val dev = cameraDevice
                 if (dev != null) {
                     runCatching { dev.close() }

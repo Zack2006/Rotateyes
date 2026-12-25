@@ -21,10 +21,12 @@ class DisplayGeometryReader(context: Context) {
 
     private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
+    fun read(): DisplayGeometry = readLive() ?: DisplayGeometry.fromMetrics(1080, 2400, 2.75f, Surface.ROTATION_0)
+
+    /** A synthetic outer display must never authorize camera access during a panel swap. */
     @Suppress("DEPRECATION")
-    fun read(): DisplayGeometry {
-        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
-            ?: return DisplayGeometry.fromMetrics(1080, 2400, 2.75f, Surface.ROTATION_0)
+    fun readLive(): DisplayGeometry? {
+        val display = defaultDisplay() ?: return null
         val metrics = DisplayMetrics()
         display.getRealMetrics(metrics)
         return DisplayGeometry.fromMetrics(

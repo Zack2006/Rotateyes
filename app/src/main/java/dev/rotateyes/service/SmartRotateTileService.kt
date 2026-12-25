@@ -88,20 +88,13 @@ class SmartRotateTileService : TileService() {
         }
 
         val launchStart = Runnable {
-            if (container.hasLoadedSettings &&
-                powerState.isSystemPowerSaveMode &&
-                container.settings.value.powerSaveModePolicy == dev.rotateyes.core.model.PowerSaveModePolicy.PAUSE_GLOBAL
+            // unlockAndRun can resume long after the tap. Read the live policy again
+            // and use the same permission checks as the main switch.
+            val saving = container.refreshSystemPowerSaveMode("tile_unlocked", allowBackgroundRecovery = false)
+            if (container.hasLoadedSettings && (container.isServiceActive() ||
+                    (saving && container.settings.value.powerSaveModePolicy ==
+                        dev.rotateyes.core.model.PowerSaveModePolicy.PAUSE_GLOBAL))
             ) {
-                container.setServiceDesiredEnabled(true)
-                android.widget.Toast.makeText(
-                    this,
-                    "全局智能旋转已开启；系统省电模式下已暂停，退出省电后自动恢复",
-                    android.widget.Toast.LENGTH_LONG
-                ).show()
-                refreshTile()
-                return@Runnable
-            }
-            if (container.isServiceActive()) {
                 SmartRotateService.startFromForeground(this)
                 refreshTile()
                 return@Runnable

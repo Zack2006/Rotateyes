@@ -73,7 +73,6 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         connectionJob = app.container.appScope.launch {
             app.container.awaitInitialSettings()
             if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
-                app.container.refreshSystemPowerSaveMode(reason = "accessibility_connected")
                 app.container.attemptAutoRecovery(reason = "accessibility_connected")
             }
         }
@@ -284,9 +283,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             windowCategory = WindowCategory.NORMAL_APP,
             manifestOrientation = ManifestOrientationClass.FLEXIBLE
         )
-        if (!app.container.settings.value.serviceDesiredEnabled && app.container.settings.value.hasFaceRules) {
-            app.container.stopUnusedFaceService()
-        }
+        // A global preference can be ON while Battery Saver leaves only per-app recognition.
+        if (app.container.effectiveSettings.value.hasFaceRules) app.container.stopUnusedFaceService()
     }
 
     private fun refreshHomePackages() {

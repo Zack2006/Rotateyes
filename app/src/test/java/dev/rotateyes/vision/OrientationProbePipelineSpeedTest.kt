@@ -118,6 +118,7 @@ class OrientationProbePipelineSpeedTest {
         private val initDelayMs: Long = 0L,
         private val initResult: Boolean = true,
         private val meanLuma: Float = 120f,
+        private val changedPixelIn: ScreenOrientation? = null,
         private val detectionsByOrientation: Map<ScreenOrientation, List<FaceDetection>>
     ) : FaceOrientationDetector {
         override val engineName: String = "fake-yunet"
@@ -145,11 +146,19 @@ class OrientationProbePipelineSpeedTest {
         ): DetectorFrameResult {
             val ori = orientationForCw(cwRotateDeg)
             scannedOrientations.add(ori)
-            val width = 256
-            val height = 192
+            val landscape = ori.degrees % 180 != 0
+            val width = if (landscape) 192 else 256
+            val height = if (landscape) 256 else 192
             val bgr = if (returnBgr) {
                 ByteArray(width * height * 3) { 42 }.also { bytes ->
-                    bytes[0] = (ori.ordinal + 1).toByte()
+                    // The same non-square image at each rotation. Its four corner
+                    // tags let FakeVerifier identify orientation from the first pixel.
+                    fun tag(offset: Int) = (orientationForCw((cwRotateDeg + offset) % 360).ordinal + 1).toByte()
+                    bytes[0] = tag(0)
+                    bytes[(height - 1) * width * 3] = tag(90)
+                    bytes[bytes.size - 3] = tag(180)
+                    bytes[(width - 1) * 3] = tag(270)
+                    if (changedPixelIn == ori) bytes[bytes.lastIndex] = 43
                     emittedBgrs.add(bytes)
                 }
             } else {
@@ -176,7 +185,8 @@ class OrientationProbePipelineSpeedTest {
         private val blazeScores: Map<ScreenOrientation, Float>,
         private val uprightOrientation: ScreenOrientation = ScreenOrientation.PORTRAIT,
         private val blazeCenterX: Float? = 128f,
-        private val canScreen: Boolean = true
+        private val canScreen: Boolean = true,
+        private val sideScores: Map<ScreenOrientation, Float> = blazeScores
     ) : AnatomicalOrientationVerifier {
         private var initialized = initiallyInitialized
         val blazeCalls = mutableListOf<ScreenOrientation>()
@@ -204,12 +214,12 @@ class OrientationProbePipelineSpeedTest {
         ): BlazeFaceDetection? {
             if (!canScreen) return null
             val angle = cwFor(orientationFromTag(bgr)) + if (clockwise) 90 else 270
-            return score(orientationForCw(angle % 360))
+            return score(orientationForCw(angle % 360), sideScores)
         }
 
-        private fun score(ori: ScreenOrientation): BlazeFaceDetection {
+        private fun score(ori: ScreenOrientation, scores: Map<ScreenOrientation, Float> = blazeScores): BlazeFaceDetection {
             blazeCalls.add(ori)
-            val score = blazeScores[ori] ?: 0.05f
+            val score = scores[ori] ?: 0.05f
             val box = if (score >= 0.35f && blazeCenterX != null) makeFace(score, cx = blazeCenterX) else null
             return BlazeFaceDetection(score = score, detection = box)
         }
@@ -315,9 +325,88 @@ class OrientationProbePipelineSpeedTest {
                 ).execute(makeRequest(includeDebugImage = debug))
                 assertEquals(side, (result.outcome as ProbeOutcome.FaceMatched).orientation)
                 assertEquals(4, result.totalPasses)
+                assertEquals(4, verifier.blazeCalls.size)
+                assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
                 assertTrue(side in verifier.meshCalls)
                 assertTrue(detector.emittedBgrs.all { bytes -> bytes.all { it == 0.toByte() } })
             }
+        }
+    }
+
+    @Test
+    fun secondSideConflictRechecksOnlyChangedPixelsAndPreservesFullArbitration() = runTest {
+        for (first in ScreenOrientation.entries) {
+            val cw = orientationForCw((cwFor(first) + 90) % 360)
+            val ccw = cw.opposite()
+            for (changed in listOf(null, cw, ccw)) {
+                val detector = FakeDetector(
+                    changedPixelIn = changed,
+                    detectionsByOrientation = mapOf(first to listOf(makeFace()), ccw to listOf(makeFace(0.98f)))
+                )
+                val scores = mapOf(first to 0.88f, cw to 0.06f, ccw to 0.99f)
+                val sideScores = when (changed) {
+                    cw -> scores + (cw to 0.18f)
+                    ccw -> scores + (ccw to 0.30f)
+                    else -> scores
+                }
+                val verifier = FakeVerifier(
+                    blazeScores = scores, uprightOrientation = ccw,
+                    sideScores = sideScores
+                )
+                val pipeline = OrientationProbePipeline.createForTest(
+                    captureFrame = { _, closed -> closed(); makeFrame() },
+                    detector = detector, anatomyVerifier = verifier
+                )
+                val request = makeRequest(proposed = first, allowReversePortrait = true)
+                val actual = pipeline.execute(request)
+                assertEquals(4, actual.totalPasses)
+                assertEquals(if (changed == null) 4 else 5, verifier.blazeCalls.size)
+                for (orientation in ScreenOrientation.entries) {
+                    assertEquals(if (orientation == changed) 2 else 1, verifier.blazeCalls.count { it == orientation })
+                }
+                val reference = pipeline.execute(request.copy(includeDebugImage = true))
+                assertEquals(ccw, (actual.outcome as ProbeOutcome.FaceMatched).orientation)
+                assertEquals(reference.outcome, actual.outcome)
+                assertEquals(reference.orientationScores, actual.orientationScores)
+                assertTrue(detector.emittedBgrs.all { bytes -> bytes.all { it == 0.toByte() } })
+                reference.debugRgbaBytes?.fill(0)
+            }
+        }
+    }
+
+    @Test
+    fun invalidSideScreenIsRecomputedEvenWhenPixelsMatch() = runTest {
+        val first = ScreenOrientation.PORTRAIT
+        val side = ScreenOrientation.LANDSCAPE
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(first to 0.88f, side to 0.99f), uprightOrientation = side,
+            sideScores = mapOf(side to Float.NaN)
+        )
+        val result = OrientationProbePipeline.createForTest(
+            captureFrame = { _, closed -> closed(); makeFrame() },
+            detector = FakeDetector(detectionsByOrientation = mapOf(
+                first to listOf(makeFace()), side to listOf(makeFace(0.98f))
+            )),
+            anatomyVerifier = verifier
+        ).execute(makeRequest())
+        assertEquals(2, verifier.blazeCalls.count { it == side })
+        assertEquals(side, (result.outcome as ProbeOutcome.FaceMatched).orientation)
+        assertTrue(side in verifier.meshCalls)
+    }
+
+    @Test
+    fun invalidOppositeScoreCannotAuthorizeRotation() = runTest {
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY, -0.1f, 1.1f)) {
+            val detector = FakeDetector(detectionsByOrientation = mapOf(ScreenOrientation.PORTRAIT to listOf(makeFace())))
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, closed -> closed(); makeFrame() },
+                detector = detector, anatomyVerifier = FakeVerifier(blazeScores = mapOf(
+                    ScreenOrientation.PORTRAIT to 0.88f, ScreenOrientation.REVERSE_PORTRAIT to invalid
+                ))
+            ).execute(makeRequest())
+            assertTrue(result.outcome is ProbeOutcome.Failed)
+            assertTrue(result.orientationScores.isEmpty())
+            assertTrue(detector.emittedBgrs.all { bytes -> bytes.all { it == 0.toByte() } })
         }
     }
 

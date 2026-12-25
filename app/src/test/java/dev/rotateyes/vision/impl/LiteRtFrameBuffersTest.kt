@@ -17,6 +17,24 @@ import kotlin.random.Random
 
 class LiteRtFrameBuffersTest {
     @Test
+    fun anchorSelectionRejectsCorruptOutputsAndPreservesFirstTie() {
+        val scores = java.nio.FloatBuffer.allocate(896)
+        scores.put(2, 7f)
+        scores.put(895, 7f)
+        assertEquals(2, LiteRtAnatomyVerifier.bestBlazeAnchor(scores, 896))
+        assertEquals(-1, LiteRtAnatomyVerifier.bestBlazeAnchor(scores, 897))
+        assertEquals(-1, LiteRtAnatomyVerifier.bestBlazeAnchor(scores, 0))
+        for (bad in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY)) {
+            for (index in listOf(0, 101, 894)) {
+                scores.put(index, bad)
+                assertEquals(-1, LiteRtAnatomyVerifier.bestBlazeAnchor(scores, 896))
+                scores.put(index, 0f)
+            }
+        }
+        assertEquals(0, scores.position())
+    }
+
+    @Test
     fun quarterTurnsMatchPhysicalRotationWithOddPaddingAndReuseTheSameTensor() {
         val input = FrameBuffers(128)
         val reference = FrameBuffers(128)

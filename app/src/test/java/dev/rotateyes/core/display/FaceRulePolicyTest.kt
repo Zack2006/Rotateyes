@@ -7,6 +7,9 @@ import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.PowerSaveModePolicy
+import dev.rotateyes.core.model.PowerSavePolicyResolver
+import dev.rotateyes.core.model.SensitivityProfile
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -35,6 +38,36 @@ class FaceRulePolicyTest {
                 assertEquals(global, ForegroundWindow().allowsAutomaticCapture(settings, profile))
                 assertEquals(global, ForegroundWindow(game, WindowCategory.RECENTS_OVERVIEW)
                     .allowsAutomaticCapture(settings, profile))
+            }
+        }
+    }
+
+    @Test fun saverAndWindowReconnectionNeverGrantTheWrongScreenCameraAccess() {
+        val toggles = listOf(false, true)
+        for (tier in SensitivityProfile.entries) for (policy in PowerSaveModePolicy.entries) {
+            for (outer in AppRotationRule.entries) for (inner in AppRotationRule.entries) {
+                for (global in toggles) for (saving in toggles) {
+                    val raw = AppSettings(
+                        sensitivityProfile = tier, serviceDesiredEnabled = global, powerSaveModePolicy = policy,
+                        perAppRules = mapOf(game to AppScreenRules(outer, inner))
+                    )
+                    val effective = PowerSavePolicyResolver.resolve(raw, saving).effectiveSettings
+                    val enabled = global && !(saving && policy == PowerSaveModePolicy.PAUSE_GLOBAL)
+                    val mode = FaceServiceMode.forSettings(effective)
+                    assertEquals(enabled, mode.needsService(windowObserverConnected = false))
+                    assertEquals(enabled || outer == face || inner == face, mode.needsService(true))
+                    for (profile in DisplayFoldProfile.entries) for (confirmed in toggles) {
+                        val active = if (profile == DisplayFoldProfile.OUTER_OR_SLAB) outer else inner
+                        val window = ForegroundWindow(game, confirmed = confirmed)
+                        val allowed = when (active) {
+                            AppRotationRule.DEFAULT -> enabled
+                            face -> confirmed
+                            else -> false
+                        }
+                        assertEquals(allowed, window.allowsAutomaticCapture(effective, profile))
+                    }
+                    assertSame(raw, PowerSavePolicyResolver.resolve(raw, false).effectiveSettings)
+                }
             }
         }
     }

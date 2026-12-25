@@ -11,10 +11,11 @@ import android.hardware.SensorManager
 import android.os.SystemClock
 import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.model.ScreenOrientation
+import dev.rotateyes.core.motion.DeskEvidence
 import dev.rotateyes.core.motion.MotionEvent
 import dev.rotateyes.core.motion.MotionSettlementTracker
-import dev.rotateyes.core.motion.PoseSample
 import dev.rotateyes.core.motion.SettlementConfig
+import java.util.function.BooleanSupplier
 
 /**
  * Low-power 3D posture & motion-settlement monitor running on the Android Sensor Hub.
@@ -31,14 +32,23 @@ import dev.rotateyes.core.motion.SettlementConfig
 class GravityMonitor(
     context: Context,
     private val currentOrientationProvider: () -> ScreenOrientation,
-    private val allowReversePortraitProvider: () -> Boolean,
-    private val switchThresholdProvider: () -> Float,
+    private val allowReversePortraitProvider: BooleanSupplier,
+    private val switchThresholdProvider: SwitchThresholdProvider,
     private val settlementConfigProvider: () -> SettlementConfig = { SettlementConfig() },
     private val lowPowerCadenceProvider: () -> Boolean = { false },
-    private val onLiveGravitySample: (tiltFromCurrentDeg: Float, isFlat: Boolean, proposedGravity: ScreenOrientation?) -> Unit = { _, _, _ -> },
+    private val onLiveGravitySample: GravitySampleListener = GravitySampleListener { _, _, _ -> },
     private val onRestart: () -> Unit = {},
     private val onMotionEvent: (MotionEvent) -> Unit
 ) : SensorEventListener {
+
+    // Primitive callback signatures avoid boxing the threshold and tilt at each sample.
+    fun interface SwitchThresholdProvider {
+        fun degrees(): Float
+    }
+
+    fun interface GravitySampleListener {
+        fun onSample(tiltFromCurrentDeg: Float, isFlat: Boolean, proposedGravity: ScreenOrientation?)
+    }
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val gravitySensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -48,6 +58,7 @@ class GravityMonitor(
     private val gyroSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
     private val tracker = MotionSettlementTracker(settlementConfigProvider)
+    private val deskEvidence = DeskEvidence()
 
     @Volatile
     var isRegistered: Boolean = false
@@ -134,6 +145,7 @@ class GravityMonitor(
         latestProposedOrientation = null
         startedAtWallMs = SystemClock.elapsedRealtime()
         tracker.reset()
+        deskEvidence.reset()
 
         // Gravity is required. A working gyroscope alone cannot drive the tracker.
         usingRawAccel = !register(gravitySensor, gravityPeriodUs)
@@ -171,7 +183,12 @@ class GravityMonitor(
         lastSensorEventAtMs = 0L
         latestProposedOrientation = null
         tracker.reset()
+        deskEvidence.reset()
     }
+
+    fun hasFreshFaceUpDesk(): Boolean = isRegistered && deskEvidence.isFresh(SystemClock.elapsedRealtime())
+
+    fun clearDeskEvidence() = deskEvidence.reset()
 
     fun isSensorStreamStale(
         nowMs: Long = SystemClock.elapsedRealtime(),
@@ -183,6 +200,7 @@ class GravityMonitor(
     }
 
     fun forceRestart() {
+        deskEvidence.reset()
         onRestart()
         stop()
         start()
@@ -217,8 +235,15 @@ class GravityMonitor(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (!isRegistered || event.values.size < 3) return
-        if (!event.values[0].isFinite() || !event.values[1].isFinite() || !event.values[2].isFinite()) return
+        if (!isRegistered) return
+        val type = event.sensor.type
+        if (event.values.size < 3 ||
+            !event.values[0].isFinite() || !event.values[1].isFinite() || !event.values[2].isFinite()
+        ) {
+            // An invalid gravity sample interrupts the face-up sequence even during warmup.
+            if (type == Sensor.TYPE_GRAVITY || type == Sensor.TYPE_ACCELEROMETER) deskEvidence.reset()
+            return
+        }
 
         // Strictly separate clock domains:
         // - wallNowMs (CLOCK_BOOTTIME via elapsedRealtime) drives heartbeat staleness, warmup & freshness.
@@ -227,7 +252,7 @@ class GravityMonitor(
         //   startedAtWallMs because many OEM Sensor Hubs run on CLOCK_MONOTONIC which lags behind
         //   CLOCK_BOOTTIME after deep sleep!
         val wallNowMs = SystemClock.elapsedRealtime()
-        when (event.sensor.type) {
+        when (type) {
             Sensor.TYPE_GRAVITY -> {
                 if (usingRawAccel || !gravityClock.advance(event.timestamp, wallNowMs)) return
                 lastGx = event.values[0]
@@ -301,7 +326,10 @@ class GravityMonitor(
         // Only a usable gravity sample counts as a heartbeat. Optional sensor callbacks
         // must not mask a dead gravity stream or integrate a stale non-zero angular rate.
         val magnitudeSquared = lastGx * lastGx + lastGy * lastGy + lastGz * lastGz
-        if (!magnitudeSquared.isFinite() || magnitudeSquared < 1e-6f) return
+        if (!magnitudeSquared.isFinite() || magnitudeSquared < 1e-6f) {
+            deskEvidence.reset()
+            return
+        }
         val sampleMs = gravityClock.timeMs
         lastSensorEventAtMs = wallNowMs
 
@@ -316,28 +344,20 @@ class GravityMonitor(
         if (hasGyro && (wallNowMs - lastGyroWallMs) > GYRO_MAX_AGE_MS) hasGyro = false
 
         val curOrient = currentOrientationProvider()
-        val allowRev = allowReversePortraitProvider()
-        val switchThresh = switchThresholdProvider()
-
         CoordinateMapper.computeGravityOrientationInto(
             gx = lastGx,
             gy = lastGy,
             gz = lastGz,
             currentOrientation = curOrient,
-            allowReversePortrait = allowRev,
+            allowReversePortrait = allowReversePortraitProvider.asBoolean,
             out = gravityScratch,
-            switchThresholdDeg = switchThresh
+            switchThresholdDeg = switchThresholdProvider.degrees()
         )
         latestProposedOrientation = gravityScratch.proposedOrientation
-        val tiltFromCurrentDeg = if (gravityScratch.isFlat || gravityScratch.continuousCcwDeg.isNaN()) {
-            0f
-        } else {
-            ScreenOrientation.angularDistance(
-                gravityScratch.continuousCcwDeg,
-                curOrient.degrees.toFloat()
-            )
-        }
-        onLiveGravitySample(tiltFromCurrentDeg, gravityScratch.isFlat, gravityScratch.proposedOrientation)
+        deskEvidence.accept(wallNowMs, gravityScratch.isFlat, lastGz)
+        onLiveGravitySample.onSample(
+            gravityScratch.tiltFromCurrentDeg, gravityScratch.isFlat, gravityScratch.proposedOrientation
+        )
 
         // Wait briefly for the first quaternion sample when a rotation vector sensor is registered
         // so the initial 3D anchor includes full quaternion state.

@@ -87,6 +87,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.display.DisplayGeometry
@@ -118,7 +120,8 @@ fun AppRulesScreen(
     val settings by container.settings.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val ruleTrace by container.ruleTrace.collectAsStateWithLifecycle()
-    val installedApps by container.launchableApps.collectAsStateWithLifecycle()
+    val catalog by container.catalog.collectAsStateWithLifecycle()
+    val installedApps = catalog.apps
     val loadingApps by container.launchableAppsLoading.collectAsStateWithLifecycle()
     val loadFailed by container.launchableAppsFailed.collectAsStateWithLifecycle()
 
@@ -133,9 +136,9 @@ fun AppRulesScreen(
     var editingPackage by rememberSaveable { mutableStateOf<String?>(null) }
     var editingLabel by rememberSaveable { mutableStateOf("") }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
-    val iconCache = container.appIconCache
+    val iconCache = catalog.icons
 
-    LaunchedEffect(container) {
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
         container.ensureLaunchableAppsLoaded()
     }
 
@@ -431,8 +434,9 @@ private fun AppRuleRow(
 ) {
     // Decode only visible rows; scrolling back reuses the shared container-level icon cache.
     val context = LocalContext.current
-    var icon by remember(app.packageName, iconCache) {
-        mutableStateOf(if (app.launchable) iconCache.get(app.packageName) else null)
+    val iconKey = remember(app.packageName, iconPx) { "${app.packageName}:$iconPx" }
+    var icon by remember(iconKey, iconCache) {
+        mutableStateOf(if (app.launchable) iconCache.get(iconKey) else null)
     }
     LaunchedEffect(app.packageName, iconPx, iconCache) {
         if (!app.launchable || icon != null) return@LaunchedEffect
@@ -443,7 +447,7 @@ private fun AppRuleRow(
             }.getOrNull()
         }
         if (loaded != null) {
-            iconCache.put(app.packageName, loaded)
+            iconCache.put(iconKey, loaded)
             icon = loaded
         }
     }

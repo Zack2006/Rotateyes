@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import dev.rotateyes.core.camera.FoldableCameraSelector
+import dev.rotateyes.core.camera.FrontCameraInventory
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FrontCameraInfo
@@ -64,19 +65,10 @@ class CameraAvailabilityTracker(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val geometryReader = DisplayGeometryReader(context)
 
-    // Characteristics may change with posture (especially SENSOR_ORIENTATION on API 32+).
-    // Keep only the current profile's immutable metadata. Never cache availability or failed reads.
-    private class MetadataCache(val profile: DisplayFoldProfile) {
-        @Volatile var cameraIds: Array<String>? = null
-        val byId = ConcurrentHashMap<String, Metadata>()
-    }
-
-    private class Metadata(val front: FrontCameraInfo?)
-
-    @Volatile
-    private var metadataCache: MetadataCache? = null
-
-    private val availabilityById = ConcurrentHashMap<String, Boolean>()
+    private val inventory = FrontCameraInventory(
+        enumerate = { cameraManager.cameraIdList },
+        readFront = ::readFrontCamera
+    )
     private val learnedWinnerByProfile = ConcurrentHashMap<DisplayFoldProfile, String>()
     @Volatile
     private var registered = false
@@ -116,36 +108,24 @@ class CameraAvailabilityTracker(context: Context) {
         refresh = { if (registered) evaluateExternalBusyTransition() }
     )
 
-    private fun isKnownNonFrontCamera(cameraId: String): Boolean {
-        val meta = metadataCache?.byId?.get(cameraId) ?: return false
-        return meta.front == null
-    }
-
     private val callback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
-            if (!registered) return
-            val previous = availabilityById.put(cameraId, true)
-            if (isKnownNonFrontCamera(cameraId)) return
-            // Camera2 sends one initial callback per lens at registration. A new available
-            // lens cannot make a previously available camera busy.
+            if (!registered || !inventory.updateAvailability(cameraId, true)) return
             // A new app may have seen our old capture as busy even though the tracker
             // correctly suppressed the "external" busy transition. Wake only a waiting FSM.
-            if (previous == false && !paused && !externalBusyState.get()) onCameraAvailableHint?.invoke()
-            if (previous == false || externalBusyState.get()) evaluateExternalBusyTransition()
+            if (!paused && !externalBusyState.get()) onCameraAvailableHint?.invoke()
+            evaluateExternalBusyTransition()
         }
 
         override fun onCameraUnavailable(cameraId: String) {
-            if (!registered) return
-            val changed = availabilityById.put(cameraId, false) != false
-            if (isKnownNonFrontCamera(cameraId)) return
-            if (changed) evaluateExternalBusyTransition()
+            if (!registered || !inventory.updateAvailability(cameraId, false)) return
+            evaluateExternalBusyTransition()
         }
     }
 
     fun start() {
         if (registered) return
-        metadataCache = null
-        availabilityById.clear()
+        inventory.clear()
         externalBusyState.set(false)
         selfCaptureEndedAtMs.set(0L)
         cameraManager.registerAvailabilityCallback(callback, mainHandler)
@@ -160,8 +140,7 @@ class CameraAvailabilityTracker(context: Context) {
         if (!registered) return
         runCatching { cameraManager.unregisterAvailabilityCallback(callback) }
         registered = false
-        metadataCache = null
-        availabilityById.clear()
+        inventory.clear()
         externalBusyState.set(false)
     }
 
@@ -184,9 +163,9 @@ class CameraAvailabilityTracker(context: Context) {
     }
 
     private fun updateReleaseCheck(remainingMs: Long) {
-        // If every reported lens has already returned, there is nothing to poll. A
+        // If every possible front lens has already returned, there is nothing to poll. A
         // late unavailable event during the grace interval re-arms the same deadline.
-        val uncertain = externalBusyState.get() || availabilityById.containsValue(false)
+        val uncertain = externalBusyState.get() || inventory.mayHaveBusyFrontCamera()
         releaseCheck.update(uncertain, remainingMs + 50L)
     }
 
@@ -220,52 +199,38 @@ class CameraAvailabilityTracker(context: Context) {
     /**
      * Dynamically enumerates every openable front-facing camera currently exposed by Camera2.
      */
-    fun listFrontCameras(): List<FrontCameraInfo> = listFrontCameras(currentDisplayProfile())
+    fun listFrontCameras(): List<FrontCameraInfo> = inventory.listFrontCameras(currentDisplayProfile())
 
-    private fun listFrontCameras(profile: DisplayFoldProfile): List<FrontCameraInfo> {
-        val cache = metadataCache?.takeIf { it.profile == profile }
-            ?: MetadataCache(profile).also { metadataCache = it }
-        return runCatching {
-            val ids = cache.cameraIds ?: cameraManager.cameraIdList.also { cache.cameraIds = it }
-            ids.mapNotNull { id ->
-                val info = runCatching {
-                    cache.byId.getOrPut(id) {
-                        val chars = cameraManager.getCameraCharacteristics(id)
-                        if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_FRONT) {
-                            return@getOrPut Metadata(null)
-                        }
-                        val rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                        Metadata(
-                            FrontCameraInfo(
-                                id = id,
-                                sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270,
-                                isAvailable = true,
-                                pixelArrayWidth = rect?.width() ?: 0,
-                                pixelArrayHeight = rect?.height() ?: 0
-                            )
-                        )
-                    }.front
-                }.getOrNull() ?: return@mapNotNull null
-                if (availabilityById[id] == false) info.copy(isAvailable = false) else info
-            }
-        }.getOrDefault(emptyList())
+    private fun readFrontCamera(id: String): FrontCameraInfo? {
+        val chars = cameraManager.getCameraCharacteristics(id)
+        val facing = checkNotNull(chars.get(CameraCharacteristics.LENS_FACING))
+        if (facing != CameraCharacteristics.LENS_FACING_FRONT) return null
+        val rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        return FrontCameraInfo(
+            id = id,
+            sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270,
+            isAvailable = true,
+            pixelArrayWidth = rect?.width() ?: 0,
+            pixelArrayHeight = rect?.height() ?: 0
+        )
     }
 
-    fun currentDisplayGeometry() = geometryReader.read()
+    fun currentDisplayGeometry() = geometryReader.readLive()
 
     fun currentDisplayProfile(): DisplayFoldProfile = geometryReader.currentFoldProfile()
 
     fun isFrontCameraAvailable(settings: AppSettings = AppSettings()): Boolean {
         val profile = currentDisplayProfile()
-        return FoldableCameraSelector.hasAvailableCamera(listFrontCameras(profile), pinnedIdFor(settings, profile))
+        val pinned = pinnedIdFor(settings, profile)
+        return FoldableCameraSelector.hasAvailableCamera(inventory.listFrontCameras(profile, pinned), pinned)
     }
 
     fun getRankedFrontCameras(
         settings: AppSettings,
         profile: DisplayFoldProfile = currentDisplayProfile()
     ): List<FrontCameraInfo> {
-        val fronts = listFrontCameras(profile)
         val pinned = pinnedIdFor(settings, profile)
+        val fronts = inventory.listFrontCameras(profile, pinned)
         val learned = learnedWinnerByProfile[profile]
         val oppositeProfile = if (profile == DisplayFoldProfile.INNER_UNFOLDED) {
             DisplayFoldProfile.OUTER_OR_SLAB

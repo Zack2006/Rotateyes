@@ -257,6 +257,7 @@ object CoordinateMapper {
     internal class MutableGravityReading {
         var isFlat: Boolean = true
         var continuousCcwDeg: Float = Float.NaN
+        var tiltFromCurrentDeg: Float = 0f
         var proposedOrientation: ScreenOrientation? = null
     }
 
@@ -277,16 +278,20 @@ object CoordinateMapper {
         if (!mag.isFinite() || mag < 1e-3f || abs(gz) / mag > flatZRatio) {
             out.isFlat = true
             out.continuousCcwDeg = Float.NaN
+            out.tiltFromCurrentDeg = 0f
             out.proposedOrientation = null
             return
         }
 
         val rawDeg = Math.toDegrees(atan2(gx.toDouble(), gy.toDouble())).toFloat()
-        val alphaCcw = ((rawDeg % 360f) + 360f) % 360f
+        // atan2 is bounded to ±180°. Keep the original Float rounding at the wrap.
+        val shifted = rawDeg + 360f
+        val alphaCcw = if (shifted >= 360f) shifted - 360f else shifted
         out.isFlat = false
         out.continuousCcwDeg = alphaCcw
 
         val distFromCurrent = ScreenOrientation.angularDistance(alphaCcw, currentOrientation.degrees.toFloat())
+        out.tiltFromCurrentDeg = distFromCurrent
         if (distFromCurrent < switchThresholdDeg) {
             out.proposedOrientation = currentOrientation
             return
@@ -297,7 +302,8 @@ object CoordinateMapper {
         var bestDist = Float.POSITIVE_INFINITY
         for (candidate in GRAVITY_CANDIDATES) {
             if (!allowReversePortrait && candidate == ScreenOrientation.REVERSE_PORTRAIT) continue
-            val distance = ScreenOrientation.angularDistance(alphaCcw, candidate.degrees.toFloat())
+            val distance = if (candidate == currentOrientation) distFromCurrent
+                else ScreenOrientation.angularDistance(alphaCcw, candidate.degrees.toFloat())
             if (distance <= maxSnapDist && distance < bestDist) {
                 proposed = candidate
                 bestDist = distance

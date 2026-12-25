@@ -272,7 +272,7 @@ class LiteRtAnatomyVerifier(
     override fun isInitialized(): Boolean = blazeInterpreter != null && meshInterpreter != null
 
     override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection =
-        detectBlazeView(bgr, width, height, BlazeView.DIRECT) ?: BlazeFaceDetection(0f, null)
+        detectBlazeView(bgr, width, height, BlazeView.DIRECT) ?: BlazeFaceDetection(Float.NaN, null)
 
     override fun detectQuarterTurnBlazeFace(
         bgr: ByteArray,
@@ -307,19 +307,10 @@ class LiteRtAnatomyVerifier(
             input.stageBlaze(bgr, width, height, scale, padX, padY, view)
             input.run(interp, blazeOutputsMap)
 
-            var maxLogit = -80f
-            var bestIdx = -1
-            for (i in 0 until blazeNumAnchors) {
-                val v = scoreFloats.get(i)
-                if (v > maxLogit) {
-                    maxLogit = v
-                    bestIdx = i
-                }
-            }
-            val score = CoordinateMapper.sigmoid(maxLogit)
-            if (bestIdx < 0 || score < 0.35f || blazeNumAnchors != 896) {
-                return BlazeFaceDetection(score, null)
-            }
+            val bestIdx = bestBlazeAnchor(scoreFloats, blazeNumAnchors)
+            if (bestIdx < 0) return null
+            val score = CoordinateMapper.sigmoid(scoreFloats.get(bestIdx).coerceAtLeast(-80f))
+            if (score < 0.35f || blazeNumAnchors != 896) return BlazeFaceDetection(score, null)
 
             // Decode MediaPipe BlazeFace Short-Range 896 SSD anchor (512 stride-8 + 384 stride-16)
             val anchorX: Float
@@ -336,6 +327,8 @@ class LiteRtAnatomyVerifier(
             }
 
             val regBase = bestIdx * 16
+            // Reject non-finite box and landmark values before coerceIn can hide overflow.
+            for (i in regBase until regBase + 12) if (!regFloats.get(i).isFinite()) return null
             val invSize = 1f / BLAZE_SIZE.toFloat()
             fun toPxX(normX: Float): Float = normX * side - padX
             fun toPxY(normY: Float): Float = normY * side - padY
@@ -506,6 +499,22 @@ class LiteRtAnatomyVerifier(
     }
 
     companion object {
+        /** Invalid logits are a failed measurement, never evidence that this view is empty. */
+        internal fun bestBlazeAnchor(scores: FloatBuffer, count: Int): Int {
+            if (count <= 0 || count > scores.limit()) return -1
+            var best = 0
+            var max = Float.NEGATIVE_INFINITY
+            for (i in 0 until count) {
+                val v = scores.get(i)
+                if (!v.isFinite()) return -1
+                if (v > max) {
+                    max = v
+                    best = i
+                }
+            }
+            return best
+        }
+
         private const val BLAZE_SIZE = 128
         private const val MESH_SIZE = 256
         private val ZERO_CHUNK = FloatArray(1024)

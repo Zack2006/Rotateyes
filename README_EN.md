@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.12-beta/Rotateyes-v0.8.12-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.13-beta/Rotateyes-v0.8.13-beta-release.apk">Direct APK</a> ·
     <a href="#download">Download</a> ·
     <a href="#sensitivity-tiers">Sensitivity Tiers</a> ·
     <a href="#features">Features</a> ·
@@ -35,7 +35,7 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Force any app to rotate on your terms (Dynamic & Fixed)**: Unconfigured apps stay on the zero-overlay native channel to respect their own UI; whenever you want to **force a portrait-locked or landscape-locked app (such as WeChat, video players, or games)** to strictly obey your chosen rule, configure it under **App Rules** using either **Dynamic** (`Follow Rotateyes` / `Follow Control Center` / `Follow Gravity Sensor`) or **Fixed 4-way** directions — Rotateyes overrides the app's orientation lock via a 1×1 transparent overlay (withdrawn instantly on Home/Recents) and works even with global Smart Rotation off.
 
 > [!NOTE]
-> **[Public beta v0.8.12-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.12-beta)** · [Changelog](CHANGELOG.md)
+> **[Public beta v0.8.13-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.13-beta)** · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
@@ -137,8 +137,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.8.12-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.12-beta/Rotateyes-v0.8.12-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.8.12-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.12-beta/Rotateyes-v0.8.12-beta-release.apk.sha256) | Verify APK integrity |
+| **Direct APK Download** | [Rotateyes-v0.8.13-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.13-beta/Rotateyes-v0.8.13-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.13-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.13-beta/Rotateyes-v0.8.13-beta-release.apk.sha256) | Verify APK integrity |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
 > **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.

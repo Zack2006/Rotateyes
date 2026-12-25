@@ -44,6 +44,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.display.FaceServiceMode
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.SmartRotateService
 import dev.rotateyes.service.SmartRotateTileService
@@ -80,7 +81,6 @@ class MainActivity : ComponentActivity() {
         )
     )
     private var selectedTab by mutableIntStateOf(0)
-    private var autoResumeAttemptedInSession = false
     private var resumeJob: Job? = null
 
     private val requestCameraLauncher = registerForActivityResult(
@@ -140,7 +140,6 @@ class MainActivity : ComponentActivity() {
                     onRefreshPermissions = ::refreshPermissions,
                     onToggleService = { enabled ->
                         if (enabled) {
-                            autoResumeAttemptedInSession = false
                             SmartRotateService.startFromForeground(this)
                         } else {
                             SmartRotateService.stopByUser(this)
@@ -180,28 +179,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        container.refreshSystemPowerSaveMode(reason = "activity_resume")
+        container.refreshSystemPowerSaveMode(reason = "activity_resume", allowBackgroundRecovery = false)
         refreshPermissions()
         container.ensureInteractiveResumeIfNeeded()
         // The settings collector updates this task and the passive tile refreshes on bind.
         resumeJob = lifecycleScope.launch {
             container.awaitInitialSettings()
-            container.refreshSystemPowerSaveMode(reason = "activity_resume_loaded")
-            val effectiveLoaded = container.effectiveSettings.value
-            if (effectiveLoaded.serviceDesiredEnabled &&
-                !container.isServiceActive() &&
-                !autoResumeAttemptedInSession &&
-                container.hasPermissionsToStartService()
-            ) {
-                autoResumeAttemptedInSession = true
-                SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false, restoreOnly = true)
-            }
+            // combine emits the initial state too. Keep one startup path per resume.
             // Saving a face rule or switching Battery Saver policy away from PAUSE_GLOBAL from the
             // visible editor lets Android grant the camera FGS directly in foreground.
             combine(container.effectiveSettings, LauncherGuardAccessibilityService.isRunning) { effective, connected ->
-                effective.serviceDesiredEnabled || (effective.hasFaceRules && connected)
+                FaceServiceMode.forSettings(effective).needsService(connected)
             }.distinctUntilChanged().collect { ready ->
-                if (ready && !container.isServiceActive() && container.hasPermissionsToStartService()) {
+                if (ready && container.needsAutoRecoveryFastCheck()) {
                     SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false, restoreOnly = true)
                 }
             }

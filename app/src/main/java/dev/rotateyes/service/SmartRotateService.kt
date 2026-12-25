@@ -54,9 +54,8 @@ import kotlin.math.abs
  * and only opens the front camera for ~250-450ms when triggered by a settled posture transition.
  *
  * Notification behavior is controlled by [dev.rotateyes.core.model.AppSettings.statusNotificationEnabled]:
- * - OFF (default): binds the camera FGS to a dedicated IMPORTANCE_NONE silent channel using
- *   [NOTIF_ID_SILENT] and cancels [NOTIF_ID_STATUS], keeping Notification Center clean without asking
- *   the user to revoke notification permissions.
+ * - OFF (default): binds the camera FGS to a dedicated low-importance channel using
+ *   [NOTIF_ID_SILENT] and cancels [NOTIF_ID_STATUS]. Android can still show a placeholder.
  * - ON (opt-in): live-updates a rich persistent status notification ([NOTIF_ID_STATUS], BigTextStyle)
  *   with service state, active foldable front camera, 4-way score summary, latency, and one-tap recalibration.
  */
@@ -102,8 +101,7 @@ class SmartRotateService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 container.setServiceDesiredEnabled(false)
-                container.cancelPendingAutoRecovery()
-                if (!startedForeground || !container.wantsFaceService()) shutdownService()
+                if (!startedForeground) stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_PROBE_NOW -> {
@@ -122,9 +120,11 @@ class SmartRotateService : Service() {
             }
         }
 
-        container.refreshSystemPowerSaveMode(reason = "service_start_command")
+        container.refreshSystemPowerSaveMode(reason = "service_start_command", allowBackgroundRecovery = false)
+        val generation = intent?.getLongExtra(EXTRA_GENERATION, 0L) ?: 0L
         // A queued recovery request is never permission to enable the global switch.
         if (intent?.action != ACTION_START || !container.wantsFaceService()) {
+            if (intent?.action == ACTION_START) container.foregroundStart.complete(generation, false)
             if (!startedForeground) {
                 if (intent?.action == ACTION_START) {
                     // Android 12–15 throws ForegroundServiceDidNotStartInTimeException if a
@@ -141,18 +141,18 @@ class SmartRotateService : Service() {
         if (!startedForeground) {
             val fgsError = promoteToCameraForeground()
             if (fgsError != null) {
-                container.notifyForegroundStartResult(success = false, error = fgsError)
+                container.notifyForegroundStartResult(generation, success = false, error = fgsError)
                 container.stateMachine.markDegraded()
                 postRecoveryNotification(this)
                 requestTileRefresh(this)
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             startedForeground = true
             try {
                 startMonitoringPipeline()
                 container.onServiceStartedForeground()
-                container.notifyForegroundStartResult(success = true)
+                container.notifyForegroundStartResult(generation, success = true)
                 requestTileRefresh(this)
             } catch (error: RuntimeException) {
                 android.util.Log.e("SmartRotateService", "Monitoring setup failed", error)
@@ -160,14 +160,14 @@ class SmartRotateService : Service() {
                 stopMonitoringPipeline()
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 cancelAllServiceNotifications(this)
-                container.notifyForegroundStartResult(success = false, error = msg)
+                container.notifyForegroundStartResult(generation, success = false, error = msg)
                 container.stateMachine.markDegraded()
                 postRecoveryNotification(this)
                 requestTileRefresh(this)
-                stopSelf()
+                stopSelf(startId)
             }
         } else {
-            container.notifyForegroundStartResult(success = true)
+            container.notifyForegroundStartResult(generation, success = true)
             ensureActiveAndHealthy()
         }
 
@@ -178,7 +178,8 @@ class SmartRotateService : Service() {
 
     override fun onDestroy() {
         stopMonitoringPipeline()
-        cancelAllServiceNotifications(this)
+        // Keep a just-posted recovery action when foreground promotion failed.
+        cancelAllServiceNotifications(this, keepRecovery = container.needsAutoRecoveryFastCheck())
         container.releaseIdleVisionEnginesAsync()
         serviceScope.cancel()
         requestTileRefresh(this)
@@ -278,6 +279,7 @@ class SmartRotateService : Service() {
         )
         gravityMonitor = gMon
         container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
+        container.stateMachine.isFaceUpDesk = gMon::hasFreshFaceUpDesk
         container.monitoringSession = AppContainer.MonitoringSession(
             onResume = ::ensureActiveAndHealthy,
             onPanelChange = { geometry, window ->
@@ -508,7 +510,8 @@ class SmartRotateService : Service() {
                 kotlinx.coroutines.delay(INTERACTIVE_WATCHDOG_INTERVAL_MS)
                 if (!startedForeground) break
                 if (!powerManager.isInteractive) {
-                    // Screen went off — stop watchdog completely (0 battery wakeups while asleep)
+                    // A delayed or missing SCREEN_OFF must not leave motion and camera work active.
+                    screenStateMonitor?.handleScreenOff()
                     break
                 }
                 if (!keyguardManager.isKeyguardLocked) {
@@ -557,6 +560,7 @@ class SmartRotateService : Service() {
             return true
         }
         lastFoldTriggerAtMs = nowMs
+        gravityMonitor?.clearDeskEvidence()
 
         // A hinge-only hint can arrive before the actual panel swap. Keep the original
         // rotation snapshot until a different profile is truly active.
@@ -592,6 +596,7 @@ class SmartRotateService : Service() {
         container.monitoringSession = null
         container.liveSensorDiagnosticProvider = null
         container.stateMachine.onAnchorAcknowledged = null
+        container.stateMachine.isFaceUpDesk = null
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = null
         container.cameraAvailabilityTracker.onCameraAvailableHint = null
         displayListener?.let { listener ->
@@ -641,11 +646,10 @@ class SmartRotateService : Service() {
     }
 
     private fun buildMinimalNotification(): Notification {
-        val effectiveGlobal = container.effectiveSettings.value.serviceDesiredEnabled
         return NotificationCompat.Builder(this, CHANNEL_SILENT_HIDDEN)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle(if (effectiveGlobal) "Rotateyes 运行中" else "Rotateyes · 按应用运行")
-            .setContentText(if (effectiveGlobal) "智能旋转已开启" else "仅在设为「依据 Rotateyes」的应用和屏幕上识别人脸")
+            .setContentTitle("Rotateyes 运行中")
+            .setContentText("点按管理智能旋转和应用规则")
             .setOngoing(false)
             .setSilent(true)
             .setShowWhen(false)
@@ -735,6 +739,7 @@ class SmartRotateService : Service() {
     }
 
     companion object {
+        private const val EXTRA_GENERATION = "dev.rotateyes.extra.START_GENERATION"
         const val ACTION_START = "dev.rotateyes.action.START"
         const val ACTION_STOP = "dev.rotateyes.action.STOP"
         const val ACTION_PROBE_NOW = "dev.rotateyes.action.PROBE_NOW"
@@ -798,9 +803,7 @@ class SmartRotateService : Service() {
             ).apply {
                 description = context.getString(R.string.notif_channel_alert_desc)
             }
-            nm.createNotificationChannel(minimalChannel)
-            nm.createNotificationChannel(statusChannel)
-            nm.createNotificationChannel(alertChannel)
+            nm.createNotificationChannels(listOf(minimalChannel, statusChannel, alertChannel))
             channelsInitialized = true
         }
 
@@ -829,26 +832,26 @@ class SmartRotateService : Service() {
             }
         }
 
-        fun cancelAllServiceNotifications(context: Context) {
+        fun cancelAllServiceNotifications(context: Context, keepRecovery: Boolean = false) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching {
                 nm.cancel(NOTIF_ID_STATUS)
                 nm.cancel(NOTIF_ID_SILENT)
-                nm.cancel(NOTIF_ID_RECOVERY)
+                if (!keepRecovery) nm.cancel(NOTIF_ID_RECOVERY)
                 nm.cancel(LEGACY_NOTIF_ID_SERVICE)
             }
         }
 
-        fun postRecoveryNotification(context: Context) {
-            val container = (context.applicationContext as? RotateyesApplication)?.container
-            // Hard rule: when the user turns OFF notifications in Rotateyes, NEVER push recovery alerts.
-            if (container != null && !container.settings.value.statusNotificationEnabled) {
-                return
-            }
+        fun postRecoveryNotification(context: Context): Boolean {
+            val container = (context.applicationContext as? RotateyesApplication)?.container ?: return false
+            if (!container.settings.value.statusNotificationEnabled || !container.needsAutoRecoveryFastCheck() ||
+                context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
+                context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false
+            ) return false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
-                return
+                return false
             }
             ensureNotificationChannels(context)
             val resumeIntent = PendingIntent.getActivity(
@@ -865,7 +868,7 @@ class SmartRotateService : Service() {
                 .setContentIntent(resumeIntent)
                 .build()
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            runCatching { nm.notify(NOTIF_ID_RECOVERY, notif) }
+            return runCatching { nm.notify(NOTIF_ID_RECOVERY, notif) }.isSuccess
         }
 
         fun cancelRecoveryNotification(context: Context) {
@@ -894,7 +897,7 @@ class SmartRotateService : Service() {
                 }
                 return false
             }
-            container.refreshSystemPowerSaveMode(reason = "start_from_foreground")
+            container.refreshSystemPowerSaveMode(reason = "start_from_foreground", allowBackgroundRecovery = false)
             if (!container.hasPermissionsToStartService()) {
                 if (showToastOnFailure) {
                     Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
@@ -926,7 +929,11 @@ class SmartRotateService : Service() {
             return try {
                 // Both user entry points and service commands run on main. Publish intent
                 // once after acceptance. A delayed command only reads the latest setting.
-                if (!container.isServiceActive()) context.startForegroundService(intent)
+                if (!container.isServiceActive()) {
+                    container.foregroundStart.dispatch { generation ->
+                        context.startForegroundService(intent.putExtra(EXTRA_GENERATION, generation))
+                    }
+                }
                 if (!restoreOnly) container.setServiceDesiredEnabled(true)
                 true
             } catch (_: RuntimeException) {
@@ -940,7 +947,6 @@ class SmartRotateService : Service() {
         fun stopByUser(context: Context) {
             val container = (context.applicationContext as RotateyesApplication).container
             container.setServiceDesiredEnabled(false)
-            container.stopUnusedFaceService()
             requestTileRefresh(context)
         }
     }

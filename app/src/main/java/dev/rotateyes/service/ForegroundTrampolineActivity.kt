@@ -23,13 +23,14 @@ import kotlinx.coroutines.launch
  * Therefore we:
  * 1. Post one frame on `window.decorView` so the translucent window is attached & visible;
  * 2. Dispatch `SmartRotateService.startFromForeground()`;
- * 3. STAY RESUMED AND VISIBLE while awaiting `container.awaitForegroundStartResult(3_500L)`;
+ * 3. STAY RESUMED AND VISIBLE while awaiting `container.foregroundStart.awaitPromotion()`;
  * 4. Finish silently with 0 animation the instant `startForeground(CAMERA)` confirms completion.
  */
 class ForegroundTrampolineActivity : ComponentActivity() {
     private var launchedAttempt = false
     private var escalatedToInteractive = false
     private var escalatedToUserStart = false
+    private var awaitingPromotion = false
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -37,7 +38,11 @@ class ForegroundTrampolineActivity : ComponentActivity() {
         val silent = intent.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
         val restoreOnly = intent.getBooleanExtra(EXTRA_RESTORE_ONLY, silent)
         if (!silent) escalatedToInteractive = true
-        if (!restoreOnly) escalatedToUserStart = true
+        if (!restoreOnly) {
+            escalatedToUserStart = true
+            // Commit the new tap now. A later OFF must win even if promotion is delayed.
+            if (awaitingPromotion) SmartRotateService.startFromForeground(this)
+        }
     }
 
     override fun onResume() {
@@ -45,7 +50,6 @@ class ForegroundTrampolineActivity : ComponentActivity() {
         if (launchedAttempt) return
         launchedAttempt = true
         val container = (application as RotateyesApplication).container
-        container.markTrampolineEntered()
         val initialSilent = intent?.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false) == true
         val initialRestoreOnly = intent?.getBooleanExtra(EXTRA_RESTORE_ONLY, initialSilent) == true
 
@@ -53,6 +57,16 @@ class ForegroundTrampolineActivity : ComponentActivity() {
             if (isFinishing || isDestroyed) return@post
             lifecycleScope.launch {
                 val settings = container.awaitSettings()
+                if (isFinishing || isDestroyed) return@launch
+                val locked = getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
+                    getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
+                if (locked || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    if (locked && container.needsAutoRecoveryFastCheck()) {
+                        container.attemptAutoRecovery("trampoline_locked")
+                    }
+                    finishSilently()
+                    return@launch
+                }
                 val silentAutoRecovery = initialSilent && !escalatedToInteractive
                 val restoreOnly = initialRestoreOnly && !escalatedToUserStart
                 if (container.isServiceActive()) {
@@ -68,25 +82,25 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 if (silentAutoRecovery) {
                     container.recordRecoveryTrace("无感跳板已弹出，正在前台启动核心服务…")
                 }
-                val startWaiter = container.prepareForegroundStartWaiter()
                 val dispatched = settings != null &&
                     SmartRotateService.startFromForeground(
                         context = this@ForegroundTrampolineActivity,
                         showToastOnFailure = !silentAutoRecovery,
                         restoreOnly = restoreOnly
                     )
-                val promoted = if (dispatched) {
-                    container.awaitForegroundStartResult(startWaiter, FOREGROUND_PROMOTE_TIMEOUT_MS)
-                } else {
-                    false
+                if (dispatched) container.markTrampolineEntered()
+                if (dispatched && !restoreOnly && container.effectivePowerSaveState.value.isPausedByPowerSave) {
+                    // The tile enabled a paused preference. No camera service was requested.
+                    finishSilently()
+                    return@launch
                 }
+                awaitingPromotion = dispatched
+                val promoted = dispatched && (container.isServiceActive() ||
+                    container.foregroundStart.awaitPromotion())
+                awaitingPromotion = false
                 val finalSilent = initialSilent && !escalatedToInteractive
-                val finalRestoreOnly = initialRestoreOnly && !escalatedToUserStart
 
                 if (promoted) {
-                    if (!finalRestoreOnly && !container.settings.value.serviceDesiredEnabled) {
-                        container.setServiceDesiredEnabled(true)
-                    }
                     if (finalSilent) {
                         container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
                     }
@@ -95,10 +109,11 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                         finishSilently()
                         return@launch
                     }
+                    val alerted = SmartRotateService.postRecoveryNotification(this@ForegroundTrampolineActivity)
+                    val notice = if (alerted) "，已发出恢复通知" else ""
                     container.recordRecoveryTrace(
-                        "跳板启动超时或被系统拒绝（${container.lastFgsError ?: "未知原因"}），已转为恢复通知"
+                        "跳板启动超时或被系统拒绝（${container.lastFgsError ?: "未知原因"}）$notice"
                     )
-                    SmartRotateService.postRecoveryNotification(this@ForegroundTrampolineActivity)
                     SmartRotateService.requestTileRefresh(this@ForegroundTrampolineActivity)
                 } else {
                     openMainActivity()
@@ -126,7 +141,6 @@ class ForegroundTrampolineActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_SILENT_AUTO_RECOVERY = "dev.rotateyes.extra.SILENT_AUTO_RECOVERY"
         private const val EXTRA_RESTORE_ONLY = "dev.rotateyes.extra.RESTORE_ONLY"
-        private const val FOREGROUND_PROMOTE_TIMEOUT_MS = 3_500L
 
         fun createStartIntent(context: Context): Intent =
             Intent(context, ForegroundTrampolineActivity::class.java)

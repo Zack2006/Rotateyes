@@ -53,6 +53,13 @@ class ScreenStateMonitor(
         }
     }
 
+    internal fun handleScreenOff() {
+        if (!registered) return
+        unlockDeliveredForCycle = false
+        cancelUnlockWatch()
+        onScreenOff()
+    }
+
     private fun deliverUnlockOnce() {
         cancelUnlockWatch()
         if (unlockDeliveredForCycle) return
@@ -63,11 +70,7 @@ class ScreenStateMonitor(
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> {
-                    unlockDeliveredForCycle = false
-                    cancelUnlockWatch()
-                    onScreenOff()
-                }
+                Intent.ACTION_SCREEN_OFF -> handleScreenOff()
                 Intent.ACTION_SCREEN_ON -> {
                     unlockDeliveredForCycle = false
                     if (!keyguardManager.isKeyguardLocked) {
@@ -76,9 +79,8 @@ class ScreenStateMonitor(
                         startUnlockWatch(forceRestart = true)
                     }
                 }
-                Intent.ACTION_USER_PRESENT -> {
-                    deliverUnlockOnce()
-                }
+                // A delayed USER_PRESENT can arrive after the next screen-off.
+                Intent.ACTION_USER_PRESENT -> nudgeUnlockWatch()
             }
         }
     }

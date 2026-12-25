@@ -149,3 +149,15 @@ release_file="$(sed -n 's/.*"outputFile": *"\([^"]*\.apk\)".*/\1/p' "$release_di
   exit 1
 }
 check_apk "$release_dir/$release_file"
+
+# An APK can be validly signed yet fail to update an existing installation. Check
+# continuity on official release tags only. Local builds and forks use their own keys.
+if [[ "${GITHUB_REPOSITORY:-}" == "Zack2006/Rotateyes" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+  certs="$("$build_tools_dir/apksigner" verify --print-certs "$release_dir/$release_file")"
+  fingerprint="$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<<"$certs")"
+  if [[ "$fingerprint" != "44bdcf67deab19f54cec2ecadf0c4047d213ef6694dbedad4320e23df268c053" ]]; then
+    echo 'Official release signing certificate mismatch. Refusing to publish.' >&2
+    exit 1
+  fi
+  echo 'Verified official release signing certificate'
+fi

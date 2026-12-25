@@ -17,11 +17,14 @@ import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.Point2D
+import dev.rotateyes.core.model.PowerSaveModePolicy
+import dev.rotateyes.core.model.PowerSavePolicyResolver
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.core.motion.DeskEvidence
 import dev.rotateyes.core.motion.MotionEvent
 import dev.rotateyes.core.motion.PitchNudgeAxis
 import dev.rotateyes.core.motion.PitchNudgeDetection
@@ -5079,6 +5082,188 @@ class RotationStateMachineTest {
         advanceTimeBy(1000L)
         runCurrent()
         assertEquals(listOf(TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+    }
+
+    @Test
+    fun cameraRecoveryWaitsForBothReleaseDelayAndSettlementWithoutRepeating() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        for (alreadyMoving in listOf(false, true)) for (settleAt in listOf(300L, 600L)) {
+            val pre = FakePreconditions(cameraAvailable = false)
+            val calls = mutableListOf<Pair<TriggerReason, Long>>()
+            val fsm = RotationStateMachine(this, {
+                calls += it.reason to testScheduler.currentTime
+                matched(upright)
+            }, applier(), pre, { testScheduler.currentTime })
+            fsm.start(upright)
+            fsm.onExternalCameraBusyChanged(true, upright)
+            val movement = MotionEvent.Moving(upright, 75f, 12f)
+            if (alreadyMoving) fsm.onMotionEvent(movement)
+            val releasedAt = testScheduler.currentTime
+            pre.cameraAvailable = true
+            fsm.onExternalCameraBusyChanged(false, upright)
+            advanceTimeBy(50)
+            fsm.onMotionEvent(movement)
+            advanceTimeBy(settleAt - 50)
+            assertTrue(calls.isEmpty())
+            fsm.onMotionEvent(MotionEvent.Settled(upright, 1f, 12f, 0f, false, false, false, false))
+            advanceTimeBy(5_000)
+            assertEquals(listOf(TriggerReason.CAMERA_RELEASED_RECHECK to releasedAt + maxOf(450L, settleAt)), calls)
+            assertFalse(fsm.isYieldedToSystem.value)
+            assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun releaseDuringMovementMergesWithFreshCalibrationOrStopsWhenControlChanges() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val sideways = ScreenOrientation.LANDSCAPE
+        val config = AppSettings(serviceDesiredEnabled = true,
+            perAppRules = mapOf("fixed" to AppScreenRules(AppRotationRule.FORCE_PORTRAIT)))
+        val cases = mapOf(
+            "turn" to TriggerReason.POSTURE_SETTLED,
+            "restart" to TriggerReason.CAMERA_RELEASED_RECHECK,
+            "reoccupied" to TriggerReason.CAMERA_RELEASED_RECHECK,
+            "fold" to TriggerReason.FOLD_STATE_CHANGED,
+            "unlock" to TriggerReason.UNLOCK_RECHECK,
+            "fixed" to null, "paused" to null, "off" to null, "stop" to null
+        )
+        for ((event, expected) in cases) {
+            val pre = FakePreconditions(cameraAvailable = false)
+            val calls = mutableListOf<TriggerReason>()
+            val fsm = RotationStateMachine(this, {
+                calls += it.reason
+                matched(it.proposedGravityOrientation ?: upright)
+            }, applier(), pre, { testScheduler.currentTime })
+            fsm.updateSettings(config)
+            fsm.start(upright)
+            fsm.onExternalCameraBusyChanged(true, upright)
+            if (event == "unlock") {
+                fsm.onScreenOff()
+                fsm.onScreenUnlocked(deferIfMovingDelayMs = 220)
+                advanceTimeBy(600)
+            }
+            fsm.onMotionEvent(MotionEvent.Moving(upright, 75f, 12f))
+            pre.cameraAvailable = true
+            fsm.onExternalCameraBusyChanged(false, upright)
+            val small = MotionEvent.Settled(upright, 1f, 12f, 0f, false, false, false, false)
+            when (event) {
+                "turn" -> fsm.onMotionEvent(MotionEvent.Settled(sideways, 90f, 90f, 1f, true, false, false, false))
+                "restart" -> fsm.onMotionStreamRestarted()
+                "reoccupied" -> {
+                    fsm.onMotionEvent(small)
+                    pre.cameraAvailable = false
+                    advanceTimeBy(900)
+                    assertTrue(calls.isEmpty())
+                    pre.cameraAvailable = true
+                    assertTrue(fsm.onCameraAvailableHint())
+                }
+                "fold" -> fsm.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED, upright)
+                "unlock" -> fsm.onMotionEvent(small)
+                "fixed" -> {
+                    fsm.onForegroundAppChanged("fixed", false)
+                    fsm.onForegroundAppChanged("normal", false)
+                    fsm.onMotionEvent(small)
+                }
+                "paused" -> {
+                    val pause = config.copy(powerSaveModePolicy = PowerSaveModePolicy.PAUSE_GLOBAL)
+                    val effective = PowerSavePolicyResolver.resolve(pause, true).effectiveSettings
+                    fsm.updateSettings(effective, restrictToFaceRules = !effective.serviceDesiredEnabled)
+                    fsm.updateSettings(config)
+                    fsm.onMotionEvent(small)
+                }
+                "off" -> fsm.onScreenOff()
+                "stop" -> fsm.stop()
+            }
+            advanceTimeBy(5_000)
+            assertEquals(event, listOfNotNull(expected), calls)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun timedCalibrationUsesFreshSignedGravityAtCaptureAndStillAppliesARealFace() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val starts = mapOf(
+            TriggerReason.UNLOCK_RECHECK to 220L,
+            TriggerReason.FOLD_STATE_CHANGED to 550L,
+            TriggerReason.CAMERA_RELEASED_RECHECK to 450L
+        )
+        for ((reason, delayMs) in starts) for (pose in listOf("desk", "overhead", "unknown", "stale", "face")) {
+            val calls = mutableListOf<TriggerReason>()
+            val desk = DeskEvidence()
+            val fsm = RotationStateMachine(this, {
+                calls += it.reason
+                delay(100)
+                if (pose == "face" || calls.size == 2) matched(ScreenOrientation.LANDSCAPE)
+                else matched().copy(outcome = ProbeOutcome.NoFaceFound(false))
+            }, applier(), FakePreconditions(), { testScheduler.currentTime })
+            fsm.isFaceUpDesk = { desk.isFresh(testScheduler.currentTime) }
+            fsm.start(upright)
+            when (reason) {
+                TriggerReason.UNLOCK_RECHECK -> {
+                    fsm.onScreenOff()
+                    fsm.onScreenUnlocked(deferIfMovingDelayMs = delayMs)
+                }
+                TriggerReason.FOLD_STATE_CHANGED -> fsm.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED, upright)
+                TriggerReason.CAMERA_RELEASED_RECHECK -> {
+                    fsm.onExternalCameraBusyChanged(true)
+                    fsm.onExternalCameraBusyChanged(false)
+                }
+                else -> error("unexpected reason")
+            }
+            if (pose != "unknown") {
+                val last = testScheduler.currentTime + if (pose == "stale") 50L else delayMs - 10L
+                val z = if (pose == "overhead") -9.81f else 9.81f
+                desk.accept(last - 50, true, z)
+                desk.accept(last, true, z)
+                fsm.onLiveGravitySample(0f, true, null)
+            }
+            advanceTimeBy(delayMs)
+            runCurrent()
+            assertEquals(listOf(reason), calls)
+            desk.reset()
+            advanceTimeBy(5_000)
+            if (pose == "desk") {
+                assertEquals(listOf(reason), calls)
+                assertEquals(upright, fsm.currentOrientation.value)
+            } else {
+                val expected = if (pose == "face") listOf(reason) else listOf(reason, TriggerReason.POST_SETTLE_RETRY)
+                assertEquals("$reason/$pose", expected, calls)
+                assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+            }
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun changingPowerOrRecheckSettingsOnlyRetractsIneligibleFollowUps() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val config = AppSettings(serviceDesiredEnabled = true, powerSaveModePolicy = PowerSaveModePolicy.SWITCH_TO_ECO)
+        val eco = PowerSavePolicyResolver.resolve(config, true).effectiveSettings
+        for (whenChanged in listOf(300L, 900L)) for (roll in listOf(null, 16f, 20f)) {
+            for (next in listOf(eco, config.copy(postSettleRecheckEnabled = false), config.copy(statusNotificationEnabled = true))) {
+                val calls = mutableListOf<TriggerReason>()
+                val fsm = RotationStateMachine(this, {
+                    calls += it.reason
+                    val result = matched(upright)
+                    if (roll == null) result.copy(outcome = ProbeOutcome.NoFaceFound(false))
+                    else result.copy(outcome = (result.outcome as ProbeOutcome.FaceMatched).copy(residualRollDeg = roll))
+                }, applier(), FakePreconditions(), { testScheduler.currentTime })
+                fsm.updateSettings(config)
+                fsm.start(upright)
+                fsm.onMotionEvent(MotionEvent.Settled(upright, 32f, 32f, 0f, false, false, false, false))
+                advanceTimeBy(whenChanged)
+                fsm.updateSettings(next)
+                if (next == eco) fsm.onMotionStreamRestarted()
+                fsm.updateSettings(config) // Re-enabling cannot revive a retracted request.
+                advanceTimeBy(5_000)
+                val allowed = next.postSettleRecheckEnabled && (next != eco || roll == 20f)
+                assertEquals(if (allowed) 2 else 1, calls.size)
+                assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+                fsm.stop()
+            }
+        }
     }
 
     @Test

@@ -11,6 +11,9 @@ import dev.rotateyes.core.model.DisplayFoldProfile
 internal enum class FaceServiceMode {
     OFF, RULES, GLOBAL;
 
+    fun needsService(windowObserverConnected: Boolean): Boolean =
+        this == GLOBAL || (this == RULES && windowObserverConnected)
+
     companion object {
         fun forSettings(settings: AppSettings): FaceServiceMode = when {
             settings.serviceDesiredEnabled -> GLOBAL

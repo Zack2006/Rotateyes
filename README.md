@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.12-beta/Rotateyes-v0.8.12-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.13-beta/Rotateyes-v0.8.13-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#灵敏度档位">灵敏度档位</a> ·
     <a href="#核心特性">核心特性</a> ·
@@ -35,7 +35,7 @@
 - **按应用强行控屏（动态 & 固定全强控）**：未配置的应用默认走原生连贯通道，尊重应用自身布局；如果希望**强行让某个锁死竖屏/横屏的 App（如微信、视频软件、游戏）严格按实际情况旋转**，只需在「应用规则」中为其按需选择**动态强控**（`依据 Rotateyes` / `依据系统控制中心` / `依据重力传感器`）或**固定四向**（如游戏固定右横/左横/倒立），即可通过悬浮窗强力覆盖应用自身限制，离开应用或回桌面时自动撤除，且关闭全局智能旋转也能独立生效。
 
 > [!NOTE]
-> **[当前公开测试版 v0.8.12-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.12-beta)** · [更新日志](CHANGELOG.md)
+> **[当前公开测试版 v0.8.13-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.13-beta)** · [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
@@ -124,6 +124,7 @@ flowchart LR
 
 ## 版本演进
 
+- **0.8.13-beta** 改进暗光快拍、前摄恢复和折叠屏镜头选择。减少桌面平放时的重复抓拍、视觉复核中的重复推理以及传感器常驻开销，保留五档灵敏度。
 - **0.8.12-beta**：新增**系统省电模式联动**（零新增权限，默认自动临时切至 1 档能效，可选暂停全局识别或维持原样，非破坏式运行绝不丢失原始配置，跨重启/深度省电/反复开关稳定还原，应用自定义规则不受影响）；彻底治理关闭通知后仍反复弹出的问题（关闭开关后禁止推送恢复提醒、去除锁屏未解锁前提前推送、准确识别系统强制前台占位通道并提供一键关闭入口）；修复解锁延时恰逢外部前摄持续占用时误发重试与覆盖诊断记录、收窄跨应用过期不确定结果与重试隔离，并恢复按精确帧时间戳匹配的暗光/逆光 AE 早停；移除应用规则导航栏红点角标、将动态规则文案升级为「依据 Rotateyes / 依据系统控制中心 / 依据重力传感器」，并将灵敏度 4/5 档更正为更贴合定位的「4 档 · 极致 / 5 档 · 满血」；同步合入 CI 凭据权限收窄加固。
 - **0.8.11-beta**：修复暗光下分段转动、前摄被占用后漏校准和折展时方向锁串屏的问题。减少横屏游戏中的重复查询，补充人脸方向交叉检查和识别总耗时。
 - **0.8.10-beta**：升级为 **5 档灵敏度体系**（`能效 / 均衡 / 智感(默认) / 满血 / 极速`）与统一多场景触发引擎，新增外屏声明竖屏页/桌面同桶降噪（含侧躺刷屏）、纯上下俯仰与虚晃回正过滤、掏兜解锁防半空抢拍、暗光短时退避闭环、外部相机静止释放免盲拍及三级按需复核；全 5 档共享 6 项端到端提速优化（20 Hz 四元数对齐、模型/相机并行冷加载、前摄特性与 30 fps 缓存、健康亮度第 2 帧早停、YUV 拷完异步串行关机、对立双方向超严双模型短路与自适应 2–4 核推理）。
@@ -167,8 +168,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.8.12-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.12-beta/Rotateyes-v0.8.12-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.8.12-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.12-beta/Rotateyes-v0.8.12-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.8.13-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.13-beta/Rotateyes-v0.8.13-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.8.13-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.13-beta/Rotateyes-v0.8.13-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。
