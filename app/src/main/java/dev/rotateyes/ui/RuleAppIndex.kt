@@ -131,9 +131,9 @@ internal data class RecentRuleResult(val app: String, val outcome: String, val s
                 RuleStatus.BACKEND_MISMATCH -> "已匹配，锁定异常"
                 RuleStatus.MISSING_PERMISSION -> "权限不足"
                 RuleStatus.OUT_OF_SCOPE -> "此屏未启用"
-                RuleStatus.GRAVITY -> "听重力传感器"
-                RuleStatus.SYSTEM -> "听系统控制中心设置"
-                RuleStatus.ROTATEYES -> "听 Rotateyes"
+                RuleStatus.GRAVITY -> "依据重力传感器"
+                RuleStatus.SYSTEM -> "依据系统控制中心"
+                RuleStatus.ROTATEYES -> "依据 Rotateyes"
                 RuleStatus.INACTIVE -> "按应用识别未就绪"
                 RuleStatus.KEEP_CURRENT -> "保持当前方向"
             }

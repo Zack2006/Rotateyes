@@ -122,6 +122,7 @@ class SmartRotateService : Service() {
             }
         }
 
+        container.refreshSystemPowerSaveMode(reason = "service_start_command")
         // A queued recovery request is never permission to enable the global switch.
         if (intent?.action != ACTION_START || !container.wantsFaceService()) {
             if (!startedForeground) {
@@ -256,14 +257,14 @@ class SmartRotateService : Service() {
             },
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
             settlementConfigProvider = {
-                val s = container.settings.value
+                val s = container.effectiveSettings.value
                 // Display callbacks maintain this snapshot. The settled decision still
                 // reads the live display once, outside the sensor sampling loop.
                 val coarse = container.stateMachine.useCoarseMotion(displayGeometry.currentOrientation)
                 MotionConfigs.forProfile(s.sensitivityProfile, s.pitchNudgeEnabled, coarse)
             },
             lowPowerCadenceProvider = {
-                container.settings.value.sensitivityProfile.lowPowerSensorCadence
+                container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence
             },
             onLiveGravitySample = { tiltDeg, isFlat, proposedGravity ->
                 container.stateMachine.onLiveGravitySample(
@@ -298,7 +299,7 @@ class SmartRotateService : Service() {
         serviceScope.launch {
             combine(
                 container.stateMachine.activeForegroundOverride,
-                container.settings.map { it.serviceDesiredEnabled }.distinctUntilChanged()
+                container.effectiveSettings.map { it.serviceDesiredEnabled }.distinctUntilChanged()
             ) { override, global ->
                 !override.suspendsFaceProbes() && (global || !override.isLauncherGuard())
             }
@@ -321,7 +322,7 @@ class SmartRotateService : Service() {
         // Reuse the same warm-up on cold startup and when enabling global recognition
         // from standby. A quick OFF cancels the delay. The FSM deduplicates explicit rules.
         serviceScope.launch {
-            container.settings.map { it.serviceDesiredEnabled }.distinctUntilChanged().collectLatest { global ->
+            container.effectiveSettings.map { it.serviceDesiredEnabled }.distinctUntilChanged().collectLatest { global ->
                 if (!global) return@collectLatest
                 kotlinx.coroutines.delay(STARTUP_CALIBRATION_DELAY_MS)
                 val fsm = container.stateMachine
@@ -385,9 +386,10 @@ class SmartRotateService : Service() {
                 .distinctUntilChanged()
                 .collectLatest { enabled ->
                     if (!enabled) {
+                        nm.cancel(NOTIF_ID_RECOVERY)
                         if (startedForeground) {
                             if (detailed) {
-                                // Switch FGS binding back to the IMPORTANCE_NONE hidden channel ID
+                                // Switch FGS binding back to the minimal placeholder channel ID
                                 // so Android immediately removes NOTIF_ID_STATUS from Notification Center.
                                 val rebound = rebindForegroundNotification(NOTIF_ID_SILENT, buildMinimalNotification())
                                 if (rebound) {
@@ -411,7 +413,7 @@ class SmartRotateService : Service() {
                     // Coalesce simultaneous FSM changes. Only observe reports while opted in.
                     combine(
                         fsm.state, fsm.lastReport, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
-                        fsm.activeForegroundOverride, fsm.currentOrientation
+                        fsm.activeForegroundOverride, fsm.currentOrientation, container.effectivePowerSaveState
                     ) { Unit }.collect {
                         if (startedForeground) {
                             val notif = buildStatusNotification(fsm.state.value, fsm.lastReport.value)
@@ -431,7 +433,7 @@ class SmartRotateService : Service() {
         }
 
         serviceScope.launch {
-            container.settings
+            container.effectiveSettings
                 .map { it.sensitivityProfile.lowPowerSensorCadence }
                 .distinctUntilChanged()
                 .collect { lowPower ->
@@ -450,6 +452,8 @@ class SmartRotateService : Service() {
      */
     private fun ensureActiveAndHealthy(knownAwakeUnlocked: Boolean = false) {
         if (!startedForeground) return
+        container.refreshSystemPowerSaveMode(reason = "service_health")
+        if (!startedForeground) return
         if (!knownAwakeUnlocked && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)) return
 
         val fsm = container.stateMachine
@@ -457,7 +461,7 @@ class SmartRotateService : Service() {
             // Unlock and a panel swap can arrive in the same frame. Resolve the new
             // screen scope before letting the old cover-screen lock write anything.
             checkForFoldTransition(forcedByHinge = false)
-            val deferMs = if (container.settings.value.sensitivityProfile.lowPowerSensorCadence) {
+            val deferMs = if (container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence) {
                 UNLOCK_SETTLE_CHECK_LOW_POWER_MS
             } else {
                 UNLOCK_SETTLE_CHECK_MS
@@ -472,7 +476,7 @@ class SmartRotateService : Service() {
     private fun shouldMonitorMotion(): Boolean {
         val override = container.stateMachine.activeForegroundOverride.value
         return !override.suspendsFaceProbes() &&
-            (container.settings.value.serviceDesiredEnabled || !override.isLauncherGuard())
+            (container.effectiveSettings.value.serviceDesiredEnabled || !override.isLauncherGuard())
     }
 
     private fun syncMotionMonitoring(knownAwakeUnlocked: Boolean = false) {
@@ -637,10 +641,11 @@ class SmartRotateService : Service() {
     }
 
     private fun buildMinimalNotification(): Notification {
+        val effectiveGlobal = container.effectiveSettings.value.serviceDesiredEnabled
         return NotificationCompat.Builder(this, CHANNEL_SILENT_HIDDEN)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle(if (container.settings.value.serviceDesiredEnabled) "Rotateyes 运行中" else "Rotateyes · 按应用运行")
-            .setContentText(if (container.settings.value.serviceDesiredEnabled) "智能旋转已开启" else "仅在设为「听 Rotateyes」的应用和屏幕上识别人脸")
+            .setContentTitle(if (effectiveGlobal) "Rotateyes 运行中" else "Rotateyes · 按应用运行")
+            .setContentText(if (effectiveGlobal) "智能旋转已开启" else "仅在设为「依据 Rotateyes」的应用和屏幕上识别人脸")
             .setOngoing(false)
             .setSilent(true)
             .setShowWhen(false)
@@ -657,6 +662,7 @@ class SmartRotateService : Service() {
         val yielded = container.stateMachine.isYieldedToSystem.value
         val passThrough = container.stateMachine.isGravityPassThroughActive.value
         val activeOverride = container.stateMachine.activeForegroundOverride.value
+        val powerState = container.effectivePowerSaveState.value
         val liveGeo = if (::displayGeometry.isInitialized) displayGeometry else container.currentDisplayGeometry()
         val modeTag = activeOverride.controlLabel(
             container.stateMachine.currentOrientation.value, liveGeo.isNaturalLandscape, yielded, passThrough
@@ -674,6 +680,9 @@ class SmartRotateService : Service() {
                 append("（低置信/暗光，已交还系统原生决定）")
             } else if (passThrough) {
                 append("（人脸与重力同向，已放行原生自动旋转 AUTO=1）")
+            }
+            if (powerState.isDowngradedToEcoByPowerSave) {
+                append("\n省电：已临时切至 1档 · 极致能效（原设置：${container.settings.value.sensitivityProfile.labelZh}）")
             }
             append("\n通道：${container.currentActiveBackendLabel()}")
             if (report != null) {
@@ -711,7 +720,7 @@ class SmartRotateService : Service() {
                 else if (!activeOverride.suspendsFaceProbes()) addAction(0, "立即校准", probeIntent)
             }
             .apply {
-                if (container.settings.value.serviceDesiredEnabled) addAction(0, "关闭全局旋转", stopIntent)
+                if (powerState.effectiveSettings.serviceDesiredEnabled) addAction(0, "关闭全局旋转", stopIntent)
                 else addAction(0, "管理应用规则", openAppIntent)
             }
             .build()
@@ -751,43 +760,27 @@ class SmartRotateService : Service() {
         fun ensureNotificationChannels(context: Context, force: Boolean = false) {
             if (channelsInitialized && !force) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            // Remove the legacy IMPORTANCE_MIN placeholder channel so upgrades from <= 0.8.6
-            // stop showing a stuck placeholder card when status notifications are disabled.
+            // Remove the legacy placeholder channel so upgrades from <= 0.8.6 stay clean.
             runCatching {
                 if (nm.getNotificationChannel(LEGACY_CHANNEL_MINIMAL) != null) {
                     nm.deleteNotificationChannel(LEGACY_CHANNEL_MINIMAL)
                 }
             }
-            val silentCreated = runCatching {
-                val silentChannel = NotificationChannel(
-                    CHANNEL_SILENT_HIDDEN,
-                    context.getString(R.string.notif_channel_minimal_name),
-                    NotificationManager.IMPORTANCE_NONE
-                ).apply {
-                    description = context.getString(R.string.notif_channel_minimal_desc)
-                    setShowBadge(false)
-                    setSound(null, null)
-                    enableLights(false)
-                    enableVibration(false)
-                    lockscreenVisibility = Notification.VISIBILITY_SECRET
-                }
-                nm.createNotificationChannel(silentChannel)
-                true
-            }.getOrDefault(false)
-            if (!silentCreated) {
-                val fallbackChannel = NotificationChannel(
-                    CHANNEL_SILENT_HIDDEN,
-                    context.getString(R.string.notif_channel_minimal_name),
-                    NotificationManager.IMPORTANCE_MIN
-                ).apply {
-                    description = context.getString(R.string.notif_channel_minimal_desc)
-                    setShowBadge(false)
-                    setSound(null, null)
-                    enableLights(false)
-                    enableVibration(false)
-                    lockscreenVisibility = Notification.VISIBILITY_SECRET
-                }
-                nm.createNotificationChannel(fallbackChannel)
+            // Android's NotificationManagerService forcibly upgrades any non-user-blocked
+            // IMPORTANCE_NONE FGS channel to IMPORTANCE_LOW when startForeground() runs.
+            // Creating it at IMPORTANCE_MIN avoids false "hidden" UI readings before service start,
+            // while preserving user-disabled IMPORTANCE_NONE across upgrades.
+            val minimalChannel = NotificationChannel(
+                CHANNEL_SILENT_HIDDEN,
+                context.getString(R.string.notif_channel_minimal_name),
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = context.getString(R.string.notif_channel_minimal_desc)
+                setShowBadge(false)
+                setSound(null, null)
+                enableLights(false)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             val statusChannel = NotificationChannel(
                 CHANNEL_STATUS,
@@ -805,6 +798,7 @@ class SmartRotateService : Service() {
             ).apply {
                 description = context.getString(R.string.notif_channel_alert_desc)
             }
+            nm.createNotificationChannel(minimalChannel)
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(alertChannel)
             channelsInitialized = true
@@ -830,6 +824,7 @@ class SmartRotateService : Service() {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching {
                 nm.cancel(NOTIF_ID_STATUS)
+                nm.cancel(NOTIF_ID_RECOVERY)
                 nm.cancel(LEGACY_NOTIF_ID_SERVICE)
             }
         }
@@ -839,11 +834,17 @@ class SmartRotateService : Service() {
             runCatching {
                 nm.cancel(NOTIF_ID_STATUS)
                 nm.cancel(NOTIF_ID_SILENT)
+                nm.cancel(NOTIF_ID_RECOVERY)
                 nm.cancel(LEGACY_NOTIF_ID_SERVICE)
             }
         }
 
         fun postRecoveryNotification(context: Context) {
+            val container = (context.applicationContext as? RotateyesApplication)?.container
+            // Hard rule: when the user turns OFF notifications in Rotateyes, NEVER push recovery alerts.
+            if (container != null && !container.settings.value.statusNotificationEnabled) {
+                return
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
@@ -893,6 +894,7 @@ class SmartRotateService : Service() {
                 }
                 return false
             }
+            container.refreshSystemPowerSaveMode(reason = "start_from_foreground")
             if (!container.hasPermissionsToStartService()) {
                 if (showToastOnFailure) {
                     Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
@@ -902,6 +904,23 @@ class SmartRotateService : Service() {
             if (restoreOnly && !container.wantsFaceService()) return false
             if (!restoreOnly && context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true) {
                 return false
+            }
+            if (!restoreOnly) {
+                val powerState = container.effectivePowerSaveState.value
+                val willBePausedByPowerSave = powerState.isSystemPowerSaveMode &&
+                    container.settings.value.powerSaveModePolicy == dev.rotateyes.core.model.PowerSaveModePolicy.PAUSE_GLOBAL
+                if (willBePausedByPowerSave) {
+                    container.setServiceDesiredEnabled(true)
+                    if (showToastOnFailure) {
+                        Toast.makeText(
+                            context,
+                            "全局智能旋转已开启；系统省电模式下已暂停，退出省电后自动恢复",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    requestTileRefresh(context)
+                    return true
+                }
             }
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)
             return try {

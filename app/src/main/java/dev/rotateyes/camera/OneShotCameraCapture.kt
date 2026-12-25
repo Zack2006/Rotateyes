@@ -11,6 +11,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -150,18 +152,60 @@ internal fun estimateYPlaneLuma(
  */
 internal fun isHealthyEarlyStopLuma(luma: Float): Boolean = luma in 42f..220f
 
-/** Skip warm-up without materializing planes. Only the current image can end AE settling early. */
+/**
+ * Single-threaded fixed-capacity ring of `CaptureResult.SENSOR_TIMESTAMP` values whose hardware
+ * AE state was strictly `CONVERGED` or `LOCKED`. Allows exact timestamp matching against
+ * `Image.timestamp` so an earlier frame's AE result can NEVER prematurely authorize a newer image,
+ * while still letting legitimately dark-bedroom (`luma < 42`) or backlit (`luma > 220`) scenes
+ * stop on frame #2/#3 once hardware AE settles.
+ */
+internal class TimestampedAeTracker {
+    private val convergedTimestamps = LongArray(RING_SIZE)
+    private var writeIndex = 0
+    private var count = 0
+
+    fun recordResult(sensorTimestampNs: Long?, aeState: Int?) {
+        if (sensorTimestampNs == null || sensorTimestampNs <= 0L) return
+        if (aeState != CaptureResult.CONTROL_AE_STATE_CONVERGED &&
+            aeState != CaptureResult.CONTROL_AE_STATE_LOCKED
+        ) {
+            return
+        }
+        convergedTimestamps[writeIndex] = sensorTimestampNs
+        writeIndex = (writeIndex + 1) % RING_SIZE
+        if (count < RING_SIZE) count++
+    }
+
+    fun isConvergedForImage(imageTimestampNs: Long): Boolean {
+        if (imageTimestampNs <= 0L || count == 0) return false
+        for (i in 0 until count) {
+            if (convergedTimestamps[i] == imageTimestampNs) return true
+        }
+        return false
+    }
+
+    companion object {
+        private const val RING_SIZE = 8
+    }
+}
+
+/**
+ * Skip warm-up frame #1 without materializing planes. Starting at frame #2, stop early when either
+ * hardware AE explicitly converged for THIS exact image timestamp (fast dim/backlit stop) or the
+ * current image's 8x8 interior luma grid is already well-exposed, capped by [maxFrames]/[maxWaitMs].
+ */
 internal inline fun <T : Any> selectCapturePlanes(
     frameNumber: Int,
     elapsedMs: Long,
     maxFrames: Int,
     maxWaitMs: Long,
+    isAeConvergedForImage: Boolean = false,
     readPlanes: () -> T,
     sampleLuma: (T) -> Float
 ): T? {
     if (frameNumber < 2) return null
     val planes = readPlanes()
-    if (frameNumber >= maxFrames || elapsedMs >= maxWaitMs) return planes
+    if (frameNumber >= maxFrames || elapsedMs >= maxWaitMs || isAeConvergedForImage) return planes
     return if (isHealthyEarlyStopLuma(sampleLuma(planes))) planes else null
 }
 
@@ -518,6 +562,20 @@ class OneShotCameraCapture(context: Context) {
             // Don't count HAL startup as AE time.
             var frameCount = 0
             val sessionStartMs = SystemClock.elapsedRealtime()
+            val aeTracker = TimestampedAeTracker()
+            val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    if (frameResult.isCompleted) return
+                    aeTracker.recordResult(
+                        sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP),
+                        aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                    )
+                }
+            }
             reader.setOnImageAvailableListener({ r ->
                 // A concurrent ImageReader.close() invalidates even an already acquired Image.
                 synchronized(readerLock) {
@@ -530,6 +588,7 @@ class OneShotCameraCapture(context: Context) {
                                 elapsedMs = SystemClock.elapsedRealtime() - sessionStartMs,
                                 maxFrames = aeMaxFrames,
                                 maxWaitMs = aeMaxWaitMs,
+                                isAeConvergedForImage = aeTracker.isConvergedForImage(image.timestamp),
                                 readPlanes = { image.planes },
                                 sampleLuma = { candidate ->
                                     val y = candidate[0]
@@ -553,9 +612,9 @@ class OneShotCameraCapture(context: Context) {
                 }
             }, handler)
             currentCoroutineContext().ensureActive()
-            // Hardware AE remains enabled. A result callback can refer to an earlier exposure
-            // than acquireLatestImage(), so it must never authorize the next image.
-            session.setRepeatingRequest(request, null, handler)
+            // CaptureCallback and OnImageAvailableListener execute on the same single-threaded
+            // handler, and early-stop only honors exact CaptureResult.SENSOR_TIMESTAMP == image.timestamp.
+            session.setRepeatingRequest(request, captureCallback, handler)
             return frameResult.await().also { succeeded = true }
         } finally {
             closed = true

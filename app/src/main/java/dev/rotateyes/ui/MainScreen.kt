@@ -37,8 +37,6 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,6 +91,7 @@ import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
+import dev.rotateyes.core.model.PowerSaveModePolicy
 import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
@@ -120,24 +119,15 @@ fun RotateyesAppScaffold(
     onRequestAutoStart: () -> Unit,
     onRequestBackgroundPopup: () -> Unit,
     onHideMinimalNotification: () -> Unit,
+    onOpenAppNotificationSettings: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
-    val settings by container.settings.collectAsStateWithLifecycle()
     val readFailed by container.settingsRepository.readFailed.collectAsStateWithLifecycle()
     val tabState = rememberSaveableStateHolder()
-    val customRuleCount = settings.perAppRules.size
 
     val appsIcon: @Composable () -> Unit = {
-        BadgedBox(
-            badge = {
-                if (customRuleCount > 0) {
-                    Badge { Text(if (customRuleCount > 99) "99+" else customRuleCount.toString()) }
-                }
-            }
-        ) {
-            Icon(painter = painterResource(R.drawable.ic_nav_apps), contentDescription = null)
-        }
+        Icon(painter = painterResource(R.drawable.ic_nav_apps), contentDescription = null)
     }
 
     val tabContent: @Composable (Modifier) -> Unit = { contentModifier ->
@@ -156,6 +146,7 @@ fun RotateyesAppScaffold(
                 onRequestAutoStart = onRequestAutoStart,
                 onRequestBackgroundPopup = onRequestBackgroundPopup,
                 onHideMinimalNotification = onHideMinimalNotification,
+                onOpenAppNotificationSettings = onOpenAppNotificationSettings,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onOpenAppDetails = onOpenAppDetails
             )
@@ -334,13 +325,14 @@ private fun MasterControlCard(
 ) {
     // Isolate live FSM flows here so posture/probe updates never recompose the settings cards below.
     val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
+    val powerState by container.effectivePowerSaveState.collectAsStateWithLifecycle()
     val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
     val isYielded by container.stateMachine.isYieldedToSystem.collectAsStateWithLifecycle()
     val isPassThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
     val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
 
     val serviceReady = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
-    val isRunning = serviceReady && settings.serviceDesiredEnabled
+    val isRunning = serviceReady && powerState.effectiveSettings.serviceDesiredEnabled
     val switchEnabled = settings.serviceDesiredEnabled || canStart
     val displayProfile = displayGeometry.foldProfile
 
@@ -372,6 +364,7 @@ private fun MasterControlCard(
                     Text(
                         text = when {
                             isRunning -> "全局智能旋转已开启"
+                            powerState.isPausedByPowerSave -> "全局智能旋转（省电已暂停）"
                             settings.serviceDesiredEnabled -> "全局智能旋转待恢复"
                             else -> "全局智能旋转已关闭"
                         },
@@ -386,7 +379,11 @@ private fun MasterControlCard(
                     val screenPrefix = if (isFoldable) "${displayProfile.labelZh} · " else ""
                     Text(
                         text = when {
+                            isRunning && powerState.isDowngradedToEcoByPowerSave ->
+                                "${screenPrefix}${serviceState.labelZh} · $controlStatus · 省电临时 1档能效"
                             isRunning -> "${screenPrefix}${serviceState.labelZh} · $controlStatus"
+                            powerState.isPausedByPowerSave ->
+                                "退出系统省电模式后自动恢复（原设置：${settings.sensitivityProfile.labelZh}）"
                             settings.serviceDesiredEnabled -> "服务未运行，可关闭自动恢复或检查权限"
                             settings.hasFaceRules && canStart && serviceReady && accessibilityLive ->
                                 "仅在指定应用和屏幕上识别人脸"
@@ -460,11 +457,13 @@ private fun MainControlScreen(
     onRequestAutoStart: () -> Unit,
     onRequestBackgroundPopup: () -> Unit,
     onHideMinimalNotification: () -> Unit,
+    onOpenAppNotificationSettings: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
     val context = LocalContext.current
     val settings by container.settings.collectAsStateWithLifecycle()
+    val powerState by container.effectivePowerSaveState.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
 
     val displayGeometry = remember(LocalConfiguration.current) {
@@ -531,6 +530,7 @@ private fun MainControlScreen(
             ResponseCard(
                 profile = settings.sensitivityProfile,
                 pitchNudgeEnabled = settings.pitchNudgeEnabled,
+                isDowngradedToEcoByPowerSave = powerState.isDowngradedToEcoByPowerSave,
                 onSelectProfile = { container.saveSetting { setSensitivityProfile(it) } },
                 onToggleNudge = { container.saveSetting { setPitchNudgeEnabled(it) } }
             )
@@ -661,28 +661,51 @@ private fun MainControlScreen(
             }
 
             val missingNotifications = settings.statusNotificationEnabled && !permissions.notificationsGranted
+            val forcedSilentNotifVisible = !settings.statusNotificationEnabled && !permissions.minimalNotifChannelHidden
             SettingsGroup(
-                title = "后台运行与通知",
+                title = "省电联动、后台与通知",
                 summary = when {
                     missingNotifications -> "实时状态通知需要通知权限"
+                    forcedSilentNotifVisible -> "系统仍强制显示前台占位通知 · 点此彻底关闭"
                     permissions.hyperOsBackgroundPopupAllowed == false -> "自动恢复需允许后台弹出界面"
-                    settings.statusNotificationEnabled -> "实时状态通知已开启 · 自启动与省电设置"
-                    else -> "自启动、通知与最近任务"
+                    powerState.isPausedByPowerSave -> "系统省电模式生效中 · 已暂停全局识别"
+                    powerState.isDowngradedToEcoByPowerSave -> "系统省电模式生效中 · 已临时切至 1档能效"
+                    settings.statusNotificationEnabled -> "实时状态通知已开启 · 省电时${settings.powerSaveModePolicy.shortLabel}"
+                    else -> "省电时${settings.powerSaveModePolicy.shortLabel} · 自启动与通知"
                 },
-                needsAttention = missingNotifications
+                needsAttention = missingNotifications || forcedSilentNotifVisible
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = if (powerState.isSystemPowerSaveMode) "系统省电模式联动（当前省电模式已开启）" else "系统省电模式联动",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.selectableGroup()) {
+                    PowerSaveModePolicy.entries.forEach { policy ->
+                        PolicyOption(
+                            label = policy.labelZh,
+                            description = policy.descZh,
+                            selected = settings.powerSaveModePolicy == policy,
+                            onSelect = { container.saveSetting { setPowerSaveModePolicy(policy) } }
+                        )
+                    }
+                }
+
+                HorizontalDivider()
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingToggleRow(
                         title = "实时状态通知",
                         subtitle = when {
                             settings.statusNotificationEnabled && !permissions.notificationsGranted ->
                                 "请在下方开启通知权限"
                             settings.statusNotificationEnabled ->
-                                "在通知栏显示实时判定与快捷校准按钮"
+                                "在通知栏显示实时判定、快捷校准按钮及恢复提醒"
                             permissions.minimalNotifChannelHidden ->
-                                "已关闭，不在通知中心显示常驻通知"
+                                "已彻底关闭，不向通知中心推送任何通知"
                             else ->
-                                "当前系统强制显示后台占位通知，可点下方关闭该通道"
+                                "应用内已关闭推送；系统因曾授权通知权限仍会显示前台占位卡片"
                         },
                         checked = settings.statusNotificationEnabled,
                         onCheckedChange = { enabled ->
@@ -695,16 +718,43 @@ private fun MainControlScreen(
                             }
                         }
                     )
-                    if (!settings.statusNotificationEnabled && !permissions.minimalNotifChannelHidden) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                    if (forcedSilentNotifVisible) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.errorContainer
                         ) {
-                            OutlinedButton(
-                                onClick = onHideMinimalNotification,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("关闭系统占位通道", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = "为什么通知栏里还会弹出「Rotateyes 运行中」？",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = "Android 规定已获通知权限的相机前台服务必须展示系统通知，即使手动划掉，服务每次启动或恢复时系统都会重新弹出。关闭下方「后台服务占位」通道，或直接关闭本应用系统通知，即可永久消失且完全不影响后台运行。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = onHideMinimalNotification,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("关闭系统占位通道", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenAppNotificationSettings,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("彻底关闭本应用通知", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                             }
                         }
                     }
@@ -720,12 +770,28 @@ private fun MainControlScreen(
                 )
 
                 HorizontalDivider()
-                PermissionRow(
-                    title = if (settings.statusNotificationEnabled) "通知权限（实时状态必需）" else "通知权限（可选）",
-                    subtitle = "用于实时状态与服务恢复提醒",
-                    granted = permissions.notificationsGranted,
-                    onGrant = onRequestNotifications
-                )
+                if (settings.statusNotificationEnabled) {
+                    PermissionRow(
+                        title = "通知权限（实时状态必需）",
+                        subtitle = "用于实时状态通知与异常恢复提醒",
+                        granted = permissions.notificationsGranted,
+                        onGrant = onRequestNotifications
+                    )
+                } else if (permissions.notificationsGranted) {
+                    PermissionRow(
+                        title = "系统通知权限（已开启）",
+                        subtitle = "不需要通知栏提示时，可在系统设置中关闭且不影响服务运行",
+                        actionLabel = "去关闭",
+                        onGrant = onOpenAppNotificationSettings
+                    )
+                } else {
+                    PermissionRow(
+                        title = "系统通知权限（未开启 · 推荐）",
+                        subtitle = "未授权通知权限时，前台服务同样正常运行且通知栏零打扰",
+                        actionLabel = "去设置",
+                        onGrant = onOpenAppNotificationSettings
+                    )
+                }
 
                 PermissionRow(
                     title = "忽略电池优化（可选）",
@@ -913,6 +979,7 @@ private fun SettingsGroup(
 private fun ResponseCard(
     profile: SensitivityProfile,
     pitchNudgeEnabled: Boolean,
+    isDowngradedToEcoByPowerSave: Boolean,
     onSelectProfile: (SensitivityProfile) -> Unit,
     onToggleNudge: (Boolean) -> Unit
 ) {
@@ -957,6 +1024,19 @@ private fun ResponseCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (isDowngradedToEcoByPowerSave) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = "系统省电模式开启中：当前临时运行于 1档 · 极致能效，退出省电后自动恢复为 ${profile.labelZh}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
+            }
             HorizontalDivider()
             SettingToggleRow(
                 title = "顶一下校准",

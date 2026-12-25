@@ -29,6 +29,7 @@ enum class RecoveryAction {
  */
 enum class TileDisplayMode {
     ACTIVE,
+    PAUSED_POWER_SAVE,
     PAUSED_TAP_TO_RESUME,
     STOPPED
 }
@@ -74,9 +75,11 @@ object AutoRecoveryPolicy {
     fun resolveTileMode(
         isServiceActive: Boolean,
         settingsLoaded: Boolean,
-        serviceDesiredEnabled: Boolean
+        serviceDesiredEnabled: Boolean,
+        isPausedByPowerSave: Boolean = false
     ): TileDisplayMode = when {
         isServiceActive -> TileDisplayMode.ACTIVE
+        settingsLoaded && isPausedByPowerSave -> TileDisplayMode.PAUSED_POWER_SAVE
         settingsLoaded && serviceDesiredEnabled -> TileDisplayMode.PAUSED_TAP_TO_RESUME
         else -> TileDisplayMode.STOPPED
     }

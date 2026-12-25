@@ -139,7 +139,7 @@ class RotationStateMachine(
         val totalDelayMs: Long,
         val reason: TriggerReason,
         val nextContext: SettleContext,
-        val noFaceVisit: Long? = null
+        val retryVisit: Long? = null
     )
 
     private sealed class DecisionAction {
@@ -593,10 +593,16 @@ class RotationStateMachine(
                     }
                     if (!pendingUnlockRecheck) return@launch
                     val targetGravity = lastKnownGravity ?: unlockDeferProposedGravity
-                    pendingUnlockRecheck = false
                     unlockDeferDeadlineMs = 0L
                     unlockDeferProposedGravity = null
                     unlockDeferJob = null
+                    if (externalCameraBusy) {
+                        // Keep pendingUnlockRecheck armed so onExternalCameraBusyChanged(false)
+                        // runs UNLOCK_RECHECK once the camera is actually free, without clobbering
+                        // the camera-busy report or spawning retries during an active call/selfie.
+                        return@launch
+                    }
+                    pendingUnlockRecheck = false
                     val st = _state.value
                     if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED ||
                         st == ServiceState.PAUSED_SCREEN_OFF || st == ServiceState.CAPTURING ||
@@ -2077,14 +2083,18 @@ class RotationStateMachine(
             }
             val nudge = pendingNudge
             pendingNudge = null
-            // Face evidence can cross ordinary windows. A miss cannot authorize a fallback,
-            // dark backoff or retry in a different app. Re-evaluate newer motion there.
-            val staleMiss = startVisit != foregroundVisit && execResult.outcome is ProbeOutcome.NoFaceFound
-            if (!isDebug && (nudge != null || staleMiss)) {
+            // Face evidence can cross ordinary windows. Any non-match / uncertain / failed outcome
+            // from a previous app cannot authorize fallback yield, dark backoff, or retries here.
+            val staleUncertain = startVisit != foregroundVisit && execResult.outcome !is ProbeOutcome.FaceMatched
+            if (!isDebug && (nudge != null || staleUncertain)) {
                 execResult.debugRgbaBytes?.fill(0)
                 val pending = nudge ?: deferredSettledEvent
                 deferredSettledEvent = null
-                _state.value = ServiceState.IDLE_MONITORING
+                _state.value = if (pending == null && isDeviceMoving) {
+                    ServiceState.DEBOUNCING
+                } else {
+                    ServiceState.IDLE_MONITORING
+                }
                 if (pending != null) onMotionEvent(pending)
                 return@launch
             }
@@ -2367,7 +2377,7 @@ class RotationStateMachine(
     }
 
     private fun FollowUpPlan.isObsolete(): Boolean =
-        (noFaceVisit != null && noFaceVisit != foregroundVisit) ||
+        (retryVisit != null && retryVisit != foregroundVisit) ||
             (reason == TriggerReason.UNLOCK_RECHECK && !pendingUnlockRecheck)
 
     /** Cancel the timer as soon as its window or user preference no longer permits a retry. */
@@ -2429,7 +2439,7 @@ class RotationStateMachine(
             return FollowUpPlan(
                 totalDelayMs = delayMs,
                 reason = TriggerReason.POST_SETTLE_RETRY,
-                noFaceVisit = if (outcome is ProbeOutcome.NoFaceFound) foregroundVisit else null,
+                retryVisit = foregroundVisit,
                 nextContext = context.copy(
                     attempt = nextAttempt,
                     isConfirmation = false

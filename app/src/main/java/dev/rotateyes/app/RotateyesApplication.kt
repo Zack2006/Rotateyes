@@ -44,8 +44,10 @@ import dev.rotateyes.core.fsm.RotationStateMachine
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DeviceFormFactor
+import dev.rotateyes.core.model.EffectivePowerSaveState
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.AppScreenRules
+import dev.rotateyes.core.model.PowerSavePolicyResolver
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
@@ -93,6 +95,7 @@ class RotateyesApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        SmartRotateService.ensureNotificationChannels(this)
         container = AppContainer(this)
     }
 
@@ -111,6 +114,8 @@ class RotateyesApplication : Application() {
  * Also hosts:
  * - Zero-permission hardware form-factor detection ([currentDeviceFormFactor]) so standard slab
  *   phones automatically hide redundant inner/outer foldable controls;
+ * - Non-destructive system Battery Saver runtime overlay ([effectivePowerSaveState]) so persisted
+ *   user settings are never mutated or corrupted across reboots or deep power-saving kills;
  * - Zero-camera standalone per-app rule engine (with independent panel rules and semantic
  *   landscape-natural orientation mapping) that works even when the AI service is OFF.
  */
@@ -118,9 +123,22 @@ class AppContainer(private val appContext: Context) {
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+
     val settingsRepository = SettingsRepository(appContext)
     private val currentSettings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = currentSettings.asStateFlow()
+    private val _systemPowerSaveMode = MutableStateFlow(
+        runCatching { powerManager.isPowerSaveMode }.getOrDefault(false)
+    )
+    val systemPowerSaveMode: StateFlow<Boolean> = _systemPowerSaveMode.asStateFlow()
+    private val currentEffectivePowerSaveState = MutableStateFlow(
+        PowerSavePolicyResolver.resolve(currentSettings.value, _systemPowerSaveMode.value)
+    )
+    val effectivePowerSaveState: StateFlow<EffectivePowerSaveState> = currentEffectivePowerSaveState.asStateFlow()
+    private val currentEffectiveSettings = MutableStateFlow(currentEffectivePowerSaveState.value.effectiveSettings)
+    val effectiveSettings: StateFlow<AppSettings> = currentEffectiveSettings.asStateFlow()
     private val settingsLoaded = CompletableDeferred<Unit>()
     val hasLoadedSettings: Boolean get() = settingsLoaded.isCompleted
 
@@ -149,7 +167,7 @@ class AppContainer(private val appContext: Context) {
         canProbeDisplay = { profile ->
             val liveGeo = displayGeometryReader.read()
             liveGeo.foldProfile == profile &&
-                foreground.allowsAutomaticCapture(settings.value, profile) &&
+                foreground.allowsAutomaticCapture(effectiveSettings.value, profile) &&
                 powerManager.isInteractive && !keyguardManager.isKeyguardLocked &&
                 displayGeometryReader.defaultDisplay() != null && hasRotationPermission(liveGeo)
         }
@@ -241,9 +259,6 @@ class AppContainer(private val appContext: Context) {
             monitoringSession?.onResume?.invoke()
         }
     }
-
-    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-    private val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
 
     val stateMachine = RotationStateMachine(
         scope = appScope,
@@ -504,15 +519,15 @@ class AppContainer(private val appContext: Context) {
         when {
             !canOverlay && !canWrite -> recordRuleTrace(
                 RuleStatus.MISSING_PERMISSION,
-                "$lastForegroundPackage · 听重力传感器缺少悬浮窗与系统设置权限"
+                "$lastForegroundPackage · 依据重力传感器缺少悬浮窗与系统设置权限"
             )
             !canOverlay -> recordRuleTrace(
                 RuleStatus.MISSING_PERMISSION,
-                "$lastForegroundPackage · 听重力传感器缺少悬浮窗权限（仅尝试系统自动旋转）"
+                "$lastForegroundPackage · 依据重力传感器缺少悬浮窗权限（仅尝试系统自动旋转）"
             )
             else -> recordRuleTrace(
                 RuleStatus.GRAVITY,
-                "$lastForegroundPackage · 听重力传感器（悬浮窗四向强控）"
+                "$lastForegroundPackage · 依据重力传感器（悬浮窗四向强控）"
             )
         }
     }
@@ -524,7 +539,7 @@ class AppContainer(private val appContext: Context) {
         if (!overlayController.hasPermission()) {
             recordRuleTrace(
                 RuleStatus.MISSING_PERMISSION,
-                "$lastForegroundPackage · 听系统控制中心设置缺少悬浮窗权限（仅沿用原生）"
+                "$lastForegroundPackage · 依据系统控制中心缺少悬浮窗权限（仅沿用原生）"
             )
             return
         }
@@ -536,7 +551,7 @@ class AppContainer(private val appContext: Context) {
             }
             else -> "悬浮窗跟随控制中心"
         }
-        recordRuleTrace(RuleStatus.SYSTEM, "$lastForegroundPackage · 听系统控制中心设置（$modeDetail）")
+        recordRuleTrace(RuleStatus.SYSTEM, "$lastForegroundPackage · 依据系统控制中心（$modeDetail）")
     }
 
     private fun checkFixedRule(target: ScreenOrientation): Boolean {
@@ -596,9 +611,80 @@ class AppContainer(private val appContext: Context) {
         foregroundStartWaiter = null
     }
 
+    private fun registerPowerSaveModeReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) {
+                    refreshSystemPowerSaveMode(reason = "power_save_broadcast")
+                }
+            }
+        }
+        runCatching {
+            // ACTION_POWER_SAVE_MODE_CHANGED is an OS-protected system broadcast.
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        }
+    }
+
+    /**
+     * Re-reads live OS Battery Saver state and reconciles runtime effective settings without ever
+     * mutating persisted user preferences. Safe to call across reboots, deep-sleep kills, or rapid toggles.
+     */
+    fun refreshSystemPowerSaveMode(reason: String = "refresh"): Boolean {
+        val live = runCatching { powerManager.isPowerSaveMode }.getOrDefault(false)
+        if (live != _systemPowerSaveMode.value) {
+            _systemPowerSaveMode.value = live
+            recomputeEffectiveState(
+                reason = reason,
+                forceReapplyForeground = false,
+                allowBackgroundRecovery = true
+            )
+        }
+        return live
+    }
+
+    private fun recomputeEffectiveState(
+        reason: String,
+        forceReapplyForeground: Boolean,
+        allowBackgroundRecovery: Boolean
+    ) {
+        val prev = currentEffectivePowerSaveState.value
+        val next = PowerSavePolicyResolver.resolve(currentSettings.value, _systemPowerSaveMode.value)
+        currentEffectivePowerSaveState.value = next
+        currentEffectiveSettings.value = next.effectiveSettings
+        stateMachine.updateSettings(
+            next.effectiveSettings,
+            forceReapplyForeground = forceReapplyForeground,
+            restrictToFaceRules = !next.effectiveSettings.serviceDesiredEnabled
+        )
+        if (hasLoadedSettings) {
+            if (!wantsFaceService() && isServiceActive()) {
+                stopUnusedFaceService()
+            } else if (allowBackgroundRecovery &&
+                !prev.effectiveSettings.serviceDesiredEnabled &&
+                next.effectiveSettings.serviceDesiredEnabled &&
+                !isServiceActive() &&
+                wantsFaceService()
+            ) {
+                attemptAutoRecovery(reason = reason)
+            }
+        }
+        if (prev.isSystemPowerSaveMode != next.isSystemPowerSaveMode ||
+            prev.isPausedByPowerSave != next.isPausedByPowerSave ||
+            prev.isDowngradedToEcoByPowerSave != next.isDowngradedToEcoByPowerSave
+        ) {
+            SmartRotateService.requestTileRefresh(appContext)
+        }
+    }
+
     init {
         stateMachine.foregroundRuleProvider = ruleSession::overrideFor
         observeFixedSettings()
+        registerPowerSaveModeReceiver()
         appScope.launch {
             settingsRepository.settingsFlow.collect { rawSettings ->
                 val desired = desiredService.resolve(rawSettings.serviceDesiredEnabled)
@@ -606,6 +692,7 @@ class AppContainer(private val appContext: Context) {
                     else rawSettings.copy(serviceDesiredEnabled = desired)
                 val previous = settings.value
                 currentSettings.value = newSettings
+                _systemPowerSaveMode.value = runCatching { powerManager.isPowerSaveMode }.getOrDefault(false)
                 val engineChanged = previous.outerRotationEngine != newSettings.outerRotationEngine
                 if (engineChanged) endDiagnosticSession()
                 val active = isServiceActive()
@@ -628,12 +715,13 @@ class AppContainer(private val appContext: Context) {
                     recordCurrentRule()
                 }
                 if (active) syncActiveRotationController(newSettings.outerRotationEngine)
-                stateMachine.updateSettings(
-                    newSettings, forceReapplyForeground = engineChanged || foregroundChanged,
-                    restrictToFaceRules = !newSettings.serviceDesiredEnabled
+                recomputeEffectiveState(
+                    reason = "settings_updated",
+                    forceReapplyForeground = engineChanged || foregroundChanged,
+                    allowBackgroundRecovery = false
                 )
-                if (previous.hasFaceRules && !newSettings.hasFaceRules && !newSettings.serviceDesiredEnabled) {
-                    // Removing the last face rule must also retire an idle camera FGS.
+                if (!wantsFaceService() && isServiceActive()) {
+                    // Removing the last face rule or pausing under Battery Saver must retire an idle camera FGS.
                     stopUnusedFaceService()
                 }
                 if (!active && pkg.isNotEmpty() && (engineChanged || foregroundChanged)) {
@@ -691,8 +779,12 @@ class AppContainer(private val appContext: Context) {
         if (currentSettings.value.serviceDesiredEnabled != enabled) {
             endDiagnosticSession()
             currentSettings.value = currentSettings.value.copy(serviceDesiredEnabled = enabled)
-            // Update the camera gate synchronously. Never wait for a disk write to stop probes.
-            stateMachine.updateSettings(currentSettings.value, restrictToFaceRules = !enabled)
+            // Update the camera gate synchronously through the Battery Saver resolver.
+            recomputeEffectiveState(
+                reason = "user_toggle",
+                forceReapplyForeground = false,
+                allowBackgroundRecovery = false
+            )
         }
     }
 
@@ -713,7 +805,7 @@ class AppContainer(private val appContext: Context) {
     fun needsAutoRecoveryFastCheck(): Boolean =
         hasLoadedSettings && !isServiceActive() && wantsFaceService()
 
-    fun wantsFaceService(): Boolean = when (FaceServiceMode.forSettings(settings.value)) {
+    fun wantsFaceService(): Boolean = when (FaceServiceMode.forSettings(effectiveSettings.value)) {
         FaceServiceMode.GLOBAL -> true
         FaceServiceMode.RULES -> LauncherGuardAccessibilityService.isRunning.value
         FaceServiceMode.OFF -> false
@@ -746,9 +838,10 @@ class AppContainer(private val appContext: Context) {
 
     /**
      * Multi-path recovery invoked after BOOT_COMPLETED, MY_PACKAGE_REPLACED, AccessibilityService
-     * reconnect (e.g. after exiting HyperOS deep power saving), or unlock after reboot.
+     * reconnect (e.g. after exiting HyperOS deep power saving), Battery Saver exit, or unlock.
      */
     fun attemptAutoRecovery(reason: String): Boolean {
+        refreshSystemPowerSaveMode(reason = reason)
         if (!needsAutoRecoveryFastCheck()) return false
         val nowMs = SystemClock.elapsedRealtime()
         val liveAccessibility = LauncherGuardAccessibilityService.activeService()
@@ -769,9 +862,10 @@ class AppContainer(private val appContext: Context) {
         when (action) {
             RecoveryAction.NOOP -> return false
             RecoveryAction.WAIT_FOR_UNLOCK -> {
+                // Do not spam a "service paused" notification on the lockscreen before unlock
+                // auto-recovery gets its chance to restore silently.
                 recordRecoveryTrace("$reason → 屏幕未解锁，等待解锁后自动拉起")
                 registerUnlockRecoveryReceiver()
-                postRecoveryNotificationOnce()
                 return false
             }
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE -> {
@@ -897,19 +991,19 @@ class AppContainer(private val appContext: Context) {
                 else -> "应用固定方向 · 悬浮窗强控"
             }
             activeOv == EffectiveForegroundOverride.ForceSystemAutoRotate || standaloneGravity.value -> when {
-                canOverlay && canWrite -> "应用规则(听重力传感器) · 悬浮窗四向与系统强控"
-                canOverlay -> "应用规则(听重力传感器) · 悬浮窗四向强控"
-                canWrite -> "应用规则(听重力传感器) · 仅系统自动旋转（缺悬浮窗）"
+                canOverlay && canWrite -> "应用规则(依据重力传感器) · 悬浮窗四向与系统强控"
+                canOverlay -> "应用规则(依据重力传感器) · 悬浮窗四向强控"
+                canWrite -> "应用规则(依据重力传感器) · 仅系统自动旋转（缺悬浮窗）"
                 else -> "缺少方向控制权限"
             }
             activeOv == EffectiveForegroundOverride.ForceSystemControl || standaloneSystemControl.value -> when {
-                canOverlay -> "应用规则(听系统控制中心) · 悬浮窗强控"
-                else -> "应用规则(听系统控制中心) · 仅原生（缺悬浮窗）"
+                canOverlay -> "应用规则(依据系统控制中心) · 悬浮窗强控"
+                else -> "应用规则(依据系统控制中心) · 仅原生（缺悬浮窗）"
             }
             stateMachine.isExplicitFaceRuleActive -> when {
-                canOverlay && canWrite -> "应用规则(听 Rotateyes) · 悬浮窗与系统方向锁"
-                canOverlay -> "应用规则(听 Rotateyes) · 悬浮窗强控"
-                canWrite -> "应用规则(听 Rotateyes) · 系统方向锁（缺悬浮窗）"
+                canOverlay && canWrite -> "应用规则(依据 Rotateyes) · 悬浮窗与系统方向锁"
+                canOverlay -> "应用规则(依据 Rotateyes) · 悬浮窗强控"
+                canWrite -> "应用规则(依据 Rotateyes) · 系统方向锁（缺悬浮窗）"
                 else -> "缺少方向控制权限"
             }
             else -> {
@@ -1061,15 +1155,15 @@ class AppContainer(private val appContext: Context) {
             AppRotationRule.FOLLOW_ROTATEYES -> {
                 if (isServiceActive() && foreground.confirmed && hasPermissionsToStartService()) {
                     if (overlayController.hasPermission()) {
-                        recordRuleTrace(RuleStatus.ROTATEYES, "$pkg · 听 Rotateyes（悬浮窗强控）")
+                        recordRuleTrace(RuleStatus.ROTATEYES, "$pkg · 依据 Rotateyes（悬浮窗强控）")
                     } else {
                         recordRuleTrace(
                             RuleStatus.MISSING_PERMISSION,
-                            "$pkg · 听 Rotateyes 缺少悬浮窗权限（受限应用可能拒绝旋转）"
+                            "$pkg · 依据 Rotateyes 缺少悬浮窗权限（受限应用可能拒绝旋转）"
                         )
                     }
                 } else if (isServiceActive() && !foreground.confirmed && hasPermissionsToStartService()) {
-                    recordRuleTrace(RuleStatus.PENDING, "$pkg · 听 Rotateyes（等待前台窗口确认）")
+                    recordRuleTrace(RuleStatus.PENDING, "$pkg · 依据 Rotateyes（等待前台窗口确认）")
                 } else {
                     recordRuleTrace(RuleStatus.INACTIVE, "$pkg · 按应用识别未就绪，请检查相机、方向控制权限和服务状态")
                 }
@@ -1119,7 +1213,7 @@ class AppContainer(private val appContext: Context) {
         }
         if (controller == null) {
             val missingMsg = if (override == EffectiveForegroundOverride.ForceSystemControl) {
-                "$packageName · 听系统控制中心设置缺少悬浮窗权限"
+                "$packageName · 依据系统控制中心缺少悬浮窗权限"
             } else {
                 "$packageName · 独立规则跳过（缺少悬浮窗/系统设置权限）"
             }
@@ -1222,7 +1316,7 @@ class AppContainer(private val appContext: Context) {
         val controller = activeController ?: standaloneController ?: diagnosticController
             ?: getControllerForEngine(settings.value.outerRotationEngine).also { it.attach(currentDisplayOrientation()) }
         // In rules-only standby the service exists but owns no direction on this page.
-        val standby = !settings.value.serviceDesiredEnabled &&
+        val standby = !effectiveSettings.value.serviceDesiredEnabled &&
             stateMachine.activeForegroundOverride.value == EffectiveForegroundOverride.SystemNative
         if (standaloneController == null && (activeController == null || standby)) diagnosticController = controller
         controller.applyOrientation(target)

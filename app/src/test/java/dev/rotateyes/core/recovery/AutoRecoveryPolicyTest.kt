@@ -192,11 +192,21 @@ class AutoRecoveryPolicyTest {
             )
         )
         assertEquals(
+            TileDisplayMode.PAUSED_POWER_SAVE,
+            AutoRecoveryPolicy.resolveTileMode(
+                isServiceActive = false,
+                settingsLoaded = true,
+                serviceDesiredEnabled = false,
+                isPausedByPowerSave = true
+            )
+        )
+        assertEquals(
             TileDisplayMode.STOPPED,
             AutoRecoveryPolicy.resolveTileMode(
                 isServiceActive = false,
                 settingsLoaded = false,
-                serviceDesiredEnabled = true
+                serviceDesiredEnabled = true,
+                isPausedByPowerSave = true
             )
         )
     }

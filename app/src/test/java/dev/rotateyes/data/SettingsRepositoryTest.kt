@@ -141,6 +141,27 @@ class SettingsRepositoryTest {
         assertFalse(SettingsRepository(store).settingsFlow.first().serviceDesiredEnabled)
     }
 
+    @Test
+    fun powerSaveModePolicyDefaultsToSwitchToEcoAndPersistsCleanly() = runTest {
+        val store = Store()
+        val repository = SettingsRepository(store)
+        assertEquals(
+            dev.rotateyes.core.model.PowerSaveModePolicy.SWITCH_TO_ECO,
+            repository.settingsFlow.first().powerSaveModePolicy
+        )
+        for (policy in dev.rotateyes.core.model.PowerSaveModePolicy.entries) {
+            repository.setPowerSaveModePolicy(policy)
+            assertEquals(policy, SettingsRepository(store).settingsFlow.first().powerSaveModePolicy)
+        }
+        val malformed = SettingsRepository(
+            Store(preferencesOf(stringPreferencesKey("power_save_mode_policy_v1") to "INVALID"))
+        )
+        assertEquals(
+            dev.rotateyes.core.model.PowerSaveModePolicy.SWITCH_TO_ECO,
+            malformed.settingsFlow.first().powerSaveModePolicy
+        )
+    }
+
     private val baseKey = stringPreferencesKey("per_app_rules_v41")
     private val innerKey = stringPreferencesKey("per_app_inner_rules_v1")
     private val legacyKey = stringSetPreferencesKey("per_app_launch_only_v1")

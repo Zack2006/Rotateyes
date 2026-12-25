@@ -439,8 +439,8 @@ class DisplayGeometryTest {
         assertEquals("应用规则(横屏 0°)", fixed.controlLabel(ScreenOrientation.LANDSCAPE, true, true, true))
         assertEquals("应用规则(竖屏 0°)", fixed.controlLabel(ScreenOrientation.LANDSCAPE, false, false, false))
         assertEquals("系统接管", EffectiveForegroundOverride.None.controlLabel(ScreenOrientation.PORTRAIT, false, true, false))
-        assertEquals("听系统控制中心设置", EffectiveForegroundOverride.ForceSystemControl.shortLabelZh())
-        assertEquals("听重力传感器", EffectiveForegroundOverride.ForceSystemAutoRotate.shortLabelZh())
+        assertEquals("依据系统控制中心", EffectiveForegroundOverride.ForceSystemControl.shortLabelZh())
+        assertEquals("依据重力传感器", EffectiveForegroundOverride.ForceSystemAutoRotate.shortLabelZh())
     }
 
     @Test

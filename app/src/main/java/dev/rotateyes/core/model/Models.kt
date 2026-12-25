@@ -335,7 +335,7 @@ enum class CameraBusyPolicy(val labelZh: String, val descZh: String) {
 enum class FallbackPolicy(val labelZh: String, val descZh: String) {
     YIELD_TO_SYSTEM(
         labelZh = "交还系统（推荐）",
-        descZh = "暗光或无人脸时不干涉，听系统自身设置"
+        descZh = "暗光或无人脸时不干涉，依据系统自身设置"
     ),
     KEEP_CURRENT(
         labelZh = "保持当前方向",
@@ -344,6 +344,28 @@ enum class FallbackPolicy(val labelZh: String, val descZh: String) {
     FALLBACK_TO_GRAVITY(
         labelZh = "跟随重力旋转",
         descZh = "识别失败时按重力传感器方向旋转"
+    )
+}
+
+enum class PowerSaveModePolicy(
+    val labelZh: String,
+    val shortLabel: String,
+    val descZh: String
+) {
+    SWITCH_TO_ECO(
+        labelZh = "切到能效档（推荐）",
+        shortLabel = "切到能效档",
+        descZh = "系统省电模式开启时临时切至 1档 · 极致能效，退出后自动恢复原档位"
+    ),
+    PAUSE_GLOBAL(
+        labelZh = "暂停全局智能旋转",
+        shortLabel = "暂停全局识别",
+        descZh = "系统省电模式开启时暂停全局识别，退出后自动恢复；应用自定义规则不受影响"
+    ),
+    KEEP_UNCHANGED(
+        labelZh = "维持原样",
+        shortLabel = "维持原样",
+        descZh = "不随系统省电模式自动调整"
     )
 }
 
@@ -415,21 +437,21 @@ enum class AppRotationRule(
     ),
     FOLLOW_ROTATEYES(
         category = AppRuleCategory.FOLLOW,
-        labelZh = "听 Rotateyes",
-        shortLabel = "听 Rotateyes",
-        descZh = "按 Rotateyes 人脸识别结果强行旋转，覆盖应用自身限制（总开关关闭也可生效）"
+        labelZh = "依据 Rotateyes",
+        shortLabel = "依据 Rotateyes",
+        descZh = "依据 Rotateyes 人脸识别结果强行旋转，覆盖应用自身限制（总开关关闭也可生效）"
     ),
     SYSTEM_NATIVE(
         category = AppRuleCategory.FOLLOW,
-        labelZh = "听系统控制中心设置",
-        shortLabel = "听系统控制中心设置",
-        descZh = "按系统控制中心当前自动旋转或锁定状态强行执行，覆盖应用自身限制"
+        labelZh = "依据系统控制中心",
+        shortLabel = "依据系统控制中心",
+        descZh = "依据系统控制中心当前自动旋转或锁定状态强行执行，覆盖应用自身限制"
     ),
     SYSTEM_AUTO_ROTATE(
         category = AppRuleCategory.FOLLOW,
-        labelZh = "听重力传感器",
-        shortLabel = "听重力传感器",
-        descZh = "无视控制中心锁定，按重力传感器四向强行旋转，覆盖应用自身限制"
+        labelZh = "依据重力传感器",
+        shortLabel = "依据重力传感器",
+        descZh = "无视控制中心锁定，依据重力传感器四向强行旋转，覆盖应用自身限制"
     ),
     // Retain existing saved locks without exposing this as a new dynamic option.
     LOCK_CURRENT(
@@ -515,6 +537,7 @@ data class AppSettings(
     val outerLauncherPolicy: OuterLauncherRecentsPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
     val innerLauncherPolicy: InnerLauncherPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
     val sensitivityProfile: SensitivityProfile = SensitivityProfile.RESPONSIVE,
+    val powerSaveModePolicy: PowerSaveModePolicy = PowerSaveModePolicy.SWITCH_TO_ECO,
     val cameraBusyPolicy: CameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
     val perAppRules: Map<String, AppScreenRules> = emptyMap(),
@@ -542,6 +565,83 @@ data class AppSettings(
     // Compute once per settings snapshot. Camera use still requires a matching foreground rule.
     val hasFaceRules: Boolean = perAppRules.values.any {
         it.outer == AppRotationRule.FOLLOW_ROTATEYES || it.inner == AppRotationRule.FOLLOW_ROTATEYES
+    }
+
+    /**
+     * Derives a non-destructive runtime copy with updated effective global enablement and
+     * sensitivity profile, recomputing every profile-derived timing and threshold field so
+     * persisted user settings never need to be mutated or restored across reboots/kills.
+     */
+    fun withEffectiveRuntime(
+        effectiveGlobalEnabled: Boolean,
+        effectiveProfile: SensitivityProfile
+    ): AppSettings {
+        if (effectiveGlobalEnabled == serviceDesiredEnabled && effectiveProfile == sensitivityProfile) {
+            return this
+        }
+        return copy(
+            serviceDesiredEnabled = effectiveGlobalEnabled,
+            sensitivityProfile = effectiveProfile,
+            debounceMs = effectiveProfile.stillnessWindowMs,
+            cooldownMs = effectiveProfile.cooldownMs,
+            settleConfirmDelayMs = effectiveProfile.settleConfirmDelayMs,
+            settleRetryDelayMs = effectiveProfile.settleRetryDelayMs,
+            settleSecondRetryDelayMs = effectiveProfile.settleSecondRetryDelayMs,
+            postureShiftTriggerDeg = effectiveProfile.postureShiftTriggerDeg
+        )
+    }
+}
+
+/**
+ * Pure runtime derivation of system Battery Saver linkage on top of immutable persisted [AppSettings].
+ * Per-app custom rules are intentionally preserved across all modes to avoid unexpected side effects.
+ */
+data class EffectivePowerSaveState(
+    val effectiveSettings: AppSettings,
+    val isSystemPowerSaveMode: Boolean,
+    val isPausedByPowerSave: Boolean,
+    val isDowngradedToEcoByPowerSave: Boolean
+)
+
+object PowerSavePolicyResolver {
+    fun resolve(raw: AppSettings, isSystemPowerSaveMode: Boolean): EffectivePowerSaveState {
+        if (!isSystemPowerSaveMode) {
+            return EffectivePowerSaveState(
+                effectiveSettings = raw,
+                isSystemPowerSaveMode = false,
+                isPausedByPowerSave = false,
+                isDowngradedToEcoByPowerSave = false
+            )
+        }
+        return when (raw.powerSaveModePolicy) {
+            PowerSaveModePolicy.KEEP_UNCHANGED -> EffectivePowerSaveState(
+                effectiveSettings = raw,
+                isSystemPowerSaveMode = true,
+                isPausedByPowerSave = false,
+                isDowngradedToEcoByPowerSave = false
+            )
+            PowerSaveModePolicy.SWITCH_TO_ECO -> {
+                val downgraded = raw.sensitivityProfile != SensitivityProfile.POWER_SAVER
+                EffectivePowerSaveState(
+                    effectiveSettings = raw.withEffectiveRuntime(
+                        effectiveGlobalEnabled = raw.serviceDesiredEnabled,
+                        effectiveProfile = SensitivityProfile.POWER_SAVER
+                    ),
+                    isSystemPowerSaveMode = true,
+                    isPausedByPowerSave = false,
+                    isDowngradedToEcoByPowerSave = downgraded
+                )
+            }
+            PowerSaveModePolicy.PAUSE_GLOBAL -> EffectivePowerSaveState(
+                effectiveSettings = raw.withEffectiveRuntime(
+                    effectiveGlobalEnabled = false,
+                    effectiveProfile = raw.sensitivityProfile
+                ),
+                isSystemPowerSaveMode = true,
+                isPausedByPowerSave = raw.serviceDesiredEnabled,
+                isDowngradedToEcoByPowerSave = false
+            )
+        }
     }
 }
 

@@ -406,8 +406,8 @@ sealed class EffectiveForegroundOverride {
         LauncherWithdrawOverlayOnly -> "桌面/多任务连贯保护"
         LauncherNaturalLock -> "桌面防乱序(锁0°)"
         SystemNative -> "按应用待命"
-        ForceSystemControl -> "听系统控制中心设置"
-        ForceSystemAutoRotate -> "听重力传感器"
+        ForceSystemControl -> "依据系统控制中心"
+        ForceSystemAutoRotate -> "依据重力传感器"
         LockCurrent -> "应用规则(纯锁定)"
         is ForceFixed -> "应用规则(${orientation.shortLabelForDisplay(isNaturalLandscape)})"
     }

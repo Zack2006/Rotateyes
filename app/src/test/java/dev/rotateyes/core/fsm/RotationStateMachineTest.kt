@@ -4199,7 +4199,7 @@ class RotationStateMachineTest {
 
         fsm.onForegroundAppChanged("tv.danmaku.bili", false)
         assertEquals(EffectiveForegroundOverride.ForceSystemAutoRotate, fsm.activeForegroundOverride.value)
-        assertEquals("听重力传感器", fsm.activeForegroundOverride.value.shortLabelZh())
+        assertEquals("依据重力传感器", fsm.activeForegroundOverride.value.shortLabelZh())
         assertEquals(listOf("force-gravity"), actions)
 
         actions.clear()
@@ -5250,4 +5250,159 @@ class RotationStateMachineTest {
             fsm.stop()
         }
     }
+
+    @Test
+    fun unlockDeferralDoesNotFireOrClobberReportIntoSustainedExternalCameraBusy_andRecoversOnRelease() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        for (busyAtUnlock in listOf(true, false)) {
+            val pre = FakePreconditions()
+            val requests = mutableListOf<TriggerReason>()
+            val fsm = RotationStateMachine(
+                this,
+                { requests += it.reason; matched(upright) },
+                applier(),
+                pre,
+                { testScheduler.currentTime },
+                { upright }
+            )
+            fsm.updateSettings(AppSettings(recheckOnUnlock = true))
+            fsm.start(upright)
+            fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, upright)
+            advanceTimeBy(1_500)
+            assertEquals(listOf(TriggerReason.SERVICE_STARTED), requests)
+            assertTrue(fsm.lastReport.value?.outcome is ProbeOutcome.FaceMatched)
+            requests.clear()
+
+            fsm.onScreenOff()
+            if (busyAtUnlock) {
+                pre.cameraAvailable = false
+                fsm.onScreenUnlocked(deferIfMovingDelayMs = 220)
+            } else {
+                fsm.onScreenUnlocked(deferIfMovingDelayMs = 220)
+                advanceTimeBy(50)
+                pre.cameraAvailable = false
+                fsm.onExternalCameraBusyChanged(true, upright)
+            }
+            val reportDuringBusy = fsm.lastReport.value
+            advanceTimeBy(1_000)
+            assertTrue("busyAtUnlock=$busyAtUnlock should not launch probe", requests.isEmpty())
+            assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+            assertEquals(reportDuringBusy, fsm.lastReport.value)
+
+            pre.cameraAvailable = true
+            fsm.onExternalCameraBusyChanged(false, upright)
+            advanceTimeBy(5_000)
+            assertEquals(listOf(TriggerReason.UNLOCK_RECHECK), requests)
+            assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun staleAmbiguous180AndFailedCannotYieldOrRetryInNextApp() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val horizontal = ScreenOrientation.LANDSCAPE
+        val tilt = MotionEvent.Settled(horizontal, 32f, 32f, 5f, false, false, false, false)
+        val uncertainOutcomes = listOf(
+            ProbeOutcome.Ambiguous180(
+                bestOrientation = horizontal,
+                oppositeOrientation = ScreenOrientation.REVERSE_LANDSCAPE,
+                bestFusedScore = 0.82f,
+                oppositeFusedScore = 0.79f
+            ),
+            ProbeOutcome.InRollDeadzone(
+                candidateOrientation = horizontal,
+                detection = sampleFace(),
+                residualRollDeg = 44f,
+                rotatedWidth = 240,
+                rotatedHeight = 180,
+                cwRotateDeg = 0
+            ),
+            ProbeOutcome.Failed("transient"),
+            ProbeOutcome.Skipped("busy")
+        )
+        for (outcome in uncertainOutcomes) {
+            val requests = mutableListOf<TriggerReason>()
+            val actions = mutableListOf<String>()
+            val fsm = RotationStateMachine(
+                this,
+                {
+                    requests += it.reason
+                    delay(300)
+                    matched().copy(meanLuma = 80f, outcome = outcome)
+                },
+                applier({ actions += "rotate" }, { actions += "yield" }),
+                FakePreconditions(),
+                { testScheduler.currentTime }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.ULTRA_RESPONSIVE,
+                    fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                    cooldownMs = 400,
+                    settleRetryDelayMs = 900
+                )
+            )
+            fsm.start(upright)
+            fsm.onForegroundAppChanged("first", false)
+            fsm.onMotionEvent(tilt)
+            advanceTimeBy(100)
+            fsm.onForegroundAppChanged("second", false)
+            advanceTimeBy(5_000)
+            assertEquals("$outcome should not spawn cross-app retries", listOf(TriggerReason.POSTURE_SETTLED), requests)
+            assertTrue("$outcome from previous app should not yield", actions.isEmpty())
+            assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+            fsm.stop()
+        }
+
+        // Also verify already-scheduled POST_SETTLE_RETRY for Ambiguous180 / InRollDeadzone is cancelled on app switch.
+        for (retryOutcome in listOf(
+            ProbeOutcome.Ambiguous180(
+                bestOrientation = horizontal,
+                oppositeOrientation = ScreenOrientation.REVERSE_LANDSCAPE,
+                bestFusedScore = 0.82f,
+                oppositeFusedScore = 0.79f
+            ),
+            ProbeOutcome.InRollDeadzone(
+                candidateOrientation = horizontal,
+                detection = sampleFace(),
+                residualRollDeg = 44f,
+                rotatedWidth = 240,
+                rotatedHeight = 180,
+                cwRotateDeg = 0
+            )
+        )) {
+            val requests = mutableListOf<TriggerReason>()
+            val fsm = RotationStateMachine(
+                this,
+                {
+                    requests += it.reason
+                    matched().copy(meanLuma = 80f, outcome = retryOutcome)
+                },
+                applier(),
+                FakePreconditions(),
+                { testScheduler.currentTime }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.ULTRA_RESPONSIVE,
+                    fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+                    cooldownMs = 400,
+                    settleRetryDelayMs = 1_200
+                )
+            )
+            fsm.start(upright)
+            fsm.onForegroundAppChanged("first", false)
+            fsm.onMotionEvent(tilt)
+            advanceTimeBy(700) // inside RECHECKING wait window
+            assertEquals(ServiceState.RECHECKING, fsm.state.value)
+            fsm.onForegroundAppChanged("second", false)
+            assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+            fsm.onForegroundAppChanged("first", false)
+            advanceTimeBy(5_000)
+            assertEquals("$retryOutcome retry must not cross app visits", 1, requests.size)
+            fsm.stop()
+        }
+    }
 }
+

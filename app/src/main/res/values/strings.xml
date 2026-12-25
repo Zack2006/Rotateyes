@@ -1,12 +1,12 @@
 <resources>
     <string name="app_name">Rotateyes</string>
     <string name="tile_label">智能旋转</string>
-    <string name="notif_channel_minimal_name">后台静默保活（默认隐藏）</string>
-    <string name="notif_channel_minimal_desc">Android 前台相机服务静默占位通道，默认静默隐藏不打扰通知中心</string>
+    <string name="notif_channel_minimal_name">后台服务占位（可关闭）</string>
+    <string name="notif_channel_minimal_desc">Android 前台相机服务系统绑定通道；关闭此通道即可彻底隐藏通知栏卡片，不影响后台运行</string>
     <string name="notif_channel_status_name">实时状态与识别详情（可选）</string>
     <string name="notif_channel_status_desc">可选常驻通知，实时显示当前运行状态、激活前摄、四向判定与识别耗时</string>
     <string name="notif_channel_alert_name">服务恢复提醒</string>
-    <string name="notif_channel_alert_desc">当系统回收后台服务时提醒一键恢复</string>
+    <string name="notif_channel_alert_desc">仅在开启实时状态通知时，于后台恢复失败时提醒一键重启</string>
     <string name="accessibility_launcher_guard_label">Rotateyes 桌面防乱序感知</string>
     <string name="accessibility_launcher_guard_desc">通过窗口包名和类名匹配应用规则，仅在桌面或系统界面使用事件提示文字区分桌面与多任务。不读取视图树，不保存提示文字，不联网。</string>
 </resources>

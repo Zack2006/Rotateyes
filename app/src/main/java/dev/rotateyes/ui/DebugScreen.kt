@@ -105,6 +105,8 @@ fun DebugDiagnosticScreen(
     onRequestCamera: () -> Unit
 ) {
     val state by container.stateMachine.state.collectAsStateWithLifecycle()
+    val settings by container.settings.collectAsStateWithLifecycle()
+    val powerState by container.effectivePowerSaveState.collectAsStateWithLifecycle()
     val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
     val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
     val passThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
@@ -273,6 +275,25 @@ fun DebugDiagnosticScreen(
                         DiagnosticBlock(
                             label = "姿态传感器",
                             value = sensorDiag
+                        )
+                        val powerSummary = when {
+                            !powerState.isSystemPowerSaveMode ->
+                                "未开启系统省电 · 策略：${settings.powerSaveModePolicy.shortLabel}"
+                            powerState.isPausedByPowerSave ->
+                                "系统省电生效中 · 已暂停全局（原设置：${settings.sensitivityProfile.labelZh}）"
+                            powerState.isDowngradedToEcoByPowerSave ->
+                                "系统省电生效中 · 临时 1档 · 极致能效（原设置：${settings.sensitivityProfile.labelZh}）"
+                            else ->
+                                "系统省电生效中 · ${settings.powerSaveModePolicy.shortLabel}"
+                        }
+                        MetricLine(
+                            label = "省电联动",
+                            value = powerSummary,
+                            valueColor = if (powerState.isSystemPowerSaveMode) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
                         )
                     }
 

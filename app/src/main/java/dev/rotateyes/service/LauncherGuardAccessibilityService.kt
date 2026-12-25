@@ -73,6 +73,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         connectionJob = app.container.appScope.launch {
             app.container.awaitInitialSettings()
             if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
+                app.container.refreshSystemPowerSaveMode(reason = "accessibility_connected")
                 app.container.attemptAutoRecovery(reason = "accessibility_connected")
             }
         }

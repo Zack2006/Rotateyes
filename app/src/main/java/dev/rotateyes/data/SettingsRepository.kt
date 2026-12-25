@@ -22,6 +22,7 @@ import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
+import dev.rotateyes.core.model.PowerSaveModePolicy
 import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.SensitivityProfile
 import kotlinx.coroutines.delay
@@ -54,6 +55,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val OUTER_LAUNCHER_POLICY_V5 = stringPreferencesKey("outer_launcher_policy_v5")
         val INNER_LAUNCHER_POLICY_V5 = stringPreferencesKey("inner_launcher_policy_v5")
         val SENSITIVITY_PROFILE = stringPreferencesKey("sensitivity_profile_v4")
+        val POWER_SAVE_MODE_POLICY = stringPreferencesKey("power_save_mode_policy_v1")
         val CAMERA_BUSY_POLICY = stringPreferencesKey("camera_busy_policy_v4")
         val FALLBACK_POLICY_V4 = stringPreferencesKey("fallback_policy_v4")
         val PER_APP_RULES = stringPreferencesKey("per_app_rules_v41")
@@ -93,6 +95,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 outerLauncherPolicy = prefs.readEnum(Keys.OUTER_LAUNCHER_POLICY_V5, defaults.outerLauncherPolicy),
                 innerLauncherPolicy = prefs.readEnum(Keys.INNER_LAUNCHER_POLICY_V5, defaults.innerLauncherPolicy),
                 sensitivityProfile = readSensitivityProfile(prefs),
+                powerSaveModePolicy = prefs.readEnum(Keys.POWER_SAVE_MODE_POLICY, defaults.powerSaveModePolicy),
                 cameraBusyPolicy = prefs.readEnum(Keys.CAMERA_BUSY_POLICY, defaults.cameraBusyPolicy),
                 fallbackPolicy = prefs.readEnum(Keys.FALLBACK_POLICY_V4, defaults.fallbackPolicy),
                 perAppRules = prefs.readAppRules(),
@@ -136,6 +139,10 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setSensitivityProfile(profile: SensitivityProfile) {
         store.edit { it[Keys.SENSITIVITY_PROFILE] = profile.name }
+    }
+
+    suspend fun setPowerSaveModePolicy(policy: PowerSaveModePolicy) {
+        store.edit { it[Keys.POWER_SAVE_MODE_POLICY] = policy.name }
     }
 
     suspend fun setCameraBusyPolicy(policy: CameraBusyPolicy) {

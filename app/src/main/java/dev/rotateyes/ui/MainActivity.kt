@@ -170,6 +170,7 @@ class MainActivity : ComponentActivity() {
                     onRequestAutoStart = { openOemAutoStartSettings() },
                     onRequestBackgroundPopup = { openHyperOsBackgroundPopupSettings() },
                     onHideMinimalNotification = { openMinimalNotificationChannelSettings() },
+                    onOpenAppNotificationSettings = { openAppNotificationSettings() },
                     onRequestAccessibilityGuard = { openAccessibilitySettings() },
                     onOpenAppDetails = { openAppDetailsSettings() }
                 )
@@ -179,12 +180,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        container.refreshSystemPowerSaveMode(reason = "activity_resume")
         refreshPermissions()
         container.ensureInteractiveResumeIfNeeded()
         // The settings collector updates this task and the passive tile refreshes on bind.
         resumeJob = lifecycleScope.launch {
-            val loaded = container.awaitInitialSettings()
-            if (loaded.serviceDesiredEnabled &&
+            container.awaitInitialSettings()
+            container.refreshSystemPowerSaveMode(reason = "activity_resume_loaded")
+            val effectiveLoaded = container.effectiveSettings.value
+            if (effectiveLoaded.serviceDesiredEnabled &&
                 !container.isServiceActive() &&
                 !autoResumeAttemptedInSession &&
                 container.hasPermissionsToStartService()
@@ -192,10 +196,10 @@ class MainActivity : ComponentActivity() {
                 autoResumeAttemptedInSession = true
                 SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false, restoreOnly = true)
             }
-            // Saving a face rule from the visible editor lets Android grant the camera FGS
-            // once. Entering games then needs no activity launch, no focus change and no polling.
-            combine(container.settings, LauncherGuardAccessibilityService.isRunning) { settings, connected ->
-                settings.hasFaceRules && !settings.serviceDesiredEnabled && connected
+            // Saving a face rule or switching Battery Saver policy away from PAUSE_GLOBAL from the
+            // visible editor lets Android grant the camera FGS directly in foreground.
+            combine(container.effectiveSettings, LauncherGuardAccessibilityService.isRunning) { effective, connected ->
+                effective.serviceDesiredEnabled || (effective.hasFaceRules && connected)
             }.distinctUntilChanged().collect { ready ->
                 if (ready && !container.isServiceActive() && container.hasPermissionsToStartService()) {
                     SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false, restoreOnly = true)

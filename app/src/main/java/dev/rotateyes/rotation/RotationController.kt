@@ -65,7 +65,7 @@ interface RotationController {
 
     /**
      * Enforces gravity-sensor 4-way auto-rotation (`SCREEN_ORIENTATION_FULL_SENSOR` overlay +
-     * `ACCELEROMETER_ROTATION = 1`) for per-app "听重力传感器" rules while preserving the pre-control
+     * `ACCELEROMETER_ROTATION = 1`) for per-app "依据重力传感器" rules while preserving the pre-control
      * snapshot so leaving the app restores the previous state cleanly.
      */
     fun forceSystemAutoRotate() {}

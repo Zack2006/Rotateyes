@@ -37,8 +37,9 @@ class SmartRotateTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         listening = true
-        refreshTile()
         val container = (application as RotateyesApplication).container
+        container.refreshSystemPowerSaveMode(reason = "tile_listening")
+        refreshTile()
         settingsRefreshJob?.cancel()
         settingsRefreshJob = container.appScope.launch {
             if (!container.hasLoadedSettings) container.awaitSettings()
@@ -50,7 +51,7 @@ class SmartRotateTileService : TileService() {
             combine(
                 control,
                 fsm.state.map { container.isServiceActive() }.distinctUntilChanged(),
-                container.settings.map { it.serviceDesiredEnabled }.distinctUntilChanged()
+                container.effectivePowerSaveState
             ) { _, _, _ -> Unit }.collect {
                 if (listening) refreshTile()
             }
@@ -73,7 +74,10 @@ class SmartRotateTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val container = (application as RotateyesApplication).container
-        if (container.isServiceActive() && container.settings.value.serviceDesiredEnabled) {
+        container.refreshSystemPowerSaveMode(reason = "tile_click")
+        val powerState = container.effectivePowerSaveState.value
+        val effectiveGlobal = powerState.effectiveSettings.serviceDesiredEnabled
+        if (powerState.isPausedByPowerSave || (container.isServiceActive() && effectiveGlobal)) {
             SmartRotateService.stopByUser(this)
             qsTile?.let { tile ->
                 tile.state = Tile.STATE_INACTIVE
@@ -84,6 +88,19 @@ class SmartRotateTileService : TileService() {
         }
 
         val launchStart = Runnable {
+            if (container.hasLoadedSettings &&
+                powerState.isSystemPowerSaveMode &&
+                container.settings.value.powerSaveModePolicy == dev.rotateyes.core.model.PowerSaveModePolicy.PAUSE_GLOBAL
+            ) {
+                container.setServiceDesiredEnabled(true)
+                android.widget.Toast.makeText(
+                    this,
+                    "全局智能旋转已开启；系统省电模式下已暂停，退出省电后自动恢复",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+                refreshTile()
+                return@Runnable
+            }
             if (container.isServiceActive()) {
                 SmartRotateService.startFromForeground(this)
                 refreshTile()
@@ -106,22 +123,29 @@ class SmartRotateTileService : TileService() {
     private fun refreshTile() {
         val tile = qsTile ?: return
         val container = (application as RotateyesApplication).container
-        val active = container.isServiceActive() && container.settings.value.serviceDesiredEnabled
+        val powerState = container.effectivePowerSaveState.value
+        val effectiveGlobal = powerState.effectiveSettings.serviceDesiredEnabled
+        val active = container.isServiceActive() && effectiveGlobal
         val mode = AutoRecoveryPolicy.resolveTileMode(
             isServiceActive = active,
             settingsLoaded = container.hasLoadedSettings,
-            serviceDesiredEnabled = container.settings.value.serviceDesiredEnabled
+            serviceDesiredEnabled = effectiveGlobal,
+            isPausedByPowerSave = powerState.isPausedByPowerSave
         )
         val label = getString(R.string.tile_label)
         val state = if (mode == TileDisplayMode.ACTIVE) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         val fsm = container.stateMachine
         val subtitle = when (mode) {
-            TileDisplayMode.ACTIVE -> fsm.activeForegroundOverride.value.controlLabel(
-                fsm.currentOrientation.value,
-                container.currentDisplayGeometry().isNaturalLandscape,
-                fsm.isYieldedToSystem.value,
-                fsm.isGravityPassThroughActive.value
-            )
+            TileDisplayMode.ACTIVE -> {
+                val base = fsm.activeForegroundOverride.value.controlLabel(
+                    fsm.currentOrientation.value,
+                    container.currentDisplayGeometry().isNaturalLandscape,
+                    fsm.isYieldedToSystem.value,
+                    fsm.isGravityPassThroughActive.value
+                )
+                if (powerState.isDowngradedToEcoByPowerSave) "省电能效 · $base" else base
+            }
+            TileDisplayMode.PAUSED_POWER_SAVE -> "省电已暂停"
             TileDisplayMode.PAUSED_TAP_TO_RESUME -> "已暂停 · 点此恢复"
             TileDisplayMode.STOPPED -> if (container.isServiceActive()) "仅应用规则" else "已关闭"
         }

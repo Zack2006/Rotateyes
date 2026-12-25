@@ -166,7 +166,7 @@ class RuleAppIndexTest {
     @Test
     fun dynamicChoicesUseTheRequestedLabelsAndExplainRequirements() {
         assertEquals(
-            listOf("听系统控制中心设置", "听 Rotateyes", "听重力传感器"),
+            listOf("依据系统控制中心", "依据 Rotateyes", "依据重力传感器"),
             RuleSelection.dynamicChoices.map { it.shortLabel }
         )
         for (rule in RuleSelection.dynamicChoices) {
@@ -218,7 +218,7 @@ class RuleAppIndexTest {
     @Test
     fun listAndSearchShowBothScreensEvenWhenEqualOrOnlyOneIsConfigured() {
         val summary = AppScreenRules(right, AppRotationRule.FOLLOW_ROTATEYES).summary(true, inner)
-        assertEquals("外屏 固定右横屏 · 内屏 听 Rotateyes", summary)
+        assertEquals("外屏 固定右横屏 · 内屏 依据 Rotateyes", summary)
         assertEquals("外屏 固定右横屏 · 内屏 无配置", AppScreenRules(right, none).summary(true, inner))
         assertEquals("外屏 固定右横屏 · 内屏 固定右横屏", AppScreenRules(right).summary(true, outer))
         val index = RuleAppIndex(apps, setOf("org.video"), mapOf("org.video" to summary))
@@ -263,7 +263,7 @@ class RuleAppIndexTest {
     @Test
     fun recentResultDistinguishesFaceRotationFromInactive() {
         fun outcome(status: RuleStatus) = RecentRuleResult.from(RuleTrace("org.chess", status, ""), apps)?.outcome
-        assertEquals("听 Rotateyes", outcome(RuleStatus.ROTATEYES))
+        assertEquals("依据 Rotateyes", outcome(RuleStatus.ROTATEYES))
         assertEquals("按应用识别未就绪", outcome(RuleStatus.INACTIVE))
     }
 

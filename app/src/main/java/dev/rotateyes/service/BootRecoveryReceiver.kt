@@ -35,14 +35,18 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         container.appScope.launch {
             try {
                 withTimeoutOrNull(4_500L) {
-                    val saved = container.awaitSettings() ?: return@withTimeoutOrNull
-                    if ((!saved.serviceDesiredEnabled && !container.wantsFaceService()) || container.isServiceActive()) {
+                    container.awaitSettings() ?: return@withTimeoutOrNull
+                    container.refreshSystemPowerSaveMode(reason = action)
+                    if (!container.wantsFaceService() || container.isServiceActive()) {
                         return@withTimeoutOrNull
                     }
                     if (container.attemptAutoRecovery(reason = action)) {
                         // Retain process priority during promotion without waking every 200 ms.
                         withTimeoutOrNull(3_200L) {
-                            combine(container.stateMachine.state, container.settings) { _, _ ->
+                            combine(
+                                container.stateMachine.state,
+                                container.effectiveSettings
+                            ) { _, _ ->
                                 container.isServiceActive() || !container.wantsFaceService()
                             }.first { it }
                         }

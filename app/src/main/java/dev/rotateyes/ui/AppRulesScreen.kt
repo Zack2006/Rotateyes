@@ -199,8 +199,8 @@ fun AppRulesScreen(
                                     !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
                                     !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
                                     needsOverlayForRules -> "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略规则"
-                                    needsGravityPermission -> "大屏/内屏听重力传感器建议允许修改系统设置"
-                                    else -> "「听 Rotateyes」需要相机权限"
+                                    needsGravityPermission -> "大屏/内屏依据重力传感器建议允许修改系统设置"
+                                    else -> "「依据 Rotateyes」需要相机权限"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error

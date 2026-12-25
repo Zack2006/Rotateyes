@@ -188,8 +188,16 @@ class CameraCaptureTest {
     fun earlyCaptureChecksEachCandidateIncludingAfterABrightWarmupFrame() {
         var reads = 0
         var samples = 0
-        fun select(index: Int, luma: Float, elapsed: Long = index * 33L) =
-            selectCapturePlanes(index, elapsed, 5, 260L, { reads++; luma }, { samples++; it })
+        fun select(index: Int, luma: Float, elapsed: Long = index * 33L, aeConverged: Boolean = false) =
+            selectCapturePlanes(
+                frameNumber = index,
+                elapsedMs = elapsed,
+                maxFrames = 5,
+                maxWaitMs = 260L,
+                isAeConvergedForImage = aeConverged,
+                readPlanes = { reads++; luma },
+                sampleLuma = { samples++; it }
+            )
 
         assertNull(select(1, 128f))
         assertEquals(0, reads)
@@ -204,8 +212,47 @@ class CameraCaptureTest {
         for (healthy in listOf(42f, 128f, 220f)) assertEquals(healthy, select(2, healthy))
         assertNull(select(2, 255f, 259L))
         assertEquals(255f, select(2, 255f, 260L))
-        assertNull(select(1, 128f, 300L))
+        assertNull(select(1, 128f, 300L, aeConverged = true))
         assertEquals(7, samples)
+
+        // Dim bedroom (<42) or bright backlit (>220) stops immediately on frame #2 once exact-timestamp AE converged.
+        assertEquals(14f, select(2, 14f, 66L, aeConverged = true))
+        assertEquals(245f, select(2, 245f, 66L, aeConverged = true))
+        assertEquals(7, samples)
+    }
+
+    @Test
+    fun timestampedAeTrackerOnlyHonorsExactConvergedOrLockedFrameTimestamps() {
+        val tracker = TimestampedAeTracker()
+        assertFalse(tracker.isConvergedForImage(1000L))
+        assertFalse(tracker.isConvergedForImage(0L))
+
+        // Non-converged states (SEARCHING, FLASH_REQUIRED, INACTIVE, null) must NEVER authorize early stop.
+        tracker.recordResult(1000L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_SEARCHING)
+        tracker.recordResult(1001L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+        tracker.recordResult(1002L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_PRECAPTURE)
+        tracker.recordResult(1003L, null)
+        tracker.recordResult(null, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED)
+        assertFalse(tracker.isConvergedForImage(1000L))
+        assertFalse(tracker.isConvergedForImage(1001L))
+        assertFalse(tracker.isConvergedForImage(1002L))
+        assertFalse(tracker.isConvergedForImage(1003L))
+
+        // Exact CONVERGED / LOCKED timestamp matches ONLY its own image timestamp (immune to cross-frame race).
+        tracker.recordResult(2000L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED)
+        tracker.recordResult(3000L, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_LOCKED)
+        assertTrue(tracker.isConvergedForImage(2000L))
+        assertTrue(tracker.isConvergedForImage(3000L))
+        assertFalse(tracker.isConvergedForImage(2001L))
+        assertFalse(tracker.isConvergedForImage(4000L))
+
+        // Ring evicts oldest entries cleanly after 8 converged timestamps.
+        for (i in 1..8) {
+            tracker.recordResult(10_000L + i, android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED)
+        }
+        assertFalse(tracker.isConvergedForImage(2000L))
+        assertTrue(tracker.isConvergedForImage(10_001L))
+        assertTrue(tracker.isConvergedForImage(10_008L))
     }
 
     @Test
