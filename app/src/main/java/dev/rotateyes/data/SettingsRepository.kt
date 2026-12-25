@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.rotateyes.core.display.PerAppRuleCodec
 import dev.rotateyes.core.model.AppRotationRule
@@ -57,6 +58,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val FALLBACK_POLICY_V4 = stringPreferencesKey("fallback_policy_v4")
         val LAUNCHER_ROTATION_POLICY = stringPreferencesKey("launcher_rotation_policy_v41")
         val PER_APP_RULES = stringPreferencesKey("per_app_rules_v41")
+        val PER_APP_LAUNCH_ONLY = stringSetPreferencesKey("per_app_launch_only_v1")
         val GRAVITY_ALIGNED_PASS_THROUGH = booleanPreferencesKey("gravity_aligned_pass_through_v6")
         val ALLOW_REVERSE_PORTRAIT = booleanPreferencesKey("allow_reverse_portrait")
         val RECHECK_ON_UNLOCK = booleanPreferencesKey("recheck_on_unlock")
@@ -97,6 +99,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 launcherRotationPolicy = prefs.readEnum(Keys.LAUNCHER_ROTATION_POLICY, defaults.launcherRotationPolicy),
                 perAppRules = rules,
                 perAppRuleScopes = scopes,
+                perAppLaunchOnly = prefs.read(Keys.PER_APP_LAUNCH_ONLY)?.intersect(rules.keys).orEmpty(),
                 gravityAlignedPassThroughEnabled = prefs.read(Keys.GRAVITY_ALIGNED_PASS_THROUGH)
                     ?: defaults.gravityAlignedPassThroughEnabled,
                 allowReversePortrait = prefs.read(Keys.ALLOW_REVERSE_PORTRAIT) ?: defaults.allowReversePortrait,
@@ -163,8 +166,10 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
     suspend fun setPerAppRule(
         packageName: String,
         rule: AppRotationRule,
-        scope: RuleScreenScope = RuleScreenScope.BOTH
+        scope: RuleScreenScope = RuleScreenScope.BOTH,
+        launchOnly: Boolean = false
     ) {
+        require(PerAppRuleCodec.validKey(packageName))
         store.edit { prefs ->
             val (existingRules, existingScopes) = PerAppRuleCodec.decodeWithScopes(prefs.read(Keys.PER_APP_RULES))
             val rulesMap = existingRules.toMutableMap()
@@ -180,6 +185,17 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                     scopesMap[packageName] = scope
                 }
             }
+            // Keep the v41 format intact and commit duration with the rule and screen scope.
+            // Drop stale flags before adding a new rule so it never inherits an orphaned option.
+            val launchPackages = prefs.read(Keys.PER_APP_LAUNCH_ONLY).orEmpty()
+                .filterTo(mutableSetOf()) { it in existingRules }
+            if (launchOnly && rule != AppRotationRule.DEFAULT) {
+                launchPackages.add(packageName)
+            } else {
+                launchPackages.remove(packageName)
+            }
+            if (launchPackages.isEmpty()) prefs.remove(Keys.PER_APP_LAUNCH_ONLY)
+            else prefs[Keys.PER_APP_LAUNCH_ONLY] = launchPackages
             prefs[Keys.PER_APP_RULES] = PerAppRuleCodec.encodeWithScopes(rulesMap, scopesMap)
         }
     }
@@ -187,6 +203,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
     suspend fun clearAllPerAppRules() {
         store.edit { prefs ->
             prefs[Keys.PER_APP_RULES] = ""
+            prefs.remove(Keys.PER_APP_LAUNCH_ONLY)
         }
     }
 

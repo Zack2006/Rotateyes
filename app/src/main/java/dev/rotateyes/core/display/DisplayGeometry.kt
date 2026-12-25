@@ -201,10 +201,25 @@ object LauncherGuardPolicy {
         LauncherRotationPolicy.ALLOW_FOLLOW_FACE -> false
     }
 
+    internal fun isRecentsClass(lower: String): Boolean =
+        lower.contains("recents") || lower.contains("overview") ||
+            lower.contains("taskstack") || lower.contains("taskview")
+
+    internal fun isRecentsHint(lower: String): Boolean =
+        lower.contains("最近任务") || lower.contains("多任务") ||
+            lower.contains("recents") || lower.contains("overview")
+
+    private val permissionPackages = setOf(
+        "com.android.permissioncontroller", "com.google.android.permissioncontroller",
+        "com.lbe.security.miui"
+    )
+    private val gameToolPackages = setOf(
+        "com.miui.securitycenter", "com.miui.gamebooster", "com.miui.securityadd"
+    )
+
     /**
-     * Classifies an Android Accessibility window event into [WindowCategory.HOME_DESKTOP],
-     * [WindowCategory.RECENTS_OVERVIEW], [WindowCategory.NORMAL_APP], or [WindowCategory.IGNORE]
-     * using ONLY package name, class name, and optional system announcement text (zero view-tree access).
+     * Classify by package, class and optional launcher/SystemUI announcement only.
+     * Preserve the exact package spelling for rule lookup (e.g. mixed-case game IDs).
      */
     fun classifyWindow(
         packageName: String?,
@@ -213,75 +228,57 @@ object LauncherGuardPolicy {
         eventHintText: String? = null
     ): WindowCategory {
         val pkg = packageName?.trim().orEmpty()
-        if (pkg.isEmpty()) return WindowCategory.IGNORE
-        val cls = className?.trim().orEmpty()
-        val clsLower = cls.lowercase()
-        val pkgLower = pkg.lowercase()
-        val hintLower = eventHintText?.trim().orEmpty().lowercase()
+        if (pkg.isEmpty() || pkg == "android") return WindowCategory.IGNORE
+        val cls = className?.trim().orEmpty().lowercase()
+        val simple = cls.substringAfterLast('.')
+        val lower = pkg.lowercase()
 
-        // Ignore our own invisible trampoline and IMEs/keyboards
-        if (cls.contains("ForegroundTrampolineActivity")) return WindowCategory.IGNORE
-        if (clsLower.contains("inputmethod") ||
-            clsLower.contains("softinput") ||
-            pkgLower.contains("inputmethod") ||
-            pkgLower.contains(".ime") ||
-            pkgLower.contains("gboard") ||
-            pkgLower.contains("sogou.input") ||
-            pkgLower.contains("baidu.input") ||
-            pkgLower.contains("iflytek.input")
-        ) {
-            return WindowCategory.IGNORE
-        }
+        // Package-wide substring checks such as ".ime" and "volume" used to
+        // swallow unrelated game IDs and real activities (e.g. VolumeActivity).
+        if (simple == "foregroundtrampolineactivity" ||
+            cls.startsWith("android.inputmethodservice.") ||
+            simple == "softinputwindow" || simple.endsWith("inputmethodservice") ||
+            lower.contains(".inputmethod.") || lower.endsWith(".inputmethod") ||
+            lower.endsWith(".ime") || lower.contains(".ime.") ||
+            lower.contains("sogou.input") || lower.contains("baidu.input") ||
+            lower.contains("iflytek.input") || lower.endsWith(".gboard") ||
+            simple.startsWith("toast") && !simple.endsWith("activity") ||
+            simple.contains("volumedialog") || simple.contains("volumepanel")
+        ) return WindowCategory.IGNORE
 
-        val isExplicitRecentsClass = clsLower.contains("recents") ||
-            clsLower.contains("overview") ||
-            clsLower.contains("taskstack") ||
-            clsLower.contains("taskview")
-        val isRecentsHintText = hintLower.contains("最近任务") ||
-            hintLower.contains("多任务") ||
-            hintLower.contains("recents") ||
-            hintLower.contains("overview")
+        if (pkg in permissionPackages && (!simple.endsWith("activity") ||
+                simple.contains("grantpermission") || simple.contains("requestpermission") ||
+                simple.contains("permissiondialog"))
+        ) return WindowCategory.IGNORE
 
-        // 1. Default system Home launcher (on HyperOS/MIUI `com.miui.home` hosts BOTH Home and Recents)
-        if (pkg in homePackages) {
-            if (clsLower.contains("toast") || clsLower.contains("volume")) {
-                return WindowCategory.IGNORE
-            }
-            if (isExplicitRecentsClass || isRecentsHintText) {
+        // HyperOS Game Turbo opens sidebars, floating toolboxes, and transparent
+        // overlay activities during gameplay. Keep full Security/Game Center activities.
+        if (pkg in gameToolPackages && (!simple.endsWith("activity") ||
+                simple.contains("float") || simple.contains("overlay") ||
+                simple.contains("sidebar") || simple.contains("toolbox") ||
+                simple.contains("gamebox") || simple.contains("transparent") ||
+                simple.contains("dialog") || simple.contains("grantpermission"))
+        ) return WindowCategory.IGNORE
+
+        val systemUi = pkg == "com.android.systemui"
+        if (systemUi || pkg in homePackages) {
+            if (systemUi && (cls.contains("notificationshade") || cls.contains("statusbar") ||
+                    cls.contains("keyguard") || cls.contains("quicksettings"))
+            ) return WindowCategory.IGNORE
+            if (isRecentsClass(cls) || isRecentsHint(eventHintText.orEmpty().lowercase())) {
                 return WindowCategory.RECENTS_OVERVIEW
             }
-            return WindowCategory.HOME_DESKTOP
+            return if (systemUi) WindowCategory.IGNORE else WindowCategory.HOME_DESKTOP
         }
 
-        // 2. SystemUI: ignore status bar / notification shade / quick settings, EXCEPT Recents / Overview
-        if (pkg == "com.android.systemui") {
-            return if (isExplicitRecentsClass || isRecentsHintText) {
-                WindowCategory.RECENTS_OVERVIEW
-            } else {
-                WindowCategory.IGNORE
-            }
-        }
+        // An app may legitimately name its own page OverviewActivity. Only OEM
+        // launcher/Quickstep components can be standalone system task switchers.
+        if ((lower.startsWith("com.android.") || lower.startsWith("com.miui.") ||
+                lower.endsWith(".quickstep") || lower.endsWith(".launcher") ||
+                lower.endsWith(".recents")) && isRecentsClass(simple)
+        ) return WindowCategory.RECENTS_OVERVIEW
 
-        // 3. Explicit OEM standalone Recents / Overview activities outside default Home package
-        if (clsLower.contains("recentsactivity") ||
-            clsLower.contains("recentsview") ||
-            clsLower.contains("fallbackrecents") ||
-            clsLower.contains("overviewactivity") ||
-            clsLower.contains("taskstackview")
-        ) {
-            return WindowCategory.RECENTS_OVERVIEW
-        }
-
-        // 4. Ignore transient overlays, volume sliders, toasts, and framework chooser dialogs
-        if (clsLower.contains("toast") ||
-            clsLower.contains("volume") ||
-            clsLower.contains("popupwindow") ||
-            pkg == "android" ||
-            pkg == "com.android.permissioncontroller"
-        ) {
-            return WindowCategory.IGNORE
-        }
-
+        if (cls.contains("popupwindow")) return WindowCategory.IGNORE
         return WindowCategory.NORMAL_APP
     }
 
@@ -400,8 +397,8 @@ sealed class EffectiveForegroundOverride {
         None -> ""
         LauncherWithdrawOverlayOnly -> "桌面/多任务连贯保护"
         LauncherNaturalLock -> "桌面防乱序(锁0°)"
-        SystemNative -> "应用白名单(听系统)"
-        ForceSystemAutoRotate -> "应用规则(听陀螺仪)"
+        SystemNative -> "听系统控制中心设置"
+        ForceSystemAutoRotate -> "听陀螺仪"
         LockCurrent -> "应用规则(纯锁定)"
         is ForceFixed -> "应用规则(${orientation.shortLabelForDisplay(isNaturalLandscape)})"
     }
@@ -415,6 +412,9 @@ sealed class EffectiveForegroundOverride {
  * - `package=RULE_NAME@OUTER_ONLY` or `package=RULE_NAME@INNER_ONLY` when scope-restricted
  */
 object PerAppRuleCodec {
+    internal fun validKey(pkg: String): Boolean =
+        pkg.isNotBlank() && pkg.none { it.isWhitespace() || it == '=' || it == '@' }
+
     fun encode(rules: Map<String, AppRotationRule>): String =
         encodeWithScopes(rules, emptyMap())
 
@@ -424,7 +424,7 @@ object PerAppRuleCodec {
     ): String {
         if (rules.isEmpty()) return ""
         return rules.entries
-            .filter { it.key.isNotBlank() && it.value != AppRotationRule.DEFAULT }
+            .filter { validKey(it.key) && it.value != AppRotationRule.DEFAULT }
             .sortedBy { it.key }
             .joinToString("\n") { (pkg, rule) ->
                 val scope = scopes[pkg] ?: RuleScreenScope.BOTH
@@ -457,7 +457,7 @@ object PerAppRuleCodec {
                 val name = rhs.substring(atIdx + 1).trim()
                 RuleScreenScope.entries.firstOrNull { it.name == name } ?: continue
             }
-            if (pkg.isNotEmpty() && rule != AppRotationRule.DEFAULT) {
+            if (validKey(pkg) && rule != AppRotationRule.DEFAULT) {
                 rules[pkg] = rule
                 if (scope != RuleScreenScope.BOTH) {
                     scopes[pkg] = scope

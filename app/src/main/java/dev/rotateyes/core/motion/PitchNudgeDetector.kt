@@ -113,8 +113,10 @@ class PitchNudgeDetector {
         ugy: Float,
         cfg: PitchNudgeConfig
     ): PitchNudgeDetection? {
-        if (!wxDegPerSec.isFinite() || !wyDegPerSec.isFinite() || !wzDegPerSec.isFinite()) return null
-        if (dtSec <= 0f || dtSec > MAX_DT_SEC) {
+        if (!cfg.enabled || !wxDegPerSec.isFinite() || !wyDegPerSec.isFinite() ||
+            !wzDegPerSec.isFinite() || !ugx.isFinite() || !ugy.isFinite() ||
+            !dtSec.isFinite() || dtSec <= 0f || dtSec > MAX_DT_SEC
+        ) {
             reset()
             return null
         }
@@ -122,7 +124,9 @@ class PitchNudgeDetector {
         val absWx = abs(wxDegPerSec)
         val absWy = abs(wyDegPerSec)
         val absWz = abs(wzDegPerSec)
-        val totalSpeed = sqrt(wxDegPerSec * wxDegPerSec + wyDegPerSec * wyDegPerSec + wzDegPerSec * wzDegPerSec)
+        // Most samples are idle or mid-impulse. Only compute the full speed on a settle check.
+        fun isCalm() = sqrt(wxDegPerSec * wxDegPerSec + wyDegPerSec * wyDegPerSec +
+            wzDegPerSec * wzDegPerSec) <= SETTLE_CALM_SPEED_DEG_PER_SEC
 
         when (phase) {
             Phase.IDLE -> {
@@ -179,7 +183,7 @@ class PitchNudgeDetector {
                     }
 
                     // If already calm (flick-and-hold came to rest right away), fire immediately!
-                    if (totalSpeed <= SETTLE_CALM_SPEED_DEG_PER_SEC) {
+                    if (isCalm()) {
                         return emitDetection(timestampMs, offAxis, purity)
                     }
                     // Otherwise wait briefly (<= 240ms) for the quick return swing to settle so the
@@ -211,7 +215,7 @@ class PitchNudgeDetector {
                         reset()
                         return null
                     }
-                    if (totalSpeed <= SETTLE_CALM_SPEED_DEG_PER_SEC) {
+                    if (isCalm()) {
                         return emitDetection(timestampMs, offAxisNow, purity)
                     }
                     phase = Phase.WAITING_SETTLE
@@ -236,7 +240,7 @@ class PitchNudgeDetector {
                     return null
                 }
                 val settleElapsedMs = timestampMs - settleStartMs
-                if (totalSpeed <= SETTLE_CALM_SPEED_DEG_PER_SEC || settleElapsedMs >= MAX_SETTLE_WAIT_MS) {
+                if (isCalm() || settleElapsedMs >= MAX_SETTLE_WAIT_MS) {
                     val offAxis = hypot(offOtherDeg, offZDeg)
                     val purity = forwardAngleDeg / (forwardAngleDeg + offAxis).coerceAtLeast(1e-3f)
                     return emitDetection(timestampMs, offAxis, purity)

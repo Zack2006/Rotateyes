@@ -17,20 +17,9 @@ import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.ScreenOrientation
 
 /**
- * Force-lock rotation controller backed by a 0x0 transparent, non-focusable, non-touchable
- * TYPE_APPLICATION_OVERLAY view whose [WindowManager.LayoutParams.screenOrientation] overrides
- * even portrait-locked apps on phones / cover screens.
- *
- * Critical Android 12L–17 / Foldable (e.g. Xiaomi 18 Fold HyperOS 4.0) & Zero-Flash adaptations:
- * 1. **Large-Screen Auto-Bridge (`sw >= 600dp` / unfolded inner screen)**:
- *    Android 12L–17 enables `ignore-orientation-request` on large displays (`sw >= 600dp`),
- *    causing WindowManager to discard `TYPE_APPLICATION_OVERLAY` orientation requests.
- *    Whenever the active screen is large/unfolded and [systemSettingsFallback] has `WRITE_SETTINGS`
- *    permission, this controller automatically withdraws the overlay and delegates cleanly to
- *    [systemSettingsFallback] (`USER_ROTATION`).
- * 2. On small screens keep USER_ROTATION synchronized when allowed. Drop the window on
- *    Home/Recents or native pass-through without restoring the snapshot prematurely.
- * 3. Use a display-bound window context on API 30+ and map natural-landscape directions.
+ * Use a touch-through transparent window for explicit app rules, including on a foldable.
+ * Also maintain USER_ROTATION when permitted. Some devices ignore window orientation
+ * requests, so the caller verifies Display.rotation independently of the layout params.
  */
 class OverlayRotationController(
     private val context: Context,
@@ -78,6 +67,9 @@ class OverlayRotationController(
     override fun applyForceFixedOrientation(orientation: ScreenOrientation) =
         applyTarget(orientation, forceFixed = true)
 
+    fun matchesFixedRequest(activityOrientation: Int): Boolean =
+        overlayView?.isAttachedToWindow == true && layoutParams?.screenOrientation == activityOrientation
+
     @Volatile
     var lastOverlayStatus: String = "未挂载"
         private set
@@ -85,9 +77,6 @@ class OverlayRotationController(
     private fun applyTarget(orientation: ScreenOrientation, forceFixed: Boolean) {
         val geometry = displayGeometryReader.read()
         val canWrite = systemSettingsFallback.hasPermission()
-        // Explicit per-app ForceFixed rules ALWAYS pair the 1x1 invisible overlay (when permitted)
-        // with USER_ROTATION — even on unfolded large screens — so games declaring sensorLandscape
-        // and apps declaring portrait obey reliably while still honoring large-screen USER_ROTATION.
         val useOverlay = hasPermission() &&
             (forceFixed || (!geometry.isLargeScreen &&
                 (geometry.foldProfile != DisplayFoldProfile.INNER_UNFOLDED || !canWrite) &&
@@ -100,23 +89,30 @@ class OverlayRotationController(
                 systemSettingsFallback.applyOrientation(orientation)
             }
         }
-        if (useOverlay) showOverlay(geometry.toActivityOrientation(orientation), reassert = forceFixed)
-        else removeOverlayOnly()
+        if (useOverlay) {
+            showOverlay(
+                geometry.toActivityOrientation(orientation),
+                reassert = forceFixed && geometry.currentOrientation != orientation
+            )
+        } else {
+            removeOverlayOnly()
+        }
     }
 
     private fun showOverlay(target: Int, reassert: Boolean = false) = runOnMain {
         val view = overlayView
         val params = layoutParams
         val wm = activeWindowManager
-        if (view == null || params == null || wm == null || !view.isAttachedToWindow) {
+        // Two updateViewLayout calls within one frame can be coalesced by ViewRootImpl.
+        // On confirmed disagreement with an identical request, rebuild the window token
+        // instead. The fixed-rule guard bounds these retries and cancels on app switch.
+        if (view == null || params == null || wm == null || !view.isAttachedToWindow ||
+            (reassert && params.screenOrientation == target)
+        ) {
             removeOverlayOnMain()
             attachOverlayOnMain(target)
-        } else if (reassert || params.screenOrientation != target) {
+        } else if (params.screenOrientation != target) {
             runCatching {
-                if (reassert) {
-                    params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    wm.updateViewLayout(view, params)
-                }
                 params.screenOrientation = target
                 wm.updateViewLayout(view, params)
                 lastOverlayStatus = "悬浮窗已更新(ori=$target)"
@@ -143,7 +139,7 @@ class OverlayRotationController(
         ) {
             removeOverlayOnly()
         } else {
-            showOverlay(geometry.toActivityOrientation(desiredOrientation), reassert = true)
+            showOverlay(geometry.toActivityOrientation(desiredOrientation))
         }
     }
 
@@ -240,40 +236,37 @@ class OverlayRotationController(
             gravity = android.view.Gravity.TOP or android.view.Gravity.START
             x = 0
             y = 0
-            alpha = 0f
+            // Keep pixels transparent via the empty translucent View. Avoid an alpha-zero
+            // surface being culled as hidden by vendor compositors.
+            alpha = 0.01f
             screenOrientation = targetActivityOrientation
         }
 
     private fun attachOverlayOnMain(targetActivityOrientation: Int) {
-        val (winCtx, wm) = resolveDisplayWindowManager()
-        val params = buildOverlayParams(targetActivityOrientation)
-        val attached = runCatching {
-            val view = View(winCtx)
+        val (windowContext, manager) = resolveDisplayWindowManager()
+        fun attach(owner: Context, wm: WindowManager) {
+            val params = buildOverlayParams(targetActivityOrientation)
+            val view = View(owner).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            }
             wm.addView(view, params)
-            activeWindowContext = winCtx
+            activeWindowContext = owner
             activeWindowManager = wm
             overlayView = view
             layoutParams = params
-            lastOverlayStatus = "悬浮窗已挂载(ori=$targetActivityOrientation)"
-            true
-        }.getOrElse { firstErr ->
-            android.util.Log.w("OverlayRotation", "Display-bound addView failed, trying fallback WM", firstErr)
-            false
+            lastOverlayStatus = "悬浮窗已请求 (ori=$targetActivityOrientation)"
         }
-        if (!attached) {
-            val fallbackWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val fallbackParams = buildOverlayParams(targetActivityOrientation)
-            runCatching {
-                val view = View(context)
-                fallbackWm.addView(view, fallbackParams)
-                activeWindowContext = context
-                activeWindowManager = fallbackWm
-                overlayView = view
-                layoutParams = fallbackParams
-                lastOverlayStatus = "悬浮窗已回退挂载(ori=$targetActivityOrientation)"
-            }.onFailure { err ->
-                android.util.Log.e("OverlayRotation", "Fallback addView failed", err)
-                lastOverlayStatus = "悬浮窗挂载失败(${err.javaClass.simpleName})"
+        try {
+            attach(windowContext, manager)
+        } catch (first: RuntimeException) {
+            // A failing default WindowManager cannot be its own fallback.
+            try {
+                if (windowContext === context) throw first
+                attach(context, context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+            } catch (failure: RuntimeException) {
+                lastOverlayStatus = "悬浮窗挂载失败 (${failure.javaClass.simpleName})"
+                android.util.Log.w("OverlayRotation", lastOverlayStatus, failure)
             }
         }
     }
@@ -311,6 +304,7 @@ class OverlayRotationController(
         activeWindowManager = null
         activeWindowContext = null
         if (view != null && wm != null) {
+            lastOverlayStatus = "未挂载"
             runCatching { wm.removeViewImmediate(view) }
         }
     }

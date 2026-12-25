@@ -21,4 +21,31 @@ class GravityMonitorClockTest {
         assertEquals(50_000L, GravityMonitor.resolveSampleTimestampMs(0L, 50_000L))
         assertEquals(50_000L, GravityMonitor.resolveSampleTimestampMs(-100L, 50_000L))
     }
+
+    @Test
+    fun oneInvalidTimestampCannotStrandAStreamOnBoottime() {
+        val clock = SensorSampleClock()
+        val wall = 28_812_345L
+        assertEquals(true, clock.advance(12_345_000_000L, wall))
+        assertEquals(true, clock.advance(0L, wall + 50))
+        assertEquals(12_395L, clock.timeMs)
+        assertEquals(true, clock.advance(12_445_000_000L, wall + 100))
+        assertEquals(12_445L, clock.timeMs)
+        assertEquals(false, clock.advance(12_445_000_000L, wall + 120))
+        assertEquals(false, clock.advance(12_420_000_000L, wall + 130))
+        assertEquals(true, clock.advance(12_495_000_000L, wall + 135))
+        assertEquals(12_495L, clock.timeMs)
+    }
+
+    @Test
+    fun fallbackFirstAndRestartBothAcceptTheNextValidHardwareSample() {
+        val clock = SensorSampleClock()
+        assertEquals(true, clock.advance(0L, 30_000L))
+        assertEquals(true, clock.advance(0L, 30_050L))
+        assertEquals(true, clock.advance(200_000_000L, 30_100L))
+        assertEquals(30_100L, clock.timeMs)
+        clock.reset()
+        assertEquals(true, clock.advance(100_000_000L, 32_100L))
+        assertEquals(100L, clock.timeMs)
+    }
 }

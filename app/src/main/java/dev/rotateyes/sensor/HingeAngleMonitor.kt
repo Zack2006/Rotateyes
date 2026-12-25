@@ -59,7 +59,9 @@ class HingeAngleMonitor(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || event.sensor.type != Sensor.TYPE_HINGE_ANGLE) {
+        if (!registered || Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            event.sensor.type != Sensor.TYPE_HINGE_ANGLE
+        ) {
             return
         }
         val angle = event.values.firstOrNull() ?: return

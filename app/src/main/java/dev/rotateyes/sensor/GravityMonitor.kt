@@ -63,10 +63,9 @@ class GravityMonitor(
     private var hasRotationSensorRegistered = false
     private var startedAtWallMs = 0L
 
-    // Per-sensor hardware timestamps (ms on Sensor Hub clock, NEVER mixed with elapsedRealtime!)
-    private var lastGravitySensorMs = 0L
-    private var lastQuatSensorMs = 0L
-    private var lastGyroSensorMs = 0L
+    private val gravityClock = SensorSampleClock()
+    private val quatClock = SensorSampleClock()
+    private val gyroClock = SensorSampleClock()
 
     // Low-pass filter state when falling back to raw accelerometer
     private var filteredX = 0f
@@ -115,9 +114,9 @@ class GravityMonitor(
         lastGyroX = 0f
         lastGyroY = 0f
         lastGyroZ = 0f
-        lastGravitySensorMs = 0L
-        lastQuatSensorMs = 0L
-        lastGyroSensorMs = 0L
+        gravityClock.reset()
+        quatClock.reset()
+        gyroClock.reset()
         lastQuatWallMs = 0L
         lastGyroWallMs = 0L
         lastFeedMs = 0L
@@ -136,18 +135,23 @@ class GravityMonitor(
     }
 
     private fun register(sensor: Sensor?, periodUs: Int): Boolean =
-        sensor != null && sensorManager.registerListener(this, sensor, periodUs)
+        sensor != null && try {
+            sensorManager.registerListener(this, sensor, periodUs)
+        } catch (_: RuntimeException) {
+            // Some vendor HALs reject optional sensors. Keep gravity and its fallback usable.
+            false
+        }
 
     fun stop() {
         if (!isRegistered) return
-        sensorManager.unregisterListener(this)
         isRegistered = false
+        runCatching { sensorManager.unregisterListener(this) }
         hasRotationSensorRegistered = false
         hasQuat = false
         hasGyro = false
-        lastGravitySensorMs = 0L
-        lastQuatSensorMs = 0L
-        lastGyroSensorMs = 0L
+        gravityClock.reset()
+        quatClock.reset()
+        gyroClock.reset()
         lastQuatWallMs = 0L
         lastGyroWallMs = 0L
         lastSensorEventAtMs = 0L
@@ -170,7 +174,7 @@ class GravityMonitor(
     }
 
     /**
-     * Re-registers sensors seamlessly when the user switches between Tier 1 POWER_SAVER (10 Hz)
+     * Re-registers sensors seamlessly when the user switches between Tier 1 POWER_SAVER (12.5 Hz)
      * and standard tiers (20 Hz) while monitoring is active.
      */
     fun syncSensorCadence(lowPower: Boolean) {
@@ -208,17 +212,15 @@ class GravityMonitor(
         //   startedAtWallMs because many OEM Sensor Hubs run on CLOCK_MONOTONIC which lags behind
         //   CLOCK_BOOTTIME after deep sleep!
         val wallNowMs = SystemClock.elapsedRealtime()
-        val sampleMs = resolveSampleTimestampMs(event.timestamp, wallNowMs)
-
         when (event.sensor.type) {
             Sensor.TYPE_GRAVITY -> {
-                if (usingRawAccel || (lastGravitySensorMs != 0L && sampleMs <= lastGravitySensorMs)) return
+                if (usingRawAccel || !gravityClock.advance(event.timestamp, wallNowMs)) return
                 lastGx = event.values[0]
                 lastGy = event.values[1]
                 lastGz = event.values[2]
             }
             Sensor.TYPE_ACCELEROMETER -> {
-                if (!usingRawAccel || (lastGravitySensorMs != 0L && sampleMs <= lastGravitySensorMs)) return
+                if (!usingRawAccel || !gravityClock.advance(event.timestamp, wallNowMs)) return
                 if (!hasFilterInit) {
                     filteredX = event.values[0]
                     filteredY = event.values[1]
@@ -236,7 +238,7 @@ class GravityMonitor(
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
-                if (lastQuatSensorMs != 0L && sampleMs <= lastQuatSensorMs) return
+                if (!quatClock.advance(event.timestamp, wallNowMs)) return
                 SensorManager.getQuaternionFromVector(quatBuf, event.values)
                 val qx = quatBuf[1]
                 val qy = quatBuf[2]
@@ -253,18 +255,16 @@ class GravityMonitor(
                     lastQx = qx
                     lastQy = qy
                     lastQz = qz
-                    lastQuatSensorMs = sampleMs
                     lastQuatWallMs = wallNowMs
                     hasQuat = true
                 }
                 return
             }
             Sensor.TYPE_GYROSCOPE -> {
-                if (lastGyroSensorMs != 0L && sampleMs <= lastGyroSensorMs) return
+                if (!gyroClock.advance(event.timestamp, wallNowMs)) return
                 lastGyroX = event.values[0]
                 lastGyroY = event.values[1]
                 lastGyroZ = event.values[2]
-                lastGyroSensorMs = sampleMs
                 lastGyroWallMs = wallNowMs
                 hasGyro = true
                 return
@@ -276,7 +276,7 @@ class GravityMonitor(
         // must not mask a dead gravity stream or integrate a stale non-zero angular rate.
         val magnitudeSquared = lastGx * lastGx + lastGy * lastGy + lastGz * lastGz
         if (!magnitudeSquared.isFinite() || magnitudeSquared < 1e-6f) return
-        lastGravitySensorMs = sampleMs
+        val sampleMs = gravityClock.timeMs
         lastSensorEventAtMs = wallNowMs
         if (hasQuat && (wallNowMs - lastQuatWallMs) > QUAT_MAX_AGE_MS) hasQuat = false
         if (hasGyro && (wallNowMs - lastGyroWallMs) > GYRO_MAX_AGE_MS) hasGyro = false
@@ -309,7 +309,7 @@ class GravityMonitor(
             return
         }
 
-        // Use the gravity stream as the clock (20 Hz normal / 10 Hz power-saver), allowing for scheduling jitter.
+        // Use the gravity stream as the clock (20 Hz normal / 12.5 Hz power-saver), allowing for scheduling jitter.
         val minFeedIntervalMs = if (activeLowPowerCadence) LOW_POWER_MIN_FEED_INTERVAL_MS else MIN_FEED_INTERVAL_MS
         if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < minFeedIntervalMs) {
             return
@@ -356,5 +356,40 @@ class GravityMonitor(
 
         internal fun resolveSampleTimestampMs(eventTimestampNs: Long, wallFallbackMs: Long): Long =
             if (eventTimestampNs > 0L) eventTimestampNs / 1_000_000L else wallFallbackMs
+    }
+}
+
+/**
+ * One monotonic timeline per sensor. A single missing HAL timestamp must not jump the
+ * timeline by the device's entire deep-sleep history and reject all later hardware events.
+ * Across clock-source changes only the elapsed interval between deliveries is meaningful.
+ */
+internal class SensorSampleClock {
+    var timeMs: Long = 0L
+        private set
+    private var previousRawMs = -1L
+    private var previousWallMs = 0L
+    private var usingHardware = false
+
+    fun reset() {
+        timeMs = 0L
+        previousRawMs = -1L
+    }
+
+    fun advance(timestampNs: Long, wallMs: Long): Boolean {
+        val hardware = timestampNs > 0L
+        val raw = GravityMonitor.resolveSampleTimestampMs(timestampNs, wallMs)
+        if (previousRawMs < 0L) {
+            timeMs = raw
+        } else if (hardware != usingHardware) {
+            timeMs += (wallMs - previousWallMs).coerceAtLeast(1L)
+        } else {
+            if (raw <= previousRawMs) return false
+            timeMs += raw - previousRawMs
+        }
+        usingHardware = hardware
+        previousRawMs = raw
+        previousWallMs = wallMs
+        return true
     }
 }

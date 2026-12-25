@@ -131,4 +131,21 @@ class SystemSettingsRotationControllerTest {
         ctrl.applyForceFixedOrientation(LANDSCAPE)
         assertEquals(listOf("rotation=0", "rotation=1"), store.writes)
     }
+
+    @Test fun confirmedDisplaySuccessRearmsOnePulseForLaterGameTakeover() {
+        var actual = LANDSCAPE
+        val ctrl = SystemSettingsRotationController(store) { actual }
+        repeat(100) {
+            ctrl.onDisplayObserved(actual)
+            ctrl.applyForceFixedOrientation(REVERSE_LANDSCAPE)
+        }
+        assertEquals(listOf("rotation=1", "rotation=3"), store.writes)
+        store.writes.clear()
+        actual = REVERSE_LANDSCAPE
+        ctrl.onDisplayObserved(actual)
+        assertTrue(store.writes.isEmpty())
+        actual = LANDSCAPE
+        repeat(100) { ctrl.applyForceFixedOrientation(REVERSE_LANDSCAPE) }
+        assertEquals(listOf("rotation=1", "rotation=3"), store.writes)
+    }
 }

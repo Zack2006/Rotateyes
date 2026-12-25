@@ -112,9 +112,11 @@ class MotionSettlementTracker(
         val qy: Float,
         val qz: Float,
         val qw: Float,
-        val hasQuaternion: Boolean,
-        val pitchDeg: Float
-    )
+        val hasQuaternion: Boolean
+    ) {
+        // Pitch is only reported at settlement, never needed while filtering live samples.
+        val pitchDeg: Float get() = (asin(ugz.toDouble()) * 180.0 / PI).toFloat()
+    }
 
     private var smoothedPose: SmoothedPose? = null
     private var prevTimestampMs: Long = 0L
@@ -335,13 +337,20 @@ class MotionSettlementTracker(
                 integratedYawDeg += stepYawDeg
                 quietIntegratedYawDeg += stepYawDeg
             }
+        } else {
+            // A lost gyro stream cannot complete a gesture that began before the gap.
+            pitchNudgeDetector.reset()
         }
 
         val poseStepAngleDeg = angularDistance3DDeg(prev, next)
         val poseSpeedDegPerSec = poseStepAngleDeg / dtSec
-        val poseDeltaFromAnchor = angularDistance3DDeg(anchor, next)
+        val poseDeltaFromAnchor = if (anchor === prev) poseStepAngleDeg else angularDistance3DDeg(anchor, next)
         val poseRawDeltaFromAnchor = angularDistance3DDeg(anchor, rawNorm)
-        val poseDriftFromQuietStart = angularDistance3DDeg(qStart, next)
+        val poseDriftFromQuietStart = when {
+            qStart === anchor -> poseDeltaFromAnchor
+            qStart === prev -> poseStepAngleDeg
+            else -> angularDistance3DDeg(qStart, next)
+        }
 
         val speedDegPerSec = max(poseSpeedDegPerSec, gyroSpeedDegPerSec)
         val deltaFromAnchor = max(poseDeltaFromAnchor, abs(integratedYawDeg))
@@ -483,7 +492,6 @@ class MotionSettlementTracker(
         val ugx = sample.gx / gMag
         val ugy = sample.gy / gMag
         val ugz = (sample.gz / gMag).coerceIn(-1f, 1f)
-        val pitchDeg = (asin(ugz.toDouble()) * 180.0 / PI).toFloat()
 
         var qx = 0f
         var qy = 0f
@@ -514,8 +522,7 @@ class MotionSettlementTracker(
             qy = qy,
             qz = qz,
             qw = qw,
-            hasQuaternion = hasQ,
-            pitchDeg = pitchDeg
+            hasQuaternion = hasQ
         )
     }
 
@@ -531,7 +538,6 @@ class MotionSettlementTracker(
         val ugx = gx / gMag
         val ugy = gy / gMag
         val ugz = (gz / gMag).coerceIn(-1f, 1f)
-        val pitchDeg = (asin(ugz.toDouble()) * 180.0 / PI).toFloat()
 
         var qx = raw.qx
         var qy = raw.qy
@@ -561,8 +567,7 @@ class MotionSettlementTracker(
             qy = qy,
             qz = qz,
             qw = qw,
-            hasQuaternion = hasQ,
-            pitchDeg = pitchDeg
+            hasQuaternion = hasQ
         )
     }
 

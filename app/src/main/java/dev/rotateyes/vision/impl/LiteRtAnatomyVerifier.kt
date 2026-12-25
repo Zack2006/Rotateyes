@@ -56,7 +56,15 @@ class LiteRtAnatomyVerifier(
 
     // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode.
     private class ImageInput(size: Int) {
-        val staging = FloatArray(size * size * 3)
+        private val staging = FloatArray(size * size * 3)
+        private var dirty = false
+
+        fun beginWrite(): FloatArray {
+            // Mark before conversion so an exception halfway through still scrubs this frame.
+            dirty = true
+            return staging
+        }
+
         val columns = IntArray(size)
         private val bytes = ByteBuffer.allocateDirect(staging.size * 4).order(ByteOrder.nativeOrder())
         private val floats: FloatBuffer = bytes.asFloatBuffer()
@@ -70,9 +78,13 @@ class LiteRtAnatomyVerifier(
         }
 
         fun clear() {
+            // A unanimous fast path skips FaceMesh. Its buffers may exist from an earlier
+            // probe, but have already been zeroed and need no further memory traffic.
+            if (!dirty) return
             staging.fill(0f)
             floats.rewind()
             floats.put(staging)
+            dirty = false
         }
     }
 
@@ -168,7 +180,7 @@ class LiteRtAnatomyVerifier(
                 blazeSxLut[dx] = if (sx in 0 until width) sx * 4 else -1
             }
 
-            val dst = input.staging
+            val dst = input.beginWrite()
             val lut = BLAZE_NORM_LUT
             var outIdx = 0
             for (dy in 0 until BLAZE_SIZE) {
@@ -286,7 +298,7 @@ class LiteRtAnatomyVerifier(
                 meshSxLut[dx] = if (sx in 0 until width) sx * 4 else -1
             }
 
-            val dst = input.staging
+            val dst = input.beginWrite()
             val lut = UNIT_NORM_LUT
             var outIdx = 0
             for (dy in 0 until MESH_SIZE) {

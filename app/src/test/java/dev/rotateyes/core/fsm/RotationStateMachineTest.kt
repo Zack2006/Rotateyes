@@ -3,18 +3,27 @@
 
 package dev.rotateyes.core.fsm
 
+import dev.rotateyes.core.display.DisplayGeometry
+import dev.rotateyes.core.display.EffectiveForegroundOverride
+import dev.rotateyes.core.display.ForegroundRuleSession
+import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ProbeOutcome
+import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.motion.MotionEvent
+import dev.rotateyes.core.motion.PitchNudgeAxis
+import dev.rotateyes.core.motion.PitchNudgeDetection
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
@@ -47,6 +56,23 @@ class RotationStateMachineTest {
     ): RotationApplier = object : RotationApplier {
         override fun applyOrientation(orientation: ScreenOrientation) = onApply(orientation)
         override fun yieldToSystem() = onYield()
+    }
+
+    private class RecentsApplier : RotationApplier {
+        val actions = mutableListOf<String>()
+        override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+        override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+            actions += "fixed-${orientation.degrees}"
+        }
+        override fun needsForceFixedReassert(orientation: ScreenOrientation) = true
+        override fun suspendForLauncher(lockNatural: Boolean, coherentOrientation: ScreenOrientation?) {
+            actions += when {
+                lockNatural -> "natural"
+                coherentOrientation == null -> "withdraw"
+                else -> "coherent-${coherentOrientation.degrees}"
+            }
+        }
+        override fun yieldToSystem() { actions += "release" }
     }
 
     private fun sampleFace(): FaceDetection = FaceDetection(
@@ -122,6 +148,493 @@ class RotationStateMachineTest {
         assertNull(fsm.lastReport.value?.debugRgbaBytes)
         assertEquals(0, fsm.lastReport.value?.debugWidth)
         assertTrue(pixels.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun xiaomi18FoldCover_genshinRightLockSurvivesLeftFaceLateGameLaunchAndPitchNudge() = runTest {
+        val game = "com.miHoYo.Yuanshen"
+        val left = ScreenOrientation.LANDSCAPE
+        val right = ScreenOrientation.REVERSE_LANDSCAPE
+        var display = left
+        val actions = mutableListOf<String>()
+        val requests = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(
+            this, { requests += it.reason; matched(left) },
+            object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    actions += "ai-${orientation.degrees}"
+                    display = orientation
+                }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    actions += "auto-${alignedOrientation.degrees}"
+                }
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                    actions += "fixed-${orientation.degrees}"
+                    display = orientation
+                }
+                override fun reassertForceFixedOrientation(orientation: ScreenOrientation) {
+                    actions += "reassert-${orientation.degrees}"
+                    display = orientation
+                }
+            }, FakePreconditions(), { testScheduler.currentTime }, { display }
+        )
+        fsm.updateSettings(AppSettings(
+            perAppRules = mapOf(game to AppRotationRule.FORCE_LANDSCAPE_RIGHT),
+            perAppRuleScopes = mapOf(game to RuleScreenScope.OUTER_ONLY)
+        ))
+        fsm.start(left, DisplayFoldProfile.OUTER_OR_SLAB, initialIsNaturalLandscape = false)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, left)
+        runCurrent()
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        fsm.onForegroundAppChanged(game, false)
+        assertEquals(right, fsm.currentOrientation.value)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        // The splash screen accepts 270°. The main Activity then asks for sensorLandscape.
+        advanceTimeBy(900)
+        display = left
+        advanceTimeBy(400)
+        assertEquals(right, display)
+        advanceTimeBy(6_000)
+        display = left
+        fsm.onLiveGravitySample(180f, false, left)
+        fsm.onMotionEvent(MotionEvent.PitchNudge(
+            left, PitchNudgeDetection(PitchNudgeAxis.X_POS, 16f, 120f, 2f, 0.89f),
+            isFaceUpFlat = false, isFaceDownFlat = false, isBedPosture = false
+        ))
+        assertEquals(right, display)
+        fsm.onMotionEvent(MotionEvent.Moving(left, 90f, 90f))
+        fsm.onMotionEvent(MotionEvent.Settled(left, 90f, 90f, 0f, true, false, false, false))
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, left)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_TILE, left)
+        advanceTimeBy(6_000)
+        assertEquals(listOf("auto-90", "fixed-270", "reassert-270", "reassert-270"), actions)
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED), requests)
+        fsm.onForegroundAppChanged("reader", false)
+        assertEquals(left, fsm.currentOrientation.value)
+        assertEquals("ai-90", actions.last())
+    }
+
+    @Test
+    fun fixedGameToRecents_withdrawsWithoutFlippingAndRestoresOnlyTheLatestAiOrientation() = runTest {
+        val game = "com.miHoYo.Yuanshen"
+        var face = ScreenOrientation.LANDSCAPE
+        val calls = RecentsApplier()
+        val fsm = RotationStateMachine(this, { matched(face) }, calls, FakePreconditions(), { testScheduler.currentTime })
+        fsm.updateSettings(AppSettings(
+            perAppRules = mapOf(game to AppRotationRule.FORCE_LANDSCAPE_RIGHT),
+            gravityAlignedPassThroughEnabled = false
+        ))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        fsm.onForegroundAppChanged(game, false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        fsm.onDisplayChangeHint()
+        advanceTimeBy(6_000)
+        assertEquals(listOf("ai-90", "fixed-270", "withdraw"), calls.actions)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, fsm.currentOrientation.value)
+        assertTrue(fsm.isLauncherGuarded.value)
+        fsm.onForegroundAppChanged("reader", false)
+        assertEquals("ai-90", calls.actions.last())
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // A new result while the overview is visible supersedes the pre-game face.
+        fsm.onForegroundAppChanged(game, false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        face = ScreenOrientation.PORTRAIT
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        runCurrent()
+        fsm.onForegroundAppChanged("reader", false)
+        assertEquals(listOf("fixed-270", "withdraw", "coherent-0", "ai-0"), calls.actions.takeLast(4))
+    }
+
+    @Test
+    fun fixedGameToRecents_beforeFirstFace_releasesOnlyAfterOverviewClosesOrScreenTurnsOff() = runTest {
+        val calls = RecentsApplier()
+        val fsm = RotationStateMachine(this, { error("No probe expected") }, calls, FakePreconditions())
+        fsm.updateSettings(AppSettings(perAppRules = mapOf("game" to AppRotationRule.FORCE_LANDSCAPE_RIGHT)))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fun showOverview() {
+            calls.actions.clear()
+            fsm.onForegroundAppChanged("game", false)
+            fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+            assertEquals(listOf("fixed-270", "withdraw"), calls.actions)
+        }
+        showOverview()
+        fsm.onForegroundAppChanged("reader", false)
+        assertEquals("release", calls.actions.last())
+        showOverview()
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        assertEquals("release", calls.actions.last())
+        showOverview()
+        fsm.onScreenOff()
+        assertEquals("release", calls.actions.last())
+        assertEquals(ServiceState.PAUSED_SCREEN_OFF, fsm.state.value)
+    }
+
+    @Test
+    fun fixedGameToRecents_honorsDesktopOnlyAndDesktopAndRecentsLocks() = runTest {
+        val calls = RecentsApplier()
+        val fsm = RotationStateMachine(this, { error("No probe expected") }, calls, FakePreconditions())
+        val settings = AppSettings(
+            perAppRules = mapOf("game" to AppRotationRule.FORCE_LANDSCAPE_RIGHT),
+            outerLauncherPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY
+        )
+        fsm.updateSettings(settings)
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("game", false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        assertEquals(listOf("fixed-270", "withdraw", "natural"), calls.actions)
+        fsm.updateSettings(settings.copy(outerLauncherPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS))
+        fsm.onForegroundAppChanged("game", false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        assertEquals(listOf("fixed-270", "natural"), calls.actions.takeLast(2))
+    }
+
+    @Test
+    fun fixedOnColdStartAndUnlock_checksBackendEvenWhenDisplayMatchesAndRecoversLateDrift() = runTest {
+        val right = ScreenOrientation.REVERSE_LANDSCAPE
+        val pre = FakePreconditions()
+        var display = right
+        var lostLock = false
+        var checks = 0
+        var opens = 0
+        var writes = 0
+        val fsm = RotationStateMachine(
+            this, { opens++; matched() }, object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = error("AI must not own this app")
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                    assertEquals(right, orientation)
+                    writes++
+                    display = orientation
+                    lostLock = false
+                }
+                override fun needsForceFixedReassert(orientation: ScreenOrientation): Boolean {
+                    checks++
+                    return lostLock || display != orientation
+                }
+            }, pre, { testScheduler.currentTime }, { display }
+        )
+        fsm.onForegroundAppChanged("fixed", false)
+        fsm.updateSettings(AppSettings(perAppRules = mapOf("fixed" to AppRotationRule.FORCE_LANDSCAPE_RIGHT)))
+        fsm.start(ScreenOrientation.LANDSCAPE)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        assertEquals(1, writes)
+        lostLock = true
+        advanceTimeBy(200)
+        assertEquals(2, writes)
+        pre.interactive = false
+        fsm.onScreenOff()
+        display = ScreenOrientation.LANDSCAPE
+        advanceTimeBy(8_000)
+        assertEquals(2, writes)
+        pre.interactive = true
+        fsm.onScreenUnlocked(display)
+        assertEquals(3, writes)
+        advanceTimeBy(8_000)
+        val previousChecks = checks
+        display = ScreenOrientation.LANDSCAPE
+        repeat(50) { fsm.onDisplayChangeHint() }
+        assertEquals(right, display)
+        assertEquals(4, writes)
+        assertEquals(previousChecks + 1, checks)
+        advanceTimeBy(500)
+        display = ScreenOrientation.LANDSCAPE
+        fsm.onForegroundAppChanged("fixed", false)
+        assertEquals(5, writes)
+        assertEquals(0, opens)
+        fsm.stop()
+        display = ScreenOrientation.LANDSCAPE
+        advanceTimeBy(8_000)
+        assertEquals(5, writes)
+    }
+
+    @Test
+    fun runningRuleSession_requiresActualStableRightLandscapeEvenAfterStartupChecksExpire() = runTest {
+        val game = "com.miHoYo.Yuanshen"
+        val right = ScreenOrientation.REVERSE_LANDSCAPE
+        val left = ScreenOrientation.LANDSCAPE
+        var actual = left
+        var releases = 0
+        var probes = 0
+        val settings = AppSettings(
+            perAppRules = mapOf(game to AppRotationRule.FORCE_LANDSCAPE_RIGHT),
+            perAppLaunchOnly = setOf(game)
+        )
+        lateinit var fsm: RotationStateMachine
+        val visit = ForegroundRuleSession(
+            this, stillDisplayed = { it == actual },
+            onHandoff = { owner -> fsm.onRunningRuleReady(owner) }
+        )
+        visit.enter(game, WindowCategory.NORMAL_APP, settings) {
+            DisplayGeometry.fromMetrics(2244, 1080, 2.75f, actual.surfaceRotation)
+        }
+        fsm = RotationStateMachine(this, { probes++; matched(left) }, object : RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) = Unit
+            override fun needsForceFixedReassert(orientation: ScreenOrientation): Boolean {
+                visit.onDisplaySample(actual)
+                return actual != orientation
+            }
+            override fun finishLaunchLock(orientation: ScreenOrientation) {
+                assertEquals(right, orientation)
+                releases++
+            }
+        }, FakePreconditions(), { testScheduler.currentTime })
+        fsm.foregroundRuleProvider = visit::overrideFor
+        fsm.updateSettings(settings)
+        fsm.onForegroundAppChanged(game, false)
+        fsm.start(left)
+        advanceTimeBy(8_000)
+        assertEquals(0, releases)
+        actual = right
+        fsm.onDisplayChangeHint()
+        advanceTimeBy(400)
+        actual = left
+        fsm.onDisplayChangeHint()
+        advanceTimeBy(3_000)
+        assertEquals(0, releases)
+        actual = right
+        fsm.onDisplayChangeHint()
+        advanceTimeBy(3_000)
+        assertEquals(1, releases)
+        assertEquals(0, probes)
+        assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+        assertEquals(right, fsm.currentOrientation.value)
+    }
+
+    @Test
+    fun runningMasterSwitch_preservesLaunchUntilFreshMotionAndCancelsFixedGuard() = runTest {
+        val right = ScreenOrientation.REVERSE_LANDSCAPE
+        val left = ScreenOrientation.LANDSCAPE
+        val requests = mutableListOf<TriggerReason>()
+        val writes = mutableListOf<String>()
+        var phase: EffectiveForegroundOverride = EffectiveForegroundOverride.ForceFixed(right)
+        val fsm = RotationStateMachine(
+            this, { requests += it.reason; matched(left) }, object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { writes += "ai-${orientation.degrees}" }
+                override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+                    writes += "fixed-${orientation.degrees}"
+                }
+                override fun suspendForLauncher(lockNatural: Boolean, coherentOrientation: ScreenOrientation?) {
+                    assertFalse(lockNatural)
+                    writes += "withdraw-${coherentOrientation?.degrees}"
+                }
+                override fun yieldToSystem() = error("Must preserve launch direction")
+            }, FakePreconditions(), { testScheduler.currentTime }, { left }
+        )
+        fsm.foregroundRuleProvider = { pkg -> if (pkg == "game") phase else null }
+        fsm.updateSettings(AppSettings(
+            perAppRules = mapOf("game" to AppRotationRule.LOCK_CURRENT),
+            gravityAlignedPassThroughEnabled = false, postSettleRecheckEnabled = false
+        ))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        fsm.onForegroundAppChanged("game", false)
+        phase = EffectiveForegroundOverride.None
+        fsm.onRunningRuleReady("game")
+        fsm.onRunningRuleReady("game")
+        fsm.onDisplayChangeHint()
+        advanceTimeBy(10_000)
+        assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+        assertEquals(right, fsm.currentOrientation.value)
+        assertEquals(listOf("ai-90", "fixed-270", "withdraw-270"), writes)
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED), requests)
+
+        fsm.onMotionEvent(MotionEvent.Settled(left, 90f, 90f, 0f, true, false, false, false))
+        runCurrent()
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.POSTURE_SETTLED), requests)
+        assertEquals(left, fsm.currentOrientation.value)
+        assertEquals("ai-90", writes.last())
+    }
+
+    @Test
+    fun launchOnlySystemRules_resumeFromTheLiveScreenAndIgnoreStaleOrLockedCallbacks() = runTest {
+        val left = ScreenOrientation.LANDSCAPE
+        val right = ScreenOrientation.REVERSE_LANDSCAPE
+        for ((rule, initial) in listOf(
+            AppRotationRule.SYSTEM_NATIVE to EffectiveForegroundOverride.SystemNative,
+            AppRotationRule.SYSTEM_AUTO_ROTATE to EffectiveForegroundOverride.ForceSystemAutoRotate
+        )) {
+            var phase: EffectiveForegroundOverride? = initial
+            var display = left
+            val calls = mutableListOf<String>()
+            val requests = mutableListOf<TriggerReason>()
+            val pre = FakePreconditions()
+            val fsm = RotationStateMachine(this, { requests += it.reason; matched(left) }, object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    calls += "ai-${orientation.degrees}"
+                    display = orientation
+                }
+                override fun forceSystemAutoRotate() { calls += "auto" }
+                override fun yieldToSystem() { calls += "release" }
+            }, pre, { testScheduler.currentTime }, { display })
+            fsm.foregroundRuleProvider = { if (it == "game") phase else null }
+            fsm.updateSettings(AppSettings(
+                perAppRules = mapOf("game" to rule), perAppLaunchOnly = setOf("game"),
+                gravityAlignedPassThroughEnabled = false, postSettleRecheckEnabled = false
+            ))
+            fsm.start(left)
+            fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+            runCurrent()
+            fsm.onForegroundAppChanged("game", false)
+            val opening = if (rule == AppRotationRule.SYSTEM_NATIVE) "release" else "auto"
+            assertEquals(listOf("ai-90", opening), calls)
+            phase = null
+            fsm.onRunningRuleReady("game")
+            phase = EffectiveForegroundOverride.None
+            fsm.onRunningRuleReady("other")
+            pre.keyguardLocked = true
+            fsm.onRunningRuleReady("game")
+            pre.keyguardLocked = false
+            pre.interactive = false
+            fsm.onRunningRuleReady("game")
+            assertEquals(initial, fsm.activeForegroundOverride.value)
+
+            display = right
+            pre.interactive = true
+            fsm.onRunningRuleReady("game")
+            fsm.onRunningRuleReady("game")
+            advanceTimeBy(6_000)
+            assertEquals(listOf("ai-90", opening, "ai-270"), calls)
+            assertEquals(right, fsm.currentOrientation.value)
+            assertFalse(fsm.isYieldedToSystem.value)
+            assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+            assertEquals(listOf(TriggerReason.SERVICE_STARTED), requests)
+            fsm.onMotionEvent(MotionEvent.Settled(left, 90f, 90f, 0f, true, false, false, false))
+            runCurrent()
+            assertEquals("ai-90", calls.last())
+            assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.POSTURE_SETTLED), requests)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun launchOnlyAutoRotate_yieldsWhenCameraIsBusyButKeepsTheLiveStartingOrientation() = runTest {
+        var phase: EffectiveForegroundOverride = EffectiveForegroundOverride.ForceSystemAutoRotate
+        val calls = mutableListOf<String>()
+        val fsm = RotationStateMachine(this, { error("No probe expected") }, object : RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) = error("Camera is busy")
+            override fun forceSystemAutoRotate() { calls += "auto" }
+            override fun yieldToSystem() { calls += "release" }
+        }, FakePreconditions(), displayOrientationProvider = { ScreenOrientation.REVERSE_LANDSCAPE })
+        fsm.foregroundRuleProvider = { phase }
+        fsm.onForegroundAppChanged("game", false)
+        fsm.start(ScreenOrientation.LANDSCAPE)
+        fsm.onExternalCameraBusyChanged(true)
+        phase = EffectiveForegroundOverride.None
+        fsm.onRunningRuleReady("game")
+        assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, fsm.currentOrientation.value)
+        assertTrue(fsm.isYieldedToSystem.value)
+        assertEquals(listOf("auto", "release"), calls)
+    }
+
+    @Test
+    fun appEntry_assertsMatchingFaceEvenWhenDisplayAlreadyMatches() = runTest {
+        val right = ScreenOrientation.REVERSE_LANDSCAPE
+        val applied = mutableListOf<ScreenOrientation>()
+        val fsm = RotationStateMachine(this, { matched(right) }, applier(onApply = { applied += it }),
+            FakePreconditions(), displayOrientationProvider = { right })
+        fsm.start(right)
+        fsm.triggerManualProbe(TriggerReason.APP_ENTRY)
+        runCurrent()
+        assertEquals(listOf(right), applied)
+        assertEquals(TriggerReason.APP_ENTRY, fsm.lastReport.value?.triggerReason)
+    }
+
+    @Test
+    fun runningSystemRules_selectNativeRestoreOrForcedAutoWithoutProbing() = runTest {
+        val fixed = EffectiveForegroundOverride.ForceFixed(ScreenOrientation.REVERSE_LANDSCAPE)
+        val actions = mutableListOf<String>()
+        var probes = 0
+        var phase: EffectiveForegroundOverride? = fixed
+        val fsm = RotationStateMachine(this, { probes++; matched() }, object : RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) { actions += "fixed" }
+            override fun yieldToSystem() { actions += "restore" }
+            override fun forceSystemAutoRotate() { actions += "auto" }
+        }, FakePreconditions(), { testScheduler.currentTime })
+        fsm.foregroundRuleProvider = { phase }
+        fsm.onForegroundAppChanged("a", false)
+        fsm.start(ScreenOrientation.PORTRAIT)
+        phase = null
+        fsm.onRunningRuleReady("a")
+        assertEquals(fixed, fsm.activeForegroundOverride.value)
+        phase = EffectiveForegroundOverride.SystemNative
+        fsm.onRunningRuleReady("a")
+        assertEquals(EffectiveForegroundOverride.SystemNative, fsm.activeForegroundOverride.value)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        phase = fixed
+        fsm.onForegroundAppChanged("b", false)
+        phase = EffectiveForegroundOverride.ForceSystemAutoRotate
+        fsm.onRunningRuleReady("a") // The old package's delayed completion is stale.
+        assertEquals(fixed, fsm.activeForegroundOverride.value)
+        fsm.onRunningRuleReady("b")
+        fsm.onMotionEvent(MotionEvent.Settled(ScreenOrientation.LANDSCAPE, 90f, 90f, 0f, true, false, false, false))
+        advanceTimeBy(10_000)
+        assertEquals(listOf("fixed", "restore", "fixed", "auto"), actions)
+        assertEquals(0, probes)
+        assertEquals(EffectiveForegroundOverride.ForceSystemAutoRotate, fsm.activeForegroundOverride.value)
+        phase = fixed
+        fsm.onForegroundAppChanged("c", false)
+        fsm.onScreenOff()
+        phase = EffectiveForegroundOverride.None
+        fsm.onRunningRuleReady("c")
+        assertEquals(ServiceState.PAUSED_SCREEN_OFF, fsm.state.value)
+        assertEquals("restore", actions.last())
+    }
+
+    @Test
+    fun everySuspendedRule_discardsQueuedGravityInsteadOfResumingOldPassThrough() = runTest {
+        val left = ScreenOrientation.LANDSCAPE
+        val auto = mutableListOf<ScreenOrientation>()
+        val fsm = RotationStateMachine(this, { matched(left) }, object : RotationApplier {
+            override fun applyOrientation(orientation: ScreenOrientation) = Unit
+            override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                auto += alignedOrientation
+            }
+        }, FakePreconditions(), { testScheduler.currentTime })
+        val rules = listOf(
+            AppRotationRule.SYSTEM_NATIVE, AppRotationRule.SYSTEM_AUTO_ROTATE,
+            AppRotationRule.LOCK_CURRENT, AppRotationRule.FORCE_LANDSCAPE_RIGHT
+        )
+        fsm.updateSettings(AppSettings(perAppRules = rules.associateBy { it.name }))
+        fsm.start(left)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, left)
+        runCurrent()
+        assertEquals(listOf(left), auto)
+        for (rule in rules) {
+            fsm.onLiveGravitySample(0f, false, left)
+            fsm.onForegroundAppChanged(rule.name, false)
+            fsm.onLiveGravitySample(0f, false, left)
+            fsm.onForegroundAppChanged("reader", false)
+            assertFalse(rule.name, fsm.isGravityPassThroughActive.value)
+        }
+        assertEquals(listOf(left), auto)
+    }
+
+    @Test
+    fun fixedRule_retriesAreBoundedAndCancelledOnOwnerChange() = runTest {
+        var checks = 0
+        var writes = 0
+        val guard = FixedOrientationGuard(this) { testScheduler.currentTime }
+        fun begin(pkg: String) = guard.start(
+            pkg, ScreenOrientation.REVERSE_LANDSCAPE, { true },
+            { checks++; true }, { writes++ }
+        )
+        begin("game")
+        advanceTimeBy(30_000)
+        assertEquals(5, writes)
+        assertEquals(6, checks)
+        begin("reader")
+        assertFalse(guard.owns("game", ScreenOrientation.REVERSE_LANDSCAPE))
+        assertTrue(guard.owns("reader", ScreenOrientation.REVERSE_LANDSCAPE))
+        guard.checkNow()
+        guard.clear()
+        advanceTimeBy(30_000)
+        assertEquals(5, writes)
+        assertEquals(6, checks)
     }
 
     @Test

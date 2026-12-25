@@ -122,10 +122,11 @@ class CameraAvailabilityTracker(context: Context) {
     }
 
     private fun evaluateExternalBusyTransition() {
+        // During our own capture a false -> true transition is suppressed anyway. Avoid
+        // enumerating Camera2 on the main thread for every HAL notification in that window.
+        // Still process releases immediately when another app was already marked busy.
+        if (!externalBusyState.get() && isWithinSelfCaptureGraceWindow()) return
         val nowBusy = !isFrontCameraAvailable(settingsProvider())
-        // During our own brief one-shot capture, suppress false->true (don't treat ourselves as external),
-        // but ALWAYS allow true->false so a released external camera NEVER stays stuck busy!
-        if (nowBusy && isWithinSelfCaptureGraceWindow()) return
         val prevBusy = externalBusyState.getAndSet(nowBusy)
         if (nowBusy != prevBusy) {
             onExternalCameraBusyChanged?.invoke(nowBusy)

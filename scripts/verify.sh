@@ -25,9 +25,20 @@ if [[ -z "$aapt2" ]]; then
   echo 'Set ANDROID_HOME or AAPT2 to locate the Android build tools.' >&2
   exit 1
 fi
+command -v python3 >/dev/null || {
+  echo 'Python 3 is required to check ZIP and ELF page alignment.' >&2
+  exit 1
+}
 zipalign_bin="${ZIPALIGN:-${build_tools_dir:+$build_tools_dir/zipalign}}"
 if [[ -z "$zipalign_bin" || ! -x "$zipalign_bin" ]]; then
   zipalign_bin="$(command -v zipalign || true)"
+fi
+
+# Build Tools 34 only supports the legacy 4 KiB -p flag. Use the SDK tool as
+# a cross-check when present. The mandatory checker below also verifies ELF segments.
+zipalign_args=(-c)
+if [[ -n "$zipalign_bin" && "$("$zipalign_bin" 2>&1 || true)" == *"-P "* ]]; then
+  zipalign_args+=(-P 16)
 fi
 
 scripts/fetch_ncnn.sh
@@ -68,9 +79,10 @@ check_apk() {
       exit 1
     fi
   done
-  if [[ -n "$zipalign_bin" && -x "$zipalign_bin" ]]; then
-    "$zipalign_bin" -c -P 16 4 "$apk" >/dev/null || {
-      echo "16 KiB page alignment check failed for $apk" >&2
+  python3 scripts/check_apk_alignment.py "$apk"
+  if [[ -n "$zipalign_bin" ]]; then
+    "$zipalign_bin" "${zipalign_args[@]}" 4 "$apk" >/dev/null || {
+      echo "SDK zipalign check failed for $apk" >&2
       exit 1
     }
   fi

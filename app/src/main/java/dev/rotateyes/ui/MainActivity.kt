@@ -44,6 +44,7 @@ import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.SmartRotateService
 import dev.rotateyes.service.SmartRotateTileService
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -76,6 +77,7 @@ class MainActivity : ComponentActivity() {
     )
     private var selectedTab by mutableIntStateOf(0)
     private var autoResumeAttemptedInSession = false
+    private var resumeJob: Job? = null
 
     private val requestCameraLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -90,7 +92,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         selectedTab = savedInstanceState?.getInt("selectedTab") ?: 0
         container = (application as RotateyesApplication).container
-        refreshPermissions()
 
         // Keep ActivityManager recents-hiding preference synced live and across restarts
         lifecycleScope.launch {
@@ -165,9 +166,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshPermissions()
         container.ensureInteractiveResumeIfNeeded()
-        applyExcludeFromRecents(container.settings.value.excludeFromRecentsEnabled)
-        SmartRotateService.requestTileRefresh(this)
-        lifecycleScope.launch {
+        // The settings collector updates this task and the passive tile refreshes on bind.
+        resumeJob = lifecycleScope.launch {
             val loaded = container.awaitSettings() ?: return@launch
             if (loaded.serviceDesiredEnabled &&
                 !container.isServiceActive() &&
@@ -178,6 +178,13 @@ class MainActivity : ComponentActivity() {
                 SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false)
             }
         }
+    }
+
+    override fun onPause() {
+        // A slow DataStore read must not start a camera service after leaving this activity.
+        resumeJob?.cancel()
+        resumeJob = null
+        super.onPause()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

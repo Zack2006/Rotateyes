@@ -12,8 +12,10 @@ import android.content.res.Configuration
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import dev.rotateyes.app.RotateyesApplication
-import dev.rotateyes.core.display.LauncherGuardPolicy
+import dev.rotateyes.core.display.ForegroundWindowTracker
 import dev.rotateyes.core.display.WindowCategory
+import dev.rotateyes.core.display.WindowSignal
+import dev.rotateyes.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,109 +32,57 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     @Volatile
     private var homePackages: Set<String> = emptySet()
 
-    private var lastReportedPkg: String? = null
-    private var lastReportedCategory: WindowCategory? = null
+    private var tracker: ForegroundWindowTracker? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         liveServiceRef = java.lang.ref.WeakReference(this)
         refreshHomePackages()
-        lastReportedPkg = null
-        lastReportedCategory = null
+        tracker = ForegroundWindowTracker(packageName, MainActivity::class.java.name)
         _isRunning.value = true
         val app = application as? RotateyesApplication ?: return
         app.container.appScope.launch {
             app.container.awaitSettings()
-            app.container.attemptAutoRecovery(reason = "accessibility_connected")
+            if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
+                app.container.attemptAutoRecovery(reason = "accessibility_connected")
+            }
         }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (liveServiceRef?.get() !== this) return
         val app = application as? RotateyesApplication ?: return
         app.container.onDisplayConfigurationChanged()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-        val type = event.eventType
-        val pkg = event.packageName?.toString()?.trim().orEmpty()
-        if (pkg.isEmpty()) return
-        if (homePackages.isEmpty()) refreshHomePackages()
-        val systemWindow = pkg == "com.android.systemui" || pkg in homePackages
-        val app = application as? RotateyesApplication
-        val isPackageSwitch = pkg != lastReportedPkg
-        val isRuledOrPostLauncherSwitch = isPackageSwitch && !systemWindow && (
-            lastReportedCategory?.isHomeOrRecents() == true ||
-                app?.container?.settings?.value?.perAppRules?.containsKey(pkg) == true
-            )
-        // Content/focus changes are high-volume inside an active app. Keep O(1) instant drop for
-        // same-app UI updates, while still catching resumed games/apps on HyperOS that omit
-        // TYPE_WINDOW_STATE_CHANGED when returning from Home/Recents or switching to a ruled app.
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            !systemWindow &&
-            !isRuledOrPostLauncherSwitch
-        ) return
-        val cls = event.className?.toString()
-        // Fast-path filter: for non-window-state events, ONLY inspect explicit Home/Recents
-        // transitions OR verified cross-package switches into a ruled/post-launcher app.
-        when (type) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Unit
-            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                if (!isRuledOrPostLauncherSwitch) {
-                    val clsLower = cls.orEmpty().lowercase()
-                    val looksLikeRecentsOrHome = pkg in homePackages ||
-                        clsLower.contains("recents") ||
-                        clsLower.contains("overview") ||
-                        clsLower.contains("taskview") ||
-                        clsLower.contains("taskstack")
-                    if (!looksLikeRecentsOrHome) return
-                }
-            }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (!isRuledOrPostLauncherSwitch) {
-                    // Only catch QuickStep Recents overlays (e.g. HyperOS RecentsView / TaskStackView)
-                    // that don't emit TYPE_WINDOW_STATE_CHANGED; ignore background home clock/widgets.
-                    val clsLower = cls.orEmpty().lowercase()
-                    val isRecentsView = clsLower.contains("recents") ||
-                        clsLower.contains("taskstack") ||
-                        clsLower.contains("taskview") ||
-                        clsLower.contains("overview")
-                    if (!isRecentsView) return
-                }
-            }
-            AccessibilityEvent.TYPE_ANNOUNCEMENT -> Unit
+        if (event == null || liveServiceRef?.get() !== this) return
+        val signal = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> WindowSignal.STATE
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> WindowSignal.FOCUS
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> WindowSignal.CONTENT
+            AccessibilityEvent.TYPE_ANNOUNCEMENT -> WindowSignal.ANNOUNCEMENT
             else -> return
         }
-
-        val hintText = if (systemWindow) {
+        val app = application as? RotateyesApplication ?: return
+        val pkg = event.packageName?.toString()?.trim() ?: return
+        val category = tracker?.accept(
+            signal = signal,
+            eventTime = event.eventTime,
+            windowId = event.windowId,
+            pkg = pkg,
+            className = event.className,
+            homePackages = homePackages,
+            rules = app.container.settings.value.perAppRules
+        ) {
             buildString {
                 event.contentDescription?.let { append(it).append(' ') }
                 event.text.forEach { append(it).append(' ') }
             }
-        } else null
-        if (type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
-            val hint = hintText.orEmpty().lowercase()
-            if (HOME_OR_RECENTS_HINTS.none { hint.contains(it) }) return
-        }
+        } ?: return
 
-        val category = LauncherGuardPolicy.classifyWindow(
-            packageName = pkg,
-            className = cls,
-            homePackages = homePackages,
-            eventHintText = hintText
-        )
-        if (category == WindowCategory.IGNORE) return
-
-        if (app != null && app.container.needsAutoRecoveryFastCheck()) {
-            app.container.attemptAutoRecovery(reason = "accessibility_window")
-        }
-
-        if (lastReportedPkg == pkg && lastReportedCategory == category) return
-        lastReportedPkg = pkg
-        lastReportedCategory = category
-
-        val shortCls = cls?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
+        val shortCls = event.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
         val catLabel = when (category) {
             WindowCategory.HOME_DESKTOP -> "系统桌面"
             WindowCategory.RECENTS_OVERVIEW -> "系统多任务"
@@ -141,7 +91,11 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
         _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
 
-        app?.container?.onForegroundAppChanged(packageName = pkg, windowCategory = category)
+        // Publish the target package before recovery can start any face probes.
+        app.container.onForegroundAppChanged(packageName = pkg, windowCategory = category)
+        if (app.container.needsAutoRecoveryFastCheck()) {
+            app.container.attemptAutoRecovery(reason = "accessibility_window")
+        }
     }
 
     override fun onInterrupt() = Unit
@@ -157,11 +111,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun clearState() {
+        tracker = null
+        // onDestroy may follow onUnbind, or arrive after a replacement has connected.
+        if (liveServiceRef?.get() !== this) return
         liveServiceRef = null
         _isRunning.value = false
         _lastWindowDiagnostic.value = "未运行"
-        lastReportedPkg = null
-        lastReportedCategory = null
         val app = application as? RotateyesApplication ?: return
         app.container.onForegroundAppChanged(packageName = "", windowCategory = WindowCategory.NORMAL_APP)
     }
@@ -182,11 +137,13 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         // Always include well-known Xiaomi HyperOS / MIUI launcher packages as safety net
         resolved += "com.miui.home"
         resolved += "com.mi.android.globallauncher"
+        // The chooser returned when there is no default launcher is not a home.
+        resolved.remove("android")
+        resolved.remove("com.android.systemui")
         homePackages = resolved
     }
 
     companion object {
-        private val HOME_OR_RECENTS_HINTS = listOf("最近任务", "多任务", "recents", "overview", "主屏幕", "桌面")
         @Volatile
         private var liveServiceRef: java.lang.ref.WeakReference<LauncherGuardAccessibilityService>? = null
 

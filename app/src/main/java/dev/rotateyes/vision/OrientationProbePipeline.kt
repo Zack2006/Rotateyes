@@ -209,21 +209,31 @@ class OrientationProbePipeline(
                 totalPasses++
                 meanLuma = yunetRes.meanLuma
 
-                val validFaces = yunetRes.detections.mapNotNull { det ->
-                    val eval = CoordinateMapper.evaluateFaceRoll(
-                        detection = det,
-                        confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
-                        deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
-                        partialFaceMode = partialFaceExpand
+                fun validRoll(det: FaceDetection) = CoordinateMapper.evaluateFaceRoll(
+                    detection = det,
+                    confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                    deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                    partialFaceMode = partialFaceExpand
+                ).takeUnless { it.verdict == RollVerdict.REJECTED_GEOMETRY }
+
+                // The common empty/single-face orientations need no candidate lists or pairs.
+                val primaryFace: FaceDetection?
+                val primaryEval: FaceRollEvaluation?
+                if (yunetRes.detections.size <= 1) {
+                    val only = yunetRes.detections.firstOrNull()
+                    primaryEval = only?.let { validRoll(it) }
+                    primaryFace = if (primaryEval == null) null else only
+                } else {
+                    val validFaces = yunetRes.detections.mapNotNull { det ->
+                        validRoll(det)?.let { det to it }
+                    }
+                    primaryFace = CoordinateMapper.selectPrimaryFace(
+                        detections = validFaces.map { it.first },
+                        imageWidth = yunetRes.rotatedWidth,
+                        imageHeight = yunetRes.rotatedHeight
                     )
-                    if (eval.verdict != RollVerdict.REJECTED_GEOMETRY) det to eval else null
+                    primaryEval = primaryFace?.let { pf -> validFaces.first { it.first === pf }.second }
                 }
-                val primaryFace = CoordinateMapper.selectPrimaryFace(
-                    detections = validFaces.map { it.first },
-                    imageWidth = yunetRes.rotatedWidth,
-                    imageHeight = yunetRes.rotatedHeight
-                )
-                val primaryEval = primaryFace?.let { pf -> validFaces.first { it.first === pf }.second }
 
                 perOrientation[orientation] = RawOrientationProbe(
                     orientation = orientation,
@@ -238,22 +248,19 @@ class OrientationProbePipeline(
                 )
             }
 
-            // Step B: Targeted BlazeFace verification + bounding-box decoding (0ms extra inference!)
-            val yunetHitOrientations = perOrientation.values
-                .filter { it.primaryFace != null }
-                .map { it.orientation }
-            val blazeTargets: Set<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand || yunetHitOrientations.isEmpty()) {
-                orientations.toSet()
-            } else {
-                buildSet {
-                    for (ori in yunetHitOrientations) {
-                        add(ori)
-                        add(ori.opposite())
-                    }
-                }
-            }
-
+            // Step B: Keep the original orientation order, including opposite-pair verification.
             if (verifierReady) {
+                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand) {
+                    orientations
+                } else {
+                    buildSet<ScreenOrientation> {
+                        for ((ori, probe) in perOrientation) {
+                            if (probe.primaryFace == null) continue
+                            add(ori)
+                            add(ori.opposite())
+                        }
+                    }.ifEmpty { orientations }
+                }
                 for (ori in blazeTargets) {
                     context.ensureActive()
                     val probe = perOrientation[ori] ?: continue
@@ -313,13 +320,7 @@ class OrientationProbePipeline(
                         faceBox = meshBox
                     )
                 } else {
-                    MeshVerificationResult(
-                        faceFlagLogit = -50f,
-                        faceFlagProb = 0f,
-                        anatomyOrderValid = false,
-                        meshRollDeg = null,
-                        anatomy = null
-                    )
+                    NO_MESH
                 }
 
                 val yunetScore = probe.primaryFace?.score ?: 0f
@@ -485,6 +486,7 @@ class OrientationProbePipeline(
 
     companion object {
         const val LOW_LIGHT_LUMA_THRESHOLD = 55f
+        private val NO_MESH = MeshVerificationResult(-50f, 0f, false, null, null)
     }
 }
 

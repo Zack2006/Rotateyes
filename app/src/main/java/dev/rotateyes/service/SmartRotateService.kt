@@ -26,6 +26,7 @@ import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.display.DisplayGeometry
+import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ProbeReport
@@ -87,9 +88,12 @@ class SmartRotateService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (startedForeground) {
+        if (startedForeground && ::displayGeometry.isInitialized) {
+            val previous = displayGeometry.currentOrientation
+            if (!checkForFoldTransition(forcedByHinge = false) &&
+                displayGeometry.currentOrientation != previous
+            ) container.stateMachine.onDisplayChangeHint()
             ensureActiveAndHealthy()
-            checkForFoldTransition(forcedByHinge = false)
         }
     }
 
@@ -236,11 +240,18 @@ class SmartRotateService : Service() {
         gravityMonitor = gMon
         container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
         container.onInteractiveResumeRequest = { ensureActiveAndHealthy() }
-        container.liveSensorDiagnosticProvider = { gravityMonitor?.diagnosticSummary() ?: "服务未启动" }
-        if (powerManager.isInteractive && !keyguardManager.isKeyguardLocked) {
-            gMon.start()
-        } else {
-            container.stateMachine.onScreenOff()
+        container.liveSensorDiagnosticProvider = {
+            if (container.stateMachine.activeForegroundOverride.value.suspendsFaceProbes())
+                "应用规则接管 · 姿态传感器已暂停"
+            else gravityMonitor?.diagnosticSummary() ?: "服务未启动"
+        }
+        // Stop the three high-rate streams together. The hinge and display listeners stay
+        // active so an app switch or a panel change can immediately resume normal sampling.
+        serviceScope.launch {
+            container.stateMachine.activeForegroundOverride
+                .map { it.suspendsFaceProbes() }
+                .distinctUntilChanged()
+                .collect { syncMotionMonitoring() }
         }
 
         // Hardware on-change hinge sensor (API 30+ TYPE_HINGE_ANGLE, 0 polling): guarantees fold/unfold
@@ -248,12 +259,14 @@ class SmartRotateService : Service() {
         val hMon = HingeAngleMonitor(
             context = this,
             onFoldPostureChanged = { _, _ ->
-                ensureActiveAndHealthy()
                 checkForFoldTransition(forcedByHinge = true)
+                ensureActiveAndHealthy()
             }
         )
         hingeAngleMonitor = hMon
         hMon.start()
+
+        container.resumeLaunchRule()
 
         // Run ONE quick startup calibration probe so lying sideways immediately locks the verified
         // orientation (preventing first App launch from flashing to Landscape via ACCELEROMETER_ROTATION=1).
@@ -271,6 +284,7 @@ class SmartRotateService : Service() {
         val sMon = ScreenStateMonitor(
             context = this,
             onScreenOff = {
+                container.interruptLaunchStability()
                 stopInteractiveWatchdog()
                 gravityMonitor?.stop()
                 container.stateMachine.onScreenOff()
@@ -281,6 +295,7 @@ class SmartRotateService : Service() {
         )
         screenStateMonitor = sMon
         sMon.start()
+        if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) sMon.nudgeUnlockWatch()
 
         val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
         val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
@@ -292,34 +307,22 @@ class SmartRotateService : Service() {
             }
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                    if (powerManager.isInteractive) {
-                        screenStateMonitor?.nudgeUnlockWatch()
-                    }
-                    val triggeredFold = checkForFoldTransition(forcedByHinge = false)
-                    if (!triggeredFold) {
-                        container.stateMachine.onDisplayChangeHint()
-                    }
+                    // Refresh-rate switches (notably inside games) are not wake events.
+                    if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF &&
+                        powerManager.isInteractive
+                    ) screenStateMonitor?.nudgeUnlockWatch()
+                    val previous = displayGeometry.currentOrientation
+                    if (!checkForFoldTransition(forcedByHinge = false) &&
+                        displayGeometry.currentOrientation != previous
+                    ) container.stateMachine.onDisplayChangeHint()
                 }
             }
         }
         displayListener = dListener
         dm.registerDisplayListener(dListener, android.os.Handler(android.os.Looper.getMainLooper()))
 
-        if (powerManager.isInteractive) {
-            startInteractiveWatchdog()
-        }
-
+        // The passive tile subscribes while visible. No per-rotation SystemUI IPC here.
         val fsm = container.stateMachine
-        // Intermediate CAPTURING / INFERRING / COOLDOWN states don't change the tile label.
-        serviceScope.launch {
-            combine(
-                fsm.currentOrientation, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
-                fsm.activeForegroundOverride
-            ) { orientation, yielded, passThrough, rule ->
-                rule.controlLabel(orientation, displayGeometry.isNaturalLandscape, yielded, passThrough)
-            }.distinctUntilChanged().collect { requestTileRefresh() }
-        }
-
         serviceScope.launch {
             var detailed = container.settings.value.statusNotificationEnabled
             container.settings.map { it.statusNotificationEnabled }.distinctUntilChanged().collectLatest { enabled ->
@@ -373,23 +376,32 @@ class SmartRotateService : Service() {
         if (!startedForeground) return
         if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) return
 
-        val fsmState = container.stateMachine.state.value
-        val gMon = gravityMonitor
-        if (fsmState == ServiceState.PAUSED_SCREEN_OFF) {
-            gMon?.forceRestart()
-            container.stateMachine.onScreenUnlocked(gMon?.latestProposedOrientation)
+        val fsm = container.stateMachine
+        if (fsm.state.value == ServiceState.PAUSED_SCREEN_OFF) {
+            // Unlock and a panel swap can arrive in the same frame. Resolve the new
+            // screen scope before letting the old cover-screen lock write anything.
+            checkForFoldTransition(forcedByHinge = false)
+            fsm.onScreenUnlocked()
+            container.resumeLaunchRule()
         } else {
-            if (gMon != null) {
-                if (!gMon.isRegistered) {
-                    gMon.start()
-                } else if (gMon.isSensorStreamStale()) {
-                    // HyperOS deep-idle / Doze occasionally silences a registered SensorEventListener
-                    // without delivering onDestroy(); force a clean unregister+register cycle!
-                    gMon.forceRestart()
-                }
-            }
-            container.stateMachine.checkHealthSelfHeal()
+            fsm.checkHealthSelfHeal()
         }
+        syncMotionMonitoring()
+    }
+
+    private fun syncMotionMonitoring() {
+        val monitor = gravityMonitor ?: return
+        val fsm = container.stateMachine
+        if (!startedForeground || fsm.state.value == ServiceState.PAUSED_SCREEN_OFF ||
+            fsm.activeForegroundOverride.value.suspendsFaceProbes() ||
+            !powerManager.isInteractive || keyguardManager.isKeyguardLocked
+        ) {
+            monitor.stop()
+            stopInteractiveWatchdog()
+            return
+        }
+        if (!monitor.isRegistered) monitor.start()
+        else if (monitor.isSensorStreamStale()) monitor.forceRestart()
         startInteractiveWatchdog()
     }
 
@@ -422,8 +434,12 @@ class SmartRotateService : Service() {
     private fun checkForFoldTransition(forcedByHinge: Boolean): Boolean {
         if (!startedForeground) return false
         val liveGeo = container.currentDisplayGeometry()
+        if (liveGeo.currentOrientation != displayGeometry.currentOrientation) {
+            container.onLiveDisplaySample(liveGeo.currentOrientation)
+        }
+        val profileChanged = liveGeo.foldProfile != lastFoldProfile ||
+            liveGeo.isNaturalLandscape != displayGeometry.isNaturalLandscape
         displayGeometry = liveGeo
-        val profileChanged = liveGeo.foldProfile != lastFoldProfile
         val naturalPanelSwapped = lastNaturalWidthPx > 0 && lastNaturalHeightPx > 0 && (
             abs(liveGeo.naturalWidthPx - lastNaturalWidthPx) > PANEL_SWAP_DELTA_PX ||
                 abs(liveGeo.naturalHeightPx - lastNaturalHeightPx) > PANEL_SWAP_DELTA_PX
@@ -447,7 +463,7 @@ class SmartRotateService : Service() {
         // A hinge-only hint can arrive before the actual panel swap. Keep the original
         // rotation snapshot until a different profile is truly active.
         if (profileChanged) {
-            container.onFoldProfileChanged(liveGeo.foldProfile)
+            container.onFoldProfileChanged(liveGeo)
             requestTileRefresh()
         }
         container.stateMachine.onFoldProfileChanged(
@@ -456,6 +472,7 @@ class SmartRotateService : Service() {
             proposedGravity = gravityMonitor?.latestProposedOrientation,
             isNaturalLandscape = liveGeo.isNaturalLandscape
         )
+        container.resumeLaunchRule()
         return true
     }
 
@@ -515,13 +532,32 @@ class SmartRotateService : Service() {
         }
     }
 
-    private fun buildMinimalNotification(): Notification {
-        val openAppIntent = PendingIntent.getActivity(
+    private val openAppIntent by lazy(LazyThreadSafetyMode.NONE) {
+        PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+    }
+    private val probeIntent by lazy(LazyThreadSafetyMode.NONE) {
+        PendingIntent.getService(
+            this,
+            1,
+            Intent(this, SmartRotateService::class.java).setAction(ACTION_PROBE_NOW),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+    private val stopIntent by lazy(LazyThreadSafetyMode.NONE) {
+        PendingIntent.getService(
+            this,
+            2,
+            Intent(this, SmartRotateService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun buildMinimalNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_MINIMAL)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
             .setContentTitle("Rotateyes 运行中")
@@ -537,38 +573,22 @@ class SmartRotateService : Service() {
             .build()
     }
 
-    private fun buildStatusNotification(state: ServiceState, report: ProbeReport?): Notification {
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val probeIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, SmartRotateService::class.java).setAction(ACTION_PROBE_NOW),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, SmartRotateService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
+    private fun buildStatusNotification(state: ServiceState, lastReport: ProbeReport?): Notification {
         val yielded = container.stateMachine.isYieldedToSystem.value
         val passThrough = container.stateMachine.isGravityPassThroughActive.value
         val activeOverride = container.stateMachine.activeForegroundOverride.value
-        val liveGeo = container.currentDisplayGeometry()
+        val liveGeo = if (::displayGeometry.isInitialized) displayGeometry else container.currentDisplayGeometry()
         val modeTag = activeOverride.controlLabel(
             container.stateMachine.currentOrientation.value, liveGeo.isNaturalLandscape, yielded, passThrough
         )
-        val summaryLine = report?.decisionSummary ?: state.labelZh
+        // A report from the previous app can show the exact opposite direction.
+        val report = lastReport.takeUnless { activeOverride.suspendsFaceProbes() }
+        val summaryLine = if (activeOverride.suspendsFaceProbes()) modeTag
+            else report?.decisionSummary ?: state.labelZh
 
         val bigText = buildString {
             append("状态：${state.labelZh}")
-            if (activeOverride != dev.rotateyes.core.display.EffectiveForegroundOverride.None) {
+            if (activeOverride != EffectiveForegroundOverride.None) {
                 append("（当前规则：${activeOverride.shortLabelZh(liveGeo.isNaturalLandscape)}）")
             } else if (yielded) {
                 append("（低置信/暗光，已交还系统原生决定）")
@@ -606,7 +626,10 @@ class SmartRotateService : Service() {
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openAppIntent)
-            .addAction(0, "立即校准", probeIntent)
+            .apply {
+                if (activeOverride is EffectiveForegroundOverride.ForceFixed) addAction(0, "复核固定方向", probeIntent)
+                else if (!activeOverride.suspendsFaceProbes()) addAction(0, "立即校准", probeIntent)
+            }
             .addAction(0, "停止", stopIntent)
             .build()
     }

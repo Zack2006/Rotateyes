@@ -65,7 +65,6 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 }
 
                 if (promoted) {
-                    container.setServiceDesiredEnabled(true)
                     if (silentAutoRecovery) {
                         container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
                     }

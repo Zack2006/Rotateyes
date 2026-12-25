@@ -321,8 +321,8 @@ enum class LauncherRotationPolicy(val labelZh: String, val descZh: String) {
 }
 
 enum class AppRuleCategory(val titleZh: String) {
-    FOLLOW("智能控制"),
-    SYSTEM_OR_LOCK("白名单与锁定"),
+    FOLLOW("动态方向"),
+    SYSTEM_OR_LOCK("旧版规则"),
     FIXED_DIRECTION("固定方向")
 }
 
@@ -338,57 +338,58 @@ enum class AppRotationRule(
 ) {
     DEFAULT(
         category = AppRuleCategory.FOLLOW,
-        labelZh = "默认（跟随总开关）",
+        labelZh = "跟随总开关",
         shortLabel = "默认",
-        descZh = "开启总开关用人脸，关闭则听系统"
+        descZh = "移除此应用的专属规则"
     ),
     FOLLOW_ROTATEYES(
         category = AppRuleCategory.FOLLOW,
         labelZh = "听 Rotateyes",
-        shortLabel = "听本软件",
-        descZh = "强制由人脸识别接管（需开启总开关）"
+        shortLabel = "听 Rotateyes",
+        descZh = "总开关开启时按人脸方向旋转"
     ),
     SYSTEM_NATIVE(
-        category = AppRuleCategory.SYSTEM_OR_LOCK,
-        labelZh = "听系统原生（白名单）",
-        shortLabel = "听系统",
-        descZh = "交还系统，完全不干涉"
+        category = AppRuleCategory.FOLLOW,
+        labelZh = "听系统控制中心设置",
+        shortLabel = "听系统控制中心设置",
+        descZh = "保留系统原有的自动旋转或方向锁定设置"
     ),
     SYSTEM_AUTO_ROTATE(
-        category = AppRuleCategory.SYSTEM_OR_LOCK,
-        labelZh = "强制听陀螺仪",
+        category = AppRuleCategory.FOLLOW,
+        labelZh = "听陀螺仪",
         shortLabel = "听陀螺仪",
-        descZh = "进入时自动开启系统重力旋转"
+        descZh = "由系统根据设备姿态旋转屏幕"
     ),
+    // Retain existing saved locks without exposing this as a new dynamic option.
     LOCK_CURRENT(
         category = AppRuleCategory.SYSTEM_OR_LOCK,
-        labelZh = "纯锁定当前方向",
-        shortLabel = "纯锁定",
-        descZh = "保持进入前的屏幕方向不动"
+        labelZh = "关闭自动旋转",
+        shortLabel = "关闭自动旋转",
+        descZh = "锁定进入应用时的屏幕方向"
     ),
     FORCE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
-        labelZh = "固定竖屏（0°）",
-        shortLabel = "固定 0°",
-        descZh = "打开即锁定 0° 正立方向"
+        labelZh = "固定竖屏",
+        shortLabel = "固定竖屏",
+        descZh = "以竖屏方向打开应用"
     ),
     FORCE_LANDSCAPE_LEFT(
         category = AppRuleCategory.FIXED_DIRECTION,
-        labelZh = "固定左横屏（90°）",
-        shortLabel = "固定左横",
-        descZh = "打开即锁定 90° 左横屏"
+        labelZh = "固定左横屏",
+        shortLabel = "固定左横屏",
+        descZh = "以左横屏方向打开应用"
     ),
     FORCE_REVERSE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
-        labelZh = "固定倒置（180°）",
-        shortLabel = "固定 180°",
-        descZh = "打开即锁定 180° 倒立方向"
+        labelZh = "固定倒置竖屏",
+        shortLabel = "固定倒置竖屏",
+        descZh = "以倒置竖屏方向打开应用"
     ),
     FORCE_LANDSCAPE_RIGHT(
         category = AppRuleCategory.FIXED_DIRECTION,
-        labelZh = "固定右横屏（270°）",
-        shortLabel = "固定右横",
-        descZh = "打开即锁定 270° 右横屏"
+        labelZh = "固定右横屏",
+        shortLabel = "固定右横屏",
+        descZh = "以右横屏方向打开应用"
     );
 
     fun isFixedDirection(): Boolean = category == AppRuleCategory.FIXED_DIRECTION
@@ -464,6 +465,8 @@ data class AppSettings(
     val launcherRotationPolicy: LauncherRotationPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
     val perAppRules: Map<String, AppRotationRule> = emptyMap(),
     val perAppRuleScopes: Map<String, RuleScreenScope> = emptyMap(),
+    // Only configured packages can opt in. Missing entries keep the rule active throughout use.
+    val perAppLaunchOnly: Set<String> = emptySet(),
     val gravityAlignedPassThroughEnabled: Boolean = true,
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
@@ -557,7 +560,8 @@ enum class TriggerReason(val labelZh: String) {
     UNLOCK_RECHECK("亮屏解锁校准"),
     MANUAL_TILE("快捷磁贴触发"),
     MANUAL_NOTIFICATION("通知栏校准"),
-    MANUAL_DEBUG("调试页抓取")
+    MANUAL_DEBUG("调试页抓取"),
+    APP_ENTRY("进入应用校准")
 }
 
 enum class ServiceState(val labelZh: String) {

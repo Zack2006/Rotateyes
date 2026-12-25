@@ -108,13 +108,18 @@ class SystemSettingsRotationController internal constructor(
 
     override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
         val live = acquire() ?: return
-        hasPulsedForTarget = false
+        // Repeated verification of a blocked game must not keep toggling USER_ROTATION.
         lock(orientation, live)
         if (live.accelerometerRotation == 0 && live.userRotation == orientation.surfaceRotation) {
             displayOrientationProvider?.invoke()?.let { actual ->
                 pulseOnce(actual, orientation)
             }
         }
+    }
+
+    /** Re-arm a single pulse only after the display actually reached the requested target. */
+    internal fun onDisplayObserved(actual: ScreenOrientation) {
+        if (actual == desiredOrientation) hasPulsedForTarget = false
     }
 
     private fun lock(orientation: ScreenOrientation, live: SystemRotationSnapshot) {
@@ -171,7 +176,11 @@ class SystemSettingsRotationController internal constructor(
     // SettingsProvider deduplicates identical values. Pulse once when a foreground window
     // previously blocked a correctly stored lock, without continually flashing locked apps.
     private fun pulseOnce(actual: ScreenOrientation, desired: ScreenOrientation) {
-        if (hasPulsedForTarget || actual == desired) return
+        if (actual == desired) {
+            hasPulsedForTarget = false
+            return
+        }
+        if (hasPulsedForTarget) return
         hasPulsedForTarget = true
         if (settings.writeRotation(actual.surfaceRotation) && !settings.writeRotation(desired.surfaceRotation)) {
             yieldToSystem()

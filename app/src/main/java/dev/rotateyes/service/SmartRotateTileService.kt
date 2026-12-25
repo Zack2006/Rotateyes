@@ -13,6 +13,9 @@ import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.recovery.AutoRecoveryPolicy
 import dev.rotateyes.core.recovery.TileDisplayMode
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -36,13 +39,28 @@ class SmartRotateTileService : TileService() {
         listening = true
         refreshTile()
         val container = (application as RotateyesApplication).container
-        if (!container.isServiceActive() && !container.hasLoadedSettings) {
-            settingsRefreshJob?.cancel()
-            settingsRefreshJob = container.appScope.launch {
-                container.awaitSettings()
+        settingsRefreshJob?.cancel()
+        settingsRefreshJob = container.appScope.launch {
+            if (!container.hasLoadedSettings) container.awaitSettings()
+            val fsm = container.stateMachine
+            val control = combine(
+                fsm.currentOrientation, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
+                fsm.activeForegroundOverride
+            ) { _, _, _, _ -> Unit }
+            combine(
+                control,
+                fsm.state.map { container.isServiceActive() }.distinctUntilChanged(),
+                container.settings.map { it.serviceDesiredEnabled }.distinctUntilChanged()
+            ) { _, _, _ -> Unit }.collect {
                 if (listening) refreshTile()
             }
         }
+    }
+
+    override fun onDestroy() {
+        listening = false
+        settingsRefreshJob?.cancel()
+        super.onDestroy()
     }
 
     override fun onStopListening() {
@@ -89,10 +107,10 @@ class SmartRotateTileService : TileService() {
             settingsLoaded = container.hasLoadedSettings,
             serviceDesiredEnabled = container.settings.value.serviceDesiredEnabled
         )
-        tile.label = getString(R.string.tile_label)
-        tile.state = if (mode == TileDisplayMode.ACTIVE) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val label = getString(R.string.tile_label)
+        val state = if (mode == TileDisplayMode.ACTIVE) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         val fsm = container.stateMachine
-        tile.subtitle = when (mode) {
+        val subtitle = when (mode) {
             TileDisplayMode.ACTIVE -> fsm.activeForegroundOverride.value.controlLabel(
                 fsm.currentOrientation.value,
                 container.currentDisplayGeometry().isNaturalLandscape,
@@ -102,6 +120,10 @@ class SmartRotateTileService : TileService() {
             TileDisplayMode.PAUSED_TAP_TO_RESUME -> "已暂停 · 点此恢复"
             TileDisplayMode.STOPPED -> "已关闭"
         }
+        if (tile.state == state && tile.label == label && tile.subtitle == subtitle) return
+        tile.label = label
+        tile.state = state
+        tile.subtitle = subtitle
         tile.updateTile()
     }
 }

@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.4-beta/Rotateyes-v0.8.4-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#核心特性">核心特性</a> ·
     <a href="CHANGELOG.md">更新日志</a> ·
@@ -31,10 +31,10 @@
 - **侧躺玩手机不再乱转**：侧躺刷手机时，系统重力旋转会立刻把画面横过来；索性锁死竖屏，看视频又得手动点全屏。Rotateyes 以你的**人脸朝向**为准，侧躺竖刷、仰躺横看都能稳稳贴合你的视线。
 - **平放桌面直接转，不用举起来晃**：手机平放在桌子上想横过来或竖回去时，传统重力传感器毫无反应，总得拿起来立着晃一下才肯转。Rotateyes 支持水平面旋转感知，在桌面上直接拧转手机即可自动切换方向。
 - **告别原厂陀螺仪的误判与漏判**：稍微歪一下就误转、想转时迟迟不触发，或是切回桌面/多任务时界面闪乱。Rotateyes 结合姿态停稳判断、人脸校验与系统原生连贯控制，平时不乱跳、横屏看视频/看图依然顺滑自动全屏；万一认错方向，轻「顶一下」手机就能立刻重新校准。
-- **按应用自定义启动方向（可当独立小工具）**：可以单独指定任意应用打开时固定左横屏、右横屏、竖屏、倒置、纯锁定或交还系统原生控制（折叠屏还支持区分内外屏）——哪怕**关闭智能旋转总开关**，也能作为零相机、零后台负担的方向管理工具独立使用。
+- **游戏固定横屏**。在「应用规则」选中游戏，依次选择「使用全程 → 固定 → 右横」并保存。关闭智能旋转也能使用固定方向。系统或游戏可能限制强制旋转，可在「诊断」核对实际屏幕方向。
 
 > [!NOTE]
-> **当前公开测试版：[v0.8.4-beta](https://github.com/Zack2006/Rotateyes/releases/latest)** — 已在小米 18 Fold（澎湃 OS / Android 17）等真机跑通核心链路，持续打磨多机型与国产 ROM 兼容性。全部公开版本均使用同一永久正式签名密钥，后续更新支持直接覆盖升级。
+> **[当前公开测试版 v0.8.5-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.5-beta)** · [更新日志](CHANGELOG.md) · [审计记录与真机验收清单](docs/audit-0.8.5-beta.md)
 
 ## 工作原理
 
@@ -56,13 +56,13 @@ flowchart LR
 | **全场景感知 · 息屏不假死** | 融合 `TYPE_GRAVITY`、`TYPE_GAME_ROTATION_VECTOR` 四元数与硬件 `TYPE_GYROSCOPE`（`4.5°/s` 死区），提供 **1~4 档灵敏度**（默认 3 档敏捷跟手，1 档高效省电支持 12.5 Hz 降频与立持同向零相机跳过）、**「顶一下」全姿态瞬时重识手势（默认开启，可独立开关）**、**桌面平放与仰躺原地旋转**，以及 5 路唤醒恢复 + 亮屏期 3.5 秒活性自愈看门狗与时钟域隔离。 |
 | **系统连贯 · 视频自动全屏** | 默认走「系统原生连贯通道（`USER_ROTATION`，零悬浮窗）」，外屏桌面绝不横屏重叠，多任务动画自然连贯；同向自动放行原生旋转（B站/YouTube 自动全屏、微信/QQ 看图自动横屏），倾斜 `≥ 26°` 或放平时提前预锁防侧躺闪屏。 |
 | **折叠屏原生自适应** | 零权限自动识别直板机 / 折叠屏 / 平板（直板机自动隐藏冗余选项）；支持多前摄动态枚举与记忆、三层折展重校准（`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`）及宽屏侧边栏（`NavigationRail`）/ 底部栏动态切换。 |
-| **按应用自定义规则（9 种）** | 支持默认、听 Rotateyes、听系统白名单、强制陀螺仪、纯锁定以及 **4 方向固定（配开孔示意图）**；支持折叠屏内外屏生效范围，**关闭智能旋转总开关时也可作为零相机独立方向工具生效**。 |
+| **按应用自定义规则** | 先选「无配置 / 启动时 / 使用全程」。选「动态」可听系统控制中心设置、听 Rotateyes 或听陀螺仪，选「固定」直接点四张方向图之一。折叠屏可限定内外屏。「已配置」是「全部」的筛选，保存「无配置」即可删除单条规则。 |
 | **系统集成 · 自启恢复与诊断** | Android 13+ 被动实时控制中心磁贴（不假亮，**长按直达应用主界面**）、重启/深度省电三层自启恢复与进 App 自动续开、可选实时状态通知、后台任务卡片隐藏、直达国产系统自启动设置，以及实时四向打分诊断页。 |
 
 > [!TIP]
-> **快捷重识手势 ·「把手机顶一下」**：若偶发方向识别错误，无需点按任何按钮——在竖屏、横屏、侧躺或仰躺等任意握姿下，将屏幕上方快速向人脸轻顶一下（俯仰轴点动，右侧视角呈逆时针轻点），**1~4 档全档位（含 1 档高效省电）均会立刻触发一次校准**；系统会结合俯仰幅度、角速度与非俯仰轴偏差按档位精确过滤普通晃动与转屏。该手势**默认开启**，也可在灵敏度卡片内随时关闭（关闭仅取消特别动作加强，保留原有的常规 3D 姿态与俯仰动态识别）。
+> **顶一下校准**。智能旋转识别错方向时，把屏幕上边缘快速向脸的方向轻顶一下即可重新校准。四档灵敏度都支持，手势可独立关闭。固定方向、系统控制和陀螺仪规则生效时不触发人脸校准。
 >
-> **极暗与前摄冲突避让**：黑灯环境无法识别，或自拍、刷脸支付、视频通话占用前摄时，Rotateyes 默认立即交还系统原生旋转并恢复用户原有自动旋转设置，前摄释放后自动复核接回。
+> **极暗与前摄占用**。在人脸模式下，遇到暗光、无法识别或前摄占用，默认交还系统。可以在主页调整避让策略。
 
 ## 权限说明
 
@@ -74,14 +74,14 @@ flowchart LR
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Android 11+ 相机前台服务及 Android 14+ 专用类型声明 | 智能旋转必需 |
 | `WRITE_SETTINGS` | 写入并还原系统自动旋转开关与锁定角度 | 原生连贯通道、大屏及同向放行必需 |
 | `SYSTEM_ALERT_WINDOW` | 进阶仅应用内悬浮窗强锁（如强锁游戏左右横屏） | 可选 |
-| `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"`，仅监听窗口包名/类名切换，不读取视图树 | 应用规则、桌面保护必需 |
+| `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"`，使用窗口事件、包名和类名，仅读取桌面与系统界面的播报提示以区分多任务，不读取视图树 | 应用规则、桌面保护必需 |
 | `RECEIVE_BOOT_COMPLETED` | 开机重启或覆盖更新后触发自启恢复或发送一键恢复提醒 | 普通权限（自动恢复） |
 | `POST_NOTIFICATIONS` | 可选实时状态通知与异常/重启恢复提醒 | 可选 |
 | 系统电池优化 / 自启动 | 减少国产 ROM 杀后台导致的服务中断 | 可选 |
 
 ## 从源码构建
 
-环境要求：**JDK 17**、**Android SDK 35**、**Build Tools 35.0.0**（或 34.0.0）、**NDK 27.3.13750724**、**CMake 3.22.1**（内置 Gradle Wrapper `8.10.2`）。
+环境要求：**JDK 17**、**Android SDK 35**、**Build Tools 35.0.0**（或 34.0.0）、**NDK 27.3.13750724**、**CMake 3.22.1**（内置 Gradle Wrapper `8.10.2`）。 完整校验还需要 Python 3、C++17 编译器与 unzip。
 
 ```bash
 # 一键全量校验（C++ 像素回归 + JVM 单测 + Android Lint + 权限审计 + 16 KiB 页对齐校验）
@@ -105,7 +105,8 @@ flowchart LR
 
 ## 版本演进
 
-- **V0.8.4-beta**：为「把手机顶一下」新增默认开启的独立开关（关闭无损还原原版 3D 姿态识别）；修复关闭「实时状态通知」后前台通道切换并提供一键隐藏占位通知；彻底修复「按应用固定方向规则」在部分应用与折叠内屏下不生效（1×1 实体透明悬浮窗 + 内外屏双通道 + 热切回捕获 + 冷启动复锁 + 诊断追踪）；README 新增「作用场景」。详见 [CHANGELOG.md](CHANGELOG.md)。
+- **0.8.5-beta** 优先执行指定方向，按实际屏幕结果复核。重做应用规则和主页层级，减少无效采样与重复控制。[审计与验证](docs/audit-0.8.5-beta.md)
+- **V0.8.4-beta** 为「顶一下」增加独立开关，调整通知通道和固定方向控制，补充诊断记录。
 - **V0.8.3-beta**：新增全姿态俯仰轴 **「把手机顶一下」瞬时重识手势**（1~4 档全档位生效，按幅度/速度/非俯仰轴偏差分档过滤误触）；灵敏度精简为实用 **4 档**（默认升为敏捷跟手的 3 档），全新重设计 **1 档高效省电**（保持 `320ms` 干脆响应不迟钝，12.5 Hz 动态降频 + 跳过立持同向无效抓拍 + 关闭二次复核与零无效重试）。
 - **V0.8.2-beta**：根治 Android 14–17 冷启动相机前台服务竞态与澎湃 OS 后台拉起拦截（跳板保活至 `startForeground` 就绪、`BootRecoveryReceiver` 进程保活、无障碍特权拉起与即时重试、`RECEIVER_EXPORTED` 解锁监听、澎湃 OS「后台弹出界面」自动检测/直达及持久化「自启诊断」追踪）。
 - **V0.8.1-beta**：修复重启与小米深度省电后无法自动拉起及控制中心磁贴假亮（持久化开关意愿 + `BOOT_COMPLETED` / 无障碍重连 / 进 App 三层恢复 + 磁贴改为被动实时状态）；补齐全量源码 `SPDX` 版权头与 `THIRD_PARTY_LICENSES.md`。
@@ -140,8 +141,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.8.4-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.4-beta/Rotateyes-v0.8.4-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.8.4-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.4-beta/Rotateyes-v0.8.4-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.8.5-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.8.5-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

@@ -207,7 +207,7 @@ fun DebugDiagnosticScreen(
                     MetricLine("接管通道", backendLabel)
                     MetricLine("同向放行", if (passThroughActive) "放行中" else "未放行")
                     MetricLine("窗口无障碍", if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启")
-                    MetricLine("应用规则", "${ruleTrace} · ${container.overlayController.lastOverlayStatus}")
+                    MetricLine("最近应用规则", ruleTrace.details)
                     if (hyperOsPopup != null) {
                         MetricLine("后台弹出界面", if (hyperOsPopup) "已允许（澎湃 OS）" else "未允许（重启无法无感拉起）")
                     }

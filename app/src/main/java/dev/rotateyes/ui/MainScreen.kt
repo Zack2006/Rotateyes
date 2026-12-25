@@ -3,6 +3,7 @@
 
 package dev.rotateyes.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -16,11 +17,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -28,6 +31,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -46,7 +51,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -56,12 +61,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -83,7 +91,6 @@ import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.OemBackgroundStartHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.round
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -132,6 +139,7 @@ fun RotateyesAppScaffold(
             )
             2 -> AppRulesScreen(
                 modifier = contentModifier,
+                onOpenDiagnostics = { onSelectTab(1) },
                 container = container,
                 permissions = permissions,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
@@ -306,15 +314,11 @@ private fun MainControlScreen(
     val isPassThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
     val activeOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
-    val lastReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-
-    val accessibilityEnabled = permissions.accessibilityGuardEnabled || accessibilityLive
 
     val displayGeometry = remember(LocalConfiguration.current, currentOrientation) {
         container.currentDisplayGeometry()
     }
     val displayProfile = displayGeometry.foldProfile
-    val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, displayProfile)
     val formFactor = remember(displayGeometry) {
         container.currentDeviceFormFactor(displayGeometry)
     }
@@ -326,6 +330,13 @@ private fun MainControlScreen(
         displayGeometry.isLargeScreen, permissions.writeSettingsGranted, permissions.overlayGranted
     )
     val canStart = permissions.cameraGranted && rotationPermReady
+    val rotationPermission = if (displayGeometry.isLargeScreen ||
+        settings.outerRotationEngine == OuterRotationEngine.SYSTEM_COHERENT
+    ) "修改系统设置" else "悬浮窗"
+    val missingForStart = listOfNotNull(
+        "相机".takeUnless { permissions.cameraGranted },
+        rotationPermission.takeUnless { rotationPermReady }
+    )
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -383,8 +394,7 @@ private fun MainControlScreen(
                     if (!canStart) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = if (isRunning) "当前模式缺少权限，请补充授权或切换旋转通道"
-                                else "请先在下方授予相机与旋转权限",
+                            text = "请在下方开启${missingForStart.joinToString("和")}权限",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -415,441 +425,444 @@ private fun MainControlScreen(
                             Text("添加控制中心开关")
                         }
                     }
-
-                    lastReport?.let { report ->
-                        Spacer(modifier = Modifier.height(10.dp))
-                        HorizontalDivider()
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "${report.triggerReason.labelZh}：${report.decisionSummary}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium
-                        )
-                        val camInfo = if (report.cameraId.isNotBlank()) "前摄#${report.cameraId} · " else ""
-                        Text(
-                            text = "${camInfo}${report.captureMs}ms 抓拍 · ${report.inferMs}ms 识别 · 亮度 ${"%.0f".format(report.meanLuma)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                 }
             }
 
-            // Permissions checklist (hides long subtitles automatically once granted)
             PermissionsCard(
                 settings = settings,
                 permissions = permissions,
-                accessibilityEnabled = accessibilityEnabled,
+                missingForStart = missingForStart,
+                accessibilityLive = accessibilityLive,
                 isFoldable = isFoldable,
                 isTablet = isTablet,
                 isLargeScreen = displayGeometry.isLargeScreen,
                 onRequestCamera = onRequestCamera,
-                onRequestNotifications = onRequestNotifications,
                 onRequestWriteSettings = onRequestWriteSettings,
                 onRequestOverlay = onRequestOverlay,
-                onRequestBatteryExemption = onRequestBatteryExemption,
-                onRequestAutoStart = onRequestAutoStart,
-                onRequestBackgroundPopup = onRequestBackgroundPopup,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onOpenAppDetails = onOpenAppDetails
             )
 
-            // Rotation & Desktop/Recents strategy card (auto-tailored to Foldable / Tablet / Slab)
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ResponseCard(
+                profile = settings.sensitivityProfile,
+                pitchNudgeEnabled = settings.pitchNudgeEnabled,
+                onSelectProfile = { container.saveSetting { setSensitivityProfile(it) } },
+                onToggleNudge = { container.saveSetting { setPitchNudgeEnabled(it) } }
+            )
+
+            SettingsGroup(
+                title = if (isFoldable) "内外屏与桌面" else "旋转与桌面",
+                summary = settings.rotationSummary(formFactor)
+            ) {
+                // Unfolded inner-screen / tablet section (hidden on standard slab phones)
+                if (isFoldable || isTablet) {
                     Text(
-                        text = when (formFactor) {
-                            DeviceFormFactor.FOLDABLE -> "内外屏旋转策略"
-                            DeviceFormFactor.TABLET -> "大屏旋转策略"
-                            DeviceFormFactor.SLAB_PHONE -> "旋转与桌面策略"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
-                    // Unfolded inner-screen / tablet section (hidden on standard slab phones)
-                    if (isFoldable || isTablet) {
-                        Text(
-                            text = if (isFoldable) "展开内屏" else "桌面与多任务",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        InnerLauncherPolicy.entries.forEach { innerPolicy ->
-                            PolicyOption(
-                                label = innerPolicy.labelZh,
-                                description = innerPolicy.descZh,
-                                selected = settings.innerLauncherPolicy == innerPolicy,
-                                onSelect = { container.saveSetting { setInnerLauncherPolicy(innerPolicy) } }
-                            )
-                        }
-                        HorizontalDivider()
-                    }
-
-                    // Compact-screen engine & Desktop/Recents section (hidden on tablets)
-                    if (!isTablet) {
-                        Text(
-                            text = if (isFoldable) "外屏旋转通道" else "旋转通道",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        OuterRotationEngine.entries.forEach { engine ->
-                            PolicyOption(
-                                label = engine.labelZh,
-                                description = engine.descZh,
-                                selected = settings.outerRotationEngine == engine,
-                                onSelect = { container.saveSetting { setOuterRotationEngine(engine) } }
-                            )
-                        }
-                        if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
-                            Text(
-                                text = if (displayGeometry.isLargeScreen) "当前大屏需要「修改系统设置」权限"
-                                    else "建议同时授予「修改系统设置」以保证过渡连贯",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-
-                        HorizontalDivider()
-
-                        Text(
-                            text = if (isFoldable) "外屏桌面与多任务" else "桌面与多任务",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        val needsA11yUrgently = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
-                            settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY ||
-                            settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS
-                        if (!accessibilityEnabled) {
-                            Text(
-                                text = if (needsA11yUrgently) {
-                                    "当前选项需要开启无障碍才能区分桌面与多任务"
-                                } else {
-                                    "开启无障碍后支持按应用规则与精确返回保护"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (needsA11yUrgently) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilledTonalButton(
-                                    onClick = onRequestAccessibilityGuard,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                ) {
-                                    Text("开启无障碍", style = MaterialTheme.typography.labelSmall)
-                                }
-                                OutlinedButton(
-                                    onClick = onOpenAppDetails,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                ) {
-                                    Text("受限设置", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                        OuterLauncherRecentsPolicy.entries.forEach { policy ->
-                            PolicyOption(
-                                label = policy.labelZh,
-                                description = policy.descZh,
-                                selected = settings.outerLauncherPolicy == policy,
-                                onSelect = { container.saveSetting { setOuterLauncherPolicy(policy) } }
-                            )
-                        }
-
-                        HorizontalDivider()
-                    }
-
-                    SettingToggleRow(
-                        title = "视频自动全屏协同",
-                        subtitle = "人脸与重力同向时放行原生旋转，支持 B站等横屏自动全屏；倾斜即预锁防误转",
-                        checked = settings.gravityAlignedPassThroughEnabled,
-                        onCheckedChange = { enabled ->
-                            container.saveSetting { setGravityAlignedPassThroughEnabled(enabled) }
-                        }
-                    )
-                }
-            }
-
-            // Sensitivity, camera-busy & dark fallback card
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("灵敏度与避让", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-
-                    var draftProfile by remember { mutableStateOf<SensitivityProfile?>(null) }
-                    val profile = draftProfile ?: settings.sensitivityProfile
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "响应灵敏度",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "${profile.level}档 · ${profile.shortLabel}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Text(
-                            text = profile.descZh,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Slider(
-                            value = profile.level.toFloat(),
-                            onValueChange = { raw ->
-                                draftProfile = SensitivityProfile.fromLevel(round(raw).toInt())
-                            },
-                            onValueChangeFinished = {
-                                val target = draftProfile
-                                draftProfile = null
-                                if (target != null && target != settings.sensitivityProfile) {
-                                    container.saveSetting { setSensitivityProfile(target) }
-                                }
-                            },
-                            valueRange = 1f..4f,
-                            steps = 2,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            SensitivityProfile.entries.forEach { tier ->
-                                val selected = tier == profile
-                                if (selected) {
-                                    FilledTonalButton(
-                                        onClick = { container.saveSetting { setSensitivityProfile(tier) } },
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
-                                    ) {
-                                        Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = { container.saveSetting { setSensitivityProfile(tier) } },
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
-                                    ) {
-                                        Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                        }
-
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (settings.pitchNudgeEnabled) {
-                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f)
-                                }
-                            )
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .toggleable(
-                                        value = settings.pitchNudgeEnabled,
-                                        role = Role.Switch,
-                                        onValueChange = { enabled ->
-                                            container.saveSetting { setPitchNudgeEnabled(enabled) }
-                                        }
-                                    )
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "快捷重识手势 · 顶一下校准",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Switch(
-                                        checked = settings.pitchNudgeEnabled,
-                                        onCheckedChange = null
-                                    )
-                                }
-                                Text(
-                                    text = if (settings.pitchNudgeEnabled) {
-                                        "认错方向时，任意握姿将屏幕上方快速向人脸轻顶一下（俯仰轴点动），全档位含省电档均会立刻触发一次校准。"
-                                    } else {
-                                        "已关闭「顶一下」特别动作加强，保留原有的常规 3D 姿态与俯仰动态识别。"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (settings.pitchNudgeEnabled) {
-                                    Text(
-                                        text = "当前 ${profile.level}档 判定：幅度 ≥${profile.nudgeMinAngleDeg.toInt()}° · 速度 ≥${profile.nudgeMinPeakSpeedDegPerSec.toInt()}°/s · 偏轴 ≤${profile.nudgeMaxOffAxisDeg.toInt()}°",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    HorizontalDivider()
-
-                    Text(
-                        text = "前摄被占用时",
+                        text = if (isFoldable) "展开内屏" else "桌面与多任务",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    CameraBusyPolicy.entries.forEach { busyPolicy ->
+                    InnerLauncherPolicy.entries.forEach { innerPolicy ->
                         PolicyOption(
-                            label = busyPolicy.labelZh,
-                            description = busyPolicy.descZh,
-                            selected = settings.cameraBusyPolicy == busyPolicy,
-                            onSelect = { container.saveSetting { setCameraBusyPolicy(busyPolicy) } }
+                            label = innerPolicy.labelZh,
+                            description = innerPolicy.descZh,
+                            selected = settings.innerLauncherPolicy == innerPolicy,
+                            onSelect = { container.saveSetting { setInnerLauncherPolicy(innerPolicy) } }
+                        )
+                    }
+                    HorizontalDivider()
+                }
+
+                // Compact-screen engine & Desktop/Recents section (hidden on tablets)
+                if (!isTablet) {
+                    Text(
+                        text = if (isFoldable) "外屏旋转通道" else "旋转通道",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    OuterRotationEngine.entries.forEach { engine ->
+                        PolicyOption(
+                            label = engine.labelZh,
+                            description = engine.descZh,
+                            selected = settings.outerRotationEngine == engine,
+                            onSelect = { container.saveSetting { setOuterRotationEngine(engine) } }
+                        )
+                    }
+                    if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !permissions.writeSettingsGranted) {
+                        Text(
+                            text = if (displayGeometry.isLargeScreen) "当前大屏需要「修改系统设置」权限"
+                                else "建议同时授予「修改系统设置」以保证过渡连贯",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
                         )
                     }
 
                     HorizontalDivider()
 
                     Text(
-                        text = "暗光或无人脸时",
+                        text = if (isFoldable) "外屏桌面与多任务" else "桌面与多任务",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    FallbackPolicy.entries.forEach { policy ->
+                    OuterLauncherRecentsPolicy.entries.forEach { policy ->
                         PolicyOption(
                             label = policy.labelZh,
                             description = policy.descZh,
-                            selected = settings.fallbackPolicy == policy,
-                            onSelect = { container.saveSetting { setFallbackPolicy(policy) } }
+                            selected = settings.outerLauncherPolicy == policy,
+                            onSelect = { container.saveSetting { setOuterLauncherPolicy(policy) } }
+                        )
+                    }
+
+                    HorizontalDivider()
+                }
+
+                SettingToggleRow(
+                    title = "视频自动全屏协同",
+                    subtitle = "人脸与重力方向一致时，允许视频应用自动切换全屏",
+                    checked = settings.gravityAlignedPassThroughEnabled,
+                    onCheckedChange = { enabled ->
+                        container.saveSetting { setGravityAlignedPassThroughEnabled(enabled) }
+                    }
+                )
+            }
+
+            SettingsGroup(
+                title = "相机占用与识别失败",
+                summary = settings.fallbackSummary()
+            ) {
+                Text(
+                    text = "前摄被占用时",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                CameraBusyPolicy.entries.forEach { busyPolicy ->
+                    PolicyOption(
+                        label = busyPolicy.labelZh,
+                        description = busyPolicy.descZh,
+                        selected = settings.cameraBusyPolicy == busyPolicy,
+                        onSelect = { container.saveSetting { setCameraBusyPolicy(busyPolicy) } }
+                    )
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "暗光或无人脸时",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                FallbackPolicy.entries.forEach { policy ->
+                    PolicyOption(
+                        label = policy.labelZh,
+                        description = policy.descZh,
+                        selected = settings.fallbackPolicy == policy,
+                        onSelect = { container.saveSetting { setFallbackPolicy(policy) } }
+                    )
+                }
+            }
+
+            val missingNotifications = settings.statusNotificationEnabled && !permissions.notificationsGranted
+            SettingsGroup(
+                title = "后台运行与通知",
+                summary = when {
+                    missingNotifications -> "实时状态通知需要通知权限"
+                    permissions.hyperOsBackgroundPopupAllowed == false -> "自动恢复需允许后台弹出界面"
+                    settings.statusNotificationEnabled -> "实时状态通知已开启 · 自启动与省电设置"
+                    else -> "自启动、通知与最近任务"
+                },
+                needsAttention = missingNotifications
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SettingToggleRow(
+                        title = "实时状态通知",
+                        subtitle = when {
+                            settings.statusNotificationEnabled && !permissions.notificationsGranted ->
+                                "请在下方开启通知权限"
+                            settings.statusNotificationEnabled ->
+                                "在通知栏显示实时判定与快捷校准按钮"
+                            permissions.minimalNotifChannelHidden ->
+                                "已隐藏常驻通知"
+                            else ->
+                                "系统会保留一条占位通知，可在下方隐藏"
+                        },
+                        checked = settings.statusNotificationEnabled,
+                        onCheckedChange = { enabled ->
+                            container.saveSetting { setStatusNotificationEnabled(enabled) }
+                            if (enabled && !permissions.notificationsGranted) {
+                                onRequestNotifications()
+                            }
+                        }
+                    )
+                    if (!settings.statusNotificationEnabled && !permissions.minimalNotifChannelHidden) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            OutlinedButton(
+                                onClick = onHideMinimalNotification,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text("隐藏常驻占位通知", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+
+                SettingToggleRow(
+                    title = "隐藏后台任务卡片",
+                    subtitle = "退回桌面后不在最近任务中显示本应用",
+                    checked = settings.excludeFromRecentsEnabled,
+                    onCheckedChange = { enabled ->
+                        container.saveSetting { setExcludeFromRecentsEnabled(enabled) }
+                    }
+                )
+
+                HorizontalDivider()
+                PermissionRow(
+                    title = "通知权限（可选）",
+                    subtitle = "用于实时状态与服务恢复提醒",
+                    granted = permissions.notificationsGranted,
+                    onGrant = onRequestNotifications
+                )
+
+                PermissionRow(
+                    title = "忽略电池优化（可选）",
+                    subtitle = "若后台服务经常中断，可在「所有应用」中找到 Rotateyes，选择不优化",
+                    granted = permissions.ignoringBatteryOptimizations,
+                    onGrant = onRequestBatteryExemption
+                )
+
+                PermissionRow(
+                    title = "后台自启动",
+                    subtitle = "允许重启或深度省电后由系统唤醒本应用",
+                    actionLabel = "去设置",
+                    onGrant = onRequestAutoStart
+                )
+
+                if (OemBackgroundStartHelper.isXiaomiOrHyperOs()) {
+                    val popupAllowed = permissions.hyperOsBackgroundPopupAllowed
+                    if (popupAllowed != null) {
+                        PermissionRow(
+                            title = "后台弹出界面（澎湃 OS）",
+                            subtitle = "允许重启或退出深度省电后无感拉起核心服务",
+                            granted = popupAllowed,
+                            onGrant = onRequestBackgroundPopup,
+                            actionLabel = "去开启"
+                        )
+                    } else {
+                        PermissionRow(
+                            title = "后台弹出界面（澎湃 OS）",
+                            subtitle = "在权限管理中允许后台弹出界面，便于重启后自动拉起",
+                            actionLabel = "去设置",
+                            onGrant = onRequestBackgroundPopup
                         )
                     }
                 }
             }
 
-            // System & auxiliary switches card
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "更多选项",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+            SettingsGroup(
+                title = "更多设置",
+                summary = if (isTablet) "躺卧复核、暗光增强与解锁校准" else "躺卧复核、暗光增强、解锁校准与倒置"
+            ) {
+                SettingToggleRow(
+                    title = "躺卧二次复核",
+                    subtitle = if (settings.sensitivityProfile.allowConfirmRecheck) {
+                        "大角度躺下后延迟复核一次，防止首拍未躺稳"
+                    } else {
+                        "1档省电模式下自动关闭"
+                    },
+                    enabled = settings.sensitivityProfile.allowConfirmRecheck,
+                    checked = settings.postSettleRecheckEnabled && settings.sensitivityProfile.allowConfirmRecheck,
+                    onCheckedChange = { container.saveSetting { setPostSettleRecheckEnabled(it) } }
+                )
 
+                SettingToggleRow(
+                    title = "暗光提亮增强",
+                    subtitle = "低亮度环境自动增亮补检",
+                    checked = settings.lowLightBoostEnabled,
+                    onCheckedChange = { container.saveSetting { setLowLightBoostEnabled(it) } }
+                )
+
+                SettingToggleRow(
+                    title = "解锁自动校准",
+                    subtitle = "亮屏解锁后自动校验一次方向",
+                    checked = settings.recheckOnUnlock,
+                    onCheckedChange = { container.saveSetting { setRecheckOnUnlock(it) } }
+                )
+
+                if (!isTablet) {
                     SettingToggleRow(
-                        title = "躺卧二次复核",
-                        subtitle = if (settings.sensitivityProfile.allowConfirmRecheck) {
-                            "大角度躺下后延迟复核一次，防止首拍未躺稳"
-                        } else {
-                            "1档省电模式下自动关闭"
-                        },
-                        enabled = settings.sensitivityProfile.allowConfirmRecheck,
-                        checked = settings.postSettleRecheckEnabled && settings.sensitivityProfile.allowConfirmRecheck,
-                        onCheckedChange = { container.saveSetting { setPostSettleRecheckEnabled(it) } }
+                        title = if (isFoldable) "允许外屏 180° 倒置" else "允许 180° 倒置",
+                        subtitle = if (isFoldable) "内屏已自动支持四向旋转" else "允许手机倒拿时上下翻转",
+                        checked = settings.allowReversePortrait,
+                        onCheckedChange = { container.saveSetting { setAllowReversePortrait(it) } }
                     )
+                }
 
-                    SettingToggleRow(
-                        title = "暗光提亮增强",
-                        subtitle = "低亮度环境自动增亮补检",
-                        checked = settings.lowLightBoostEnabled,
-                        onCheckedChange = { container.saveSetting { setLowLightBoostEnabled(it) } }
-                    )
-
-                    SettingToggleRow(
-                        title = "解锁自动校准",
-                        subtitle = "亮屏解锁后自动校验一次方向",
-                        checked = settings.recheckOnUnlock,
-                        onCheckedChange = { container.saveSetting { setRecheckOnUnlock(it) } }
-                    )
-
-                    if (!isTablet) {
-                        SettingToggleRow(
-                            title = if (isFoldable) "允许外屏 180° 倒置" else "允许 180° 倒置",
-                            subtitle = if (isFoldable) "内屏已自动支持四向旋转" else "允许手机倒拿时上下翻转",
-                            checked = settings.allowReversePortrait,
-                            onCheckedChange = { container.saveSetting { setAllowReversePortrait(it) } }
-                        )
-                    }
-
+                val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, displayProfile)
+                val hasCameraPreference = settings.preferredInnerCameraId.isNotBlank() ||
+                    settings.preferredOuterCameraId.isNotBlank()
+                if (isFoldable || frontCameras.size >= 2 || hasCameraPreference) {
                     HorizontalDivider()
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SettingToggleRow(
-                            title = "实时状态通知",
-                            subtitle = when {
-                                settings.statusNotificationEnabled && !permissions.notificationsGranted ->
-                                    "通知权限尚未授予，请在权限清单中开启"
-                                settings.statusNotificationEnabled ->
-                                    "在通知栏显示实时判定与快捷校准按钮"
-                                permissions.minimalNotifChannelHidden ->
-                                    "已彻底隐藏（静默运行中，无常驻通知）"
-                                else ->
-                                    "已关闭详细通知；Android 要求前台服务保留占位通知，点下方关闭单通道即可彻底隐藏"
-                            },
-                            checked = settings.statusNotificationEnabled,
-                            onCheckedChange = { enabled ->
-                                container.saveSetting { setStatusNotificationEnabled(enabled) }
-                                if (enabled && !permissions.notificationsGranted) {
-                                    onRequestNotifications()
-                                }
-                            }
-                        )
-                        if (!settings.statusNotificationEnabled && !permissions.minimalNotifChannelHidden) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                OutlinedButton(
-                                    onClick = onHideMinimalNotification,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                ) {
-                                    Text("隐藏常驻占位通知", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                    }
-
-                    SettingToggleRow(
-                        title = "隐藏后台任务卡片",
-                        subtitle = "退回桌面后不在最近任务中显示本应用",
-                        checked = settings.excludeFromRecentsEnabled,
-                        onCheckedChange = { enabled ->
-                            container.saveSetting { setExcludeFromRecentsEnabled(enabled) }
-                        }
+                    FoldableCameraSection(
+                        frontCameras = frontCameras,
+                        currentProfile = displayProfile,
+                        isFoldable = isFoldable,
+                        settings = settings,
+                        onSelectOuter = { id -> container.saveSetting { setPreferredOuterCameraId(id) } },
+                        onSelectInner = { id -> container.saveSetting { setPreferredInnerCameraId(id) } }
                     )
-
-                    val hasCameraPreference = settings.preferredInnerCameraId.isNotBlank() ||
-                        settings.preferredOuterCameraId.isNotBlank()
-                    if (isFoldable || frontCameras.size >= 2 || hasCameraPreference) {
-                        HorizontalDivider()
-                        FoldableCameraSection(
-                            frontCameras = frontCameras,
-                            currentProfile = displayProfile,
-                            isFoldable = isFoldable,
-                            settings = settings,
-                            onSelectOuter = { id -> container.saveSetting { setPreferredOuterCameraId(id) } },
-                            onSelectInner = { id -> container.saveSetting { setPreferredInnerCameraId(id) } }
-                        )
-                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+private fun AppSettings.rotationSummary(formFactor: DeviceFormFactor): String {
+    val inner = when (innerLauncherPolicy) {
+        InnerLauncherPolicy.ALLOW_ROTATE -> "桌面自由旋转"
+        InnerLauncherPolicy.LOCK_NATURAL -> "桌面与多任务回正"
+    }
+    val outer = when (outerRotationEngine) {
+        OuterRotationEngine.SYSTEM_COHERENT -> "系统旋转"
+        OuterRotationEngine.OVERLAY_APP_ONLY -> "悬浮窗锁定"
+    }
+    val launcher = when (outerLauncherPolicy) {
+        OuterLauncherRecentsPolicy.COHERENT_NATIVE -> "桌面原生竖屏"
+        OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY -> "仅桌面锁定竖屏"
+        OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS -> "桌面与多任务锁定竖屏"
+        OuterLauncherRecentsPolicy.NO_PROTECTION -> "桌面跟随识别"
+    }
+    return when (formFactor) {
+        DeviceFormFactor.FOLDABLE -> "内屏$inner · 外屏$outer，$launcher"
+        DeviceFormFactor.TABLET -> inner
+        DeviceFormFactor.SLAB_PHONE -> "$outer · $launcher"
+    }
+}
+
+private fun AppSettings.fallbackSummary(): String {
+    val busy = when (cameraBusyPolicy) {
+        CameraBusyPolicy.YIELD_TO_SYSTEM -> "交给系统"
+        CameraBusyPolicy.KEEP_LAST_ORIENTATION -> "保持方向"
+    }
+    val failed = when (fallbackPolicy) {
+        FallbackPolicy.YIELD_TO_SYSTEM -> "交给系统"
+        FallbackPolicy.KEEP_CURRENT -> "保持方向"
+        FallbackPolicy.FALLBACK_TO_GRAVITY -> "跟随重力"
+    }
+    return "占用时$busy · 识别失败时$failed"
+}
+
+@Composable
+private fun SettingsGroup(
+    title: String,
+    summary: String,
+    needsAttention: Boolean = false,
+    content: @Composable () -> Unit
+) {
+    var expanded by rememberSaveable(needsAttention) { mutableStateOf(needsAttention) }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") {
+                    expanded = !expanded
+                }
+                .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HorizontalDivider()
+                content()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ResponseCard(
+    profile: SensitivityProfile,
+    pitchNudgeEnabled: Boolean,
+    onSelectProfile: (SensitivityProfile) -> Unit,
+    onToggleNudge: (Boolean) -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("响应灵敏度", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SensitivityProfile.entries.forEach { tier ->
+                    val selected = tier == profile
+                    Surface(
+                        modifier = Modifier.weight(1f).widthIn(min = 48.dp),
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
+                    ) {
+                        Box(
+                            modifier = Modifier.selectable(selected, role = Role.RadioButton) {
+                                if (!selected) onSelectProfile(tier)
+                            }.heightIn(min = 48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = when (tier) {
+                                    SensitivityProfile.POWER_SAVER -> "省电"
+                                    SensitivityProfile.BALANCED -> "均衡"
+                                    SensitivityProfile.RESPONSIVE -> "敏捷"
+                                    SensitivityProfile.ULTRA_RESPONSIVE -> "极速"
+                                },
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                }
+            }
+            val description = when (profile) {
+                SensitivityProfile.POWER_SAVER -> "减少重复识别，关闭躺卧复核"
+                SensitivityProfile.BALANCED -> "兼顾响应速度和耗电量"
+                SensitivityProfile.RESPONSIVE -> "轻转即可识别，适合日常使用"
+                SensitivityProfile.ULTRA_RESPONSIVE -> "对小幅转动更敏感，前摄使用更频繁"
+            }
+            Text(
+                text = "${profile.level} 档 · $description",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            HorizontalDivider()
+            SettingToggleRow(
+                title = "顶一下校准",
+                subtitle = "方向不对时，把屏幕上沿朝脸快速轻顶一下。",
+                checked = pitchNudgeEnabled,
+                onCheckedChange = onToggleNudge
+            )
         }
     }
 }
@@ -906,6 +919,7 @@ private fun FoldableCameraSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CameraChoiceRow(
     cameras: List<FrontCameraInfo>,
@@ -915,7 +929,7 @@ private fun CameraChoiceRow(
     if (selectedId.isNotBlank() && cameras.none { it.id == selectedId }) {
         Text("未找到前摄 #$selectedId，暂时自动选择", style = MaterialTheme.typography.bodySmall)
     }
-    Row(
+    FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -923,15 +937,13 @@ private fun CameraChoiceRow(
         options.forEach { (id, label) ->
             if (selectedId == id) {
                 FilledTonalButton(
-                    onClick = { onSelect(id) },
-                    modifier = Modifier.weight(1f)
+                    onClick = { onSelect(id) }
                 ) {
                     Text(label, style = MaterialTheme.typography.labelSmall)
                 }
             } else {
                 OutlinedButton(
-                    onClick = { onSelect(id) },
-                    modifier = Modifier.weight(1f)
+                    onClick = { onSelect(id) }
                 ) {
                     Text(label, style = MaterialTheme.typography.labelSmall)
                 }
@@ -944,116 +956,96 @@ private fun CameraChoiceRow(
 private fun PermissionsCard(
     settings: AppSettings,
     permissions: PermissionSnapshot,
-    accessibilityEnabled: Boolean,
+    missingForStart: List<String>,
+    accessibilityLive: Boolean,
     isFoldable: Boolean,
     isTablet: Boolean,
     isLargeScreen: Boolean,
     onRequestCamera: () -> Unit,
-    onRequestNotifications: () -> Unit,
     onRequestWriteSettings: () -> Unit,
     onRequestOverlay: () -> Unit,
-    onRequestBatteryExemption: () -> Unit,
-    onRequestAutoStart: () -> Unit,
-    onRequestBackgroundPopup: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("权限清单", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    val needsOuterGuard = !isTablet && (
+        settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
+            settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_ONLY ||
+            settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS
+        )
+    val needsInnerGuard = (isFoldable || isTablet) && settings.innerLauncherPolicy == InnerLauncherPolicy.LOCK_NATURAL
+    val needsAccessibility = !accessibilityLive && (
+        permissions.accessibilityGuardEnabled || settings.perAppRules.isNotEmpty() || needsOuterGuard || needsInnerGuard
+        )
+    val gaps = missingForStart + listOfNotNull(
+        "窗口感知无障碍".takeIf { needsAccessibility },
+        "外屏悬浮窗".takeIf {
+            isFoldable && isLargeScreen && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY &&
+                !permissions.overlayGranted
+        }
+    )
+    SettingsGroup(
+        title = "权限设置",
+        summary = when {
+            gaps.isNotEmpty() -> "待开启 · ${gaps.joinToString("、")}"
+            !accessibilityLive -> "智能旋转已就绪 · 应用规则需开启无障碍"
+            else -> "智能旋转与应用规则已就绪"
+        },
+        needsAttention = gaps.isNotEmpty()
+    ) {
+        PermissionRow(
+            title = "相机权限（智能旋转必需）",
+            subtitle = "校准时短暂使用前摄，在本机识别人脸方向",
+            granted = permissions.cameraGranted,
+            onGrant = onRequestCamera
+        )
 
+        val usesOverlay = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY
+        PermissionRow(
+            title = if (!usesOverlay || isLargeScreen) "修改系统设置（必需）" else "修改系统设置（推荐）",
+            subtitle = "让系统按识别结果旋转屏幕",
+            granted = permissions.writeSettingsGranted,
+            onGrant = onRequestWriteSettings
+        )
+
+        if (!isTablet) {
             PermissionRow(
-                title = "相机权限（必需）",
-                subtitle = "仅停稳后瞬时抓拍 1 帧，用完即关",
-                granted = permissions.cameraGranted,
-                onGrant = onRequestCamera
+                title = "悬浮窗权限" +
+                    if (usesOverlay) (if (isFoldable) "（外屏必需）" else "（当前模式必需）") else "（可选）",
+                subtitle = "用于强锁固定方向游戏，回桌面自动撤除",
+                granted = permissions.overlayGranted,
+                onGrant = onRequestOverlay
             )
+        }
 
-            val usesOverlay = settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             PermissionRow(
-                title = if (!usesOverlay || isLargeScreen) "修改系统设置（必需）" else "修改系统设置（推荐）",
-                subtitle = "控制系统屏幕方向，零悬浮窗防重叠",
-                granted = permissions.writeSettingsGranted,
-                onGrant = onRequestWriteSettings
-            )
-
-            if (!isTablet) {
-                PermissionRow(
-                    title = "悬浮窗权限" +
-                        if (usesOverlay) (if (isFoldable) "（外屏必需）" else "（当前模式必需）") else "（可选）",
-                    subtitle = "用于强锁固定方向游戏，回桌面自动撤除",
-                    granted = permissions.overlayGranted,
-                    onGrant = onRequestOverlay
-                )
-            }
-
-            PermissionRow(
-                title = "通知权限（可选）",
-                subtitle = "不需要常驻通知可不授予；仅用于实时状态与重启恢复提醒",
-                granted = permissions.notificationsGranted,
-                onGrant = onRequestNotifications
-            )
-
-            PermissionRow(
-                title = "忽略电池优化（可选）",
-                subtitle = "若后台服务经常中断，可在「所有应用」中找到 Rotateyes，选择不优化",
-                granted = permissions.ignoringBatteryOptimizations,
-                onGrant = onRequestBatteryExemption
-            )
-
-            ActionJumpRow(
-                title = "后台自启动（防杀推荐）",
-                subtitle = "允许重启或深度省电后由系统唤醒本应用",
-                buttonLabel = "去设置",
-                onClick = onRequestAutoStart
-            )
-
-            if (OemBackgroundStartHelper.isXiaomiOrHyperOs()) {
-                val popupAllowed = permissions.hyperOsBackgroundPopupAllowed
-                if (popupAllowed != null) {
-                    PermissionRow(
-                        title = "后台弹出界面（澎湃 OS 自启必需）",
-                        subtitle = "允许重启或退出深度省电后无感拉起核心服务",
-                        granted = popupAllowed,
-                        onGrant = onRequestBackgroundPopup,
-                        actionLabel = "去开启"
-                    )
+                title = "窗口感知无障碍（应用规则必需）",
+                subtitle = if (permissions.accessibilityGuardEnabled) {
+                    "服务尚未连接，请在系统设置中重新开关"
                 } else {
-                    ActionJumpRow(
-                        title = "后台弹出界面（澎湃 OS 自启必需）",
-                        subtitle = "在权限管理中允许后台弹出界面，便于重启后自动拉起",
-                        buttonLabel = "去设置",
-                        onClick = onRequestBackgroundPopup
+                    "在本机根据包名和窗口事件区分应用、桌面与多任务"
+                },
+                granted = accessibilityLive,
+                onGrant = onRequestAccessibilityGuard,
+                actionLabel = if (permissions.accessibilityGuardEnabled) "重新连接" else "去开启"
+            )
+            if (!accessibilityLive) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "提示「受限设置」请先在应用详情右上角允许",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                PermissionRow(
-                    title = "窗口感知无障碍（推荐）",
-                    subtitle = "在本机根据包名和窗口事件区分应用、桌面与多任务",
-                    granted = accessibilityEnabled,
-                    onGrant = onRequestAccessibilityGuard,
-                    actionLabel = "去开启"
-                )
-                if (!accessibilityEnabled) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    OutlinedButton(
+                        onClick = onOpenAppDetails,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Text(
-                            text = "提示「受限设置」请先在应用详情右上角允许",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp)
-                        )
-                        OutlinedButton(
-                            onClick = onOpenAppDetails,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text("应用详情", style = MaterialTheme.typography.labelSmall)
-                        }
+                        Text("应用详情", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1062,69 +1054,28 @@ private fun PermissionsCard(
 }
 
 @Composable
-private fun ActionJumpRow(
-    title: String,
-    subtitle: String,
-    buttonLabel: String,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.Default.Settings,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Column {
-                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        OutlinedButton(onClick = onClick) {
-            Text(buttonLabel)
-        }
-    }
-}
-
-@Composable
 private fun PermissionRow(
     title: String,
     subtitle: String,
-    granted: Boolean,
+    granted: Boolean? = null,
     onGrant: () -> Unit,
     actionLabel: String = "去授权"
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+    val description: @Composable (Modifier) -> Unit = { modifier ->
+        Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
             Icon(
-                imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Warning,
-                contentDescription = null,
-                tint = if (granted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                imageVector = when (granted) {
+                    true -> Icons.Default.CheckCircle
+                    false -> Icons.Default.Warning
+                    null -> Icons.Default.Settings
+                },
+                contentDescription = if (granted == true) "已授权" else null,
+                tint = if (granted == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
             )
             Spacer(modifier = Modifier.width(10.dp))
             Column {
                 Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                if (!granted) {
+                if (granted != true) {
                     Text(
                         subtitle,
                         style = MaterialTheme.typography.bodySmall,
@@ -1133,10 +1084,24 @@ private fun PermissionRow(
                 }
             }
         }
-        if (!granted) {
-            Spacer(modifier = Modifier.width(8.dp))
-            OutlinedButton(onClick = onGrant) {
-                Text(actionLabel)
+    }
+    if (granted == true) {
+        description(Modifier.fillMaxWidth())
+        return
+    }
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        // Keep the permission text readable in split screen or with enlarged system text.
+        if (maxWidth < (136 + 96 * LocalConfiguration.current.fontScale).dp) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                description(Modifier.fillMaxWidth())
+                OutlinedButton(onClick = onGrant, modifier = Modifier.align(Alignment.End)) {
+                    Text(actionLabel)
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                description(Modifier.weight(1f))
+                OutlinedButton(onClick = onGrant) { Text(actionLabel) }
             }
         }
     }
@@ -1151,7 +1116,7 @@ private fun PolicyOption(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onSelect)
-            .padding(vertical = 6.dp),
+            .heightIn(min = 48.dp).padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         RadioButton(selected = selected, onClick = null)
@@ -1180,7 +1145,7 @@ private fun SettingToggleRow(
             enabled = enabled,
             role = Role.Switch,
             onValueChange = onCheckedChange
-        ),
+        ).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {

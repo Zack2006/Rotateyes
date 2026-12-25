@@ -7,7 +7,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import dev.rotateyes.app.RotateyesApplication
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -34,16 +35,14 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         container.appScope.launch {
             try {
                 withTimeoutOrNull(4_500L) {
-                    container.awaitSettings()
+                    val saved = container.awaitSettings() ?: return@withTimeoutOrNull
+                    if (!saved.serviceDesiredEnabled || container.isServiceActive()) return@withTimeoutOrNull
                     container.attemptAutoRecovery(reason = action)
-                    // Keep process priority alive during cold-boot trampoline -> FGS handoff.
-                    var waitedMs = 0L
-                    while (waitedMs < 3_200L &&
-                        container.settings.value.serviceDesiredEnabled &&
-                        !container.isServiceActive()
-                    ) {
-                        delay(200L)
-                        waitedMs += 200L
+                    // Retain process priority during promotion without waking every 200 ms.
+                    withTimeoutOrNull(3_200L) {
+                        combine(container.stateMachine.state, container.settings) { _, settings ->
+                            container.isServiceActive() || !settings.serviceDesiredEnabled
+                        }.first { it }
                     }
                 }
             } finally {

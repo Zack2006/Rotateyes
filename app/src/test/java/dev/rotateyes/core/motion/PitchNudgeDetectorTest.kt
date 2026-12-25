@@ -349,4 +349,33 @@ class PitchNudgeDetectorTest {
         assertTrue("Normal 3D pitch dynamics must remain 100% intact when PitchNudge is off", settled.isNotEmpty())
         assertTrue(settled.last().delta3DDeg >= 35f)
     }
+
+    @Test
+    fun disablingOrLosingAGyroSampleCancelsThePendingGesture() {
+        val cfg = configFor(SensitivityProfile.RESPONSIVE)
+        for (invalid in listOf(false, true)) {
+            val detector = PitchNudgeDetector()
+            feedImpulse(detector, cfg, 0f, 1f, List(3) { Triple(100f, 0f, 0f) })
+            assertNull(detector.onSample(
+                1_150L, 0.05f, if (invalid) Float.NaN else 0f, 0f, 0f,
+                0f, 1f, cfg.copy(enabled = invalid)
+            ))
+            assertNull(detector.onSample(1_200L, 0.05f, 0f, 0f, 0f, 0f, 1f, cfg))
+        }
+    }
+
+    @Test
+    fun missingGyroBreaksTheGestureWithoutChangingTheNextOne() {
+        val tracker = MotionSettlementTracker()
+        fun sample(t: Long, wx: Float, available: Boolean = true) = tracker.onSample(
+            PoseSample(t, 0f, 9.81f, 0f, gyroXRadPerSec = wx, hasGyroscope = available),
+            ScreenOrientation.PORTRAIT, false, 55f
+        )
+        sample(0L, 0f)
+        for (step in 1..3) sample(step * 50L, 1.6f)
+        sample(200L, 0f, available = false)
+        assertNull(sample(250L, 0f))
+        for (step in 1..3) sample(250L + step * 50L, 1.6f)
+        assertTrue(sample(450L, 0f) is MotionEvent.PitchNudge)
+    }
 }
