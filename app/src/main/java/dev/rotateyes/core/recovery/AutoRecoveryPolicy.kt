@@ -35,6 +35,36 @@ enum class TileDisplayMode {
 }
 
 /**
+ * Main-thread state shared by the recovery trampoline and service. A cancelled request
+ * (e.g. re-locking before foreground dispatch) must not consume the next unlock's chance.
+ */
+internal class RecoverySession {
+    var lastAttemptAtMs = 0L
+        private set
+    var usedAccessibility = false
+        private set
+    private var noticePosted = false
+
+    fun begin(nowMs: Long, hasAccessibility: Boolean) {
+        lastAttemptAtMs = nowMs
+        usedAccessibility = hasAccessibility
+        noticePosted = false
+    }
+
+    fun reset() = begin(0L, false)
+
+    fun clearNotice() {
+        noticePosted = false
+    }
+
+    /** Both failure paths may observe the same promotion error on the same main-loop turn. */
+    fun postNoticeOnce(post: () -> Boolean): Boolean {
+        if (!noticePosted) noticePosted = post()
+        return noticePosted
+    }
+}
+
+/**
  * Pure JVM decision policy for post-reboot / post-power-saver auto-recovery and honest QS tile state.
  */
 object AutoRecoveryPolicy {

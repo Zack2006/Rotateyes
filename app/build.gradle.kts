@@ -36,8 +36,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.8.14-beta"
+        versionCode = 28
+        versionName = "0.8.15-beta"
 
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
 
@@ -49,7 +49,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-fno-rtti", "-fno-exceptions")
+                cppFlags += listOf("-std=c++17", "-O3", "-fno-rtti")
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
                     "-DNCNN_ROOT=${rootProject.projectDir.absolutePath}/third_party/ncnn-20261020-android"

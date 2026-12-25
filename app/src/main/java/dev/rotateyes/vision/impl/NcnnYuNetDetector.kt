@@ -133,18 +133,20 @@ class NcnnYuNetDetector(
     }
 
     override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? {
-        if (frames.isEmpty()) return null
+        if (frames.size !in 1..8) return null
         val first = frames.first()
-        val sameSize = frames.filter { it.width == first.width && it.height == first.height }.take(8)
-        if (sameSize.isEmpty()) return null
+        if (frames.any {
+                it.cameraId != first.cameraId || it.sensorOrientationDeg != first.sensorOrientationDeg ||
+                    it.width != first.width || it.height != first.height
+            }) return null
         val out = try {
             NcnnYuNetNative.nativeFuseAndRestoreDarkBurst(
-                yPlanes = Array(sameSize.size) { sameSize[it].yPlane },
-                uPlanes = Array(sameSize.size) { sameSize[it].uPlane },
-                vPlanes = Array(sameSize.size) { sameSize[it].vPlane },
-                yRowStrides = IntArray(sameSize.size) { sameSize[it].yRowStride },
-                uvRowStrides = IntArray(sameSize.size) { sameSize[it].uvRowStride },
-                uvPixelStrides = IntArray(sameSize.size) { sameSize[it].uvPixelStride },
+                yPlanes = Array(frames.size) { frames[it].yPlane },
+                uPlanes = Array(frames.size) { frames[it].uPlane },
+                vPlanes = Array(frames.size) { frames[it].vPlane },
+                yRowStrides = IntArray(frames.size) { frames[it].yRowStride },
+                uvRowStrides = IntArray(frames.size) { frames[it].uvRowStride },
+                uvPixelStrides = IntArray(frames.size) { frames[it].uvPixelStride },
                 width = first.width,
                 height = first.height
             )

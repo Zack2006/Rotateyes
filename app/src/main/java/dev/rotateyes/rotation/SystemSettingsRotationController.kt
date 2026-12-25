@@ -74,6 +74,7 @@ class SystemSettingsRotationController internal constructor(
         this(AndroidRotationSettings(context), displayOrientationProvider)
 
     private var original: SystemRotationSnapshot? = null
+    internal val holdsSnapshot: Boolean get() = original != null
     private var desiredOrientation: ScreenOrientation? = null
     private var passThroughActive = false
     private var hasPulsedForTarget = false

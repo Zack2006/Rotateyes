@@ -62,7 +62,8 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                     getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
                 if (locked || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
                     if (locked && container.needsAutoRecoveryFastCheck()) {
-                        container.attemptAutoRecovery("trampoline_locked")
+                        if (initialSilent) container.retryAfterInterruptedLaunch()
+                        else container.attemptAutoRecovery("trampoline_locked")
                     }
                     finishSilently()
                     return@launch
@@ -88,7 +89,7 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                         showToastOnFailure = !silentAutoRecovery,
                         restoreOnly = restoreOnly
                     )
-                if (dispatched) container.markTrampolineEntered()
+                if (dispatched || initialSilent) container.markTrampolineEntered()
                 if (dispatched && !restoreOnly && container.effectivePowerSaveState.value.isPausedByPowerSave) {
                     // The tile enabled a paused preference. No camera service was requested.
                     finishSilently()
@@ -109,7 +110,7 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                         finishSilently()
                         return@launch
                     }
-                    val alerted = SmartRotateService.postRecoveryNotification(this@ForegroundTrampolineActivity)
+                    val alerted = container.postRecoveryNotificationOnce()
                     val notice = if (alerted) "，已发出恢复通知" else ""
                     container.recordRecoveryTrace(
                         "跳板启动超时或被系统拒绝（${container.lastFgsError ?: "未知原因"}）$notice"

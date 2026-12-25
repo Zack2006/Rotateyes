@@ -63,7 +63,6 @@ class SmartRotateService : Service() {
 
     private lateinit var container: AppContainer
     private lateinit var powerManager: android.os.PowerManager
-    private lateinit var keyguardManager: android.app.KeyguardManager
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var gravityMonitor: GravityMonitor? = null
@@ -82,7 +81,6 @@ class SmartRotateService : Service() {
         super.onCreate()
         container = (application as RotateyesApplication).container
         powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-        keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
         ensureNotificationChannels()
     }
 
@@ -143,7 +141,7 @@ class SmartRotateService : Service() {
             if (fgsError != null) {
                 container.notifyForegroundStartResult(generation, success = false, error = fgsError)
                 container.stateMachine.markDegraded()
-                postRecoveryNotification(this)
+                container.postRecoveryNotificationOnce()
                 requestTileRefresh(this)
                 stopSelf(startId)
                 return START_NOT_STICKY
@@ -151,6 +149,10 @@ class SmartRotateService : Service() {
             startedForeground = true
             try {
                 startMonitoringPipeline()
+                if (!startedForeground) {
+                    container.foregroundStart.complete(generation, false)
+                    return START_NOT_STICKY
+                }
                 container.onServiceStartedForeground()
                 container.notifyForegroundStartResult(generation, success = true)
                 requestTileRefresh(this)
@@ -159,10 +161,10 @@ class SmartRotateService : Service() {
                 val msg = "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
                 stopMonitoringPipeline()
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                cancelAllServiceNotifications(this)
+                cancelAllServiceNotifications(this, keepRecovery = true)
                 container.notifyForegroundStartResult(generation, success = false, error = msg)
                 container.stateMachine.markDegraded()
-                postRecoveryNotification(this)
+                container.postRecoveryNotificationOnce()
                 requestTileRefresh(this)
                 stopSelf(startId)
             }
@@ -209,8 +211,10 @@ class SmartRotateService : Service() {
             // starting on Android 11, including API 30-33.
             ServiceCompat.startForeground(this, notifId, notif, cameraFgsType())
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.cancel(if (showStatus) NOTIF_ID_SILENT else NOTIF_ID_STATUS)
-            nm.cancel(LEGACY_NOTIF_ID_SERVICE)
+            runCatching {
+                nm.cancel(if (showStatus) NOTIF_ID_SILENT else NOTIF_ID_STATUS)
+                nm.cancel(LEGACY_NOTIF_ID_SERVICE)
+            }
             null
         } catch (error: RuntimeException) {
             android.util.Log.e("SmartRotateService", "promoteToCameraForeground failed", error)
@@ -220,8 +224,6 @@ class SmartRotateService : Service() {
 
     private fun startMonitoringPipeline() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(NOTIF_ID_RECOVERY)
-
         // The probe pipeline initializes both models on demand. Avoid an unobserved second
         // initialization job when the current app suspends all probes or the screen is locked.
         val initialGeometry = container.currentDisplayGeometry()
@@ -282,6 +284,7 @@ class SmartRotateService : Service() {
         container.stateMachine.isFaceUpDesk = gMon::hasFreshFaceUpDesk
         container.monitoringSession = AppContainer.MonitoringSession(
             onResume = ::ensureActiveAndHealthy,
+            checkScreen = { screenStateMonitor?.refresh() == true },
             onPanelChange = { geometry, window ->
                 checkForFoldTransition(forcedByHinge = false, sample = geometry, incoming = window)
             },
@@ -296,6 +299,19 @@ class SmartRotateService : Service() {
                 if (sceneTag != null) "$base · $sceneTag" else base
             }
         }
+        val sMon = ScreenStateMonitor(
+            context = this,
+            onScreenOff = {
+                pauseMotionMonitoring()
+                container.stateMachine.onScreenOff()
+            },
+            onScreenUnlocked = { ensureActiveAndHealthy(knownAwakeUnlocked = true) }
+        )
+        screenStateMonitor = sMon
+        sMon.start(initiallyUnlocked = container.stateMachine.state.value != ServiceState.PAUSED_SCREEN_OFF)
+        // A synchronous unlock can reconcile Battery Saver and tear down this session.
+        if (!startedForeground) return
+
         // Stop the three high-rate streams together. The hinge and display listeners stay
         // active so an app switch or a panel change can immediately resume normal sampling.
         serviceScope.launch {
@@ -339,22 +355,6 @@ class SmartRotateService : Service() {
             }
         }
 
-        val sMon = ScreenStateMonitor(
-            context = this,
-            onScreenOff = {
-                stopInteractiveWatchdog()
-                container.cameraAvailabilityTracker.setPaused(true)
-                gravityMonitor?.stop()
-                container.stateMachine.onScreenOff()
-            },
-            onScreenUnlocked = {
-                ensureActiveAndHealthy()
-            }
-        )
-        screenStateMonitor = sMon
-        sMon.start()
-        if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) sMon.nudgeUnlockWatch()
-
         val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
         val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {
@@ -365,10 +365,11 @@ class SmartRotateService : Service() {
             }
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                    // Refresh-rate switches (notably inside games) are not wake events.
-                    if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF &&
-                        powerManager.isInteractive
-                    ) screenStateMonitor?.nudgeUnlockWatch()
+                    // A display change can precede or replace a power broadcast. Avoid querying
+                    // KeyguardManager for every refresh-rate change during gameplay.
+                    if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF ||
+                        !powerManager.isInteractive
+                    ) screenStateMonitor?.refresh()
                     val previous = displayGeometry.currentOrientation
                     if (!checkForFoldTransition(forcedByHinge = false) &&
                         displayGeometry.currentOrientation != previous
@@ -388,26 +389,13 @@ class SmartRotateService : Service() {
                 .distinctUntilChanged()
                 .collectLatest { enabled ->
                     if (!enabled) {
-                        nm.cancel(NOTIF_ID_RECOVERY)
-                        if (startedForeground) {
-                            if (detailed) {
-                                // Switch FGS binding back to the minimal placeholder channel ID
-                                // so Android immediately removes NOTIF_ID_STATUS from Notification Center.
-                                val rebound = rebindForegroundNotification(NOTIF_ID_SILENT, buildMinimalNotification())
-                                if (rebound) {
-                                    nm.cancel(NOTIF_ID_STATUS)
-                                    nm.cancel(LEGACY_NOTIF_ID_SERVICE)
-                                    detailed = false
-                                }
-                            } else {
-                                // Already bound to NOTIF_ID_SILENT: never touch Notification Center.
-                                nm.cancel(NOTIF_ID_STATUS)
-                                nm.cancel(LEGACY_NOTIF_ID_SERVICE)
-                            }
-                        } else {
-                            nm.cancel(NOTIF_ID_STATUS)
-                            nm.cancel(LEGACY_NOTIF_ID_SERVICE)
+                        // Initial promotion already removed the other channel's notification.
+                        // A successful service start clears the recovery notice exactly once.
+                        if (startedForeground && detailed &&
+                            rebindForegroundNotification(NOTIF_ID_SILENT, buildMinimalNotification())
+                        ) {
                             detailed = false
+                            runCatching { nm.cancel(NOTIF_ID_STATUS) }
                         }
                         return@collectLatest
                     }
@@ -423,11 +411,11 @@ class SmartRotateService : Service() {
                                 if (rebindForegroundNotification(NOTIF_ID_STATUS, notif)) {
                                     firstStatusFrame = false
                                     detailed = true
-                                    nm.cancel(NOTIF_ID_SILENT)
-                                    nm.cancel(LEGACY_NOTIF_ID_SERVICE)
+                                    runCatching { nm.cancel(NOTIF_ID_SILENT) }
                                 }
                             } else {
-                                nm.notify(NOTIF_ID_STATUS, notif)
+                                // An optional status update must not kill the camera service.
+                                runCatching { nm.notify(NOTIF_ID_STATUS, notif) }
                             }
                         }
                     }
@@ -454,9 +442,9 @@ class SmartRotateService : Service() {
      */
     private fun ensureActiveAndHealthy(knownAwakeUnlocked: Boolean = false) {
         if (!startedForeground) return
+        if (!knownAwakeUnlocked && screenStateMonitor?.refresh() != true) return
         container.refreshSystemPowerSaveMode(reason = "service_health")
         if (!startedForeground) return
-        if (!knownAwakeUnlocked && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)) return
 
         val fsm = container.stateMachine
         if (fsm.state.value == ServiceState.PAUSED_SCREEN_OFF) {
@@ -481,18 +469,22 @@ class SmartRotateService : Service() {
             (container.effectiveSettings.value.serviceDesiredEnabled || !override.isLauncherGuard())
     }
 
+    private fun pauseMotionMonitoring() {
+        stopInteractiveWatchdog()
+        container.cameraAvailabilityTracker.setPaused(true)
+        gravityMonitor?.stop()
+    }
+
     private fun syncMotionMonitoring(knownAwakeUnlocked: Boolean = false) {
         val monitor = gravityMonitor ?: return
         val fsm = container.stateMachine
         if (!startedForeground || fsm.state.value == ServiceState.PAUSED_SCREEN_OFF ||
-            !shouldMonitorMotion() ||
-            (!knownAwakeUnlocked && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked))
+            !shouldMonitorMotion()
         ) {
-            container.cameraAvailabilityTracker.setPaused(true)
-            monitor.stop()
-            stopInteractiveWatchdog()
+            pauseMotionMonitoring()
             return
         }
+        if (!knownAwakeUnlocked && screenStateMonitor?.refresh() != true) return
         container.cameraAvailabilityTracker.setPaused(false)
         if (!monitor.isRegistered) monitor.start()
         else if (monitor.isSensorStreamStale()) monitor.forceRestart()
@@ -508,15 +500,9 @@ class SmartRotateService : Service() {
         interactiveWatchdogJob = serviceScope.launch {
             while (startedForeground) {
                 kotlinx.coroutines.delay(INTERACTIVE_WATCHDOG_INTERVAL_MS)
-                if (!startedForeground) break
-                if (!powerManager.isInteractive) {
-                    // A delayed or missing SCREEN_OFF must not leave motion and camera work active.
-                    screenStateMonitor?.handleScreenOff()
-                    break
-                }
-                if (!keyguardManager.isKeyguardLocked) {
-                    ensureActiveAndHealthy(knownAwakeUnlocked = true)
-                }
+                // Pause on both a missed SCREEN_OFF and a lit keyguard. The screen
+                // monitor owns the bounded biometric watch and resumes the streams once.
+                ensureActiveAndHealthy()
             }
         }
     }
@@ -855,6 +841,10 @@ class SmartRotateService : Service() {
                 return false
             }
             ensureNotificationChannels(context)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (!nm.areNotificationsEnabled() ||
+                nm.getNotificationChannel(CHANNEL_ALERT)?.importance == NotificationManager.IMPORTANCE_NONE
+            ) return false
             val resumeIntent = PendingIntent.getActivity(
                 context,
                 3,
@@ -866,9 +856,9 @@ class SmartRotateService : Service() {
                 .setContentTitle("Rotateyes 服务已暂停")
                 .setContentText("重启或省电清理后等待恢复，轻点此处一键重启监听")
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(resumeIntent)
                 .build()
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             return runCatching { nm.notify(NOTIF_ID_RECOVERY, notif) }.isSuccess
         }
 

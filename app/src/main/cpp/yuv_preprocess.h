@@ -85,13 +85,15 @@ struct FusedYuvFrame {
 /**
  * Multi-frame (N = 1..8) low-light restoration kernel in compact YUV_420_888 space:
  * 1. Picks the best-exposed reference frame and computes physical rawMeanLuma.
- * 2. When N > 1, performs gain-normalized coarse-to-fine 2D (dx, dy) translation registration
- *    with shake rejection and motion-gated 10-bit fixed-point temporal accumulation.
- * 3. Runs adaptive 3x3 edge-preserving bilateral denoising on 10-bit Y and chroma smoothing.
- * 4. Applies highlight-protected base lift + noise-floor-damped 4x4 Tiled CLAHE with bilinear
- *    tile interpolation and shadow-safe chroma recombination.
+ * 2. Registers translations using exposure-normalized block comparisons, rejects
+ *    shake on original pixels and accumulates motion-gated 10-bit Y by row.
+ * 3. Denoises Y with two sliding box passes (7x7, or 5x5 for at least three
+ *    aligned frames) before the final normalization. Smooths chroma separately.
+ * 4. Stretches shadow contrast with a noise floor and applies restrained 4x4
+ *    tiled CLAHE only in bimodal backlight, then recombines chroma.
  *
- * All temporary native buffers are scrubbed via secureZero before returning.
+ * Temporary pixel buffers and tone tables are scrubbed. The caller owns the
+ * input and returned planes and is responsible for clearing them after use.
  */
 FusedYuvFrame fuseAndRestoreDarkBurst(
     const YuvFrameView* frames,

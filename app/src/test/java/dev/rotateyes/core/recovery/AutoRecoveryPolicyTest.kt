@@ -210,4 +210,43 @@ class AutoRecoveryPolicyTest {
             )
         )
     }
+
+    @Test
+    fun interruptedPreDispatchLaunchDoesNotConsumeNextUnlockAttempt() {
+        val recovery = RecoverySession()
+        fun decision(locked: Boolean) = AutoRecoveryPolicy.decide(
+            isServiceActive = false,
+            serviceDesiredEnabled = true,
+            hasRequiredPermissions = true,
+            isScreenInteractive = true,
+            isKeyguardLocked = locked,
+            hasAccessibilityPrivilege = true,
+            lastAttemptUsedAccessibility = recovery.usedAccessibility,
+            nowMs = 21_000L,
+            lastTrampolineAttemptAtMs = recovery.lastAttemptAtMs
+        )
+        recovery.begin(nowMs = 20_000L, hasAccessibility = true)
+        assertEquals(RecoveryAction.POST_RECOVERY_NOTIFICATION, decision(locked = false))
+        recovery.reset()
+        assertEquals(RecoveryAction.WAIT_FOR_UNLOCK, decision(locked = true))
+        assertEquals(RecoveryAction.LAUNCH_SILENT_TRAMPOLINE, decision(locked = false))
+    }
+
+    @Test
+    fun serviceFailureAndTrampolineCompletionShareOneNoticeButBlockedPostsCanRetry() {
+        val recovery = RecoverySession()
+        recovery.begin(nowMs = 100L, hasAccessibility = true)
+        assertEquals(false, recovery.postNoticeOnce { false })
+        var posts = 0
+        repeat(3) {
+            assertEquals(true, recovery.postNoticeOnce { posts++; true })
+        }
+        assertEquals(1, posts)
+        recovery.clearNotice()
+        recovery.postNoticeOnce { posts++; true }
+        assertEquals(2, posts)
+        recovery.begin(nowMs = 61_000L, hasAccessibility = true)
+        recovery.postNoticeOnce { posts++; true }
+        assertEquals(3, posts)
+    }
 }

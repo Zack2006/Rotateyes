@@ -267,6 +267,117 @@ int main() {
             );
             assert(!bgr.bgr.empty());
         }
+
+        // 7. Reject truncated last rows, even when some other frames in the
+        // burst remain usable. Invalid layouts do not count as camera shake.
+        assert(fuseAndRestoreDarkBurst(&oddView, 9, ow, oh).yPlane.empty());
+        YuvFrameView broken[3] = {oddView, oddView, oddView};
+        --broken[0].ySize;
+        --broken[1].vSize;
+        broken[2].uvPixelStride = std::numeric_limits<int>::max();
+        assert(fuseAndRestoreDarkBurst(broken, 3, ow, oh).yPlane.empty());
+        broken[2] = oddView;
+        const auto recovered = fuseAndRestoreDarkBurst(broken, 3, ow, oh);
+        assert(recovered.alignedFrames == 1 && recovered.droppedFrames == 0);
+        assert(recovered.yPlane == oddFused.yPlane);
+
+        // 8. Ties on flat Y must select zero shift. Any phantom offset leaves
+        // a border of reference-only chroma instead of the uniform blend.
+        auto flat = f0;
+        std::fill(flat.y.begin(), flat.y.end(), 16);
+        auto tinted = flat;
+        std::fill(tinted.u.begin(), tinted.u.end(), 140);
+        YuvFrameView tied[] = {viewOf(tinted), viewOf(flat)};
+        const auto blend = fuseAndRestoreDarkBurst(tied, 2, fw, fh);
+        assert(blend.alignedFrames == 2 && blend.uPlane.front() > 128);
+        for (uint8_t u : blend.uPlane) assert(u == blend.uPlane.front());
+
+        // Near ties are not transitive. The latest frame within 1.5 levels
+        // of the brightest (20) is 19, even though 18 is within 1.5 of 19.
+        auto high = flat, mid = flat, low = flat;
+        std::fill(high.y.begin(), high.y.end(), 20);
+        std::fill(mid.y.begin(), mid.y.end(), 19);
+        std::fill(low.y.begin(), low.y.end(), 18);
+        YuvFrameView ramp[] = {viewOf(high), viewOf(mid), viewOf(low)};
+        const auto settled = fuseAndRestoreDarkBurst(ramp, 3, fw, fh);
+        assert(settled.rawMeanLuma == 19 && settled.alignedFrames == 3);
+
+        // 9. A checkerboard can match every 2x2 and 4x4 block average while
+        // being unusable at the pixel level. The output must be the reference.
+        auto checker = flat;
+        for (int row = 0; row < fh; ++row) {
+            for (int col = 0; col < fw; ++col) {
+                checker.y[row * fyStride + col] = ((row + col) & 1) ? 32 : 0;
+            }
+        }
+        YuvFrameView mismatch[] = {viewOf(checker), viewOf(flat)};
+        const auto rejected = fuseAndRestoreDarkBurst(mismatch, 2, fw, fh);
+        assert(rejected.alignedFrames == 1 && rejected.droppedFrames == 1);
+        assert(rejected.yPlane == fuseAndRestoreDarkBurst(mismatch + 1, 1, fw, fh).yPlane);
+
+        // Force the same 20/19/18 near tie when choosing an alternate after
+        // the brightest frame fails to match any other frame.
+        for (auto& px : checker.y) if (px == 32) px = 50;
+        YuvFrameView alternate[] = {viewOf(high), viewOf(mid), viewOf(low), viewOf(checker)};
+        const auto consensus = fuseAndRestoreDarkBurst(alternate, 4, fw, fh);
+        assert(consensus.rawMeanLuma == 19 && consensus.alignedFrames == 3 && consensus.droppedFrames == 1);
+        assert(consensus.yPlane == settled.yPlane);
+
+        // 10. Known translations in both axes must reproduce a stationary
+        // burst exactly, down to the eyes. Borders contain constant background.
+        auto translated = [&](int dx, int dy) {
+            auto buf = flat;
+            for (int row = 0; row < fh; ++row) {
+                for (int col = 0; col < fw; ++col) {
+                    buf.y[row * fyStride + col] = static_cast<uint8_t>(synthPattern(col - dx, row - dy));
+                }
+            }
+            return buf;
+        };
+        const auto left = translated(-4, 3), right = translated(4, -3), center = translated(0, 0);
+        YuvFrameView shifted[] = {viewOf(left), viewOf(right), viewOf(center)};
+        YuvFrameView stationary[] = {viewOf(center), viewOf(center), viewOf(center)};
+        const auto aligned = fuseAndRestoreDarkBurst(shifted, 3, fw, fh);
+        assert(aligned.alignedFrames == 3);
+        assert(aligned.yPlane == fuseAndRestoreDarkBurst(stationary, 3, fw, fh).yPlane);
+
+        // 11. Independent two-dimensional convolution checks the sliding sums,
+        // replicated borders and single final rounding at both filter sizes.
+        // The 8-level background dominates both percentiles, so the minimum
+        // 10-level stretch applies. No pixel can leave that range.
+        std::fill(oy.begin(), oy.end(), 8);
+        oy.front() = 17;
+        oy.back() = 16;
+        oy[ow / 2] = 14;
+        oy[ow * (oh / 2) + ow / 2] = 15;
+        auto naiveBox = [&](const std::vector<int>& src, int radius) {
+            std::vector<int> sums(src.size());
+            for (int row = 0; row < oh; ++row) {
+                for (int col = 0; col < ow; ++col) {
+                    for (int dy = -radius; dy <= radius; ++dy) {
+                        for (int dx = -radius; dx <= radius; ++dx) {
+                            sums[row * ow + col] += src[std::clamp(row + dy, 0, oh - 1) * ow +
+                                                       std::clamp(col + dx, 0, ow - 1)];
+                        }
+                    }
+                }
+            }
+            return sums;
+        };
+        YuvFrameView copies[8];
+        std::fill_n(copies, 8, oddView);
+        for (int n : {1, 2, 3, 8}) {
+            const int k = n >= 3 ? 5 : 7;
+            const int denom = k * k * k * k;
+            const std::vector<int> src(oy.begin(), oy.end());
+            const auto sums = naiveBox(naiveBox(src, k / 2), k / 2);
+            const auto restored = fuseAndRestoreDarkBurst(copies, n, ow, oh);
+            assert(restored.alignedFrames == n && restored.yPlane.size() == src.size());
+            for (size_t i = 0; i < sums.size(); ++i) {
+                const int y10 = (sums[i] * 4 + denom / 2) / denom;
+                assert(restored.yPlane[i] == 12 + (224 * (y10 - 8 * 4) + 20) / 40);
+            }
+        }
     }
 }
 

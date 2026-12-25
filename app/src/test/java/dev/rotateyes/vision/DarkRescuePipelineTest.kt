@@ -21,6 +21,7 @@ import dev.rotateyes.core.fsm.RotationStateMachine
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.core.motion.MotionEvent
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ProbeOutcome
@@ -59,10 +60,9 @@ class DarkRescuePipelineTest {
     )
 
     private fun bimodalBacklitFrame(width: Int = 64, height: Int = 48): CapturedYuvFrame {
-        // 12% bright lamp (245) + 88% dark shadow (20) -> mean ~47-66, median 20, p95 245
+        // Top quarter is a bright lamp, the other three quarters are in shadow.
         val y = ByteArray(width * height) { idx ->
             val row = idx / width
-            val col = idx % width
             if (row < height / 4) 245.toByte() else 20.toByte()
         }
         return CapturedYuvFrame(
@@ -324,7 +324,7 @@ class DarkRescuePipelineTest {
             override fun close() = Unit
         }
         val pipeline = OrientationProbePipeline.createForTest(
-            captureFrame = { _, _ -> solidYuvFrame(yValue = 8, captureMs = 150L) },
+            captureFrame = { _, _ -> dim().copy(captureDurationMs = 150L) },
             detector = detector,
             captureDarkRescueBurst = { _, totalBudgetMs, _, _ ->
                 observedBudgetMs = totalBudgetMs
@@ -374,7 +374,7 @@ class DarkRescuePipelineTest {
             override fun close() = Unit
         }
         val pipelineBusy = OrientationProbePipeline.createForTest(
-            captureFrame = { _, _ -> solidYuvFrame(yValue = 6) },
+            captureFrame = { _, _ -> dim() },
             detector = failingDetector,
             captureDarkRescueBurst = { _, _, _, _ ->
                 burstCalls++
@@ -498,5 +498,198 @@ class DarkRescuePipelineTest {
         assertEquals(0, result.darkRescueFrames)
         assertEquals(0, fuseCalls)
         assertEquals(0, burstCalls)
+    }
+
+    private val normalRequest = ProbeRequest(
+        TriggerReason.POSTURE_SETTLED, ScreenOrientation.LANDSCAPE, ScreenOrientation.PORTRAIT, AppSettings()
+    )
+
+    private fun dim(camera: String = "1") =
+        solidYuvFrame(yValue = 8, cameraId = camera).also { it.yPlane[1] = 9 }
+
+    private inner class TestDetector : FaceOrientationDetector {
+        override val engineName = "test"
+        override suspend fun initialize() = true
+        override fun isInitialized() = true
+        override fun close() = Unit
+        val restored = mutableListOf<CapturedYuvFrame>()
+        val buffers = mutableListOf<ByteArray>()
+        var onRestore: (Int) -> Unit = {}
+        var onScan: (Int) -> Unit = {}
+        var face: (String, Int) -> Boolean = { _, _ -> false }
+        var ambiguous = false
+
+        override fun detectFromYuv(
+            frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+            scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+            returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+        ): DetectorFrameResult {
+            val tag = frame.yPlane[0].toInt() and 255
+            onScan(tag)
+            val boxes = if ((face(frame.cameraId, tag) && cwRotateDeg == 0) ||
+                (ambiguous && tag == 8 && cwRotateDeg % 180 == 0)
+            ) listOf(uprightFace()) else emptyList()
+            val bgr = if (returnBgr) ByteArray(256 * 192 * 3) { tag.toByte() }.also(buffers::add) else null
+            return DetectorFrameResult(boxes, 256, 192, tag.toFloat(), bgr)
+        }
+
+        override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult {
+            onRestore(frames.size)
+            val tag = if (frames.size == 1) 71 else 72
+            val output = solidYuvFrame(yValue = tag, cameraId = frames.first().cameraId)
+            restored += output
+            return FusedDarkFrameResult(output, 23f, frames.size, 0)
+        }
+
+        fun assertClean() {
+            assertTrue(restored.all { it.cleared() })
+            assertTrue(buffers.all { bytes -> bytes.all { it == 0.toByte() } })
+        }
+    }
+
+    private fun CapturedYuvFrame.cleared() =
+        listOf(yPlane, uPlane, vPlane).all { bytes -> bytes.all { it == 0.toByte() } }
+
+    @Test
+    fun noBurstOnBlackPedestalBacklitShadowOrQuietDesk() = runTest {
+        val detector = TestDetector()
+        val lamp = solidYuvFrame(yValue = 20).also {
+            it.yPlane.fill(230.toByte(), it.width * it.height * 7 / 8)
+        }
+        val cases = listOf(
+            solidYuvFrame(yValue = 0) to false,
+            solidYuvFrame(yValue = 16) to false,
+            lamp to true, dim() to true, dim() to false
+        )
+        cases.forEachIndexed { i, (input, single) ->
+            val request = normalRequest.copy(isFaceUpFlat = i == 3, rescueConsumed = i == 4)
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, _ -> input }, detector = detector,
+                captureDarkRescueBurst = { _, _, _, _ -> throw AssertionError("unexpected camera reopen") }
+            ).execute(request)
+            assertEquals("case $i", single, result.usedDarkRescue)
+            assertFalse(result.darkBurstAttempted)
+            assertTrue(input.cleared())
+        }
+        assertEquals(2, detector.restored.size)
+        detector.assertClean()
+    }
+
+    @Test
+    fun lateNativeResultCannotReplaceOrdinaryDecisionOrLeakItsPreview() = runTest {
+        var now = 0L
+        val detector = TestDetector().apply {
+            face = { _, tag -> tag == 72 }
+            onScan = { if (it == 72) now += 250 }
+        }
+        val raw = dim()
+        val burst = listOf(dim(), dim())
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, _ -> raw }, detector = detector, elapsedRealtimeMs = { now },
+            captureDarkRescueBurst = { _, _, _, _ -> CapturedYuvBurst(burst, 0) }
+        )
+        val result = pipeline.execute(normalRequest.copy(includeDebugImage = true))
+        assertTrue(result.outcome is ProbeOutcome.NoFaceFound)
+        assertTrue(result.darkBurstAttempted)
+        assertEquals(8f, result.meanLuma, 0f)
+        assertEquals(1000L, result.inferMs)
+        val preview = requireNotNull(result.debugRgbaBytes)
+        assertEquals(8.toByte(), preview[0])
+        preview.fill(0)
+        assertTrue(raw.cleared() && burst.all { it.cleared() })
+        detector.assertClean()
+    }
+
+    @Test
+    fun interruptedBurstFallsBackButOuterCancellationPropagates() = runTest {
+        for (cancel in listOf(false, true)) {
+            val raw = dim()
+            val detector = TestDetector()
+            var ended = 0
+            val pipeline = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close -> close(); raw }, detector = detector,
+                elapsedRealtimeMs = { testScheduler.currentTime },
+                markSelfCaptureEnded = { ended++ },
+                captureDarkRescueBurst = { _, _, _, _ ->
+                    if (cancel) throw kotlinx.coroutines.CancellationException("owner left")
+                    kotlinx.coroutines.delay(2_000L)
+                    throw AssertionError("late capture")
+                }
+            )
+            try {
+                val result = pipeline.execute(normalRequest)
+                assertFalse(cancel)
+                assertTrue(result.outcome is ProbeOutcome.NoFaceFound)
+                assertEquals(850L, result.captureMs - raw.captureDurationMs)
+                assertTrue(result.darkBurstAttempted)
+                assertEquals(0, result.darkRescueFrames)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                assertTrue(cancel)
+            }
+            assertEquals(2, ended)
+            assertTrue(raw.cleared())
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun staleVisitAndFusionFailureKeepOriginalConflictAndEvidence() = runTest {
+        for (stale in listOf(false, true)) {
+            var current = true
+            val detector = TestDetector().apply {
+                ambiguous = true
+                onRestore = {
+                    if (stale) current = false else throw IllegalStateException("no fusion")
+                }
+            }
+            val pipeline = OrientationProbePipeline.createForTest(
+                captureFrame = { _, _ -> dim() }, detector = detector,
+                captureDarkRescueBurst = { _, _, _, _ -> throw AssertionError("unexpected reopen") }
+            )
+            val baseline = pipeline.execute(normalRequest.copy(rescueConsumed = true))
+            assertTrue(baseline.outcome is ProbeOutcome.Ambiguous180)
+            val result = pipeline.execute(normalRequest.copy(isRescueCurrent = { current }))
+            assertEquals(baseline.outcome, result.outcome)
+            assertEquals(baseline.orientationScores, result.orientationScores)
+            assertFalse(result.darkBurstAttempted)
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun unavailableNativeRestoreNeverReopensCamera() = runTest {
+        val detector = object : FaceOrientationDetector by TestDetector() {
+            override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? = null
+        }
+        val result = OrientationProbePipeline.createForTest(
+            captureFrame = { _, _ -> dim() }, detector = detector,
+            captureDarkRescueBurst = { _, _, _, _ -> throw AssertionError("unusable burst") }
+        ).execute(normalRequest)
+        assertTrue(result.outcome is ProbeOutcome.NoFaceFound)
+        assertEquals(0, result.darkRescueFrames)
+        assertFalse(result.darkBurstAttempted)
+    }
+
+    @Test
+    fun preferOrdinarySecondLensAndRecoverOnItWhenFirstIsCovered() = runTest {
+        for (covered in listOf(false, true)) {
+            val detector = TestDetector().apply {
+                face = { id, tag -> id == "2" && tag == (if (covered) 71 else 8) }
+            }
+            val a = if (covered) solidYuvFrame(yValue = 0) else dim()
+            val b = dim("2")
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { id, _ -> if (id == "1") a else b },
+                detector = detector,
+                rankedFrontCameras = { _, _ -> listOf("1", "2").map { FrontCameraInfo(it, 270, true) } }
+            ).execute(normalRequest)
+            assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+            assertEquals("2", result.cameraId)
+            assertEquals(covered, result.usedDarkRescue)
+            assertEquals(280L, result.captureMs)
+            assertEquals(if (covered) 1 else 0, detector.restored.size)
+            assertTrue(a.cleared() && b.cleared())
+            detector.assertClean()
+        }
     }
 }

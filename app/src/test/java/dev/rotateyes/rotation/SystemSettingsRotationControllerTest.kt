@@ -60,6 +60,25 @@ class SystemSettingsRotationControllerTest {
         assertTrue(store.writes.isEmpty())
     }
 
+    @Test fun forcedRuleSnapshotBelongsToControllerUntilYieldOrPanelChange() {
+        store.auto = 1
+        val original = store.read()
+        assertFalse(controller.holdsSnapshot)
+        controller.applyForceFixedOrientation(LANDSCAPE)
+        assertTrue(controller.holdsSnapshot)
+        controller.yieldToSystem()
+        assertFalse(controller.holdsSnapshot)
+        assertNull(store.pending)
+        assertEquals(original, store.read())
+
+        controller.applyForceFixedOrientation(PORTRAIT)
+        controller.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED)
+        assertFalse(controller.holdsSnapshot)
+        store.writes.clear()
+        controller.yieldToSystem()
+        assertTrue(store.writes.isEmpty())
+    }
+
     @Test fun repeatedTargetsDoNotRewriteAStableLock() {
         repeat(100) { controller.applyOrientation(LANDSCAPE) }
         assertEquals(listOf("rotation=1"), store.writes)

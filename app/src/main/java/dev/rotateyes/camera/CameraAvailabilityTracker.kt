@@ -15,6 +15,10 @@ import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.rotation.DisplayGeometryReader
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,6 +59,68 @@ internal class CaptureReleaseCheck(
 }
 
 /**
+ * Main-thread handoff between the first shot and dark rescue. Only a busy edge observed
+ * during our own shot is eligible. Waiting is event driven and never queues multiple probes.
+ */
+internal class RescueCameraGate {
+    private var owner: String? = null
+    private var busy = false
+    private var waiter: CompletableDeferred<Boolean>? = null
+
+    fun started(cameraId: String) {
+        reset()
+        owner = cameraId
+    }
+
+    fun unavailable(cameraId: String) {
+        if (owner == cameraId) busy = true
+    }
+
+    fun available(cameraId: String) {
+        if (cameraId != owner || !busy) return
+        // A subsequent unavailable event belongs to a new owner, even within the grace interval.
+        reset(released = true)
+    }
+
+    fun reset(released: Boolean = false) {
+        owner = null
+        busy = false
+        val pending = waiter
+        waiter = null
+        pending?.complete(released)
+    }
+
+    suspend fun await(
+        cameraId: String,
+        elapsedSinceCloseMs: Long,
+        ready: () -> Boolean
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (ready()) return true
+        if (owner != cameraId || !busy || waiter != null) return false
+        val remaining = MAX_WAIT_MS - elapsedSinceCloseMs.coerceAtLeast(0L)
+        if (remaining <= 0L) return false
+        val signal = CompletableDeferred<Boolean>()
+        waiter = signal
+        try {
+            return withTimeoutOrNull(remaining) { signal.await() } == true && ready()
+        } finally {
+            if (waiter === signal) waiter = null
+        }
+    }
+
+    companion object {
+        const val MAX_WAIT_MS = 120L
+
+        fun matches(cameras: List<FrontCameraInfo>, cameraId: String, pinnedId: String): Boolean {
+            // A removed pin may have fallen back during ranking. A newly visible pin wins.
+            if (pinnedId != cameraId && pinnedId.isNotBlank() && cameras.any { it.id == pinnedId }) return false
+            return cameras.any { it.id == cameraId && it.isAvailable }
+        }
+    }
+}
+
+/**
  * Dynamically tracks ALL front-facing cameras via [CameraManager.AvailabilityCallback], detects
  * foldable inner (unfolded) vs outer/slab display state, and detects EXTERNAL front-camera usage
  * (selfie camera, face payment / KYC liveness, WeChat/Zoom video calls) while cleanly filtering
@@ -78,10 +144,12 @@ class CameraAvailabilityTracker(context: Context) {
     // and fold-aware ranking until the camera is relevant again.
     private var paused = false
     private var pendingRefresh = false
+    private val rescueGate = RescueCameraGate()
 
     fun setPaused(value: Boolean) {
         if (paused == value) return
         paused = value
+        if (value) rescueGate.reset()
         if (value && releaseCheck.cancel()) pendingRefresh = true
         if (!value && pendingRefresh && registered) {
             pendingRefresh = false
@@ -110,7 +178,10 @@ class CameraAvailabilityTracker(context: Context) {
 
     private val callback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
-            if (!registered || !inventory.updateAvailability(cameraId, true)) return
+            if (!registered) return
+            val changed = inventory.updateAvailability(cameraId, true)
+            rescueGate.available(cameraId)
+            if (!changed) return
             // A new app may have seen our old capture as busy even though the tracker
             // correctly suppressed the "external" busy transition. Wake only a waiting FSM.
             if (!paused && !externalBusyState.get()) onCameraAvailableHint?.invoke()
@@ -119,6 +190,7 @@ class CameraAvailabilityTracker(context: Context) {
 
         override fun onCameraUnavailable(cameraId: String) {
             if (!registered || !inventory.updateAvailability(cameraId, false)) return
+            rescueGate.unavailable(cameraId)
             evaluateExternalBusyTransition()
         }
     }
@@ -133,6 +205,7 @@ class CameraAvailabilityTracker(context: Context) {
     }
 
     fun stop() {
+        rescueGate.reset()
         releaseCheck.cancel()
         settingsProvider = { AppSettings() }
         paused = false
@@ -144,7 +217,8 @@ class CameraAvailabilityTracker(context: Context) {
         externalBusyState.set(false)
     }
 
-    fun markSelfCaptureStarted() {
+    fun markSelfCaptureStarted(cameraId: String = "") {
+        rescueGate.started(cameraId)
         releaseCheck.cancel()
         selfCaptureCount.incrementAndGet()
     }
@@ -223,6 +297,27 @@ class CameraAvailabilityTracker(context: Context) {
         val profile = currentDisplayProfile()
         val pinned = pinnedIdFor(settings, profile)
         return FoldableCameraSelector.hasAvailableCamera(inventory.listFrontCameras(profile, pinned), pinned)
+    }
+
+    /**
+     * Called on the FSM dispatcher (main) before starting another capture. Never substitute a
+     * different lens. A delayed Camera2 release callback can consume at most 120 ms of the
+     * existing rescue budget, less any time already elapsed since our device close.
+     */
+    suspend fun awaitRescueCamera(cameraId: String, settings: AppSettings): Boolean {
+        if (cameraId.isBlank() || paused || externalBusyState.get()) return false
+        val profile = currentDisplayProfile()
+        val pinned = pinnedIdFor(settings, profile)
+        // Standalone diagnostics without a registered callback cannot wait for a release.
+        val elapsed = when {
+            !registered -> RescueCameraGate.MAX_WAIT_MS
+            selfCaptureCount.get() > 0 -> 0L
+            else -> SystemClock.elapsedRealtime() - selfCaptureEndedAtMs.get()
+        }
+        return rescueGate.await(cameraId, elapsed) {
+            !paused && !externalBusyState.get() &&
+                RescueCameraGate.matches(inventory.listFrontCameras(profile, pinned), cameraId, pinned)
+        }
     }
 
     fun getRankedFrontCameras(

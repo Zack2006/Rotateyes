@@ -22,99 +22,42 @@ import android.os.PowerManager
  */
 class ScreenStateMonitor(
     private val context: Context,
-    private val onScreenOff: () -> Unit,
-    private val onScreenUnlocked: () -> Unit
+    onScreenOff: () -> Unit,
+    onScreenUnlocked: () -> Unit
 ) {
     private val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var registered = false
-    private var unlockWatchActive = false
-    private var unlockWatchStep = 0
-    private var unlockDeliveredForCycle = false
-
-    private val unlockWatchRunnable = object : Runnable {
-        override fun run() {
-            if (!registered || !unlockWatchActive || !powerManager.isInteractive) {
-                cancelUnlockWatch()
-                return
+    private val cycle = ScreenCycle(
+        read = {
+            when {
+                !powerManager.isInteractive -> ScreenCycle.State.ASLEEP
+                keyguardManager.isKeyguardLocked -> ScreenCycle.State.LOCKED
+                else -> ScreenCycle.State.UNLOCKED
             }
-            if (!keyguardManager.isKeyguardLocked) {
-                deliverUnlockOnce()
-                return
-            }
-            val nextStep = unlockWatchStep + 1
-            if (nextStep < UNLOCK_WATCH_BACKOFF_MS.size) {
-                unlockWatchStep = nextStep
-                mainHandler.postDelayed(this, UNLOCK_WATCH_BACKOFF_MS[nextStep])
-            } else {
-                cancelUnlockWatch()
-            }
-        }
-    }
-
-    internal fun handleScreenOff() {
-        if (!registered) return
-        unlockDeliveredForCycle = false
-        cancelUnlockWatch()
-        onScreenOff()
-    }
-
-    private fun deliverUnlockOnce() {
-        cancelUnlockWatch()
-        if (unlockDeliveredForCycle) return
-        unlockDeliveredForCycle = true
-        onScreenUnlocked()
-    }
+        },
+        post = mainHandler::postDelayed,
+        remove = mainHandler::removeCallbacks,
+        onPause = onScreenOff,
+        onUnlock = onScreenUnlocked
+    )
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> handleScreenOff()
-                Intent.ACTION_SCREEN_ON -> {
-                    unlockDeliveredForCycle = false
-                    if (!keyguardManager.isKeyguardLocked) {
-                        deliverUnlockOnce()
-                    } else {
-                        startUnlockWatch(forceRestart = true)
-                    }
-                }
-                // A delayed USER_PRESENT can arrive after the next screen-off.
-                Intent.ACTION_USER_PRESENT -> nudgeUnlockWatch()
+                Intent.ACTION_SCREEN_OFF -> cycle.refresh()
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> cycle.refresh(unlockHint = true)
             }
         }
     }
 
-    /**
-     * Also callable from DisplayListener when Display.STATE transitions ON, providing a redundant
-     * unlock watcher even if a system broadcast was delayed.
-     */
-    fun nudgeUnlockWatch() {
-        if (!registered || !powerManager.isInteractive) return
-        if (!keyguardManager.isKeyguardLocked) {
-            deliverUnlockOnce()
-        } else if (!unlockWatchActive) {
-            startUnlockWatch(forceRestart = false)
-        }
-    }
+    /** Reconcile a missing broadcast. Continue the caller's work only when already
+     * unlocked, since an unlock callback itself resumes monitoring and reapplies rules. */
+    fun refresh(): Boolean = cycle.refresh()
 
-    private fun startUnlockWatch(forceRestart: Boolean) {
-        if (unlockWatchActive && !forceRestart) return
-        mainHandler.removeCallbacks(unlockWatchRunnable)
-        unlockWatchActive = true
-        unlockWatchStep = 0
-        mainHandler.postDelayed(unlockWatchRunnable, UNLOCK_WATCH_BACKOFF_MS[0])
-    }
-
-    private fun cancelUnlockWatch() {
-        mainHandler.removeCallbacks(unlockWatchRunnable)
-        unlockWatchActive = false
-        unlockWatchStep = 0
-    }
-
-    fun start() {
+    fun start(initiallyUnlocked: Boolean = true) {
         if (registered) return
-        unlockDeliveredForCycle = false
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -129,19 +72,14 @@ class ScreenStateMonitor(
             context.registerReceiver(receiver, filter)
         }
         registered = true
+        // Permission/recovery setup can finish after SCREEN_ON, halfway through biometric unlock.
+        cycle.start(initiallyUnlocked)
     }
 
     fun stop() {
-        cancelUnlockWatch()
-        unlockDeliveredForCycle = false
+        cycle.stop()
         if (!registered) return
-        runCatching { context.unregisterReceiver(receiver) }
         registered = false
-    }
-
-    companion object {
-        // Stepped backoff (~9.5s total span across 8 checks vs 50 fixed polls) cuts lockscreen
-        // wakeups by 84% while catching fast biometric unlock in <= 200ms.
-        private val UNLOCK_WATCH_BACKOFF_MS = longArrayOf(200L, 300L, 500L, 800L, 1_200L, 1_800L, 2_200L, 2_500L)
+        runCatching { context.unregisterReceiver(receiver) }
     }
 }

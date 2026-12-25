@@ -54,6 +54,7 @@ import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.recovery.AutoRecoveryPolicy
 import dev.rotateyes.core.recovery.ForegroundStartGate
 import dev.rotateyes.core.recovery.RecoveryAction
+import dev.rotateyes.core.recovery.RecoverySession
 import dev.rotateyes.data.DesiredServiceSetting
 import dev.rotateyes.data.SettingsRepository
 import dev.rotateyes.rotation.DisplayGeometryReader
@@ -222,7 +223,8 @@ class AppContainer(private val appContext: Context) {
 
     /** One binding for the main-thread service lifecycle. Clear before releasing any listeners. */
     internal class MonitoringSession(
-        val onResume: () -> Unit,
+        val onResume: (knownAwakeUnlocked: Boolean) -> Unit,
+        val checkScreen: () -> Boolean,
         val onPanelChange: (DisplayGeometry, ForegroundWindow) -> Unit,
         val shutdown: () -> Unit
     )
@@ -250,7 +252,7 @@ class AppContainer(private val appContext: Context) {
      */
     fun ensureInteractiveResumeIfNeeded() {
         // The service checks interactive and keyguard state immediately before resuming.
-        monitoringSession?.onResume?.invoke()
+        monitoringSession?.onResume?.invoke(false)
     }
 
     val stateMachine = RotationStateMachine(
@@ -357,23 +359,16 @@ class AppContainer(private val appContext: Context) {
     private val desiredService = DesiredServiceSetting(appScope, settingsRepository::setServiceDesiredEnabled) {
         Toast.makeText(appContext, "已应用本次开关操作，但未能保存。请检查存储空间。", Toast.LENGTH_LONG).show()
     }
-    private var lastTrampolineAttemptAtMs: Long = 0L
-    private var lastAttemptUsedAccessibility: Boolean = false
-    private var recoveryNotificationPosted: Boolean = false
+    private val recovery = RecoverySession()
     private var trampolineVerifyJob: Job? = null
-    private var unlockWatchJob: Job? = null
-    private var unlockRecoveryReceiver: BroadcastReceiver? = null
+    private var unlockRecoveryMonitor: ScreenStateMonitor? = null
     internal val foregroundStart = ForegroundStartGate(SystemClock::elapsedRealtime)
-
-    @Volatile
-    private var trampolineEntered: Boolean = false
 
     @Volatile
     var lastFgsError: String? = null
         private set
 
-    fun markTrampolineEntered() {
-        trampolineEntered = true
+    internal fun markTrampolineEntered() {
         trampolineVerifyJob?.cancel()
         trampolineVerifyJob = null
     }
@@ -403,6 +398,10 @@ class AppContainer(private val appContext: Context) {
         val resolver = appContext.contentResolver
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
+                // Do not reattach an overlay to the keyguard on delayed control-center writes.
+                if (isServiceActive()) {
+                    if (monitoringSession?.checkScreen?.invoke() != true) return
+                } else if (standaloneScreen?.refresh() != true) return
                 val activeOv = stateMachine.activeForegroundOverride.value
                 when {
                     activeOv == EffectiveForegroundOverride.ForceSystemControl ||
@@ -446,8 +445,7 @@ class AppContainer(private val appContext: Context) {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId != Display.DEFAULT_DISPLAY || isServiceActive() || standaloneScreen == null) return
-            if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) return
+            if (displayId != Display.DEFAULT_DISPLAY || isServiceActive() || standaloneScreen?.refresh() != true) return
             val geometry = currentDisplayGeometry()
             if (changedPanel(geometry)) onFoldProfileChanged(geometry)
             else if (geometry.currentOrientation != lastStandaloneOrientation) {
@@ -683,16 +681,13 @@ class AppContainer(private val appContext: Context) {
                 if (engineChanged) endDiagnosticSession()
                 val active = isServiceActive()
                 if (!newSettings.statusNotificationEnabled && (!hasLoadedSettings || previous.statusNotificationEnabled)) {
-                    recoveryNotificationPosted = false
+                    recovery.clearNotice()
                     if (!active) SmartRotateService.cancelVisibleStatusNotifications(appContext)
                 }
                 val pkg = lastForegroundPackage
-                if (!active && pkg.isNotEmpty()) {
-                    val liveGeo = currentDisplayGeometry()
-                    if (changedPanel(liveGeo)) {
-                        onFoldProfileChanged(liveGeo, resumeStandalone = false)
-                    }
-                }
+                val standaloneGeometry = if (!active && pkg.isNotEmpty()) currentDisplayGeometry() else null
+                val panelChanged = standaloneGeometry != null && changedPanel(standaloneGeometry)
+                if (panelChanged) onFoldProfileChanged(standaloneGeometry, resumeStandalone = false)
                 val foregroundChanged = pkg.isNotEmpty() &&
                     previous.perAppRules[pkg]?.ruleFor(controllerProfile) !=
                     newSettings.perAppRules[pkg]?.ruleFor(controllerProfile)
@@ -707,8 +702,10 @@ class AppContainer(private val appContext: Context) {
                     forceReapplyForeground = engineChanged || foregroundChanged,
                     allowBackgroundRecovery = saverExited
                 )
-                if (!active && pkg.isNotEmpty() && (engineChanged || foregroundChanged)) {
-                    applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory)
+                // DataStore can be the first callback to see a panel swap. Reapply that panel's
+                // rule here even when neither preference changed, before the display event arrives.
+                if (standaloneGeometry != null && (panelChanged || engineChanged || foregroundChanged)) {
+                    applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, standaloneGeometry)
                 }
                 settingsLoaded.complete(Unit)
             }
@@ -795,27 +792,31 @@ class AppContainer(private val appContext: Context) {
 
     fun onServiceStartedForeground() {
         cancelPendingAutoRecovery()
-        lastTrampolineAttemptAtMs = 0L
-        lastAttemptUsedAccessibility = false
         recordCurrentRule()
     }
 
-    fun cancelPendingAutoRecovery() {
+    private fun cancelPendingAutoRecovery() {
         trampolineVerifyJob?.cancel()
         trampolineVerifyJob = null
-        unlockWatchJob?.cancel()
-        unlockWatchJob = null
-        recoveryNotificationPosted = false
-        unregisterUnlockRecoveryReceiver()
+        recovery.reset()
+        stopUnlockRecoveryWatch()
         SmartRotateService.cancelRecoveryNotification(appContext)
     }
 
-    private fun postRecoveryNotificationOnce() {
-        if (!recoveryNotificationPosted && trampolineVerifyJob?.isActive != true &&
-            settings.value.statusNotificationEnabled
-        ) {
-            recoveryNotificationPosted = SmartRotateService.postRecoveryNotification(appContext)
-            if (recoveryNotificationPosted) SmartRotateService.requestTileRefresh(appContext)
+    internal fun retryAfterInterruptedLaunch() {
+        if (!needsAutoRecoveryFastCheck()) return
+        cancelPendingAutoRecovery()
+        attemptAutoRecovery(reason = "trampoline_locked")
+    }
+
+    internal fun postRecoveryNotificationOnce(): Boolean {
+        if (trampolineVerifyJob?.isActive == true || !settings.value.statusNotificationEnabled ||
+            !needsAutoRecoveryFastCheck()
+        ) return false
+        return recovery.postNoticeOnce {
+            runCatching { SmartRotateService.postRecoveryNotification(appContext) }.getOrDefault(false).also { posted ->
+                if (posted) SmartRotateService.requestTileRefresh(appContext)
+            }
         }
     }
 
@@ -837,9 +838,9 @@ class AppContainer(private val appContext: Context) {
             isScreenInteractive = powerManager.isInteractive,
             isKeyguardLocked = keyguardManager.isKeyguardLocked,
             hasAccessibilityPrivilege = hasAccessibility,
-            lastAttemptUsedAccessibility = lastAttemptUsedAccessibility,
+            lastAttemptUsedAccessibility = recovery.usedAccessibility,
             nowMs = nowMs,
-            lastTrampolineAttemptAtMs = lastTrampolineAttemptAtMs
+            lastTrampolineAttemptAtMs = recovery.lastAttemptAtMs
         )
         if (action == RecoveryAction.NOOP) return false
 
@@ -849,17 +850,14 @@ class AppContainer(private val appContext: Context) {
                 // Do not spam a "service paused" notification on the lockscreen before unlock
                 // auto-recovery gets its chance to restore silently.
                 recordRecoveryTrace("$reason → 屏幕未解锁，等待解锁后自动拉起")
-                registerUnlockRecoveryReceiver()
+                watchForRecoveryUnlock()
                 return false
             }
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE -> {
-                lastTrampolineAttemptAtMs = nowMs
-                lastAttemptUsedAccessibility = hasAccessibility
-                recoveryNotificationPosted = false
-                trampolineEntered = false
-                unregisterUnlockRecoveryReceiver()
-                unlockWatchJob?.cancel()
-                unlockWatchJob = null
+                trampolineVerifyJob?.cancel()
+                trampolineVerifyJob = null
+                recovery.begin(nowMs, hasAccessibility)
+                stopUnlockRecoveryWatch()
                 val launchContext: Context = liveAccessibility ?: appContext
                 val channelTag = if (hasAccessibility) "无障碍通道" else "常规通道"
                 recordRecoveryTrace("$reason → 尝试经$channelTag 弹出无感跳板")
@@ -868,17 +866,20 @@ class AppContainer(private val appContext: Context) {
                     true
                 }.getOrDefault(false)
                 if (!launched) {
-                    recordRecoveryTrace("$reason → 后台跳板抛出异常，已转为一键恢复通知")
-                    postRecoveryNotificationOnce()
+                    val notice = if (postRecoveryNotificationOnce()) "，已发送一键恢复通知" else ""
+                    recordRecoveryTrace("$reason → 后台跳板抛出异常$notice")
                     return false
                 }
                 // OEM ROMs (e.g. HyperOS without "后台弹出界面") can silently drop background
                 // startActivity without throwing. Verify after 2.5s if the trampoline never resumed.
-                trampolineVerifyJob?.cancel()
                 trampolineVerifyJob = appScope.launch {
                     delay(TRAMPOLINE_VERIFY_DELAY_MS)
                     trampolineVerifyJob = null
-                    if (!trampolineEntered && needsAutoRecoveryFastCheck()) {
+                    if (needsAutoRecoveryFastCheck()) {
+                        if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) {
+                            retryAfterInterruptedLaunch()
+                            return@launch
+                        }
                         val popupAllowed = dev.rotateyes.service.OemBackgroundStartHelper
                             .isHyperOsBackgroundPopupAllowed(appContext)
                         val hint = if (popupAllowed == false) {
@@ -901,56 +902,25 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
-    private fun registerUnlockRecoveryReceiver() {
-        if (unlockRecoveryReceiver != null) return
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    Intent.ACTION_USER_PRESENT -> {
-                        unregisterUnlockRecoveryReceiver()
-                        unlockWatchJob?.cancel()
-                        unlockWatchJob = null
-                        attemptAutoRecovery(reason = "user_present_unlock")
-                    }
-                    Intent.ACTION_SCREEN_ON -> {
-                        if (!keyguardManager.isKeyguardLocked) {
-                            unregisterUnlockRecoveryReceiver()
-                            unlockWatchJob?.cancel()
-                            unlockWatchJob = null
-                            attemptAutoRecovery(reason = "screen_on_unlocked")
-                        } else {
-                            // HyperOS biometric fast-unlock occasionally delays/omits USER_PRESENT.
-                            unlockWatchJob?.cancel()
-                            unlockWatchJob = appScope.launch {
-                                repeat(16) {
-                                    delay(300L)
-                                    if (!powerManager.isInteractive || isServiceActive()) return@launch
-                                    if (!keyguardManager.isKeyguardLocked) {
-                                        unregisterUnlockRecoveryReceiver()
-                                        attemptAutoRecovery(reason = "biometric_unlock_poll")
-                                        return@launch
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    private fun watchForRecoveryUnlock() {
+        if (unlockRecoveryMonitor != null) return
+        val monitor = ScreenStateMonitor(
+            appContext,
+            onScreenOff = {},
+            onScreenUnlocked = {
+                stopUnlockRecoveryWatch()
+                attemptAutoRecovery(reason = "screen_unlocked")
             }
-        }
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_USER_PRESENT)
-            addAction(Intent.ACTION_SCREEN_ON)
-        }
-        runCatching {
-            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
-            unlockRecoveryReceiver = receiver
-        }
+        )
+        unlockRecoveryMonitor = monitor
+        runCatching { monitor.start(initiallyUnlocked = false) }
+            .onFailure { stopUnlockRecoveryWatch() }
     }
 
-    private fun unregisterUnlockRecoveryReceiver() {
-        val receiver = unlockRecoveryReceiver ?: return
-        unlockRecoveryReceiver = null
-        runCatching { appContext.unregisterReceiver(receiver) }
+    private fun stopUnlockRecoveryWatch() {
+        val monitor = unlockRecoveryMonitor ?: return
+        unlockRecoveryMonitor = null
+        monitor.stop()
     }
 
     companion object {
@@ -967,35 +937,38 @@ class AppContainer(private val appContext: Context) {
 
     fun currentActiveBackendLabel(): String {
         val activeOv = stateMachine.activeForegroundOverride.value
+        val fixed = activeOv is EffectiveForegroundOverride.ForceFixed || standaloneGuard.isWatching
+        val gravity = activeOv == EffectiveForegroundOverride.ForceSystemAutoRotate || standaloneGravity.value
+        val system = activeOv == EffectiveForegroundOverride.ForceSystemControl || standaloneSystemControl.value
+        if (!fixed && !gravity && !system && !stateMachine.isExplicitFaceRuleActive) {
+            // A global status update does not need both per-app AppOps checks.
+            val controller = activeController ?: standaloneController
+                ?: getControllerForEngine(settings.value.outerRotationEngine)
+            return controller.activeBackendLabel()
+        }
         val canOverlay = overlayController.hasPermission()
+        if (system && !fixed && !gravity) {
+            return if (canOverlay) "应用规则(依据系统控制中心) · 悬浮窗强控"
+                else "应用规则(依据系统控制中心) · 仅原生（缺悬浮窗）"
+        }
         val canWrite = systemSettingsController.hasPermission()
         return when {
-            activeOv is EffectiveForegroundOverride.ForceFixed || standaloneGuard.isWatching -> when {
+            fixed -> when {
                 !canOverlay -> if (canWrite) "系统方向锁" else "缺少方向控制权限"
                 canWrite -> "应用固定方向 · 悬浮窗与系统方向锁"
                 else -> "应用固定方向 · 悬浮窗强控"
             }
-            activeOv == EffectiveForegroundOverride.ForceSystemAutoRotate || standaloneGravity.value -> when {
+            gravity -> when {
                 canOverlay && canWrite -> "应用规则(依据重力传感器) · 悬浮窗四向与系统强控"
                 canOverlay -> "应用规则(依据重力传感器) · 悬浮窗四向强控"
                 canWrite -> "应用规则(依据重力传感器) · 仅系统自动旋转（缺悬浮窗）"
                 else -> "缺少方向控制权限"
             }
-            activeOv == EffectiveForegroundOverride.ForceSystemControl || standaloneSystemControl.value -> when {
-                canOverlay -> "应用规则(依据系统控制中心) · 悬浮窗强控"
-                else -> "应用规则(依据系统控制中心) · 仅原生（缺悬浮窗）"
-            }
-            stateMachine.isExplicitFaceRuleActive -> when {
+            else -> when {
                 canOverlay && canWrite -> "应用规则(依据 Rotateyes) · 悬浮窗与系统方向锁"
                 canOverlay -> "应用规则(依据 Rotateyes) · 悬浮窗强控"
                 canWrite -> "应用规则(依据 Rotateyes) · 系统方向锁（缺悬浮窗）"
                 else -> "缺少方向控制权限"
-            }
-            else -> {
-                val controller = activeController
-                    ?: standaloneController
-                    ?: getControllerForEngine(settings.value.outerRotationEngine)
-                controller.activeBackendLabel()
             }
         }
     }
@@ -1104,18 +1077,21 @@ class AppContainer(private val appContext: Context) {
         val geometry = if (checkPanel) currentDisplayGeometry() else null
         val panelChanged = geometry != null && changedPanel(geometry)
         val session = monitoringSession
+        // Drop any old panel snapshot before a pause can restore it on the new display.
+        if (panelChanged) onFoldProfileChanged(geometry, resumeStandalone = false)
+        // If SCREEN_OFF was lost, pause before the incoming rule can write to the lock
+        // screen. If already paused, publish the new package before attempting to unlock.
+        val wasPaused = stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF
+        val alreadyAwake = !wasPaused && session?.checkScreen?.invoke() == true
         if (panelChanged && active && session != null) {
-            // The service clears the old snapshot before the FSM sees either new value.
             session.onPanelChange(geometry, foreground)
         } else {
-            if (panelChanged) onFoldProfileChanged(geometry, resumeStandalone = false)
-            else ruleSession.enter(packageName, windowCategory, settings.value) { geometry ?: currentDisplayGeometry() }
+            if (!panelChanged) ruleSession.enter(packageName, windowCategory, settings.value) { geometry ?: currentDisplayGeometry() }
             stateMachine.onForegroundAppChanged(packageName, windowCategory, manifestOrientation)
         }
         if (needsTrace) recordCurrentRule()
         if (isServiceActive()) {
-            // Wake with the NEW package so a whitelisted app cannot trigger a stale unlock probe.
-            ensureInteractiveResumeIfNeeded()
+            if (wasPaused || alreadyAwake) session?.onResume?.invoke(alreadyAwake)
         } else {
             applyStandaloneRuleForCurrentApp(packageName, windowCategory, geometry, newWindowReassert = samePackage)
         }
@@ -1215,14 +1191,7 @@ class AppContainer(private val appContext: Context) {
         }
         watchStandaloneDisplay()
         lastStandaloneOrientation = geometry.currentOrientation
-        if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) {
-            standaloneFixed.value = false
-            standaloneSystemControl.value = false
-            standaloneGravity.value = false
-            standaloneGuard.clear()
-            controller.yieldToSystem()
-            return
-        }
+        if (standaloneScreen?.refresh() != true) return
         standaloneFixed.value = fixed != null
         standaloneSystemControl.value = override == EffectiveForegroundOverride.ForceSystemControl
         standaloneGravity.value = override == EffectiveForegroundOverride.ForceSystemAutoRotate

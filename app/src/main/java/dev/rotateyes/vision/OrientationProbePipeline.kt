@@ -8,8 +8,6 @@ import dev.rotateyes.camera.CameraAvailabilityTracker
 import dev.rotateyes.camera.CapturedYuvBurst
 import dev.rotateyes.camera.CapturedYuvFrame
 import dev.rotateyes.camera.OneShotCameraCapture
-import dev.rotateyes.camera.YPlaneGridStats
-import dev.rotateyes.camera.estimateYPlaneGridStats
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.fsm.ProbeExecutionResult
 import dev.rotateyes.core.fsm.ProbeExecutor
@@ -39,6 +37,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -87,46 +86,6 @@ private fun boxesAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
 }
 
 /**
- * Stage 4A (in-memory only, zero camera reopen) gate:
- * runs ONLY when Passes 1-3 would otherwise fall back on a dark or true bimodal-backlit frame.
- */
-internal fun shouldAttemptSingleFrameDarkRescue(
-    settings: AppSettings,
-    outcome: ProbeOutcome,
-    meanLuma: Float,
-    gridStats: YPlaneGridStats
-): Boolean {
-    if (!settings.darkRescueEnabled) return false
-    if (outcome !is ProbeOutcome.NoFaceFound && outcome !is ProbeOutcome.Ambiguous180) return false
-    if (meanLuma < OrientationProbePipeline.PITCH_BLACK_LUMA_THRESHOLD) return false
-    return meanLuma < OrientationProbePipeline.LOW_LIGHT_LUMA_THRESHOLD || gridStats.isBimodalBacklight()
-}
-
-/**
- * Stage 4B (hardware multi-frame burst reopen) gate:
- * strictly limited to genuinely dark fallback scenes (meanLuma < 55) so normal bright rooms
- * NEVER reopen the camera, and limited to at most once per motion cycle via [ProbeRequest.allowDarkRescueBurst].
- */
-internal fun shouldAttemptMultiFrameDarkRescue(
-    request: ProbeRequest,
-    outcome: ProbeOutcome,
-    initialMeanLuma: Float
-): Boolean {
-    if (!request.settings.darkRescueEnabled) return false
-    if (!request.allowDarkRescueBurst) return false
-    if (outcome !is ProbeOutcome.NoFaceFound && outcome !is ProbeOutcome.Ambiguous180) return false
-    if (initialMeanLuma >= OrientationProbePipeline.LOW_LIGHT_LUMA_THRESHOLD) return false
-    if (request.isFaceUpFlat &&
-        request.reason != TriggerReason.MANUAL_DEBUG &&
-        request.reason != TriggerReason.PITCH_NUDGE &&
-        request.reason != TriggerReason.POSTURE_SETTLED
-    ) {
-        return false
-    }
-    return true
-}
-
-/**
  * V0.4.0 Foldable-Aware 3-Model Anti-180° Visual Probe Pipeline:
  * 1. Detects current display profile (unfolded inner screen vs outer/slab) and ranks available
  *    front cameras; automatically falls back to a secondary front camera on foldables if the first
@@ -136,7 +95,7 @@ internal fun shouldAttemptMultiFrameDarkRescue(
  * 3. Ultra-strict opposite-pair dual-model fast-path on unambiguous upright faces, falling through
  *    seamlessly to exhaustive 4-way scan (0°, 90°, 180°, 270°) with ncnn YuNet + BlazeFace + 478-pt FaceMesh.
  * 4. Fallback-only Dark Rescue layer sharing a single 850 ms budget: Stage 4A (in-memory 2-pass
- *    bilateral denoise + 10-bit shadow stretch / backlight-only restrained CLAHE, zero reopen)
+ *    sliding box denoise + 10-bit shadow stretch / backlight-only restrained CLAHE, zero reopen)
  *    followed on strict dark-only fallback by Stage 4B (max-4-frame relaxed-FPS + EV burst fusion).
  */
 class OrientationProbePipeline private constructor(
@@ -146,14 +105,15 @@ class OrientationProbePipeline private constructor(
         displayProfile: DisplayFoldProfile,
         totalBudgetMs: Long,
         watchdogTimeoutMs: Long,
+        baselineMeanLuma: Float,
         onCameraClosed: () -> Unit
     ) -> CapturedYuvBurst)?,
-    private val isCameraAvailable: (AppSettings) -> Boolean,
+    private val awaitRescueCamera: suspend (String, AppSettings) -> Boolean,
     private val currentDisplayGeometry: () -> DisplayGeometry?,
     private val getRankedFrontCameras: (AppSettings, DisplayFoldProfile) -> List<FrontCameraInfo>,
     private val isLearnedWinner: (DisplayFoldProfile, String) -> Boolean,
     private val recordCameraSuccess: (DisplayFoldProfile, String) -> Unit,
-    private val markSelfCaptureStarted: () -> Unit,
+    private val markSelfCaptureStarted: (String) -> Unit,
     private val markSelfCaptureEnded: () -> Unit,
     private val detector: FaceOrientationDetector,
     private val anatomyVerifier: AnatomicalOrientationVerifier?,
@@ -177,16 +137,17 @@ class OrientationProbePipeline private constructor(
                 onCameraClosed = onClosed
             )
         },
-        captureDarkRescueBurst = { camId, profile, totalBudgetMs, watchdogMs, onClosed ->
+        captureDarkRescueBurst = { camId, profile, totalBudgetMs, watchdogMs, baselineMeanLuma, onClosed ->
             cameraCapture.captureDarkRescueBurst(
                 targetCameraId = camId,
                 displayProfile = profile,
                 watchdogTimeoutMs = watchdogMs,
                 totalBudgetMs = totalBudgetMs,
+                baselineMeanLuma = baselineMeanLuma,
                 onCameraClosed = onClosed
             )
         },
-        isCameraAvailable = cameraTracker::isFrontCameraAvailable,
+        awaitRescueCamera = cameraTracker::awaitRescueCamera,
         currentDisplayGeometry = cameraTracker::currentDisplayGeometry,
         getRankedFrontCameras = cameraTracker::getRankedFrontCameras,
         isLearnedWinner = cameraTracker::isLearnedWinner,
@@ -325,7 +286,6 @@ class OrientationProbePipeline private constructor(
             }
 
             var firstResult: ProbeExecutionResult? = null
-            var firstRescueBudgetStartMs: Long? = null
             var lastError: Throwable? = null
             var lastVerifierReady = anatomyVerifier?.isInitialized() == true
 
@@ -345,7 +305,7 @@ class OrientationProbePipeline private constructor(
                 }
                 var captureSucceeded = false
                 val frame = try {
-                    markSelfCaptureStarted()
+                    markSelfCaptureStarted(cam.id)
                     captureFrame(cam.id, displayProfile, markEndedOnce).also { captureSucceeded = true }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -358,7 +318,6 @@ class OrientationProbePipeline private constructor(
                     }
                 }
 
-                val budgetClock = RescueBudgetClock()
                 val result = try {
                     val detOk = detInit?.await() ?: detector.isInitialized()
                     if (!detOk) {
@@ -384,24 +343,34 @@ class OrientationProbePipeline private constructor(
                                 request = request,
                                 verifierReady = verifierReady,
                                 displayProfile = displayProfile,
-                                images = images,
-                                rescueClock = budgetClock
-                            )
+                                images = images
+                            ).also { result ->
+                                // A covered first lens must not block the working lens.
+                                if (images.pending == null) images.pending = request.rescueCandidate(frame, result)
+                            }
                         } finally {
                             if (verifierReady) anatomyVerifier?.clearFrameBuffers()
                         }
                     }
                 } finally {
-                    // Also runs if cancellation wins before the inference dispatcher starts.
-                    frame.clear()
+                    if (images.pending?.frame !== frame) frame.clear()
                 }
 
-                if (result.outcome.sawDefiniteFace()) return@coroutineScope result
-
-                if (firstResult == null) {
-                    firstResult = result
-                    firstRescueBudgetStartMs = budgetClock.startedAtMs
+                val first = firstResult
+                val definite = result.outcome.sawDefiniteFace()
+                val selection = if (first == null) result else {
+                    // Preserve the original fallback and its preview. Count work
+                    // on both lenses separately from the winning model path.
+                    val selected = if (definite) result else first
+                    images.discard(if (definite) first.debugRgbaBytes else result.debugRgbaBytes)
+                    selected.copy(
+                        captureMs = first.captureMs + result.captureMs,
+                        inferMs = first.inferMs + result.inferMs,
+                        totalPasses = first.totalPasses + result.totalPasses
+                    )
                 }
+                if (definite) return@coroutineScope selection
+                firstResult = selection
 
                 // Decide whether to try a secondary front camera (foldable inner vs outer auto-discovery):
                 // Skip secondary camera if this camera was already verified for this fold profile and
@@ -413,117 +382,11 @@ class OrientationProbePipeline private constructor(
                 }
             }
 
-            // Stage 4B: Fallback-only multi-frame long-exposure dark rescue sharing the exact
-            // 850 ms rescue budget with Stage 4A. Strictly dark-only (meanLuma < 55) and never
-            // fights an external camera takeover or panel/rule revocation.
+            // Let a real match from either normal lens win before doing extra work.
             val candidate = firstResult
-            val burstGrabber = captureDarkRescueBurst
-            if (candidate != null &&
-                burstGrabber != null &&
-                shouldAttemptMultiFrameDarkRescue(request, candidate.outcome, candidate.meanLuma)
-            ) {
-                val budgetOriginMs = firstRescueBudgetStartMs ?: elapsedRealtimeMs()
-                val remainingBudgetMs = TOTAL_DARK_RESCUE_BUDGET_MS - (elapsedRealtimeMs() - budgetOriginMs)
-                if (remainingBudgetMs >= MIN_BURST_BUDGET_MS) {
-                    authorizedDisplay(request.reason, displayProfile)
-                    val rescueCamId = candidate.cameraId.ifBlank { rankedCameras.first().id }
-                    if (isCameraAvailable(request.settings)) {
-                        val rescueEndedMarked = AtomicBoolean(false)
-                        val markRescueEndedOnce = {
-                            if (rescueEndedMarked.compareAndSet(false, true)) {
-                                markSelfCaptureEnded()
-                            }
-                        }
-                        var burstSucceeded = false
-                        val burst = try {
-                            markSelfCaptureStarted()
-                            val watchdogMs = (remainingBudgetMs + 250L).coerceAtMost(1100L)
-                            burstGrabber(
-                                rescueCamId,
-                                displayProfile,
-                                remainingBudgetMs,
-                                watchdogMs,
-                                markRescueEndedOnce
-                            ).also { burstSucceeded = true }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (_: Throwable) {
-                            null
-                        } finally {
-                            if (!burstSucceeded) {
-                                markRescueEndedOnce()
-                            }
-                        }
-
-                        if (burst != null) {
-                            val exposureMs = burst.maxExposureTimeNs?.let { it / 1_000_000f }
-                            val iso = burst.maxIso
-                            val rescued: ProbeExecutionResult? = try {
-                                if (burst.abortedPitchBlack || burst.frames.isEmpty()) {
-                                    candidate.copy(
-                                        captureMs = candidate.captureMs + burst.captureDurationMs,
-                                        usedDarkRescue = true,
-                                        darkRescueFrames = burst.frames.size,
-                                        darkRescueExposureMs = exposureMs,
-                                        darkRescueIso = iso
-                                    )
-                                } else {
-                                    withContext(inferDispatcher) {
-                                        val fused = try {
-                                            detector.fuseAndRestoreDarkBurst(burst.frames)
-                                        } finally {
-                                            burst.clear()
-                                        }
-                                        if (fused == null) {
-                                            null
-                                        } else {
-                                            try {
-                                                evaluateCapturedFrame(
-                                                    frame = fused.frame,
-                                                    request = request,
-                                                    verifierReady = lastVerifierReady,
-                                                    displayProfile = displayProfile,
-                                                    images = images,
-                                                    alreadyRestoredDarkFrames = fused.alignedFrames,
-                                                    rawPhysicalMeanLuma = fused.rawMeanLuma
-                                                ).let { evalRes ->
-                                                    val honestLuma = if (evalRes.outcome.sawDefiniteFace()) {
-                                                        fused.rawMeanLuma
-                                                    } else {
-                                                        minOf(candidate.meanLuma, fused.rawMeanLuma)
-                                                    }
-                                                    evalRes.copy(
-                                                        captureMs = candidate.captureMs + burst.captureDurationMs,
-                                                        inferMs = candidate.inferMs + evalRes.inferMs,
-                                                        totalPasses = candidate.totalPasses + evalRes.totalPasses,
-                                                        meanLuma = honestLuma,
-                                                        usedLowLightBoost = true,
-                                                        usedDarkRescue = true,
-                                                        darkRescueFrames = fused.alignedFrames,
-                                                        darkRescueExposureMs = exposureMs,
-                                                        darkRescueIso = iso
-                                                    )
-                                                }
-                                            } finally {
-                                                fused.frame.clear()
-                                                if (lastVerifierReady) anatomyVerifier?.clearFrameBuffers()
-                                            }
-                                        }
-                                    }
-                                }
-                            } finally {
-                                burst.clear()
-                            }
-
-                            if (rescued != null) {
-                                if (rescued.debugRgbaBytes !== candidate.debugRgbaBytes) {
-                                    images.discard(candidate.debugRgbaBytes)
-                                }
-                                return@coroutineScope rescued
-                            }
-                        }
-                    }
-                }
+            val raw = images.pending
+            if (candidate != null && raw != null) {
+                return@coroutineScope rescueFallback(request, candidate, raw, lastVerifierReady, images)
             }
 
             detInit?.cancel()
@@ -541,7 +404,100 @@ class OrientationProbePipeline private constructor(
         }
     }
 
-    private class RescueBudgetClock(var startedAtMs: Long? = null)
+    /** Enhancement is optional. Only fresh, definite evidence can replace the ordinary decision. */
+    private suspend fun rescueFallback(
+        request: ProbeRequest,
+        original: ProbeExecutionResult,
+        source: RescueCandidate,
+        verifierReady: Boolean,
+        images: ProbeImages
+    ): ProbeExecutionResult {
+        val profile = original.displayProfile
+        suspend fun current(): Boolean {
+            authorizedDisplay(request.reason, profile)
+            return request.isRescueCurrent?.invoke() != false
+        }
+        if (!current()) return original
+        val attempt = RescueAttempt(elapsedRealtimeMs)
+        val raw = source.frame
+
+        suspend fun restore(frames: List<CapturedYuvFrame>, burst: Boolean): ProbeExecutionResult? =
+            withContext(inferDispatcher) {
+                attempt.checkBudget()
+                val fused = detector.fuseAndRestoreDarkBurst(frames) ?: return@withContext null
+                try {
+                    attempt.aligned = fused.alignedFrames
+                    currentCoroutineContext().ensureActive()
+                    attempt.checkBudget()
+                    val result = evaluateCapturedFrame(
+                        frame = fused.frame, request = request, verifierReady = verifierReady,
+                        displayProfile = profile, images = images, rescue = attempt,
+                        rawPhysicalMeanLuma = if (burst) fused.rawMeanLuma else source.meanLuma
+                    )
+                    result.takeIf { it.outcome.sawDefiniteFace() }
+                } finally {
+                    fused.frame.clear()
+                    if (verifierReady) anatomyVerifier?.clearFrameBuffers()
+                }
+            }
+
+        val match = try {
+            withTimeoutOrNull(attempt.remainingMs) {
+                val single = restore(listOf(raw), burst = false)
+                // If the native restore operation itself is unavailable, a second
+                // exposure cannot reach the detector either.
+                if (single != null || !source.allowBurst || attempt.aligned == 0) return@withTimeoutOrNull single
+                val reserve = (TOTAL_DARK_RESCUE_BUDGET_MS - attempt.remainingMs).coerceIn(40L, 120L)
+                if (captureDarkRescueBurst == null || attempt.remainingMs - reserve < MIN_BURST_BUDGET_MS ||
+                    !current() || !awaitRescueCamera(raw.cameraId, request.settings) || !current()
+                ) {
+                    return@withTimeoutOrNull null
+                }
+                // Leave room for native fusion and arbitration. Camera acquisition
+                // cannot use the entire deadline, even on a slow device.
+                val remaining = attempt.remainingMs
+                if (remaining - reserve < MIN_BURST_BUDGET_MS) return@withTimeoutOrNull null
+                val ended = AtomicBoolean()
+                val onClosed: () -> Unit = {
+                    if (ended.compareAndSet(false, true)) markSelfCaptureEnded()
+                }
+                val started = elapsedRealtimeMs()
+                var received = false
+                attempt.burstAttempted = true
+                attempt.aligned = 0
+                val burst = try {
+                    markSelfCaptureStarted(raw.cameraId)
+                    captureDarkRescueBurst.invoke(
+                        raw.cameraId, profile, remaining - reserve, remaining, source.baselineLuma, onClosed
+                    ).also { received = true }
+                } finally {
+                    if (!received) {
+                        attempt.captureMs = elapsedRealtimeMs() - started
+                        onClosed()
+                    }
+                }
+                try {
+                    attempt.captureMs = burst.captureDurationMs
+                    attempt.exposureMs = burst.maxExposureTimeNs?.let { it / 1_000_000f }
+                    attempt.iso = burst.maxIso
+                    if (burst.abortedPitchBlack || burst.frames.isEmpty() || !current() ||
+                        burst.frames.any { it.cameraId != raw.cameraId ||
+                            it.sensorOrientationDeg != raw.sensorOrientationDeg }
+                    ) return@withTimeoutOrNull null
+                    restore(burst.frames, burst = true)
+                } finally {
+                    burst.clear()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Camera in use, unavailable enhancement or a cooperative deadline.
+            null
+        }
+        val accepted = match?.takeIf { attempt.remainingMs > 0 && current() }
+        return attempt.finish(original, accepted)
+    }
 
     private suspend fun evaluateCapturedFrame(
         frame: CapturedYuvFrame,
@@ -549,8 +505,7 @@ class OrientationProbePipeline private constructor(
         verifierReady: Boolean,
         displayProfile: DisplayFoldProfile,
         images: ProbeImages,
-        rescueClock: RescueBudgetClock? = null,
-        alreadyRestoredDarkFrames: Int = 0,
+        rescue: RescueAttempt? = null,
         rawPhysicalMeanLuma: Float? = null
     ): ProbeExecutionResult {
         val context = currentCoroutineContext()
@@ -566,7 +521,6 @@ class OrientationProbePipeline private constructor(
         var totalPasses = 0
 
         fun evaluatePass(
-            targetFrame: CapturedYuvFrame = frame,
             enhanceLowLight: Boolean,
             partialFaceExpand: Boolean = false,
             preEnhancedRescue: Boolean = false,
@@ -577,12 +531,13 @@ class OrientationProbePipeline private constructor(
 
             fun scanOrientation(orientation: ScreenOrientation): RawOrientationProbe {
                 context.ensureActive()
+                rescue?.checkBudget()
                 val cwRotate = CoordinateMapper.frontCameraCwRotationDeg(
-                    sensorOrientationDeg = targetFrame.sensorOrientationDeg,
+                    sensorOrientationDeg = frame.sensorOrientationDeg,
                     candidateDisplayOrientation = orientation
                 )
                 val yunetRes = detector.detectFromYuv(
-                    frame = targetFrame,
+                    frame = frame,
                     cwRotateDeg = cwRotate,
                     maxLongEdge = if (partialFaceExpand) 160 else 256,
                     scoreThreshold = when {
@@ -598,6 +553,7 @@ class OrientationProbePipeline private constructor(
                 )
                 images.track(yunetRes.bgr)
                 totalPasses++
+                if (rescue != null) rescue.passes++
                 meanLuma = yunetRes.meanLuma
 
                 fun validRoll(det: FaceDetection) = CoordinateMapper.evaluateFaceRoll(
@@ -643,6 +599,7 @@ class OrientationProbePipeline private constructor(
                 if (probe.blaze != null) return
                 val bgr = probe.bgr ?: return
                 context.ensureActive()
+                rescue?.checkBudget()
                 val blaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
                 perOrientation[ori] = probe.copy(blaze = if (blaze.isUsable()) blaze else INVALID_BLAZE)
             }
@@ -671,6 +628,7 @@ class OrientationProbePipeline private constructor(
             // YUV conversion, rotated image or YuNet pass on an unambiguous face.
             fun screenSide(probe: RawOrientationProbe, clockwise: Boolean): Boolean {
                 context.ensureActive()
+                rescue?.checkBudget()
                 val blaze = anatomyVerifier!!.detectQuarterTurnBlazeFace(
                     probe.bgr ?: return false, probe.width, probe.height, clockwise
                 ) ?: return false
@@ -725,7 +683,7 @@ class OrientationProbePipeline private constructor(
 
             // Step B: Keep the original orientation order, including opposite-pair verification.
             if (verifierReady) {
-                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand || needsFullVerification) {
+                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand || preEnhancedRescue || needsFullVerification) {
                     orientations
                 } else {
                     buildSet<ScreenOrientation> {
@@ -778,6 +736,7 @@ class OrientationProbePipeline private constructor(
 
             val candidates = orientations.map { ori ->
                 context.ensureActive()
+                rescue?.checkBudget()
                 val probe = perOrientation.getValue(ori)
                 val meshBox = meshBoxes[ori]
                 val meshRes = if (verifierReady && meshBox != null && probe.bgr != null) {
@@ -884,18 +843,15 @@ class OrientationProbePipeline private constructor(
             )
         }
 
-        var usedBoost = alreadyRestoredDarkFrames > 0
+        val usedDarkRescue = rescue != null
+        var usedBoost = usedDarkRescue
         var usedPartial = false
-        var usedDarkRescue = alreadyRestoredDarkFrames > 0
-        var darkRescueFrames = alreadyRestoredDarkFrames
-        var physicalMeanLuma: Float? = rawPhysicalMeanLuma
+        var physicalMeanLuma = rawPhysicalMeanLuma
 
         var eval: PassEvaluation
-        if (alreadyRestoredDarkFrames > 0) {
-            // Stage 4B fused multi-frame evaluation: frame is already temporally fused, 2-pass
-            // denoised, and shadow-lifted in native YUV space. Always use full 4-way 3-model verification.
+        if (usedDarkRescue) {
+            // Both restored views need full arbitration, including peripheral conflicts.
             eval = evaluatePass(
-                targetFrame = frame,
                 enhanceLowLight = false,
                 partialFaceExpand = false,
                 preEnhancedRescue = true,
@@ -903,7 +859,6 @@ class OrientationProbePipeline private constructor(
             )
             if (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) {
                 val partialRescue = evaluatePass(
-                    targetFrame = frame,
                     enhanceLowLight = false,
                     partialFaceExpand = true,
                     preEnhancedRescue = true,
@@ -967,71 +922,10 @@ class OrientationProbePipeline private constructor(
                     images.discard(partialEval.debugBgr)
                 }
             }
-
-            // Stage 4A: Zero-camera-reopen in-memory dark / bimodal-backlight rescue (2-pass bilateral
-            // denoise + 10-bit shadow stretch, with restrained CLAHE only on true bimodal backlight).
-            // Starts the shared 850 ms rescue budget clock so Stage 4A and 4B never exceed one budget.
-            if (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) {
-                val gridStats = estimateYPlaneGridStats(
-                    yPlane = frame.yPlane,
-                    width = frame.width,
-                    height = frame.height,
-                    rowStride = frame.yRowStride
-                )
-                if (shouldAttemptSingleFrameDarkRescue(request.settings, eval.outcome, eval.meanLuma, gridStats)) {
-                    if (rescueClock != null && rescueClock.startedAtMs == null) {
-                        rescueClock.startedAtMs = elapsedRealtimeMs()
-                    }
-                    val restored = detector.fuseAndRestoreDarkBurst(listOf(frame))
-                    if (restored != null) {
-                        try {
-                            var rescuedEval = evaluatePass(
-                                targetFrame = restored.frame,
-                                enhanceLowLight = false,
-                                partialFaceExpand = false,
-                                preEnhancedRescue = true,
-                                forceDarkFrame = eval.isDark
-                            )
-                            var rescuedPartial = false
-                            if (rescuedEval.outcome is ProbeOutcome.NoFaceFound ||
-                                rescuedEval.outcome is ProbeOutcome.Ambiguous180
-                            ) {
-                                val rescuedPartialEval = evaluatePass(
-                                    targetFrame = restored.frame,
-                                    enhanceLowLight = false,
-                                    partialFaceExpand = true,
-                                    preEnhancedRescue = true,
-                                    forceDarkFrame = eval.isDark
-                                )
-                                if (rescuedPartialEval.outcome.sawDefiniteFace()) {
-                                    images.discard(rescuedEval.debugBgr)
-                                    rescuedEval = rescuedPartialEval
-                                    rescuedPartial = true
-                                } else {
-                                    images.discard(rescuedPartialEval.debugBgr)
-                                }
-                            }
-
-                            if (rescuedEval.outcome.sawDefiniteFace()) {
-                                images.discard(eval.debugBgr)
-                                eval = rescuedEval
-                                usedBoost = true
-                                usedDarkRescue = true
-                                darkRescueFrames = 1
-                                usedPartial = rescuedPartial
-                            } else {
-                                // Preserve the original pre-rescue fallback outcome & physical luma.
-                                images.discard(rescuedEval.debugBgr)
-                            }
-                        } finally {
-                            restored.frame.clear()
-                        }
-                    }
-                }
-            }
         }
 
         context.ensureActive()
+        rescue?.checkBudget()
         val finalOutcome = when (val o = eval.outcome) {
             is ProbeOutcome.FaceMatched -> if (usedDarkRescue) o.copy(usedDarkRescue = true) else o
             else -> o
@@ -1047,7 +941,7 @@ class OrientationProbePipeline private constructor(
             usedLowLightBoost = usedBoost,
             usedPartialFaceExpansion = usedPartial,
             usedDarkRescue = usedDarkRescue,
-            darkRescueFrames = darkRescueFrames,
+            darkRescueFrames = rescue?.aligned ?: 0,
             outcome = finalOutcome,
             cameraId = frame.cameraId,
             displayProfile = displayProfile,
@@ -1152,14 +1046,14 @@ class OrientationProbePipeline private constructor(
         ): OrientationProbePipeline = OrientationProbePipeline(
             captureFrame = { camId, _, onClosed -> captureFrame(camId, onClosed) },
             captureDarkRescueBurst = captureDarkRescueBurst?.let { fn ->
-                { camId, _, budgetMs, watchdogMs, onClosed -> fn(camId, budgetMs, watchdogMs, onClosed) }
+                { camId, _, budgetMs, watchdogMs, _, onClosed -> fn(camId, budgetMs, watchdogMs, onClosed) }
             },
-            isCameraAvailable = isCameraAvailable,
+            awaitRescueCamera = { _, settings -> isCameraAvailable(settings) },
             currentDisplayGeometry = displayGeometry,
             getRankedFrontCameras = rankedFrontCameras,
             isLearnedWinner = isLearnedWinner,
             recordCameraSuccess = recordCameraSuccess,
-            markSelfCaptureStarted = markSelfCaptureStarted,
+            markSelfCaptureStarted = { _ -> markSelfCaptureStarted() },
             markSelfCaptureEnded = markSelfCaptureEnded,
             detector = detector,
             anatomyVerifier = anatomyVerifier,
@@ -1188,6 +1082,7 @@ internal suspend inline fun requireProbeDisplay(
 
 /** Own all BGR frames and RGBA previews until the selected debug preview is handed over to the state machine. */
 internal class ProbeImages : AutoCloseable {
+    var pending: RescueCandidate? = null
     private val owned = mutableSetOf<ByteArray>()
 
     fun track(bytes: ByteArray?) {
@@ -1222,6 +1117,8 @@ internal class ProbeImages : AutoCloseable {
     }
 
     override fun close() {
+        pending?.frame?.clear()
+        pending = null
         for (bytes in owned) bytes.fill(0)
         owned.clear()
     }

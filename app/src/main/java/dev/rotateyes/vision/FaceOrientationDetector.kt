@@ -16,7 +16,7 @@ data class DetectorFrameResult(
 )
 
 /**
- * Compact restored YUV_420_888 frame produced by multi-frame dark-rescue fusion + bilateral
+ * Compact restored YUV_420_888 frame produced by multi-frame dark-rescue fusion + sliding-window
  * denoising + noise-guarded 4x4 Tiled CLAHE. Callers MUST clear [frame] in a finally block.
  */
 data class FusedDarkFrameResult(
@@ -46,7 +46,7 @@ interface FaceOrientationDetector : Closeable {
     ): DetectorFrameResult
 
     /**
-     * Fuses 1..8 same-size dark YUV_420_888 frames with motion-gated alignment, bilateral
+     * Fuses 1..8 same-size dark YUV_420_888 frames with motion-gated alignment, sliding-window
      * denoising, and 4x4 Tiled CLAHE. Returns null if unavailable or input is invalid.
      */
     fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? = null

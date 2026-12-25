@@ -258,14 +258,17 @@ class CameraCaptureTest {
         var reads = 0
         var samples = 0
         var closes = 0
+        var failClose = false
         override fun close() {
             check(++closes == 1) { "Image closed twice" }
+            check(!failClose) { "close failed" }
         }
     }
 
     private inner class TestSelector : AeFrameSelector<TestImage, Any>(maxFrames = 5, maxWaitMs = 260L) {
         val copies = mutableListOf<TestImage>()
         var failCopy = false
+        var copiedFrame: CapturedYuvFrame? = null
         override fun timestamp(image: TestImage) = image.stamp
         override fun readPlanes(image: TestImage): Any {
             check(++image.reads == 1 && image.closes == 0)
@@ -281,7 +284,7 @@ class CameraCaptureTest {
             assertSame(image.planes, planes)
             copies.add(image)
             if (failCopy) error("copy failed")
-            return copyTestFrame()
+            return copyTestFrame().also { copiedFrame = it }
         }
     }
 
@@ -359,6 +362,32 @@ class CameraCaptureTest {
     }
 
     @Test
+    fun aeDeadlineUsesOnlyTheLatestStillPendingCandidate() {
+        warmedSelector().use { selector ->
+            assertNull(selector.flushPending())
+            val superseded = TestImage(20)
+            val current = TestImage(30)
+            assertNull(selector.onImage(superseded, 66))
+            assertNull(selector.onImage(current, 99))
+            assertTrue(selector.hasPending)
+            checkNotNull(selector.flushPending()).clear()
+            assertFalse(selector.hasPending)
+            assertEquals(1, current.closes)
+            assertEquals(1, superseded.closes)
+            assertEquals(listOf(current), selector.copies)
+            assertNull(selector.onResult(30, CaptureResult.CONTROL_AE_STATE_LOCKED))
+            assertNull(selector.flushPending())
+        }
+        warmedSelector().use { selector ->
+            val rejected = TestImage(20)
+            assertNull(selector.onImage(rejected, 66))
+            assertNull(selector.onResult(20, CaptureResult.CONTROL_AE_STATE_SEARCHING))
+            assertNull(selector.flushPending())
+            assertTrue(selector.copies.isEmpty())
+        }
+    }
+
+    @Test
     fun pendingImageIsReleasedOnWatchdogAndLateResultsCannotResurrectIt() = runTest {
         val selector = warmedSelector()
         val pending = TestImage(30)
@@ -398,6 +427,27 @@ class CameraCaptureTest {
             assertEquals("copy failed", failure?.message)
             assertEquals(1, image.closes)
             assertEquals(listOf(image), selector.copies)
+        }
+    }
+
+    @Test
+    fun aThrowingImageCloseScrubsNormalCopiesInBothDeliveryOrders() {
+        for (imageFirst in listOf(false, true)) {
+            val image = TestImage(20).apply { failClose = true }
+            val selector = warmedSelector()
+            val failure = runCatching {
+                selector.use {
+                    if (imageFirst) it.onImage(image, 66)
+                    it.onResult(20, CaptureResult.CONTROL_AE_STATE_CONVERGED)
+                    if (!imageFirst) it.onImage(image, 66)
+                }
+            }.exceptionOrNull()
+            assertEquals("close failed", failure?.message)
+            assertEquals(1, image.closes)
+            val copy = checkNotNull(selector.copiedFrame)
+            assertTrue(listOf(copy.yPlane, copy.uPlane, copy.vPlane).all { plane ->
+                plane.all { it == 0.toByte() }
+            })
         }
     }
 

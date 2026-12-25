@@ -799,6 +799,7 @@ data class ProbeReport(
     val usedPartialFaceExpansion: Boolean = false,
     val usedDarkRescue: Boolean = false,
     val darkRescueFrames: Int = 0,
+    val darkBurstAttempted: Boolean = false,
     val darkRescueExposureMs: Float? = null,
     val darkRescueIso: Int? = null,
     val outcome: ProbeOutcome,
@@ -831,6 +832,7 @@ data class ProbeReport(
             usedPartialFaceExpansion == other.usedPartialFaceExpansion &&
             usedDarkRescue == other.usedDarkRescue &&
             darkRescueFrames == other.darkRescueFrames &&
+            darkBurstAttempted == other.darkBurstAttempted &&
             darkRescueExposureMs == other.darkRescueExposureMs &&
             darkRescueIso == other.darkRescueIso &&
             outcome == other.outcome &&

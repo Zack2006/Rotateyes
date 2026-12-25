@@ -857,7 +857,7 @@ private fun MainControlScreen(
 
                 SettingToggleRow(
                     title = "暗光深度兜底",
-                    subtitle = "暗光或强逆光即将回退时介入单帧降噪提亮与多帧长曝光融合；关闭后回退至旧版低光降级逻辑",
+                    subtitle = "暗光或逆光下看不清时，先增强已有画面。仅在暗光下按需补拍，关闭后沿用常规回退策略",
                     checked = settings.darkRescueEnabled,
                     onCheckedChange = { container.saveSetting { setDarkRescueEnabled(it) } }
                 )

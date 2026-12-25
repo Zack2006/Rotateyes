@@ -43,7 +43,10 @@ data class ProbeRequest(
     val settings: AppSettings,
     val includeDebugImage: Boolean = false,
     val isFaceUpFlat: Boolean = false,
-    val allowDarkRescueBurst: Boolean = true
+    val allowDarkRescueBurst: Boolean = true,
+    val rescueConsumed: Boolean = false,
+    // Checked on the state-machine dispatcher, never from native inference or Camera2.
+    val isRescueCurrent: (() -> Boolean)? = null
 )
 
 data class ProbeExecutionResult(
@@ -63,8 +66,10 @@ data class ProbeExecutionResult(
     val usedPartialFaceExpansion: Boolean = false,
     val usedDarkRescue: Boolean = false,
     val darkRescueFrames: Int = 0,
+    val darkBurstAttempted: Boolean = false,
     val darkRescueExposureMs: Float? = null,
-    val darkRescueIso: Int? = null
+    val darkRescueIso: Int? = null,
+    val usedTwoModelFastPath: Boolean = totalPasses == 2
 )
 
 fun interface ProbeExecutor {
@@ -138,7 +143,8 @@ class RotationStateMachine(
         val allowConfirmation: Boolean,
         val attempt: Int = 0,
         val isConfirmation: Boolean = false,
-        val isFaceUpFlat: Boolean = false
+        val isFaceUpFlat: Boolean = false,
+        val rescueConsumed: Boolean = false
     )
 
     private data class FollowUpPlan(
@@ -234,7 +240,6 @@ class RotationStateMachine(
         get() = beforeFixed != null &&
             _activeForegroundOverride.value == EffectiveForegroundOverride.LauncherWithdrawOverlayOnly
     private var cooldownUntilMs: Long = 0L
-    private var darkRescueBurstUsedInMotion: Boolean = false
     private var pendingGravityCandidate: ScreenOrientation? = null
     private var deferredSettledEvent: MotionEvent.Settled? = null
     private var pendingNudge: MotionEvent.PitchNudge? = null
@@ -2041,13 +2046,10 @@ class RotationStateMachine(
                 reason == TriggerReason.CAMERA_RELEASED_RECHECK || reason == TriggerReason.FOLD_STATE_CHANGED) &&
             isFaceUpDesk?.invoke() == true
         ) settleContext.copy(isFaceUpFlat = true, proposedGravity = null) else settleContext
-        val isFollowUpReason = reason == TriggerReason.POST_SETTLE_RETRY ||
-            reason == TriggerReason.POST_SETTLE_CONFIRM
-        if (!isFollowUpReason) {
-            darkRescueBurstUsedInMotion = false
-        }
-        val allowDarkRescueBurst = reason != TriggerReason.POST_SETTLE_RETRY &&
-            (!isFollowUpReason || !darkRescueBurstUsedInMotion)
+        // Only follow-ups of this particular settlement inherit its rescue attempt.
+        // A new motion, camera release or fold has its own context.
+        val allowDarkRescueBurst = contextAtStart?.rescueConsumed != true &&
+            reason != TriggerReason.POST_SETTLE_RETRY
         val startVisit = foregroundVisit
         if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = true
         val startMotionGen = motionGeneration
@@ -2068,7 +2070,16 @@ class RotationStateMachine(
                             settings = requestSettings,
                             includeDebugImage = isDebug && includeDebugImage,
                             isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
-                            allowDarkRescueBurst = allowDarkRescueBurst
+                            allowDarkRescueBurst = allowDarkRescueBurst,
+                            rescueConsumed = contextAtStart?.rescueConsumed == true,
+                            isRescueCurrent = {
+                                settings.darkRescueEnabled && (isDebug || (
+                                    startVisit == foregroundVisit && startMotionGen == motionGeneration &&
+                                        pendingNudge == null && deferredSettledEvent == null &&
+                                        !pendingFoldRecheck && !externalCameraBusy &&
+                                        !_activeForegroundOverride.value.suspendsFaceProbes()
+                                    ))
+                            }
                         )
                     )
                 }
@@ -2122,7 +2133,9 @@ class RotationStateMachine(
             // Face evidence can cross ordinary windows. Any non-match / uncertain / failed outcome
             // from a previous app cannot authorize fallback yield, dark backoff, or retries here.
             val staleUncertain = startVisit != foregroundVisit && execResult.outcome !is ProbeOutcome.FaceMatched
-            if (!isDebug && (nudge != null || staleUncertain)) {
+            val staleRescue = execResult.usedDarkRescue &&
+                (startVisit != foregroundVisit || startMotionGen != motionGeneration || deferredSettledEvent != null)
+            if (!isDebug && (nudge != null || staleUncertain || staleRescue)) {
                 execResult.debugRgbaBytes?.fill(0)
                 val pending = nudge ?: deferredSettledEvent
                 deferredSettledEvent = null
@@ -2144,7 +2157,7 @@ class RotationStateMachine(
                 proposedGravity = proposedGravity,
                 policy = activeSettings.fallbackPolicy,
                 isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
-                usedTwoModelFastPath = execResult.totalPasses == 2
+                usedTwoModelFastPath = execResult.usedTwoModelFastPath
             )
 
             var yieldedNow = _isYieldedToSystem.value
@@ -2305,10 +2318,6 @@ class RotationStateMachine(
                 }
             }
 
-            if (!isDebug && execResult.usedDarkRescue) {
-                darkRescueBurstUsedInMotion = true
-            }
-
             // Actively zero out any previous in-memory preview frame before replacing report
             _lastReport.value?.debugRgbaBytes?.fill(0)
             val keepPreview = isDebug && includeDebugImage && startPreviewGeneration == previewGeneration
@@ -2329,6 +2338,7 @@ class RotationStateMachine(
                 usedPartialFaceExpansion = execResult.usedPartialFaceExpansion,
                 usedDarkRescue = execResult.usedDarkRescue,
                 darkRescueFrames = execResult.darkRescueFrames,
+                darkBurstAttempted = execResult.darkBurstAttempted,
                 darkRescueExposureMs = execResult.darkRescueExposureMs,
                 darkRescueIso = execResult.darkRescueIso,
                 outcome = execResult.outcome,
@@ -2373,7 +2383,8 @@ class RotationStateMachine(
                     outcome = execResult.outcome,
                     appliedOrientation = decision.targetOrientation,
                     meanLuma = execResult.meanLuma,
-                    context = contextAtStart,
+                    context = if (execResult.usedDarkRescue) contextAtStart.copy(rescueConsumed = true)
+                        else contextAtStart,
                     settings = activeSettings
                 )
             } else {
@@ -2689,7 +2700,6 @@ class RotationStateMachine(
         _isDebugCaptureRunning.value = false
         probeStartedAtMs = null
         cooldownUntilMs = 0L
-        darkRescueBurstUsedInMotion = false
         pendingGravityCandidate = null
         deferredSettledEvent = null
     }

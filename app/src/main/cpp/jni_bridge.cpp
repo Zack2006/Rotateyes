@@ -8,6 +8,7 @@
 #include "yuv_preprocess.h"
 #include "yunet_ncnn.h"
 
+#include <array>
 #include <new>
 #include <vector>
 
@@ -17,6 +18,32 @@ jclass gOutputClass = nullptr;
 jmethodID gOutputCtor = nullptr;
 jclass gFusedOutputClass = nullptr;
 jmethodID gFusedOutputCtor = nullptr;
+
+// Stop at the first failed JNI operation. The VM owns the array reference
+// until native return. Release all acquired planes even on an allocation failure.
+struct Plane {
+    JNIEnv* env = nullptr;
+    jbyteArray array = nullptr;
+    jbyte* bytes = nullptr;
+
+    Plane() = default;
+    Plane(const Plane&) = delete;
+    Plane& operator=(const Plane&) = delete;
+    ~Plane() {
+        if (bytes) env->ReleaseByteArrayElements(array, bytes, JNI_ABORT);
+    }
+
+    bool pin(JNIEnv* e, jbyteArray a, const uint8_t*& data, size_t& size) {
+        if (!a) return false;
+        env = e;
+        array = a;
+        size = static_cast<size_t>(env->GetArrayLength(a));
+        if (!size) return false;
+        bytes = env->GetByteArrayElements(a, nullptr);
+        data = reinterpret_cast<const uint8_t*>(bytes);
+        return bytes != nullptr;
+    }
+};
 
 struct BgrScrubGuard {
     std::vector<uint8_t>& buf;
@@ -35,20 +62,23 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /* reserved */) {
     if (!vm || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
         return JNI_ERR;
     }
-    jclass localCls = env->FindClass("dev/rotateyes/vision/impl/NativeProbeOutput");
-    if (localCls) {
-        gOutputClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
-        gOutputCtor = env->GetMethodID(localCls, "<init>", "([FIIF[B)V");
-        env->DeleteLocalRef(localCls);
-    }
-    jclass localFusedCls = env->FindClass("dev/rotateyes/vision/impl/NativeFusedYuvOutput");
-    if (localFusedCls) {
-        gFusedOutputClass = reinterpret_cast<jclass>(env->NewGlobalRef(localFusedCls));
-        gFusedOutputCtor = env->GetMethodID(localFusedCls, "<init>", "([B[B[BIIFII)V");
-        env->DeleteLocalRef(localFusedCls);
-    }
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
+    const auto cache = [env](const char* name, const char* signature,
+                             jclass& global, jmethodID& ctor) {
+        jclass local = env->FindClass(name);
+        if (!local) return false;
+        ctor = env->GetMethodID(local, "<init>", signature);
+        if (ctor) global = reinterpret_cast<jclass>(env->NewGlobalRef(local));
+        env->DeleteLocalRef(local);
+        return global != nullptr;
+    };
+    if (!cache("dev/rotateyes/vision/impl/NativeProbeOutput", "([FIIF[B)V",
+               gOutputClass, gOutputCtor)) return JNI_ERR;
+    if (!cache("dev/rotateyes/vision/impl/NativeFusedYuvOutput", "([B[B[BIIFII)V",
+               gFusedOutputClass, gFusedOutputCtor)) {
+        env->DeleteGlobalRef(gOutputClass);
+        gOutputClass = nullptr;
+        gOutputCtor = nullptr;
+        return JNI_ERR;
     }
     return JNI_VERSION_1_6;
 }
@@ -93,8 +123,14 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeInit(
         return 0;
     }
 
-    auto* engine = new (std::nothrow) rotateyes::YuNetNcnnEngine();
-    const bool ok = engine && engine->loadFromAssets(mgr, paramStr, binStr, static_cast<int>(numThreads));
+    rotateyes::YuNetNcnnEngine* engine = nullptr;
+    bool ok = false;
+    try {
+        engine = new (std::nothrow) rotateyes::YuNetNcnnEngine();
+        ok = engine && engine->loadFromAssets(mgr, paramStr, binStr, static_cast<int>(numThreads));
+    } catch (...) {
+        // Native failures must never unwind through ART.
+    }
 
     env->ReleaseStringUTFChars(paramAssetPath, paramStr);
     env->ReleaseStringUTFChars(binAssetPath, binStr);
@@ -129,7 +165,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     jboolean enhanceLowLight,
     jboolean returnBgr,
     jboolean expandPartialFaceCanvas
-) {
+) try {
     if (handle == 0 || !yPlaneArr || !uPlaneArr || !vPlaneArr) {
         return nullptr;
     }
@@ -137,44 +173,21 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     auto* engine = reinterpret_cast<rotateyes::YuNetNcnnEngine*>(handle);
     if (!engine->isLoaded()) return nullptr;
 
-    const jsize yLen = env->GetArrayLength(yPlaneArr);
-    const jsize uLen = env->GetArrayLength(uPlaneArr);
-    const jsize vLen = env->GetArrayLength(vPlaneArr);
-
-    jbyte* yBytes = env->GetByteArrayElements(yPlaneArr, nullptr);
-    if (!yBytes) return nullptr;
-    jbyte* uBytes = env->GetByteArrayElements(uPlaneArr, nullptr);
-    if (!uBytes) {
-        env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);
-        return nullptr;
-    }
-    jbyte* vBytes = env->GetByteArrayElements(vPlaneArr, nullptr);
-    if (!vBytes) {
-        env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);
-        env->ReleaseByteArrayElements(uPlaneArr, uBytes, JNI_ABORT);
-        return nullptr;
-    }
-
-    rotateyes::PreprocessedFrame pre = rotateyes::preprocessYuvToRotatedBgr(
-        reinterpret_cast<const uint8_t*>(yBytes), static_cast<size_t>(yLen),
-        reinterpret_cast<const uint8_t*>(uBytes), static_cast<size_t>(uLen),
-        reinterpret_cast<const uint8_t*>(vBytes), static_cast<size_t>(vLen),
-        static_cast<int>(srcWidth),
-        static_cast<int>(srcHeight),
-        static_cast<int>(yRowStride),
-        static_cast<int>(uvRowStride),
-        static_cast<int>(uvPixelStride),
-        static_cast<int>(cwRotateDeg),
-        static_cast<int>(maxLongEdge),
-        enhanceLowLight == JNI_TRUE,
-        expandPartialFaceCanvas == JNI_TRUE
-    );
-    // Guarantee pre.bgr is scrubbed on EVERY exit path (including OOM / JNI exceptions).
+    rotateyes::PreprocessedFrame pre;
     BgrScrubGuard bgrScrub{pre.bgr};
-
-    env->ReleaseByteArrayElements(yPlaneArr, yBytes, JNI_ABORT);
-    env->ReleaseByteArrayElements(uPlaneArr, uBytes, JNI_ABORT);
-    env->ReleaseByteArrayElements(vPlaneArr, vBytes, JNI_ABORT);
+    {
+        Plane y, u, v;
+        rotateyes::YuvFrameView src;
+        if (!y.pin(env, yPlaneArr, src.yPlane, src.ySize) ||
+            !u.pin(env, uPlaneArr, src.uPlane, src.uSize) ||
+            !v.pin(env, vPlaneArr, src.vPlane, src.vSize)) return nullptr;
+        pre = rotateyes::preprocessYuvToRotatedBgr(
+            src.yPlane, src.ySize, src.uPlane, src.uSize, src.vPlane, src.vSize,
+            srcWidth, srcHeight, yRowStride, uvRowStride, uvPixelStride,
+            cwRotateDeg, maxLongEdge, enhanceLowLight == JNI_TRUE,
+            expandPartialFaceCanvas == JNI_TRUE
+        );
+    }
 
     if (pre.dstWidth <= 0 || pre.dstHeight <= 0) {
         return nullptr;
@@ -221,33 +234,17 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         if (env->ExceptionCheck()) return nullptr;
     }
 
-    jclass outputCls = gOutputClass;
-    jmethodID ctor = gOutputCtor;
-    jclass fallbackLocalCls = nullptr;
-    if (!outputCls || !ctor) {
-        fallbackLocalCls = env->FindClass("dev/rotateyes/vision/impl/NativeProbeOutput");
-        if (!fallbackLocalCls) return nullptr;
-        ctor = env->GetMethodID(fallbackLocalCls, "<init>", "([FIIF[B)V");
-        if (!ctor) {
-            env->DeleteLocalRef(fallbackLocalCls);
-            return nullptr;
-        }
-        outputCls = fallbackLocalCls;
-    }
-
-    jobject result = env->NewObject(
-        outputCls,
-        ctor,
+    return env->NewObject(
+        gOutputClass,
+        gOutputCtor,
         flatArr,
         static_cast<jint>(pre.dstWidth),
         static_cast<jint>(pre.dstHeight),
         static_cast<jfloat>(pre.meanLuma),
         bgrArr
     );
-    if (fallbackLocalCls) {
-        env->DeleteLocalRef(fallbackLocalCls);
-    }
-    return result;
+} catch (...) {
+    return nullptr;
 }
 
 JNIEXPORT jobject JNICALL
@@ -262,7 +259,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
     jintArray uvPixelStridesObj,
     jint width,
     jint height
-) {
+) try {
     if (!yPlanesObj || !uPlanesObj || !vPlanesObj ||
         !yRowStridesObj || !uvRowStridesObj || !uvPixelStridesObj) {
         return nullptr;
@@ -277,116 +274,61 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
         return nullptr;
     }
 
-    jint* yStrides = env->GetIntArrayElements(yRowStridesObj, nullptr);
-    jint* uvStrides = env->GetIntArrayElements(uvRowStridesObj, nullptr);
-    jint* uvPixStrides = env->GetIntArrayElements(uvPixelStridesObj, nullptr);
-    if (!yStrides || !uvStrides || !uvPixStrides) {
-        if (yStrides) env->ReleaseIntArrayElements(yRowStridesObj, yStrides, JNI_ABORT);
-        if (uvStrides) env->ReleaseIntArrayElements(uvRowStridesObj, uvStrides, JNI_ABORT);
-        if (uvPixStrides) env->ReleaseIntArrayElements(uvPixelStridesObj, uvPixStrides, JNI_ABORT);
-        return nullptr;
-    }
-
-    struct PinnedFrame {
-        jbyteArray yArr = nullptr;
-        jbyteArray uArr = nullptr;
-        jbyteArray vArr = nullptr;
-        jbyte* yPtr = nullptr;
-        jbyte* uPtr = nullptr;
-        jbyte* vPtr = nullptr;
-    };
-    std::vector<PinnedFrame> pinned(static_cast<size_t>(n));
-    std::vector<rotateyes::YuvFrameView> views(static_cast<size_t>(n));
-    bool pinOk = true;
-
-    for (jsize i = 0; i < n; ++i) {
-        auto& p = pinned[static_cast<size_t>(i)];
-        p.yArr = reinterpret_cast<jbyteArray>(env->GetObjectArrayElement(yPlanesObj, i));
-        p.uArr = reinterpret_cast<jbyteArray>(env->GetObjectArrayElement(uPlanesObj, i));
-        p.vArr = reinterpret_cast<jbyteArray>(env->GetObjectArrayElement(vPlanesObj, i));
-        if (!p.yArr || !p.uArr || !p.vArr) {
-            pinOk = false;
-            break;
-        }
-        p.yPtr = env->GetByteArrayElements(p.yArr, nullptr);
-        p.uPtr = env->GetByteArrayElements(p.uArr, nullptr);
-        p.vPtr = env->GetByteArrayElements(p.vArr, nullptr);
-        if (!p.yPtr || !p.uPtr || !p.vPtr) {
-            pinOk = false;
-            break;
-        }
-        auto& v = views[static_cast<size_t>(i)];
-        v.yPlane = reinterpret_cast<const uint8_t*>(p.yPtr);
-        v.ySize = static_cast<size_t>(env->GetArrayLength(p.yArr));
-        v.uPlane = reinterpret_cast<const uint8_t*>(p.uPtr);
-        v.uSize = static_cast<size_t>(env->GetArrayLength(p.uArr));
-        v.vPlane = reinterpret_cast<const uint8_t*>(p.vPtr);
-        v.vSize = static_cast<size_t>(env->GetArrayLength(p.vArr));
-        v.yRowStride = static_cast<int>(yStrides[i]);
-        v.uvRowStride = static_cast<int>(uvStrides[i]);
-        v.uvPixelStride = static_cast<int>(uvPixStrides[i]);
-    }
+    std::array<jint, 8> ys, uvs, pixels;
+    env->GetIntArrayRegion(yRowStridesObj, 0, n, ys.data());
+    if (env->ExceptionCheck()) return nullptr;
+    env->GetIntArrayRegion(uvRowStridesObj, 0, n, uvs.data());
+    if (env->ExceptionCheck()) return nullptr;
+    env->GetIntArrayRegion(uvPixelStridesObj, 0, n, pixels.data());
+    if (env->ExceptionCheck() || env->EnsureLocalCapacity(3 * n + 4) < 0) return nullptr;
 
     rotateyes::FusedYuvFrame fused;
-    if (pinOk) {
-        fused = rotateyes::fuseAndRestoreDarkBurst(
-            views.data(),
-            static_cast<int>(n),
-            static_cast<int>(width),
-            static_cast<int>(height)
-        );
+    {
+        std::array<Plane, 24> pins;
+        std::array<rotateyes::YuvFrameView, 8> views;
+        for (jsize i = 0; i < n; ++i) {
+            auto& view = views[i];
+            const auto get = [env, i](jobjectArray planes) {
+                return static_cast<jbyteArray>(env->GetObjectArrayElement(planes, i));
+            };
+            if (!pins[3*i].pin(env, get(yPlanesObj), view.yPlane, view.ySize) ||
+                !pins[3*i+1].pin(env, get(uPlanesObj), view.uPlane, view.uSize) ||
+                !pins[3*i+2].pin(env, get(vPlanesObj), view.vPlane, view.vSize)) return nullptr;
+            view.yRowStride = ys[i];
+            view.uvRowStride = uvs[i];
+            view.uvPixelStride = pixels[i];
+        }
+        fused = rotateyes::fuseAndRestoreDarkBurst(views.data(), n, width, height);
     }
-
-    for (auto& p : pinned) {
-        if (p.yPtr) env->ReleaseByteArrayElements(p.yArr, p.yPtr, JNI_ABORT);
-        if (p.uPtr) env->ReleaseByteArrayElements(p.uArr, p.uPtr, JNI_ABORT);
-        if (p.vPtr) env->ReleaseByteArrayElements(p.vArr, p.vPtr, JNI_ABORT);
-        if (p.yArr) env->DeleteLocalRef(p.yArr);
-        if (p.uArr) env->DeleteLocalRef(p.uArr);
-        if (p.vArr) env->DeleteLocalRef(p.vArr);
-    }
-    env->ReleaseIntArrayElements(yRowStridesObj, yStrides, JNI_ABORT);
-    env->ReleaseIntArrayElements(uvRowStridesObj, uvStrides, JNI_ABORT);
-    env->ReleaseIntArrayElements(uvPixelStridesObj, uvPixStrides, JNI_ABORT);
 
     BgrScrubGuard yScrub{fused.yPlane};
     BgrScrubGuard uScrub{fused.uPlane};
     BgrScrubGuard vScrub{fused.vPlane};
 
-    if (!pinOk || fused.width <= 0 || fused.height <= 0 ||
+    if (fused.width <= 0 || fused.height <= 0 ||
         fused.yPlane.empty() || fused.uPlane.empty() || fused.vPlane.empty()) {
         return nullptr;
     }
 
     jbyteArray outY = env->NewByteArray(static_cast<jsize>(fused.yPlane.size()));
+    if (!outY) return nullptr;
     jbyteArray outU = env->NewByteArray(static_cast<jsize>(fused.uPlane.size()));
+    if (!outU) return nullptr;
     jbyteArray outV = env->NewByteArray(static_cast<jsize>(fused.vPlane.size()));
-    if (!outY || !outU || !outV) return nullptr;
+    if (!outV) return nullptr;
     env->SetByteArrayRegion(outY, 0, static_cast<jsize>(fused.yPlane.size()),
                             reinterpret_cast<const jbyte*>(fused.yPlane.data()));
+    if (env->ExceptionCheck()) return nullptr;
     env->SetByteArrayRegion(outU, 0, static_cast<jsize>(fused.uPlane.size()),
                             reinterpret_cast<const jbyte*>(fused.uPlane.data()));
+    if (env->ExceptionCheck()) return nullptr;
     env->SetByteArrayRegion(outV, 0, static_cast<jsize>(fused.vPlane.size()),
                             reinterpret_cast<const jbyte*>(fused.vPlane.data()));
     if (env->ExceptionCheck()) return nullptr;
 
-    jclass outputCls = gFusedOutputClass;
-    jmethodID ctor = gFusedOutputCtor;
-    jclass fallbackLocalCls = nullptr;
-    if (!outputCls || !ctor) {
-        fallbackLocalCls = env->FindClass("dev/rotateyes/vision/impl/NativeFusedYuvOutput");
-        if (!fallbackLocalCls) return nullptr;
-        ctor = env->GetMethodID(fallbackLocalCls, "<init>", "([B[B[BIIFII)V");
-        if (!ctor) {
-            env->DeleteLocalRef(fallbackLocalCls);
-            return nullptr;
-        }
-        outputCls = fallbackLocalCls;
-    }
-
-    jobject result = env->NewObject(
-        outputCls,
-        ctor,
+    return env->NewObject(
+        gFusedOutputClass,
+        gFusedOutputCtor,
         outY,
         outU,
         outV,
@@ -396,10 +338,8 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
         static_cast<jint>(fused.alignedFrames),
         static_cast<jint>(fused.droppedFrames)
     );
-    if (fallbackLocalCls) {
-        env->DeleteLocalRef(fallbackLocalCls);
-    }
-    return result;
+} catch (...) {
+    return nullptr;
 }
 
 JNIEXPORT void JNICALL

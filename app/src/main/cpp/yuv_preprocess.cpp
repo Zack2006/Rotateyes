@@ -257,6 +257,12 @@ struct VectorScrubGuard {
     }
 };
 
+template <typename T>
+struct TableScrubGuard {
+    T& table;
+    ~TableScrubGuard() { secureZero(&table, sizeof(table)); }
+};
+
 bool isValidYuvView(const YuvFrameView& f, int width, int height) {
     if (!f.yPlane || !f.uPlane || !f.vPlane || width < 32 || height < 32 ||
         width > 4096 || height > 4096 || f.yRowStride < width ||
@@ -315,8 +321,10 @@ RegistrationResult estimateTranslationShift(
     int height,
     float gain
 ) {
+    const int gainFixed = std::clamp(static_cast<int>(std::lround(gain * 256.0f)), 128, 640);
     int coarseDx = 0;
     int coarseDy = 0;
+    int coarseDistance = 0;
     if (tw >= 12 && th >= 12) {
         std::vector<uint16_t> candThumb;
         VectorScrubGuard<uint16_t> candThumbGuard{candThumb};
@@ -324,7 +332,6 @@ RegistrationResult estimateTranslationShift(
         int cth = 0;
         buildBoxThumbnail4x(cand, width, height, candThumb, ctw, cth);
 
-        const int gainFixed = std::clamp(static_cast<int>(std::lround(gain * 256.0f)), 128, 640);
         uint64_t bestErr = UINT64_MAX;
         for (int tdy = -2; tdy <= 2; ++tdy) {
             for (int tdx = -2; tdx <= 2; ++tdx) {
@@ -337,7 +344,9 @@ RegistrationResult estimateTranslationShift(
                         err += static_cast<uint64_t>(std::abs(scaled - static_cast<int>(refRow[tx])));
                     }
                 }
-                if (err < bestErr) {
+                const int distance = tdx * tdx + tdy * tdy;
+                if (err < bestErr || (err == bestErr && distance < coarseDistance)) {
+                    coarseDistance = distance;
                     bestErr = err;
                     coarseDx = tdx * 4;
                     coarseDy = tdy * 4;
@@ -352,49 +361,212 @@ RegistrationResult estimateTranslationShift(
     const int minDy = std::max(-maxShift, coarseDy - 2);
     const int maxDy = std::min(maxShift, coarseDy + 2);
 
-    const int gainFixed = std::clamp(static_cast<int>(std::lround(gain * 256.0f)), 128, 640);
-    int bestDx = 0;
-    int bestDy = 0;
-    uint64_t bestErr = UINT64_MAX;
-    uint64_t sampleCount = 0;
-
+    // Compare small blocks rather than isolated pixels, which lock onto sensor
+    // noise in very dim scenes. Include zero even when the coarse search missed it.
+    const auto blockError = [&](int dx, int dy) {
+        uint64_t err = 0;
+        for (int y = maxShift; y + 1 < height - maxShift; y += 4) {
+            const uint8_t* a = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
+            const uint8_t* b = cand.yPlane + static_cast<size_t>(y + dy) * cand.yRowStride;
+            const uint8_t* a1 = a + ref.yRowStride;
+            const uint8_t* b1 = b + cand.yRowStride;
+            for (int x = maxShift; x + 1 < width - maxShift; x += 4) {
+                const int u = x + dx;
+                const int s = a[x] + a[x + 1] + a1[x] + a1[x + 1];
+                const int t = b[u] + b[u + 1] + b1[u] + b1[u + 1];
+                err += std::abs(s - std::min(1020, (t * gainFixed + 128) >> 8));
+            }
+        }
+        return err;
+    };
+    const uint64_t staticErr = blockError(0, 0);
+    uint64_t bestErr = staticErr;
+    RegistrationResult res;
     for (int dy = minDy; dy <= maxDy; ++dy) {
         for (int dx = minDx; dx <= maxDx; ++dx) {
-            uint64_t err = 0;
-            uint64_t count = 0;
-            for (int y = maxShift; y < height - maxShift; y += 2) {
-                const uint8_t* refRow = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
-                const uint8_t* candRow = cand.yPlane + static_cast<size_t>(y + dy) * cand.yRowStride;
-                for (int x = maxShift; x < width - maxShift; x += 2) {
-                    const int scaled = std::min(255, (static_cast<int>(candRow[x + dx]) * gainFixed) >> 8);
-                    err += static_cast<uint64_t>(std::abs(scaled - static_cast<int>(refRow[x])));
-                    ++count;
-                }
-            }
-            if (count > 0 && err < bestErr) {
+            if (dx == 0 && dy == 0) continue;
+            const uint64_t err = blockError(dx, dy);
+            if (err < bestErr || (err == bestErr && dx * dx + dy * dy < res.dx * res.dx + res.dy * res.dy)) {
                 bestErr = err;
-                bestDx = dx;
-                bestDy = dy;
-                sampleCount = count;
+                res.dx = dx;
+                res.dy = dy;
             }
         }
     }
+    // Do not shift a static scene just to fit a small fluctuation in shot noise.
+    if (bestErr * 100 >= staticErr * 99) {
+        res.dx = 0;
+        res.dy = 0;
+    }
 
-    RegistrationResult res;
-    res.dx = bestDx;
-    res.dy = bestDy;
-    res.normalizedMad = (sampleCount > 0)
-        ? static_cast<float>(bestErr) / static_cast<float>(sampleCount)
-        : 255.0f;
+    // Reject motion on raw pixels, not the denoised blocks. Alternating noise
+    // or a checkerboard can have a perfectly matching block average.
+    uint64_t absError = 0;
+    for (int y = maxShift; y < height - maxShift; ++y) {
+        const auto* a = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
+        const auto* b = cand.yPlane + static_cast<size_t>(y + res.dy) * cand.yRowStride;
+        for (int x = maxShift; x < width - maxShift; ++x) {
+            const int scaled = std::min(255, (b[x + res.dx] * gainFixed + 128) >> 8);
+            absError += std::abs(a[x] - scaled);
+        }
+    }
+    res.normalizedMad = static_cast<float>(absError) /
+        static_cast<float>((width - 2 * maxShift) * (height - 2 * maxShift));
     return res;
 }
 
-void smoothChroma3x3(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h) {
-    dst.resize(static_cast<size_t>(w) * h);
-    if (w < 3 || h < 3) {
-        dst = src;
-        return;
+constexpr uint16_t kBaseWeight = 256;
+constexpr int kMaxFrames = 8;
+static_assert(kMaxFrames * kBaseWeight <= UINT16_MAX);
+static_assert(kMaxFrames * kBaseWeight * 1020ull <= UINT32_MAX);
+
+struct AlignedInput {
+    const YuvFrameView* frame;
+    int dx;
+    int dy;
+    int gainFixed10;
+    std::array<uint16_t, 1021> yWeights{};   // 10-bit luma distance
+    std::array<uint16_t, 511> uvWeights{};   // |du| + |dv|
+};
+
+void prepareInput(AlignedInput& input, const YuvFrameView& frame, const RegistrationResult& reg,
+                  float refMean, float candMean) {
+    input.frame = &frame;
+    input.dx = reg.dx;
+    input.dy = reg.dy;
+    const float gain = std::clamp((refMean + 2.0f) / (candMean + 2.0f), 0.5f, 2.5f);
+    input.gainFixed10 = static_cast<int>(std::lround(gain * 1024.0f)); // 4x * 256
+
+    // Precompute the motion gate once per frame, instead of rounding a floating
+    // point weight at every pixel. Entries beyond the cutoffs stay zero.
+    const float quality = std::clamp((candMean + 2.0f) / (refMean + 2.0f), 0.35f, 1.0f);
+    const auto maxWeight = static_cast<uint16_t>(std::lround(quality * kBaseWeight));
+    const float tau = std::clamp(0.25f * refMean + 6.5f, 7.0f, 28.0f);
+    const float tauHi = tau * 2.5f;
+    for (int d = 0; d < tauHi * 4; ++d) {
+        const float t = std::min(1.0f, (tauHi - 0.25f * d) / (tauHi - tau));
+        input.yWeights[d] = static_cast<uint16_t>(std::lround(maxWeight * t * t));
     }
+    constexpr int kUvTau = 18;
+    constexpr int kUvTauHi = 42;
+    for (int d = 0; d < kUvTauHi; ++d) {
+        const float t = std::min(1.0f, static_cast<float>(kUvTauHi - d) / (kUvTauHi - kUvTau));
+        input.uvWeights[d] = static_cast<uint16_t>(std::lround(maxWeight * t));
+    }
+}
+
+// Process one row at a time: only O(width) scratch sums, and the reference
+// contributes everywhere, including outside the valid overlap of a shifted input.
+void fuseAligned(const YuvFrameView& ref, const std::vector<AlignedInput>& inputs,
+                 int width, int height, std::vector<uint16_t>& y10,
+                 std::vector<uint8_t>& uFused, std::vector<uint8_t>& vFused) {
+    const int uvW = (width + 1) / 2;
+    const int uvH = (height + 1) / 2;
+    std::vector<uint32_t> ySum(width), uSum(uvW), vSum(uvW);
+    std::vector<uint16_t> weights(width);
+    VectorScrubGuard<uint32_t> yGuard{ySum}, uGuard{uSum}, vGuard{vSum};
+    VectorScrubGuard<uint16_t> weightsGuard{weights};
+
+    for (int y = 0; y < height; ++y) {
+        const auto* refRow = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
+        for (int x = 0; x < width; ++x) {
+            ySum[x] = (refRow[x] << 2) * kBaseWeight;
+            weights[x] = kBaseWeight;
+        }
+        for (const auto& input : inputs) {
+            const int sy = y + input.dy;
+            if (sy < 0 || sy >= height) continue;
+            const auto& cand = *input.frame;
+            const auto* row = cand.yPlane + static_cast<size_t>(sy) * cand.yRowStride;
+            const int end = std::min(width, width - input.dx);
+            for (int x = std::max(0, -input.dx); x < end; ++x) {
+                const int scaled = std::min(1020, (row[x + input.dx] * input.gainFixed10 + 128) >> 8);
+                const uint16_t w = input.yWeights[std::abs(scaled - (refRow[x] << 2))];
+                ySum[x] += scaled * w;
+                weights[x] += w;
+            }
+        }
+        auto* dst = y10.data() + static_cast<size_t>(y) * width;
+        for (int x = 0; x < width; ++x) {
+            dst[x] = static_cast<uint16_t>((ySum[x] + weights[x] / 2) / weights[x]);
+        }
+    }
+    for (int y = 0; y < uvH; ++y) {
+        const size_t refRow = static_cast<size_t>(y) * ref.uvRowStride;
+        for (int x = 0; x < uvW; ++x) {
+            const size_t off = refRow + static_cast<size_t>(x) * ref.uvPixelStride;
+            uSum[x] = ref.uPlane[off] * kBaseWeight;
+            vSum[x] = ref.vPlane[off] * kBaseWeight;
+            weights[x] = kBaseWeight;
+        }
+        for (const auto& input : inputs) {
+            const int sy = y + input.dy / 2;
+            if (sy < 0 || sy >= uvH) continue;
+            const auto& cand = *input.frame;
+            const size_t row = static_cast<size_t>(sy) * cand.uvRowStride;
+            const int dx = input.dx / 2;
+            const int end = std::min(uvW, uvW - dx);
+            for (int x = std::max(0, -dx); x < end; ++x) {
+                const size_t refOff = refRow + static_cast<size_t>(x) * ref.uvPixelStride;
+                const size_t off = row + static_cast<size_t>(x + dx) * cand.uvPixelStride;
+                const int u = cand.uPlane[off];
+                const int v = cand.vPlane[off];
+                const int dist = std::abs(u - ref.uPlane[refOff]) + std::abs(v - ref.vPlane[refOff]);
+                const uint16_t w = input.uvWeights[dist];
+                uSum[x] += u * w;
+                vSum[x] += v * w;
+                weights[x] += w;
+            }
+        }
+        const size_t dst = static_cast<size_t>(y) * uvW;
+        for (int x = 0; x < uvW; ++x) {
+            uFused[dst + x] = static_cast<uint8_t>((uSum[x] + weights[x] / 2) / weights[x]);
+            vFused[dst + x] = static_cast<uint8_t>((vSum[x] + weights[x] / 2) / weights[x]);
+        }
+    }
+}
+
+// Separable sliding sums. Keep the first pass unnormalised so 10-bit
+// differences survive both filters. Replicate each edge at both stages.
+template <int Kernel, bool Final>
+void boxPass(const uint16_t* src, uint16_t* dst, uint32_t* columns, int w, int h) {
+    constexpr int radius = Kernel / 2;
+    constexpr uint32_t area = Kernel * Kernel;
+    constexpr uint32_t divisor = Final ? area * area : 1;
+    static_assert((Kernel % 2) == 1 && 1020u * area <= UINT16_MAX);
+    static_assert(1020ull * area * area + divisor / 2 <= UINT32_MAX);
+    std::fill_n(columns, w, 0u);
+    for (int dy = -radius; dy <= radius; ++dy) {
+        const auto* row = src + std::max(dy, 0) * w;
+        for (int x = 0; x < w; ++x) columns[x] += row[x];
+    }
+    for (int y = 0; y < h; ++y) {
+        uint32_t sum = (radius + 1) * columns[0];
+        for (int x = 1; x <= radius; ++x) sum += columns[x];
+        auto* row = dst + y * w;
+        for (int x = 0; x < w; ++x) {
+            row[x] = static_cast<uint16_t>((sum + divisor / 2) / divisor);
+            sum -= columns[std::max(x - radius, 0)];
+            sum += columns[std::min(x + radius + 1, w - 1)];
+        }
+        const auto* leaving = src + std::max(y - radius, 0) * w;
+        const auto* entering = src + std::min(y + radius + 1, h - 1) * w;
+        for (int x = 0; x < w; ++x) columns[x] = columns[x] - leaving[x] + entering[x];
+    }
+}
+
+template <int Kernel>
+void denoiseLuma(std::vector<uint16_t>& y, int width, int height) {
+    std::vector<uint16_t> mid(y.size());
+    VectorScrubGuard<uint16_t> midGuard{mid};
+    std::vector<uint32_t> columns(static_cast<size_t>(width));
+    VectorScrubGuard<uint32_t> columnsGuard{columns};
+    boxPass<Kernel, false>(y.data(), mid.data(), columns.data(), width, height);
+    boxPass<Kernel, true>(mid.data(), y.data(), columns.data(), width, height);
+}
+
+void smoothChroma3x3(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h) {
+    // The caller provides pre-sized planes (at least 16x16 after subsampling).
     for (int y = 0; y < h; ++y) {
         const int ym = std::max(0, y - 1);
         const int yp = std::min(h - 1, y + 1);
@@ -423,54 +595,50 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     int height
 ) {
     FusedYuvFrame out;
-    if (!frames || numFrames <= 0 || numFrames > 8 || width < 32 || height < 32 ||
+    if (!frames || numFrames <= 0 || numFrames > kMaxFrames || width < 32 || height < 32 ||
         width > 4096 || height > 4096) {
         return out;
     }
 
-    std::vector<int> validIndices;
-    std::vector<float> means;
-    validIndices.reserve(static_cast<size_t>(numFrames));
-    means.reserve(static_cast<size_t>(numFrames));
+    std::array<int, kMaxFrames> validIndices{};
+    std::array<float, kMaxFrames> means{};
+    size_t validCount = 0;
     for (int i = 0; i < numFrames; ++i) {
         if (isValidYuvView(frames[i], width, height)) {
-            validIndices.push_back(i);
-            means.push_back(computeMeanLuma(frames[i], width, height));
+            validIndices[validCount] = i;
+            means[validCount] = computeMeanLuma(frames[i], width, height);
+            ++validCount;
         }
     }
-    if (validIndices.empty()) {
-        return out;
-    }
+    if (!validCount) return out;
 
-    // Step 1: Pick the best-exposed frame as primary reference (on ties within 1.5 luma, prefer later settled AE).
-    int bestPos = 0;
-    float maxMean = means[0];
-    for (size_t i = 1; i < validIndices.size(); ++i) {
-        if (means[i] > maxMean) {
-            maxMean = means[i];
-            bestPos = static_cast<int>(i);
+    // Choose the latest settled frame within 1.5 levels of the brightest
+    // remaining reference. Pairwise "near ties" are not a strict sort order.
+    std::array<bool, kMaxFrames> tried{};
+    const auto nextReference = [&]() {
+        float peak = 0;
+        for (size_t i = 0; i < validCount; ++i) {
+            if (!tried[i]) peak = std::max(peak, means[i]);
         }
-    }
-    for (size_t i = static_cast<size_t>(bestPos) + 1; i < validIndices.size(); ++i) {
-        if (means[i] >= maxMean - 1.5f) {
-            bestPos = static_cast<int>(i);
+        int picked = 0;
+        for (size_t i = 0; i < validCount; ++i) {
+            if (!tried[i] && means[i] >= peak - 1.5f) picked = static_cast<int>(i);
         }
-    }
+        tried[picked] = true;
+        return picked;
+    };
 
     struct RefPlan {
         int pos = 0;
         int aligned = 1;
-        std::vector<RegistrationResult> regs;
-        std::vector<uint8_t> accepted;
+        std::array<RegistrationResult, kMaxFrames> regs{};
+        std::array<bool, kMaxFrames> accepted{};
     };
 
     auto evaluateReference = [&](int candPos) -> RefPlan {
         RefPlan plan;
         plan.pos = candPos;
-        plan.aligned = 1;
-        plan.regs.resize(validIndices.size());
-        plan.accepted.assign(validIndices.size(), 0);
-        plan.accepted[static_cast<size_t>(candPos)] = 1;
+        plan.accepted[static_cast<size_t>(candPos)] = true;
 
         const YuvFrameView& candRef = frames[validIndices[static_cast<size_t>(candPos)]];
         const float candRefMean = means[static_cast<size_t>(candPos)];
@@ -481,7 +649,7 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         buildBoxThumbnail4x(candRef, width, height, thumb, tw, th);
 
         const float shakeRejectMad = std::clamp(0.42f * candRefMean + 8.0f, 10.0f, 28.0f);
-        for (size_t i = 0; i < validIndices.size(); ++i) {
+        for (size_t i = 0; i < validCount; ++i) {
             if (static_cast<int>(i) == candPos) continue;
             const YuvFrameView& cand = frames[validIndices[i]];
             const float gain = std::clamp((candRefMean + 2.0f) / (means[i] + 2.0f), 0.5f, 2.5f);
@@ -490,7 +658,7 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
             );
             plan.regs[i] = reg;
             if (reg.normalizedMad <= shakeRejectMad) {
-                plan.accepted[i] = 1;
+                plan.accepted[i] = true;
                 ++plan.aligned;
             }
         }
@@ -498,37 +666,17 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     };
 
     RefPlan chosenPlan;
-    if (validIndices.size() >= 2) {
-        chosenPlan = evaluateReference(bestPos);
-        // If the primary reference disagreed with every other frame in a >=3-frame burst (e.g. sudden
-        // shake or glare on the last frame), test up to 2 alternative bright references for consensus.
-        if (chosenPlan.aligned == 1 && validIndices.size() >= 3) {
-            std::vector<int> altOrder;
-            altOrder.reserve(validIndices.size() - 1);
-            for (size_t i = 0; i < validIndices.size(); ++i) {
-                if (static_cast<int>(i) != bestPos) {
-                    altOrder.push_back(static_cast<int>(i));
-                }
-            }
-            std::sort(altOrder.begin(), altOrder.end(), [&](int a, int b) {
-                const float diff = means[static_cast<size_t>(a)] - means[static_cast<size_t>(b)];
-                if (std::abs(diff) > 1.5f) return diff > 0.0f;
-                return a > b;
-            });
-            const size_t maxAlts = std::min<size_t>(2, altOrder.size());
-            for (size_t k = 0; k < maxAlts; ++k) {
-                RefPlan alt = evaluateReference(altOrder[k]);
-                if (alt.aligned > chosenPlan.aligned) {
-                    chosenPlan = std::move(alt);
-                    if (chosenPlan.aligned >= static_cast<int>(validIndices.size()) - 1) {
-                        break;
-                    }
-                }
+    if (validCount >= 2) {
+        chosenPlan = evaluateReference(nextReference());
+        if (chosenPlan.aligned == 1 && validCount >= 3) {
+            for (int k = 0; k < 2; ++k) {
+                const RefPlan alt = evaluateReference(nextReference());
+                if (alt.aligned > chosenPlan.aligned) chosenPlan = alt;
+                if (chosenPlan.aligned >= static_cast<int>(validCount) - 1) break;
             }
         }
-        bestPos = chosenPlan.pos;
     }
-
+    const int bestPos = chosenPlan.pos;
     const int refFrameIdx = validIndices[static_cast<size_t>(bestPos)];
     const float refMean = means[static_cast<size_t>(bestPos)];
     const YuvFrameView& ref = frames[refFrameIdx];
@@ -536,11 +684,9 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     const size_t pixelCount = static_cast<size_t>(width) * height;
     const int uvW = (width + 1) / 2;
     const int uvH = (height + 1) / 2;
-    const int uvMaxX = (width - 1) / 2;
-    const int uvMaxY = (height - 1) / 2;
     const size_t uvCount = static_cast<size_t>(uvW) * uvH;
 
-    // Step 2 & 3: Motion-gated 10-bit Y & 8-bit UV accumulation using the winning registration plan.
+    // Motion-gated 10-bit Y and 8-bit UV accumulation using the winning registration plan.
     std::vector<uint16_t> y10(pixelCount, 0);
     std::vector<uint8_t> uFused(uvCount, 128);
     std::vector<uint8_t> vFused(uvCount, 128);
@@ -548,10 +694,10 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     VectorScrubGuard<uint8_t> uFusedGuard{uFused};
     VectorScrubGuard<uint8_t> vFusedGuard{vFused};
 
-    int alignedCount = 1;
-    int droppedCount = 0;
+    const int alignedCount = chosenPlan.aligned;
+    const int droppedCount = static_cast<int>(validCount) - alignedCount;
 
-    if (validIndices.size() == 1) {
+    if (alignedCount == 1) {
         for (int y = 0; y < height; ++y) {
             const uint8_t* srcRow = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
             uint16_t* dstRow = y10.data() + static_cast<size_t>(y) * width;
@@ -560,250 +706,66 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
             }
         }
         for (int cy = 0; cy < uvH; ++cy) {
-            const int sy = std::min(cy, uvMaxY);
-            const size_t rowOff = static_cast<size_t>(sy) * ref.uvRowStride;
+            const size_t rowOff = static_cast<size_t>(cy) * ref.uvRowStride;
             for (int cx = 0; cx < uvW; ++cx) {
-                const int sx = std::min(cx, uvMaxX);
-                const size_t off = rowOff + static_cast<size_t>(sx) * ref.uvPixelStride;
+                const size_t off = rowOff + static_cast<size_t>(cx) * ref.uvPixelStride;
                 uFused[static_cast<size_t>(cy) * uvW + cx] = ref.uPlane[off];
                 vFused[static_cast<size_t>(cy) * uvW + cx] = ref.vPlane[off];
             }
         }
     } else {
-        std::vector<uint32_t> ySum(pixelCount, 0);
-        std::vector<uint32_t> wSum(pixelCount, 0);
-        std::vector<uint32_t> uSum(uvCount, 0);
-        std::vector<uint32_t> vSum(uvCount, 0);
-        std::vector<uint32_t> uvWSum(uvCount, 0);
-        VectorScrubGuard<uint32_t> ySumGuard{ySum};
-        VectorScrubGuard<uint32_t> wSumGuard{wSum};
-        VectorScrubGuard<uint32_t> uSumGuard{uSum};
-        VectorScrubGuard<uint32_t> vSumGuard{vSum};
-        VectorScrubGuard<uint32_t> uvWSumGuard{uvWSum};
-
-        constexpr uint32_t kBaseWeight = 256u;
-        for (int y = 0; y < height; ++y) {
-            const uint8_t* refRow = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
-            const size_t rowBase = static_cast<size_t>(y) * width;
-            for (int x = 0; x < width; ++x) {
-                ySum[rowBase + x] = (static_cast<uint32_t>(refRow[x]) << 2) * kBaseWeight;
-                wSum[rowBase + x] = kBaseWeight;
-            }
+        std::vector<AlignedInput> inputs(static_cast<size_t>(alignedCount - 1));
+        VectorScrubGuard<AlignedInput> inputsGuard{inputs};
+        size_t index = 0;
+        for (size_t i = 0; i < validCount; ++i) {
+            if (static_cast<int>(i) == bestPos || !chosenPlan.accepted[i]) continue;
+            prepareInput(inputs[index++], frames[validIndices[i]], chosenPlan.regs[i], refMean, means[i]);
         }
-        for (int cy = 0; cy < uvH; ++cy) {
-            const int sy = std::min(cy, uvMaxY);
-            const size_t rowOff = static_cast<size_t>(sy) * ref.uvRowStride;
-            const size_t dstBase = static_cast<size_t>(cy) * uvW;
-            for (int cx = 0; cx < uvW; ++cx) {
-                const int sx = std::min(cx, uvMaxX);
-                const size_t off = rowOff + static_cast<size_t>(sx) * ref.uvPixelStride;
-                uSum[dstBase + cx] = static_cast<uint32_t>(ref.uPlane[off]) * kBaseWeight;
-                vSum[dstBase + cx] = static_cast<uint32_t>(ref.vPlane[off]) * kBaseWeight;
-                uvWSum[dstBase + cx] = kBaseWeight;
-            }
-        }
-
-        const float tau = std::clamp(0.25f * refMean + 6.5f, 7.0f, 28.0f);
-        const float tauHi = tau * 2.5f;
-        const float invSpan = 1.0f / std::max(1.0f, tauHi - tau);
-
-        for (size_t i = 0; i < validIndices.size(); ++i) {
-            if (static_cast<int>(i) == bestPos) continue;
-            if (!chosenPlan.accepted[i]) {
-                ++droppedCount;
-                continue;
-            }
-            ++alignedCount;
-
-            const YuvFrameView& cand = frames[validIndices[i]];
-            const float candMean = means[i];
-            const float gain = std::clamp((refMean + 2.0f) / (candMean + 2.0f), 0.5f, 2.5f);
-            const RegistrationResult& reg = chosenPlan.regs[i];
-
-            const float frameQuality = std::clamp((candMean + 2.0f) / (refMean + 2.0f), 0.35f, 1.0f);
-            const uint32_t maxFrameWeight = static_cast<uint32_t>(std::lround(frameQuality * kBaseWeight));
-            const int gainFixed10 = std::clamp(static_cast<int>(std::lround(gain * 1024.0f)), 512, 2560); // 4x * 256
-
-            const int yStart = std::max(0, -reg.dy);
-            const int yEnd = std::min(height, height - reg.dy);
-            const int xStart = std::max(0, -reg.dx);
-            const int xEnd = std::min(width, width - reg.dx);
-
-            for (int y = yStart; y < yEnd; ++y) {
-                const uint8_t* refRow = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
-                const uint8_t* candRow = cand.yPlane + static_cast<size_t>(y + reg.dy) * cand.yRowStride;
-                const size_t dstBase = static_cast<size_t>(y) * width;
-                for (int x = xStart; x < xEnd; ++x) {
-                    const int refY = refRow[x];
-                    const int candScaled10 = std::min(1020, (static_cast<int>(candRow[x + reg.dx]) * gainFixed10) >> 8);
-                    const float diff = std::abs(candScaled10 * 0.25f - static_cast<float>(refY));
-                    uint32_t w = 0;
-                    if (diff <= tau) {
-                        w = maxFrameWeight;
-                    } else if (diff < tauHi) {
-                        const float t = (tauHi - diff) * invSpan;
-                        w = static_cast<uint32_t>(std::lround(maxFrameWeight * t * t));
-                    }
-                    if (w > 0) {
-                        ySum[dstBase + x] += static_cast<uint32_t>(candScaled10) * w;
-                        wSum[dstBase + x] += w;
-                    }
-                }
-            }
-
-            const int uvDx = reg.dx / 2;
-            const int uvDy = reg.dy / 2;
-            const int uvYStart = std::max(0, -uvDy);
-            const int uvYEnd = std::min(uvH, uvH - uvDy);
-            const int uvXStart = std::max(0, -uvDx);
-            const int uvXEnd = std::min(uvW, uvW - uvDx);
-            constexpr int kUvTau = 18;
-            constexpr int kUvTauHi = 42;
-
-            for (int cy = uvYStart; cy < uvYEnd; ++cy) {
-                const int refSy = std::min(cy, uvMaxY);
-                const int candSy = std::min(cy + uvDy, uvMaxY);
-                const size_t refRowOff = static_cast<size_t>(refSy) * ref.uvRowStride;
-                const size_t candRowOff = static_cast<size_t>(candSy) * cand.uvRowStride;
-                const size_t dstBase = static_cast<size_t>(cy) * uvW;
-                for (int cx = uvXStart; cx < uvXEnd; ++cx) {
-                    const int refSx = std::min(cx, uvMaxX);
-                    const int candSx = std::min(cx + uvDx, uvMaxX);
-                    const size_t refOff = refRowOff + static_cast<size_t>(refSx) * ref.uvPixelStride;
-                    const size_t candOff = candRowOff + static_cast<size_t>(candSx) * cand.uvPixelStride;
-                    const int ru = ref.uPlane[refOff];
-                    const int rv = ref.vPlane[refOff];
-                    const int cu = cand.uPlane[candOff];
-                    const int cv = cand.vPlane[candOff];
-                    const int chromaDiff = std::abs(cu - ru) + std::abs(cv - rv);
-                    uint32_t w = 0;
-                    if (chromaDiff <= kUvTau) {
-                        w = maxFrameWeight;
-                    } else if (chromaDiff < kUvTauHi) {
-                        const float t = static_cast<float>(kUvTauHi - chromaDiff) / static_cast<float>(kUvTauHi - kUvTau);
-                        w = static_cast<uint32_t>(std::lround(maxFrameWeight * t));
-                    }
-                    if (w > 0) {
-                        uSum[dstBase + cx] += static_cast<uint32_t>(cu) * w;
-                        vSum[dstBase + cx] += static_cast<uint32_t>(cv) * w;
-                        uvWSum[dstBase + cx] += w;
-                    }
-                }
-            }
-        }
-
-        for (size_t i = 0; i < pixelCount; ++i) {
-            const uint32_t ws = std::max(1u, wSum[i]);
-            y10[i] = static_cast<uint16_t>(std::min(1020u, (ySum[i] + (ws >> 1)) / ws));
-        }
-        for (size_t i = 0; i < uvCount; ++i) {
-            const uint32_t ws = std::max(1u, uvWSum[i]);
-            uFused[i] = clampByte(static_cast<int>((uSum[i] + (ws >> 1)) / ws));
-            vFused[i] = clampByte(static_cast<int>((vSum[i] + (ws >> 1)) / ws));
-        }
+        fuseAligned(ref, inputs, width, height, y10, uFused, vFused);
     }
 
-    // Step 4: Two-pass edge-preserving 3x3 bilateral denoise on 10-bit Y (effective 5x5 support)
-    // + gentle 3x3 chroma denoise. Stronger pre-lift noise suppression preserves macro facial
-    // geometry (eyes/nose/mouth vs cheeks/background) without turning shot noise into blotches.
-    auto runBilateral3x3 = [&](const std::vector<uint16_t>& src, std::vector<uint16_t>& dst, float sigmaR10) {
-        dst.resize(pixelCount);
-        const float invTwoSigmaSq = 1.0f / (2.0f * sigmaR10 * sigmaR10);
-        std::array<uint16_t, 1021> rangeLut{};
-        for (int d = 0; d <= 1020; ++d) {
-            const float w = std::exp(-static_cast<float>(d * d) * invTwoSigmaSq);
-            rangeLut[static_cast<size_t>(d)] = static_cast<uint16_t>(std::lround(w * 256.0f));
-        }
-        for (int y = 0; y < height; ++y) {
-            const int ym = std::max(0, y - 1);
-            const int yp = std::min(height - 1, y + 1);
-            const uint16_t* r0 = src.data() + static_cast<size_t>(ym) * width;
-            const uint16_t* r1 = src.data() + static_cast<size_t>(y) * width;
-            const uint16_t* r2 = src.data() + static_cast<size_t>(yp) * width;
-            uint16_t* dstRow = dst.data() + static_cast<size_t>(y) * width;
-            for (int x = 0; x < width; ++x) {
-                const int xm = std::max(0, x - 1);
-                const int xp = std::min(width - 1, x + 1);
-                const int c = r1[x];
-                uint32_t acc = static_cast<uint32_t>(c) * (4u * 256u);
-                uint32_t wTot = 4u * 256u;
+    // With at least three aligned exposures, temporal denoising lets us
+    // preserve finer spatial detail. Motion-rejected frames do not count.
+    if (alignedCount >= 3) denoiseLuma<5>(y10, width, height);
+    else denoiseLuma<7>(y10, width, height);
+    const auto& yDenoised = y10;
 
-                auto tap = [&](int v, uint32_t spatialW) {
-                    const uint32_t rw = rangeLut[static_cast<size_t>(std::abs(v - c))];
-                    const uint32_t w = spatialW * rw;
-                    acc += static_cast<uint32_t>(v) * w;
-                    wTot += w;
-                };
-                tap(r0[xm], 1u); tap(r0[x], 2u); tap(r0[xp], 1u);
-                tap(r1[xm], 2u);                 tap(r1[xp], 2u);
-                tap(r2[xm], 1u); tap(r2[x], 2u); tap(r2[xp], 1u);
-
-                dstRow[x] = static_cast<uint16_t>(std::min(1020u, (acc + (wTot >> 1)) / wTot));
-            }
-        }
-    };
-
-    std::vector<uint16_t> yMid(pixelCount, 0);
-    std::vector<uint16_t> yDenoised(pixelCount, 0);
-    VectorScrubGuard<uint16_t> yMidGuard{yMid};
-    VectorScrubGuard<uint16_t> yDenoisedGuard{yDenoised};
-
-    const float sigmaPass1 = (alignedCount == 1)
-        ? (refMean < 25.0f ? 72.0f : 56.0f)
-        : std::clamp(50.0f / std::sqrt(static_cast<float>(alignedCount) * 0.5f), 28.0f, 50.0f);
-    runBilateral3x3(y10, yMid, sigmaPass1);
-    runBilateral3x3(yMid, yDenoised, sigmaPass1 * 0.65f);
-
-    std::vector<uint8_t> uSmooth;
-    std::vector<uint8_t> vSmooth;
-    VectorScrubGuard<uint8_t> uSmoothGuard{uSmooth};
-    VectorScrubGuard<uint8_t> vSmoothGuard{vSmooth};
-    smoothChroma3x3(uFused, uSmooth, uvW, uvH);
-    smoothChroma3x3(vFused, vSmooth, uvW, uvH);
-
-    // Step 5a: Monotonic 10-bit global shadow stretch (p02..p96 with noise-floor guard).
-    // Preserves global face-vs-background luminance hierarchy expected by YuNet & BlazeFace.
+    // Measure the shadow range after smoothing, before reducing Y to 8 bits.
+    // Preserve the existing backlight gate: p96 >= 180 and median < 45.
     std::array<int, 1021> hist10{};
-    for (size_t i = 0; i < pixelCount; ++i) {
-        hist10[std::min<uint16_t>(1020, yDenoised[i])]++;
-    }
-    const int lowTarget = std::max(1, static_cast<int>(pixelCount / 50));            // 2nd percentile
-    const int medTarget = std::max(lowTarget + 1, static_cast<int>(pixelCount / 2)); // 50th percentile
-    const int highTarget = std::max(medTarget + 1, static_cast<int>(pixelCount - pixelCount / 25)); // 96th percentile
-    int acc = 0;
-    int pLow10 = 0;
-    int pMed10 = 0;
-    int pHigh10 = 1020;
-    bool gotLow = false;
-    bool gotMed = false;
-    for (int v = 0; v <= 1020; ++v) {
-        acc += hist10[static_cast<size_t>(v)];
-        if (!gotLow && acc >= lowTarget) {
-            pLow10 = v;
-            gotLow = true;
-        }
-        if (!gotMed && acc >= medTarget) {
-            pMed10 = v;
-            gotMed = true;
-        }
-        if (acc >= highTarget) {
-            pHigh10 = v;
-            break;
-        }
-    }
+    TableScrubGuard<decltype(hist10)> histGuard{hist10};
+    for (const uint16_t value : yDenoised) ++hist10[value];
+    int darkCount = 0;
+    int brightCount = 0;
+    for (int v = 0; v < 45 * 4; ++v) darkCount += hist10[v];
+    for (int v = 180 * 4; v <= 1020; ++v) brightCount += hist10[v];
+    const bool darkMedian = darkCount >= static_cast<int>(pixelCount / 2);
+    const bool isBimodalBacklight = darkMedian && brightCount > static_cast<int>(pixelCount / 25);
 
-    const bool isBimodalBacklight = (pHigh10 >= 720) && (pMed10 < 180); // p96 >= 180 & median < 45 in 8-bit
-    const int minRange10 = 80; // >= 20 in 8-bit units: prevents snow amplification in covered lenses
-    const float denom10 = static_cast<float>(std::max(pHigh10 - pLow10, minRange10));
-    const float baseGamma = (refMean < 22.0f) ? 0.44f
-        : (refMean < 45.0f ? 0.50f : (refMean < 55.0f ? 0.60f : 0.72f));
-
+    // In predominantly dark scenes, keep lamps and windows out of the
+    // p02..p98 estimate. A range floor of 10 luma levels limits noise gain.
+    const int shadowEnd = darkMedian ? 96 * 4 - 1 : 1020;
+    int shadowCount = 0;
+    for (int v = 0; v <= shadowEnd; ++v) shadowCount += hist10[v];
+    const int trim = std::max(1, shadowCount / 50);
+    int shadowLo = 0;
+    int shadowHi = shadowEnd;
+    int left = trim;
+    int right = trim;
+    while (shadowLo < shadowEnd && (left -= hist10[shadowLo]) > 0) ++shadowLo;
+    while (shadowHi > 0 && (right -= hist10[shadowHi]) > 0) --shadowHi;
+    const int span = std::max(40, shadowHi - shadowLo);
     std::array<uint8_t, 1021> baseLut{};
+    TableScrubGuard<decltype(baseLut)> baseGuard{baseLut};
     for (int v = 0; v <= 1020; ++v) {
-        const float norm = std::clamp(static_cast<float>(v - pLow10) / denom10, 0.0f, 1.0f);
-        baseLut[static_cast<size_t>(v)] = clampByte(static_cast<int>(std::pow(norm, baseGamma) * 255.0f + 0.5f));
+        const int level = std::clamp(v - shadowLo, 0, span);
+        baseLut[v] = static_cast<uint8_t>(12 + (224 * level + span / 2) / span);
     }
 
+    // Allocate everything before writing pixels to the returned planes. The
+    // caller owns these planes only after a successful return.
+    struct TileBlendX { int left, right, weight; };
+    std::vector<TileBlendX> xBlends(isBimodalBacklight ? width : 0);
     out.width = width;
     out.height = height;
     out.uvWidth = uvW;
@@ -815,23 +777,16 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     out.uPlane.resize(uvCount);
     out.vPlane.resize(uvCount);
 
-    if (!isBimodalBacklight) {
-        // Uniform dark scene: pure monotonic global shadow stretch preserves natural shading gradients.
-        for (size_t i = 0; i < pixelCount; ++i) {
-            out.yPlane[i] = baseLut[std::min<uint16_t>(1020, yDenoised[i])];
-        }
-    } else {
-        // Step 5b: Bimodal backlight only — apply restrained 4x4 Tiled CLAHE (clipLimit=1.8, max blend 0.45)
-        // so bright lamps/windows cannot crush foreground shadow faces while retaining global shading.
-        std::vector<uint8_t> yBase(pixelCount, 0);
-        VectorScrubGuard<uint8_t> yBaseGuard{yBase};
-        for (size_t i = 0; i < pixelCount; ++i) {
-            yBase[i] = baseLut[std::min<uint16_t>(1020, yDenoised[i])];
-        }
-
+    for (size_t i = 0; i < pixelCount; ++i) {
+        out.yPlane[i] = baseLut[yDenoised[i]];
+    }
+    if (isBimodalBacklight) {
+        // All tile maps are built before applying them, so the second pass
+        // can safely update each output pixel in place.
         constexpr int kTilesX = 4;
         constexpr int kTilesY = 4;
         uint8_t tileLuts[kTilesY][kTilesX][256];
+        TableScrubGuard<decltype(tileLuts)> tileGuard{tileLuts};
 
         for (int ty = 0; ty < kTilesY; ++ty) {
             const int y0 = (ty * height) / kTilesY;
@@ -843,11 +798,13 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
 
                 std::array<int, 256> tileHist{};
                 std::array<int, 256> rawTileHist{};
+                TableScrubGuard<decltype(tileHist)> tileHistGuard{tileHist};
+                TableScrubGuard<decltype(rawTileHist)> rawTileHistGuard{rawTileHist};
                 for (int y = y0; y < y1; ++y) {
                     const size_t rowBase = static_cast<size_t>(y) * width;
                     for (int x = x0; x < x1; ++x) {
-                        tileHist[yBase[rowBase + x]]++;
-                        rawTileHist[std::min<int>(255, yDenoised[rowBase + x] >> 2)]++;
+                        tileHist[out.yPlane[rowBase + x]]++;
+                        rawTileHist[yDenoised[rowBase + x] >> 2]++;
                     }
                 }
 
@@ -909,17 +866,12 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
             }
         }
 
-        std::vector<int> tx0Arr(static_cast<size_t>(width));
-        std::vector<int> tx1Arr(static_cast<size_t>(width));
-        std::vector<int> wxArr(static_cast<size_t>(width));
         for (int x = 0; x < width; ++x) {
             const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(kTilesX) / static_cast<float>(width) - 0.5f;
             const float clampedFx = std::clamp(fx, 0.0f, static_cast<float>(kTilesX - 1));
             const int i0 = static_cast<int>(clampedFx);
             const int i1 = std::min(kTilesX - 1, i0 + 1);
-            tx0Arr[static_cast<size_t>(x)] = i0;
-            tx1Arr[static_cast<size_t>(x)] = i1;
-            wxArr[static_cast<size_t>(x)] = static_cast<int>(std::lround((clampedFx - static_cast<float>(i0)) * 256.0f));
+            xBlends[x] = {i0, i1, static_cast<int>(std::lround((clampedFx - static_cast<float>(i0)) * 256.0f))};
         }
 
         for (int y = 0; y < height; ++y) {
@@ -932,10 +884,8 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
 
             const size_t rowBase = static_cast<size_t>(y) * width;
             for (int x = 0; x < width; ++x) {
-                const uint8_t v = yBase[rowBase + x];
-                const int tx0 = tx0Arr[static_cast<size_t>(x)];
-                const int tx1 = tx1Arr[static_cast<size_t>(x)];
-                const int wx = wxArr[static_cast<size_t>(x)];
+                const uint8_t v = out.yPlane[rowBase + x];
+                const auto [tx0, tx1, wx] = xBlends[x];
                 const int invWx = 256 - wx;
 
                 const int top = tileLuts[ty0][tx0][v] * invWx + tileLuts[ty0][tx1][v] * wx;
@@ -944,10 +894,11 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
                 out.yPlane[rowBase + x] = clampByte(val);
             }
         }
-        secureZero(tileLuts, sizeof(tileLuts));
     }
 
-    // Step 5c: Shadow-safe chroma recombination preserving natural skin hues without color blotches.
+    // Chroma smoothing and gain adjustment can share the output planes.
+    smoothChroma3x3(uFused, out.uPlane, uvW, uvH);
+    smoothChroma3x3(vFused, out.vPlane, uvW, uvH);
     for (int cy = 0; cy < uvH; ++cy) {
         const int sy = std::min(height - 1, cy * 2);
         const size_t yRowBase = static_cast<size_t>(sy) * width;
@@ -963,8 +914,8 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
                     0.75f,
                     1.35f
                 );
-            const int du = static_cast<int>(uSmooth[uvRowBase + cx]) - 128;
-            const int dv = static_cast<int>(vSmooth[uvRowBase + cx]) - 128;
+            const int du = static_cast<int>(out.uPlane[uvRowBase + cx]) - 128;
+            const int dv = static_cast<int>(out.vPlane[uvRowBase + cx]) - 128;
             out.uPlane[uvRowBase + cx] = clampByte(128 + static_cast<int>(std::lround(du * chromaGain)));
             out.vPlane[uvRowBase + cx] = clampByte(128 + static_cast<int>(std::lround(dv * chromaGain)));
         }

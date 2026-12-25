@@ -32,7 +32,6 @@ class OverlayRotationController(
     private var activeWindowManager: WindowManager? = null
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var usingSystemSettings = false
     private var lastAttachedAtMs = 0L
 
     private class OrientationOverlayView(context: Context) : View(context)
@@ -71,12 +70,12 @@ class OverlayRotationController(
         if (shouldBridgeToSystemSettings(geometry) ||
             (desiredOrientation == ScreenOrientation.PORTRAIT && systemSettingsFallback.hasPermission())
         ) {
-            return !usingSystemSettings || systemSettingsFallback.needsReassert(desiredOrientation)
+            return systemSettingsFallback.needsReassert(desiredOrientation)
         }
         if (!hasPermission()) return false
         val expectedActivityOrient = geometry.toActivityOrientation(desiredOrientation)
         return !isAttachedOrPending(overlayView) || layoutParams?.screenOrientation != expectedActivityOrient ||
-            (usingSystemSettings && systemSettingsFallback.needsReassert(desiredOrientation))
+            (systemSettingsFallback.holdsSnapshot && systemSettingsFallback.needsReassert(desiredOrientation))
     }
 
     override fun applyOrientation(orientation: ScreenOrientation) =
@@ -100,7 +99,6 @@ class OverlayRotationController(
                 (geometry.foldProfile != DisplayFoldProfile.INNER_UNFOLDED || !canWrite) &&
                 (orientation != ScreenOrientation.PORTRAIT || !canWrite)))
         if (canWrite) {
-            usingSystemSettings = true
             if (forceFixed) {
                 systemSettingsFallback.applyForceFixedOrientation(orientation)
             } else {
@@ -149,7 +147,6 @@ class OverlayRotationController(
         val geometry = displayGeometryReader.read()
         val canWrite = systemSettingsFallback.hasPermission()
         if (canWrite) {
-            usingSystemSettings = true
             systemSettingsFallback.reapplyOrientation(actualCurrentOrientation, desiredOrientation)
         }
         if (!hasPermission() || geometry.isLargeScreen ||
@@ -170,7 +167,6 @@ class OverlayRotationController(
         // Always remove overlay immediately so com.miui.home never gets forced into corrupted Landscape
         // or icon overlap, while SystemSettings preserves either natural 0° or coherent Recents state.
         if (systemSettingsFallback.hasPermission()) {
-            usingSystemSettings = true
             systemSettingsFallback.suspendForLauncher(
                 lockNatural = lockNatural,
                 coherentOrientation = coherentOrientation
@@ -181,7 +177,6 @@ class OverlayRotationController(
 
     override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
         if (systemSettingsFallback.hasPermission()) {
-            usingSystemSettings = true
             removeOverlayOnly()
             systemSettingsFallback.enableGravityAlignedPassThrough(alignedOrientation)
         } else {
@@ -207,7 +202,6 @@ class OverlayRotationController(
      * [systemSettingsFallback] state owned by [SystemSettingsRotationController].
      */
     fun withdrawOverlayIfAttached() {
-        usingSystemSettings = false
         if (overlayView != null) {
             removeOverlayOnly()
         }
@@ -215,7 +209,6 @@ class OverlayRotationController(
 
     override fun forceSystemAutoRotate() {
         if (systemSettingsFallback.hasPermission()) {
-            usingSystemSettings = true
             systemSettingsFallback.forceSystemAutoRotate()
         }
         // Always mount the 1x1 FULL_SENSOR overlay when permitted so portrait/landscape-locked apps
@@ -236,7 +229,6 @@ class OverlayRotationController(
      * `Settings.System`. Restores any prior Rotateyes snapshot first so we read the user's real setting.
      */
     fun applyForceSystemControl(): SystemRotationSnapshot {
-        usingSystemSettings = false
         systemSettingsFallback.yieldToSystem()
         val geometry = displayGeometryReader.read()
         val live = systemSettingsFallback.readLiveSnapshot()
@@ -269,23 +261,17 @@ class OverlayRotationController(
 
     override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
         removeOverlayOnly()
-        usingSystemSettings = false
         systemSettingsFallback.onFoldProfileChanged(newProfile)
     }
 
     override fun yieldToSystem() {
         removeOverlayOnly()
-        if (usingSystemSettings) {
-            usingSystemSettings = false
-            systemSettingsFallback.yieldToSystem()
-        }
+        // Withdrawing the view on lock does not end the underlying system lock.
+        // Only the snapshot owner knows whether there is anything left to restore.
+        systemSettingsFallback.yieldToSystem()
     }
 
-    override fun release() {
-        removeOverlayOnly()
-        usingSystemSettings = false
-        systemSettingsFallback.release()
-    }
+    override fun release() = yieldToSystem()
 
     override fun activeBackendLabel(): String {
         val geometry = displayGeometryReader.read()

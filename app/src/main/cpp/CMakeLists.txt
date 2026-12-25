@@ -17,6 +17,12 @@ add_library(rotateyes_vision SHARED
     jni_bridge.cpp
 )
 
+# ncnn exports -fno-exceptions. Allow our own vector allocations to unwind
+# through the cleanup guards to the JNI boundary, without rebuilding ncnn.
+set_source_files_properties(jni_bridge.cpp yuv_preprocess.cpp yunet_ncnn.cpp
+    PROPERTIES COMPILE_OPTIONS "-fexceptions"
+)
+
 # Override AGP's trailing -O2 and hide non-JNI symbols so static ncnn/OpenMP/libc++ internals stay private
 target_compile_options(rotateyes_vision PRIVATE
     -O3

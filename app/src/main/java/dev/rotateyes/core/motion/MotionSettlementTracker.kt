@@ -402,16 +402,14 @@ class MotionSettlementTracker(
             pitchNudgeDetector.reset()
         }
 
-        val poseStepAngleDeg = angularDistance3DDeg(prevPose, currPose)
-        val poseSpeedDegPerSec = poseStepAngleDeg / dtSec
-        val poseDeltaFromAnchor = angularDistance3DDeg(anchorPose, currPose)
-        val poseRawDeltaFromAnchor = angularDistance3DDeg(anchorPose, rawPose)
-        val poseDriftFromQuietStart = angularDistance3DDeg(quietStartPose, currPose)
-
-        val speedDegPerSec = max(poseSpeedDegPerSec, gyroSpeedDegPerSec)
-        val deltaFromAnchor = max(poseDeltaFromAnchor, abs(integratedYawDeg))
-        val rawDeltaFromAnchor = max(poseRawDeltaFromAnchor, abs(integratedYawDeg))
-        val driftFromQuietStart = max(poseDriftFromQuietStart, abs(quietIntegratedYawDeg))
+        // Compare the original clamped Float cosines before converting.
+        // Equal cosines give identical angles, including at rest.
+        val stepCos = distanceCosine(prevPose, currPose)
+        val stepAngle = angleDegrees(stepCos)
+        val speedDegPerSec = max(stepAngle / dtSec, gyroSpeedDegPerSec)
+        val anchorCos = distanceCosine(anchorPose, currPose)
+        val anchorAngle = if (anchorCos == stepCos) stepAngle else angleDegrees(anchorCos)
+        val deltaFromAnchor = max(anchorAngle, abs(integratedYawDeg))
         val bucketChanged = currentBucket != null && currentBucket != anchorGravityBucket
 
         lastObservedDelta3DDeg = deltaFromAnchor
@@ -421,6 +419,20 @@ class MotionSettlementTracker(
         // ultra-slow stationary MEMS gyro bias (<2.5°/s throughout) is absorbed, never a real turn!
         quietMaxSpeedDegPerSec = max(quietMaxSpeedDegPerSec, speedDegPerSec)
 
+        val movingBySpeed = speedDegPerSec >= cfg.movingSpeedThresholdDegPerSec
+        // Only the movement and bias checks need drift. Skip it when speed
+        // already decides both, even if the hold cap subsequently forces a settle.
+        val driftFromQuietStart = if (movingBySpeed && quietMaxSpeedDegPerSec >= GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC) {
+            0f
+        } else {
+            val quietCos = distanceCosine(quietStartPose, currPose)
+            val quietAngle = when (quietCos) {
+                stepCos -> stepAngle
+                anchorCos -> anchorAngle
+                else -> angleDegrees(quietCos)
+            }
+            max(quietAngle, abs(quietIntegratedYawDeg))
+        }
         val quietElapsedSoFarMs = (timestampMs - quietStartMs).coerceAtLeast(0L)
         val isSlowGyroBiasDrift = !inMotionEpisode &&
             !bucketChanged &&
@@ -445,10 +457,12 @@ class MotionSettlementTracker(
             return null
         }
 
-        peakExcursionDeg = max(peakExcursionDeg, max(deltaFromAnchor, rawDeltaFromAnchor))
+        // acos is decreasing, so a larger raw cosine cannot raise the peak.
+        val rawCos = distanceCosine(anchorPose, rawPose)
+        val peak = if (rawCos >= anchorCos) deltaFromAnchor else max(deltaFromAnchor, angleDegrees(rawCos))
+        peakExcursionDeg = max(peakExcursionDeg, peak)
 
-        val isMovingNow = speedDegPerSec >= cfg.movingSpeedThresholdDegPerSec ||
-            driftFromQuietStart >= cfg.quietDriftThresholdDeg
+        val isMovingNow = movingBySpeed || driftFromQuietStart >= cfg.quietDriftThresholdDeg
 
         // Anti-starvation cap: if user holds phone upright in one hand / walking so slight sway keeps
         // nudging the quiet window, settle cleanly once maxMotionHoldMs elapses and active spin subsides.
@@ -624,7 +638,7 @@ class MotionSettlementTracker(
         currPose.hasQuaternion = hasQ
     }
 
-    private fun angularDistance3DDeg(a: PoseSlot, b: PoseSlot): Float {
+    private fun distanceCosine(a: PoseSlot, b: PoseSlot): Float {
         // Rotation cannot be smaller than the change of gravity direction. A delayed or frozen
         // virtual rotation vector must not suppress a physical tilt. Compare cosines before acos.
         var cosAngle = a.ugx * b.ugx + a.ugy * b.ugy + a.ugz * b.ugz
@@ -632,7 +646,12 @@ class MotionSettlementTracker(
             val dot = a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw
             cosAngle = minOf(cosAngle, 2f * dot * dot - 1f)
         }
-        return (acos(cosAngle.coerceIn(-1f, 1f).toDouble()) * RAD_TO_DEG).toFloat()
+        return cosAngle.coerceIn(-1f, 1f)
+    }
+
+    private fun angleDegrees(cosAngle: Float): Float {
+        if (cosAngle == 1f) return 0f
+        return (acos(cosAngle.toDouble()) * RAD_TO_DEG).toFloat()
     }
 
     companion object {
