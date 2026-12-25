@@ -25,12 +25,18 @@ struct Plane {
     JNIEnv* env = nullptr;
     jbyteArray array = nullptr;
     jbyte* bytes = nullptr;
+    jboolean copied = JNI_FALSE;
+    size_t byteCount = 0;
 
     Plane() = default;
     Plane(const Plane&) = delete;
     Plane& operator=(const Plane&) = delete;
     ~Plane() {
-        if (bytes) env->ReleaseByteArrayElements(array, bytes, JNI_ABORT);
+        if (!bytes) return;
+        // A direct pin aliases the caller's image, reused by other rotations.
+        // Wipe only a VM-created copy before discarding it.
+        if (copied == JNI_TRUE) rotateyes::secureZero(bytes, byteCount);
+        env->ReleaseByteArrayElements(array, bytes, JNI_ABORT);
     }
 
     bool pin(JNIEnv* e, jbyteArray a, const uint8_t*& data, size_t& size) {
@@ -39,7 +45,8 @@ struct Plane {
         array = a;
         size = static_cast<size_t>(env->GetArrayLength(a));
         if (!size) return false;
-        bytes = env->GetByteArrayElements(a, nullptr);
+        byteCount = size;
+        bytes = env->GetByteArrayElements(a, &copied);
         data = reinterpret_cast<const uint8_t*>(bytes);
         return bytes != nullptr;
     }

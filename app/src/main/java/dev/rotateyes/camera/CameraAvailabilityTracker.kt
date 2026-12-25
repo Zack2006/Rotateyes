@@ -15,6 +15,7 @@ import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.rotation.DisplayGeometryReader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -63,30 +64,87 @@ internal class CaptureReleaseCheck(
  * during our own shot is eligible. Waiting is event driven and never queues multiple probes.
  */
 internal class RescueCameraGate {
-    private var owner: String? = null
-    private var busy = false
-    private var waiter: CompletableDeferred<Boolean>? = null
+    // A foldable probe may try two normal lenses before rescuing the better one.
+    // Keep only those two independent edges. A free peer never releases the source.
+    private class Lens {
+        var id: String? = null
+        var busy = false
+        var serial = 0L
+        var endedAtMs = -1L
 
-    fun started(cameraId: String) {
-        reset()
-        owner = cameraId
+        fun replace(cameraId: String?) {
+            id = cameraId
+            busy = false
+            endedAtMs = -1L
+        }
+    }
+
+    private var generation = 0L
+    private var latest = Lens()
+    private var previous = Lens()
+    private var waiter: CompletableDeferred<Boolean>? = null
+    private var waitingFor: Lens? = null
+
+    private fun lens(cameraId: String): Lens? = when (cameraId) {
+        latest.id -> latest
+        previous.id -> previous
+        else -> null
+    }
+
+    fun started(cameraId: String): Long {
+        val serial = ++generation
+        if (cameraId != latest.id) {
+            val older = previous
+            previous = latest
+            latest = older
+        }
+        latest.replace(cameraId)
+        latest.serial = serial
+        signal(false)
+        return serial
+    }
+
+    fun ended(cameraId: String, serial: Long, atMs: Long) {
+        val source = lens(cameraId) ?: return
+        // Close notifications are posted from the camera dispatcher. Ignore one
+        // already queued before a newer request for the same lens.
+        if (source.serial == serial) source.endedAtMs = atMs
+    }
+
+    fun elapsedSinceClose(cameraId: String, nowMs: Long): Long {
+        val ended = lens(cameraId)?.endedAtMs ?: return 0L
+        return if (ended < 0L) 0L else nowMs - ended
+    }
+
+    fun mostRecentBusyLens(): String? = when {
+        latest.busy -> latest.id
+        previous.busy -> previous.id
+        else -> null
     }
 
     fun unavailable(cameraId: String) {
-        if (owner == cameraId) busy = true
+        lens(cameraId)?.busy = true
     }
 
     fun available(cameraId: String) {
-        if (cameraId != owner || !busy) return
+        val source = lens(cameraId) ?: return
+        if (!source.busy) return
         // A subsequent unavailable event belongs to a new owner, even within the grace interval.
-        reset(released = true)
+        source.replace(null)
+        if (waitingFor === source) signal(true)
     }
 
-    fun reset(released: Boolean = false) {
-        owner = null
-        busy = false
+    fun reset() {
+        generation++
+        latest.replace(null)
+        previous.replace(null)
+        signal(false)
+    }
+
+    private fun signal(released: Boolean) {
         val pending = waiter
         waiter = null
+        waitingFor = null
         pending?.complete(released)
     }
 
@@ -97,15 +155,22 @@ internal class RescueCameraGate {
     ): Boolean {
         currentCoroutineContext().ensureActive()
         if (ready()) return true
-        if (owner != cameraId || !busy || waiter != null) return false
+        val source = lens(cameraId) ?: return false
+        if (!source.busy || waiter != null) return false
         val remaining = MAX_WAIT_MS - elapsedSinceCloseMs.coerceAtLeast(0L)
         if (remaining <= 0L) return false
+        val expectedGeneration = generation
         val signal = CompletableDeferred<Boolean>()
         waiter = signal
+        waitingFor = source
         try {
-            return withTimeoutOrNull(remaining) { signal.await() } == true && ready()
+            return withTimeoutOrNull(remaining) { signal.await() } == true &&
+                generation == expectedGeneration && ready()
         } finally {
-            if (waiter === signal) waiter = null
+            if (waiter === signal) {
+                waiter = null
+                waitingFor = null
+            }
         }
     }
 
@@ -189,9 +254,12 @@ class CameraAvailabilityTracker(context: Context) {
         }
 
         override fun onCameraUnavailable(cameraId: String) {
-            if (!registered || !inventory.updateAvailability(cameraId, false)) return
+            if (!registered) return
+            // A new self-capture starts a fresh ownership interval even if the
+            // inventory still carries the previous shot's unavailable bit.
+            val changed = inventory.updateAvailability(cameraId, false)
             rescueGate.unavailable(cameraId)
-            evaluateExternalBusyTransition()
+            if (changed) evaluateExternalBusyTransition()
         }
     }
 
@@ -217,22 +285,47 @@ class CameraAvailabilityTracker(context: Context) {
         externalBusyState.set(false)
     }
 
-    fun markSelfCaptureStarted(cameraId: String = "") {
-        rescueGate.started(cameraId)
+    /** Called on main. The returned closer is safe from both the camera and probe dispatchers. */
+    fun beginCapture(cameraId: String): () -> Unit {
+        val serial = rescueGate.started(cameraId)
         releaseCheck.cancel()
         selfCaptureCount.incrementAndGet()
+        val ended = AtomicBoolean()
+        return {
+            if (ended.compareAndSet(false, true)) endCapture(cameraId, serial)
+        }
     }
 
-    fun markSelfCaptureEnded() {
-        selfCaptureEndedAtMs.set(SystemClock.elapsedRealtime())
-        if (selfCaptureCount.decrementAndGet() != 0) return
+    private fun endCapture(cameraId: String, serial: Long) {
+        val endedAt = SystemClock.elapsedRealtime()
+        selfCaptureEndedAtMs.set(endedAt)
+        selfCaptureCount.decrementAndGet()
+        if (!registered) return
         mainHandler.post {
-            if (!registered || selfCaptureCount.get() != 0) return@post
+            if (!registered) return@post
+            rescueGate.ended(cameraId, serial, endedAt)
+            if (selfCaptureCount.get() != 0) return@post
             if (paused) {
                 pendingRefresh = true
                 return@post
             }
             updateReleaseCheck(SELF_CAPTURE_GRACE_MS)
+        }
+    }
+
+    /** A superseding gesture can arrive before Camera2 reports the last shot free.
+     * The caller always performs a fresh availability check after this bounded wait. */
+    suspend fun awaitOwnHandoff(settings: AppSettings) {
+        currentCoroutineContext().ensureActive()
+        if (!registered || paused || externalBusyState.get()) return
+        val cameraId = rescueGate.mostRecentBusyLens() ?: return
+        try {
+            awaitRescueCamera(cameraId, settings)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A transient characteristics/display failure must not strand the FSM.
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -309,11 +402,9 @@ class CameraAvailabilityTracker(context: Context) {
         val profile = currentDisplayProfile()
         val pinned = pinnedIdFor(settings, profile)
         // Standalone diagnostics without a registered callback cannot wait for a release.
-        val elapsed = when {
-            !registered -> RescueCameraGate.MAX_WAIT_MS
-            selfCaptureCount.get() > 0 -> 0L
-            else -> SystemClock.elapsedRealtime() - selfCaptureEndedAtMs.get()
-        }
+        val elapsed = if (registered) {
+            rescueGate.elapsedSinceClose(cameraId, SystemClock.elapsedRealtime())
+        } else RescueCameraGate.MAX_WAIT_MS
         return rescueGate.await(cameraId, elapsed) {
             !paused && !externalBusyState.get() &&
                 RescueCameraGate.matches(inventory.listFrontCameras(profile, pinned), cameraId, pinned)

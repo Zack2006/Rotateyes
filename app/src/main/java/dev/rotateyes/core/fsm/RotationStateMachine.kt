@@ -46,8 +46,12 @@ data class ProbeRequest(
     val allowDarkRescueBurst: Boolean = true,
     val rescueConsumed: Boolean = false,
     // Checked on the state-machine dispatcher, never from native inference or Camera2.
-    val isRescueCurrent: (() -> Boolean)? = null
+    val isRescueCurrent: (() -> Boolean)? = null,
+    // The optional stage already has a deadline Job. Register only for its lifetime.
+    val onRescueJob: ((Job?) -> Unit)? = null
 )
+
+internal class RescueInvalidated : CancellationException("Optional enhancement superseded")
 
 data class ProbeExecutionResult(
     val sensorOrientationDeg: Int,
@@ -116,6 +120,7 @@ interface PreconditionChecker {
     fun canUseFaceRule(): Boolean = hasCameraPermission()
     fun hasCameraPermission(): Boolean = true
     fun isFrontCameraAvailable(): Boolean
+    suspend fun awaitOwnCameraHandoff() {}
     fun canEnableSystemAutoRotate(): Boolean = true
 }
 
@@ -144,7 +149,8 @@ class RotationStateMachine(
         val attempt: Int = 0,
         val isConfirmation: Boolean = false,
         val isFaceUpFlat: Boolean = false,
-        val rescueConsumed: Boolean = false
+        val rescueConsumed: Boolean = false,
+        val confirmingRescuedFace: Boolean = false
     )
 
     private data class FollowUpPlan(
@@ -230,6 +236,17 @@ class RotationStateMachine(
 
     private var debounceJob: Job? = null
     private var probeJob: Job? = null
+    // Main-dispatcher only. Cancel the inner stage so the owner stays alive
+    // to drain the latest gesture/settlement after camera cleanup.
+    private var probeWork: Job? = null
+    private var rescueWork: Job? = null
+    private class ReplacedByGesture : CancellationException("New calibration requested")
+
+    private fun invalidateRescue() {
+        val job = rescueWork ?: return
+        if (!_isDebugCaptureRunning.value && job.isActive) job.cancel(RescueInvalidated())
+    }
+
     private var followUpJob: Job? = null
     private var scheduledFollowUp: FollowUpPlan? = null
     private var pendingReapplyJob: Job? = null
@@ -349,6 +366,7 @@ class RotationStateMachine(
         val engineChanged = settings.outerRotationEngine != newSettings.outerRotationEngine
         val previousOverride = _activeForegroundOverride.value
         settings = newSettings
+        if (!newSettings.darkRescueEnabled) rescueWork?.cancel(RescueInvalidated())
         if (!newSettings.recheckOnUnlock && pendingUnlockRecheck) {
             cameraRecoveryAtMs = 0L
             cancelUnlockDeferral()
@@ -438,6 +456,8 @@ class RotationStateMachine(
         val capture = probeJob
         val pending = deferredSettledEvent
         probeJob = null
+        probeWork = null
+        rescueWork = null
         probeStartedAtMs = null
         deferredSettledEvent = null
         _isDebugCaptureRunning.value = false
@@ -803,6 +823,7 @@ class RotationStateMachine(
             clearDarkBackoff()
         }
         syncForegroundOverrideState(forceReapplyCurrentOverride = pkgChanged)
+        if (pkgChanged) invalidateRescue()
         // Reuse a still-valid face decision immediately on the next rotatable window.
         if (pendingDesiredOrientation != null) onDisplayChangeHint()
     }
@@ -1600,6 +1621,8 @@ class RotationStateMachine(
                     if (!_isDebugCaptureRunning.value && settings.pitchNudgeEnabled) {
                         pendingNudge = event
                         deferredSettledEvent = null
+                        // Unlike ordinary movement this supersedes even a clear normal frame.
+                        probeWork?.takeIf { it.isActive }?.cancel(ReplacedByGesture())
                     }
                     return
                 }
@@ -1636,6 +1659,7 @@ class RotationStateMachine(
                 debounceJob = null
                 pendingGravityCandidate = null
                 deferredSettledEvent = null
+                invalidateRescue()
                 if (currentState == ServiceState.IDLE_MONITORING || currentState == ServiceState.RECHECKING) {
                     _state.value = ServiceState.DEBOUNCING
                 }
@@ -1773,7 +1797,9 @@ class RotationStateMachine(
                     clockMs() < cooldownUntilMs
                 ) {
                     deferredSettledEvent = event
-                    if (probeJob?.isActive != true) {
+                    if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
+                        invalidateRescue()
+                    } else if (probeJob?.isActive != true) {
                         val remainingMs = (cooldownUntilMs - clockMs()).coerceAtLeast(0L)
                         cancelFollowUp()
                         _state.value = ServiceState.COOLDOWN
@@ -2062,6 +2088,8 @@ class RotationStateMachine(
             if (!standaloneDiagnostic) _state.value = ServiceState.CAPTURING
             val execResult = try {
                 withTimeout(PROBE_HARD_TIMEOUT_MS) {
+                    val work = coroutineContext[Job]!!
+                    probeWork = work
                     probeExecutor.execute(
                         ProbeRequest(
                             reason = reason,
@@ -2079,10 +2107,15 @@ class RotationStateMachine(
                                         !pendingFoldRecheck && !externalCameraBusy &&
                                         !_activeForegroundOverride.value.suspendsFaceProbes()
                                     ))
+                            },
+                            onRescueJob = { stage ->
+                                if (probeWork === work) rescueWork = stage
                             }
                         )
                     )
                 }
+            } catch (_: ReplacedByGesture) {
+                null
             } catch (tce: TimeoutCancellationException) {
                 ProbeExecutionResult(
                     sensorOrientationDeg = -1,
@@ -2113,6 +2146,8 @@ class RotationStateMachine(
                 )
             } finally {
                 if (probeJob === coroutineContext[Job]) {
+                    probeWork = null
+                    rescueWork = null
                     if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = false
                     probeStartedAtMs = null
                     _isDebugCaptureRunning.value = false
@@ -2120,11 +2155,22 @@ class RotationStateMachine(
             }
 
             if (!isActive || probeJob !== coroutineContext[Job]) {
-                execResult.debugRgbaBytes?.fill(0)
+                execResult?.debugRgbaBytes?.fill(0)
                 return@launch
             }
+            // A fresh, actionable settlement can arrive before the optional
+            // enhancement even starts. Never yield or cool down on the old miss.
+            val supersededMiss = deferredSettledEvent != null && execResult?.outcome !is ProbeOutcome.FaceMatched
+            if (!isDebug && (execResult == null || supersededMiss || (execResult.usedDarkRescue &&
+                    (startMotionGen != motionGeneration || deferredSettledEvent != null)))) {
+                // Availability can lag cancellation. Wait only for our own busy
+                // edge, retaining the latest gesture until the handoff.
+                execResult?.debugRgbaBytes?.fill(0)
+                preconditions.awaitOwnCameraHandoff()
+                if (!isActive || probeJob !== coroutineContext[Job]) return@launch
+            }
             if (!isDebug && faceRuleOwner != null && !preconditions.canUseFaceRule()) {
-                execResult.debugRgbaBytes?.fill(0)
+                execResult?.debugRgbaBytes?.fill(0)
                 syncForegroundOverrideState()
                 return@launch
             }
@@ -2132,11 +2178,11 @@ class RotationStateMachine(
             pendingNudge = null
             // Face evidence can cross ordinary windows. Any non-match / uncertain / failed outcome
             // from a previous app cannot authorize fallback yield, dark backoff, or retries here.
-            val staleUncertain = startVisit != foregroundVisit && execResult.outcome !is ProbeOutcome.FaceMatched
-            val staleRescue = execResult.usedDarkRescue &&
+            val staleUncertain = startVisit != foregroundVisit && execResult?.outcome !is ProbeOutcome.FaceMatched
+            val staleRescue = execResult?.usedDarkRescue == true &&
                 (startVisit != foregroundVisit || startMotionGen != motionGeneration || deferredSettledEvent != null)
-            if (!isDebug && (nudge != null || staleUncertain || staleRescue)) {
-                execResult.debugRgbaBytes?.fill(0)
+            if (execResult == null || (!isDebug && (nudge != null || supersededMiss || staleUncertain || staleRescue))) {
+                execResult?.debugRgbaBytes?.fill(0)
                 val pending = nudge ?: deferredSettledEvent
                 deferredSettledEvent = null
                 _state.value = if (pending == null && isDeviceMoving) {
@@ -2151,7 +2197,17 @@ class RotationStateMachine(
 
             // A settings change during inference (e.g. disabling pass-through) takes effect now.
             val activeSettings = settings
-            val decision = resolveDecision(
+            // A one-shot rescue cannot be repeated by the confirmation. Lack of
+            // evidence in the darker, unenhanced frame cannot refute the face.
+            val inconclusiveCheck = reason == TriggerReason.POST_SETTLE_CONFIRM &&
+                contextAtStart?.confirmingRescuedFace == true && when (val out = execResult.outcome) {
+                    is ProbeOutcome.NoFaceFound -> out.isDark
+                    is ProbeOutcome.Ambiguous180, is ProbeOutcome.Failed -> true
+                    else -> false
+                }
+            val decision = if (inconclusiveCheck) {
+                DecisionAction.KeepOnly(curOrientation, "暗光复核未获有效方向，保持 ${curOrientation.shortLabel}")
+            } else resolveDecision(
                 outcome = execResult.outcome,
                 currentOrientation = curOrientation,
                 proposedGravity = proposedGravity,
@@ -2301,7 +2357,7 @@ class RotationStateMachine(
                 }
             }
 
-            if (!isDebug) {
+            if (!isDebug && !inconclusiveCheck) {
                 when (val out = execResult.outcome) {
                     is ProbeOutcome.NoFaceFound -> {
                         if (out.isDark) {
@@ -2423,6 +2479,8 @@ class RotationStateMachine(
 
             _state.value = ServiceState.IDLE_MONITORING
         }
+        probeWork = null
+        rescueWork = null
         probeJob = job
         _isDebugCaptureRunning.value = isDebug
         job.start()
@@ -2542,7 +2600,8 @@ class RotationStateMachine(
                 sourceOutcome = outcome,
                 nextContext = context.copy(
                     attempt = 1,
-                    isConfirmation = true
+                    isConfirmation = true,
+                    confirmingRescuedFace = context.rescueConsumed && outcome is ProbeOutcome.FaceMatched
                 )
             )
         }
@@ -2694,6 +2753,8 @@ class RotationStateMachine(
         // Detach first so a synchronous cancellation cannot consume the pending unlock.
         val previous = probeJob
         probeJob = null
+        probeWork = null
+        rescueWork = null
         previous?.cancel()
         cancelFollowUp()
         clearPendingReapply()

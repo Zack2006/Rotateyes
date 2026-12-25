@@ -28,7 +28,9 @@ import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.TriggerReason
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -657,6 +659,84 @@ class DarkRescuePipelineTest {
     }
 
     @Test
+    fun releaseSupersededBurstImmediatelyWithoutLosingNewSettlementOrCancellingDebug() = runTest {
+        val landscape = ScreenOrientation.LANDSCAPE
+        val settled = MotionEvent.Settled(landscape, 85f, 85f, 1f, true, false, false, false)
+        for (event in listOf("move", "visit", "settle", "lock", "disable", "debug", "lockDuringHandoff")) {
+            var endedAt = -1L
+            var busy = false
+            var releases = 0
+            var handoffs = 0
+            val captures = mutableListOf<CapturedYuvFrame>()
+            val detector = TestDetector().apply { face = { _, tag -> tag == 100 } }
+            val pipeline = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close ->
+                    assertFalse(busy)
+                    close()
+                    (if (captures.isEmpty()) dim() else solidYuvFrame(yValue = 100)).also(captures::add)
+                },
+                captureDarkRescueBurst = { _, _, _, close ->
+                    busy = true
+                    try {
+                        delay(650)
+                        CapturedYuvBurst(listOf(dim()), 650)
+                    } finally {
+                        endedAt = testScheduler.currentTime
+                        busy = false
+                        close()
+                    }
+                },
+                detector = detector,
+                markSelfCaptureEnded = { releases++ },
+                elapsedRealtimeMs = { testScheduler.currentTime }
+            )
+            val fsm = RotationStateMachine(this, pipeline, object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = Unit
+            }, object : PreconditionChecker {
+                override fun isScreenInteractive() = true
+                override fun isKeyguardLocked() = false
+                override fun isFrontCameraAvailable() = !busy
+                override suspend fun awaitOwnCameraHandoff() {
+                    handoffs++
+                    delay(20)
+                }
+            }, { testScheduler.currentTime })
+            fsm.start(ScreenOrientation.PORTRAIT)
+            val start = testScheduler.currentTime
+            if (event == "debug") fsm.triggerManualProbe(TriggerReason.MANUAL_DEBUG)
+            else fsm.onMotionEvent(settled)
+            advanceTimeBy(75)
+            assertTrue(event, busy)
+            when (event) {
+                "move", "debug" -> fsm.onMotionEvent(MotionEvent.Moving(landscape, 55f, 75f))
+                "visit" -> fsm.onForegroundAppChanged("other", false)
+                "settle", "lockDuringHandoff" -> fsm.onMotionEvent(settled)
+                "lock" -> fsm.onScreenOff()
+                "disable" -> fsm.updateSettings(AppSettings(darkRescueEnabled = false))
+            }
+            runCurrent()
+            if (event == "lockDuringHandoff") fsm.onScreenOff()
+            assertEquals(event, event == "debug", busy)
+            assertEquals(1, captures.size)
+            advanceTimeBy(800)
+            assertEquals(event, if (event == "debug") 650L else 75L, endedAt - start)
+            assertEquals(event, if (event == "settle") 2 else 1, captures.size)
+            assertEquals(event, captures.size + 1, releases)
+            assertTrue(captures.all { it.cleared() })
+            assertFalse(pipeline.isProbing())
+            if (event == "settle") {
+                assertEquals(1, handoffs)
+                assertTrue(fsm.lastReport.value?.outcome is ProbeOutcome.FaceMatched)
+            } else if (event != "debug" && event != "disable") {
+                assertNull(fsm.lastReport.value)
+                assertFalse(fsm.isYieldedToSystem.value)
+            }
+            fsm.stop()
+            detector.assertClean()
+        }
+    }
+
+    @Test
     fun unavailableNativeRestoreNeverReopensCamera() = runTest {
         val detector = object : FaceOrientationDetector by TestDetector() {
             override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? = null
@@ -668,6 +748,128 @@ class DarkRescuePipelineTest {
         assertTrue(result.outcome is ProbeOutcome.NoFaceFound)
         assertEquals(0, result.darkRescueFrames)
         assertFalse(result.darkBurstAttempted)
+    }
+
+    @Test
+    fun debugLockBeforeOpenOrDuringCaptureNeverPublishesOrTriesAnotherLens() = runTest {
+        for (initiallyUnlocked in listOf(false, true)) {
+            var unlocked = initiallyUnlocked
+            val inputs = mutableListOf<CapturedYuvFrame>()
+            val detector = TestDetector()
+            val pipeline = OrientationProbePipeline.createForTest(
+                captureFrame = { id, close ->
+                    unlocked = false
+                    close()
+                    dim(id).also(inputs::add)
+                },
+                detector = detector,
+                rankedFrontCameras = { _, _ -> listOf("1", "2").map { FrontCameraInfo(it, 270, true) } },
+                canRunDiagnostic = { unlocked }
+            )
+            val failed = runCatching {
+                pipeline.execute(normalRequest.copy(reason = TriggerReason.MANUAL_DEBUG, includeDebugImage = true))
+            }.exceptionOrNull()
+            assertTrue(failed is kotlinx.coroutines.CancellationException)
+            assertEquals(if (initiallyUnlocked) 1 else 0, inputs.size)
+            assertFalse(pipeline.isProbing())
+            assertTrue(inputs.all { it.cleared() })
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun warmPathChecksRulesAtEntryEachLensAndPublication() = runTest {
+        var checks = 0
+        val detector = TestDetector().apply { face = { id, _ -> id == "2" } }
+        val result = OrientationProbePipeline.createForTest(
+            captureFrame = { id, close -> close(); dim(id) },
+            detector = detector,
+            rankedFrontCameras = { _, _ -> listOf("1", "2").map { FrontCameraInfo(it, 270, true) } },
+            canProbeDisplay = { checks++; true }
+        ).execute(normalRequest)
+        assertEquals(4, checks)
+        assertEquals("2", result.cameraId)
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+    }
+
+    @Test
+    fun bothLensOrdersKeepFailedRecoveryBoundToTheUsableFrame() = runTest {
+        for (low in listOf(0, 4)) for (usableFirst in listOf(false, true)) {
+            val a = solidYuvFrame(yValue = low).also { it.yPlane[2] = 1 }
+            val b = dim("2")
+            val order = if (usableFirst) listOf("2", "1") else listOf("1", "2")
+            val detector = TestDetector()
+            val burstIds = mutableListOf<String>()
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { id, close -> close(); if (id == "1") a else b },
+                detector = detector,
+                rankedFrontCameras = { _, _ -> order.map { FrontCameraInfo(it, 270, true) } },
+                captureDarkRescueBurst = { id, _, _, close ->
+                    burstIds += id
+                    close()
+                    CapturedYuvBurst(listOf(dim(id)), 70, abortedPitchBlack = true, maxIso = 1600)
+                }
+            ).execute(normalRequest.copy(includeDebugImage = true))
+            assertEquals(listOf("2"), burstIds)
+            assertEquals("2", result.cameraId)
+            assertEquals(8f, result.meanLuma, 0f)
+            assertEquals(350L, result.captureMs)
+            assertEquals(1600, result.darkRescueIso)
+            assertEquals(0, result.darkRescueFrames)
+            val preview = requireNotNull(result.debugRgbaBytes)
+            assertEquals(8.toByte(), preview[0])
+            preview.fill(0)
+            assertTrue(a.cleared() && b.cleared())
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun fullFrameCostAndReleaseWaitCountAgainstTheSameBudgetWithoutDroppingHalfFaceScan() = runTest {
+        for (scanMs in listOf(10L, 36L, 42L)) {
+            var now = 0L
+            var scans = 0
+            var burstBudget = 0L
+            val detector = TestDetector().apply { onScan = { if (it == 71) { now += scanMs; scans++ } } }
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close -> close(); dim() },
+                detector = detector,
+                elapsedRealtimeMs = { now },
+                isCameraAvailable = { now += 20; true },
+                captureDarkRescueBurst = { _, budget, _, close ->
+                    burstBudget = budget
+                    now += 90
+                    close()
+                    CapturedYuvBurst(emptyList(), 90, abortedPitchBlack = true)
+                }
+            ).execute(normalRequest)
+            assertEquals(8, scans)
+            assertEquals(8 * scanMs, result.inferMs)
+            assertEquals(when (scanMs) {
+                10L -> 670L  // 850 - 80 - 20 - 80
+                36L -> 398L  // 850 - 288 - 20 - 144
+                else -> 0L   // 850 - 336 - 168 < 350, do not even wait
+            }, burstBudget)
+            assertEquals(if (scanMs == 42L) 140L else 250L, result.captureMs)
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun brightGridCannotOverrideDarkPhysicalMeanToReopenBacklitCamera() = runTest {
+        val lamp = solidYuvFrame(yValue = 30)
+        // Oversample sparse lights at 24 of the 64 grid locations.
+        for (row in 0..2) for (column in 0..7) {
+            lamp.yPlane[(row * 6 + 3) * lamp.width + column * 8 + 4] = 245.toByte()
+        }
+        assertTrue(estimateYPlaneGridStats(lamp.yPlane, 64, 48, 64).meanLuma > 85)
+        val result = OrientationProbePipeline.createForTest(
+            captureFrame = { _, close -> close(); lamp }, detector = TestDetector(),
+            captureDarkRescueBurst = { _, _, _, _ -> throw AssertionError("backlit camera reopened") }
+        ).execute(normalRequest)
+        assertTrue(result.usedDarkRescue)
+        assertFalse(result.darkBurstAttempted)
+        assertTrue(lamp.cleared())
     }
 
     @Test

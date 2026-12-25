@@ -182,4 +182,58 @@ class SystemSettingsRotationControllerTest {
         assertEquals(0, store.auto)
         assertEquals(0, store.rotation)
     }
+
+    @Test fun aDequeuedOldPanelVerificationCannotOverwriteOrDisarmItsReplacement() {
+        store.auto = 1
+        controller.applyOrientation(LANDSCAPE)
+        val stale = checkNotNull(store.pending)
+        controller.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED)
+        store.auto = 1
+        controller.applyOrientation(PORTRAIT)
+        val active = checkNotNull(store.pending)
+        store.rotation = 3
+        store.writes.clear()
+        stale.run()
+        assertTrue(store.writes.isEmpty())
+        controller.yieldToSystem()
+        assertNull(store.pending)
+        store.writes.clear()
+        active.run()
+        assertTrue(store.writes.isEmpty())
+    }
+
+    @Test fun screenOffCancelsVerificationWhilePreservingTheRestoreSnapshot() {
+        store.auto = 1
+        val saved = store.read()
+        controller.applyForceFixedOrientation(LANDSCAPE)
+        val stale = checkNotNull(store.pending)
+        controller.onScreenOff()
+        assertNull(store.pending)
+        assertTrue(controller.holdsSnapshot)
+        store.rotation = 2
+        store.writes.clear()
+        stale.run()
+        assertTrue(store.writes.isEmpty())
+        controller.yieldToSystem()
+        assertEquals(saved, store.read())
+    }
+
+    @Test fun pendingVerificationChecksTheLivePanelAndKeyguardBeforeAnyWrite() {
+        var mayVerify = true
+        val ctrl = SystemSettingsRotationController(
+            store, verificationDisplay = { if (mayVerify) PORTRAIT else null }
+        ) { PORTRAIT }
+        store.auto = 1
+        val saved = store.read()
+        ctrl.applyForceFixedOrientation(LANDSCAPE)
+        val delayed = checkNotNull(store.pending)
+        mayVerify = false // Display changed before its broadcast.
+        store.rotation = 3
+        store.writes.clear()
+        delayed.run()
+        assertTrue(store.writes.isEmpty())
+        assertTrue(ctrl.holdsSnapshot)
+        ctrl.yieldToSystem()
+        assertEquals(saved, store.read())
+    }
 }

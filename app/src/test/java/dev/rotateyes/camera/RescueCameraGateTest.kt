@@ -105,4 +105,67 @@ class RescueCameraGateTest {
         assertFalse(request.await())
         assertEquals(120L, testScheduler.currentTime)
     }
+
+    @Test
+    fun previousFoldableLensHasIndependentReleaseAndItsOriginalDeadline() = runTest {
+        val gate = RescueCameraGate()
+        val first = gate.started("cover")
+        gate.unavailable("cover")
+        val second = gate.started("inner")
+        gate.unavailable("inner")
+        assertEquals("inner", gate.mostRecentBusyLens())
+        gate.ended("cover", first, 10)
+        gate.ended("inner", second, 80)
+        val elapsed = gate.elapsedSinceClose("cover", 105)
+        assertEquals(95L, elapsed)
+        assertEquals(25L, gate.elapsedSinceClose("inner", 105))
+        var ready = false
+        val pending = async { gate.await("cover", elapsed) { ready } }
+        runCurrent()
+        gate.available("inner")
+        assertEquals("cover", gate.mostRecentBusyLens())
+        delay(20)
+        assertFalse(pending.isCompleted)
+        ready = true
+        gate.available("cover")
+        assertTrue(pending.await())
+        assertEquals(20L, testScheduler.currentTime)
+        gate.unavailable("cover")
+        assertFalse(gate.await("cover", 0) { false })
+        assertEquals(20L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun reassignmentDiscardsOldCloseAndAnAlreadyDeliveredRelease() = runTest {
+        val gate = RescueCameraGate()
+        val old = gate.started("cover")
+        gate.unavailable("cover")
+        gate.started("cover")
+        gate.ended("cover", old, 180L)
+        gate.unavailable("cover") // repeated edge without an intervening available callback
+        assertEquals(0L, gate.elapsedSinceClose("cover", 250))
+        var ready = false
+        val pending = async { gate.await("cover", 0) { ready } }
+        runCurrent()
+        assertFalse(pending.isCompleted)
+        ready = true
+        gate.available("cover")
+        gate.started("inner")
+        assertFalse(pending.await())
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun aThirdDistinctLensCannotKeepOldBusyEdgesAlive() = runTest {
+        val gate = RescueCameraGate()
+        for (id in listOf("cover", "inner", "other")) {
+            gate.started(id)
+            gate.unavailable(id)
+        }
+        assertFalse(gate.await("cover", 0) { false })
+        gate.reset()
+        assertFalse(gate.await("inner", 0) { false })
+        assertFalse(gate.await("other", 0) { false })
+        assertEquals(0L, testScheduler.currentTime)
+    }
 }

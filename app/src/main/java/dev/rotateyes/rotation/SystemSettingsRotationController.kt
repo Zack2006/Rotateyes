@@ -68,10 +68,14 @@ private class AndroidRotationSettings(private val context: Context) : RotationSe
  */
 class SystemSettingsRotationController internal constructor(
     private val settings: RotationSettings,
+    private val verificationDisplay: (() -> ScreenOrientation?)? = null,
     private val displayOrientationProvider: (() -> ScreenOrientation)? = null
 ) : RotationController {
-    constructor(context: Context, displayOrientationProvider: (() -> ScreenOrientation)? = null) :
-        this(AndroidRotationSettings(context), displayOrientationProvider)
+    constructor(
+        context: Context,
+        verificationDisplay: (() -> ScreenOrientation?)? = null,
+        displayOrientationProvider: (() -> ScreenOrientation)? = null
+    ) : this(AndroidRotationSettings(context), verificationDisplay, displayOrientationProvider)
 
     private var original: SystemRotationSnapshot? = null
     internal val holdsSnapshot: Boolean get() = original != null
@@ -151,17 +155,23 @@ class SystemSettingsRotationController internal constructor(
 
     private fun scheduleVerify() {
         cancelPendingVerify()
-        val verify = Runnable {
-            pendingVerify = null
-            val target = desiredOrientation ?: return@Runnable
-            if (original == null || passThroughActive) return@Runnable
-            val live = settings.read()
-            if (!live.canWrite) return@Runnable
-            // Android can asynchronously freeze the old display rotation after AUTO is disabled.
-            if (live.accelerometerRotation != 0 || live.userRotation != target.surfaceRotation) {
-                if (!settings.writeAuto(0) || !settings.writeRotation(target.surfaceRotation)) yieldToSystem()
-            } else {
-                displayOrientationProvider?.invoke()?.let { pulseOnce(it, target) }
+        val verify = object : Runnable {
+            override fun run() {
+                if (pendingVerify !== this) return
+                pendingVerify = null
+                val target = desiredOrientation ?: return
+                if (original == null || passThroughActive) return
+                val live = settings.read()
+                if (!live.canWrite) return
+                // A missing live screen or changed panel revokes only this write, not the snapshot.
+                val actual = if (verificationDisplay != null) verificationDisplay.invoke() ?: return
+                    else displayOrientationProvider?.invoke()
+                // Android can asynchronously freeze the old rotation after AUTO is disabled.
+                if (live.accelerometerRotation != 0 || live.userRotation != target.surfaceRotation) {
+                    if (!settings.writeAuto(0) || !settings.writeRotation(target.surfaceRotation)) yieldToSystem()
+                } else {
+                    actual?.let { pulseOnce(it, target) }
+                }
             }
         }
         pendingVerify = verify
@@ -222,6 +232,12 @@ class SystemSettingsRotationController internal constructor(
         // Android maintains independent settings per posture. Never restore an outer snapshot
         // onto the new inner screen or let the old delayed verification write to it.
         clearControl()
+    }
+
+    /** A face lock can own its snapshot across sleep, never a delayed write to keyguard. */
+    internal fun onScreenOff() {
+        cancelPendingVerify()
+        hasPulsedForTarget = false
     }
 
     private fun clearControl() {

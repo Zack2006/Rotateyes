@@ -303,6 +303,7 @@ class SmartRotateService : Service() {
             context = this,
             onScreenOff = {
                 pauseMotionMonitoring()
+                container.systemSettingsController.onScreenOff()
                 container.stateMachine.onScreenOff()
             },
             onScreenUnlocked = { ensureActiveAndHealthy(knownAwakeUnlocked = true) }
@@ -829,12 +830,8 @@ class SmartRotateService : Service() {
             }
         }
 
-        fun postRecoveryNotification(context: Context): Boolean {
-            val container = (context.applicationContext as? RotateyesApplication)?.container ?: return false
-            if (!container.settings.value.statusNotificationEnabled || !container.needsAutoRecoveryFastCheck() ||
-                context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
-                context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false
-            ) return false
+        // AppContainer.postRecoveryNotificationOnce owns user preference, screen and service checks.
+        internal fun postRecoveryNotification(context: Context): Boolean {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {

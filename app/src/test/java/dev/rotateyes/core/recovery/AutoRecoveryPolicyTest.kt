@@ -249,4 +249,21 @@ class AutoRecoveryPolicyTest {
         recovery.postNoticeOnce { posts++; true }
         assertEquals(3, posts)
     }
+
+    @Test fun consumedRecoveryNoticeCanReappearAfterALockedTapWithoutBypassingCooldown() {
+        val session = RecoverySession()
+        session.begin(nowMs = 2_000L, hasAccessibility = true)
+        var notices = 0
+        session.postNoticeOnce { notices++; true }
+        session.clearNotice()
+        val onUnlock = AutoRecoveryPolicy.decide(
+            isServiceActive = false, serviceDesiredEnabled = true, hasRequiredPermissions = true,
+            isScreenInteractive = true, isKeyguardLocked = false, hasAccessibilityPrivilege = true,
+            lastAttemptUsedAccessibility = session.usedAccessibility, nowMs = 5_000L,
+            lastTrampolineAttemptAtMs = session.lastAttemptAtMs
+        )
+        assertEquals(RecoveryAction.POST_RECOVERY_NOTIFICATION, onUnlock)
+        repeat(5) { session.postNoticeOnce { notices++; true } }
+        assertEquals(2, notices)
+    }
 }

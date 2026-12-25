@@ -12,6 +12,7 @@ import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.fsm.ProbeExecutionResult
 import dev.rotateyes.core.fsm.ProbeExecutor
 import dev.rotateyes.core.fsm.ProbeRequest
+import dev.rotateyes.core.fsm.RescueInvalidated
 import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.math.FaceRollEvaluation
 import dev.rotateyes.core.math.FourWayCandidate
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -113,11 +115,11 @@ class OrientationProbePipeline private constructor(
     private val getRankedFrontCameras: (AppSettings, DisplayFoldProfile) -> List<FrontCameraInfo>,
     private val isLearnedWinner: (DisplayFoldProfile, String) -> Boolean,
     private val recordCameraSuccess: (DisplayFoldProfile, String) -> Unit,
-    private val markSelfCaptureStarted: (String) -> Unit,
-    private val markSelfCaptureEnded: () -> Unit,
+    private val beginCapture: (String) -> (() -> Unit),
     private val detector: FaceOrientationDetector,
     private val anatomyVerifier: AnatomicalOrientationVerifier?,
     private val canProbeDisplay: (DisplayGeometry) -> Boolean,
+    private val canRunDiagnostic: () -> Boolean,
     private val ioDispatcher: CoroutineDispatcher,
     private val inferDispatcher: CoroutineDispatcher,
     private val elapsedRealtimeMs: () -> Long
@@ -128,6 +130,7 @@ class OrientationProbePipeline private constructor(
         cameraTracker: CameraAvailabilityTracker,
         detector: FaceOrientationDetector,
         anatomyVerifier: AnatomicalOrientationVerifier? = null,
+        canRunDiagnostic: () -> Boolean = { true },
         canProbeDisplay: (DisplayGeometry) -> Boolean = { true }
     ) : this(
         captureFrame = { camId, profile, onClosed ->
@@ -152,11 +155,11 @@ class OrientationProbePipeline private constructor(
         getRankedFrontCameras = cameraTracker::getRankedFrontCameras,
         isLearnedWinner = cameraTracker::isLearnedWinner,
         recordCameraSuccess = cameraTracker::recordCameraSuccess,
-        markSelfCaptureStarted = cameraTracker::markSelfCaptureStarted,
-        markSelfCaptureEnded = cameraTracker::markSelfCaptureEnded,
+        beginCapture = cameraTracker::beginCapture,
         detector = detector,
         anatomyVerifier = anatomyVerifier,
         canProbeDisplay = canProbeDisplay,
+        canRunDiagnostic = canRunDiagnostic,
         ioDispatcher = Dispatchers.IO,
         inferDispatcher = Dispatchers.Default,
         elapsedRealtimeMs = SystemClock::elapsedRealtime
@@ -193,8 +196,14 @@ class OrientationProbePipeline private constructor(
         }
     }
 
-    private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null) =
-        requireProbeDisplay(reason, target, currentDisplayGeometry, canProbeDisplay)
+    private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null): DisplayFoldProfile {
+        val profile = requireProbeDisplay(reason, target, currentDisplayGeometry, canProbeDisplay)
+        // A manual diagnostic bypasses per-app rotation rules, never the lock screen.
+        if (reason == TriggerReason.MANUAL_DEBUG && !canRunDiagnostic()) {
+            throw CancellationException("Diagnostic is no longer visible")
+        }
+        return profile
+    }
 
     override suspend fun execute(request: ProbeRequest): ProbeExecutionResult {
         engineLifecycleMutex.withLock {
@@ -255,10 +264,14 @@ class OrientationProbePipeline private constructor(
         val maxCamerasToTry = if (rankedCameras.first().id == pinnedId) 1 else minOf(2, rankedCameras.size)
 
         return coroutineScope {
-            authorizedDisplay(request.reason, displayProfile)
+            val coldDetector = !detector.isInitialized()
+            val coldVerifier = anatomyVerifier != null && !anatomyVerifier.isInitialized()
+            // With warm engines there is no setup between ranking and the
+            // per-lens authorization below. Avoid duplicate system queries.
+            if (coldDetector || coldVerifier) authorizedDisplay(request.reason, displayProfile)
 
             // Overlap cold model initialization (ncnn YuNet + LiteRT BlazeFace/FaceMesh) with Camera2 open/AE.
-            val detInit: Deferred<Boolean>? = if (!detector.isInitialized()) {
+            val detInit: Deferred<Boolean>? = if (coldDetector) {
                 async(ioDispatcher) {
                     try {
                         detector.initialize()
@@ -271,7 +284,7 @@ class OrientationProbePipeline private constructor(
             } else {
                 null
             }
-            val verInit: Deferred<Boolean>? = if (anatomyVerifier != null && !anatomyVerifier.isInitialized()) {
+            val verInit: Deferred<Boolean>? = if (anatomyVerifier != null && coldVerifier) {
                 async(ioDispatcher) {
                     try {
                         anatomyVerifier.initialize()
@@ -297,15 +310,9 @@ class OrientationProbePipeline private constructor(
                 // attempt, outside the camera error handler so denial never triggers a retry.
                 authorizedDisplay(request.reason, displayProfile)
 
-                val endedMarked = AtomicBoolean(false)
-                val markEndedOnce = {
-                    if (endedMarked.compareAndSet(false, true)) {
-                        markSelfCaptureEnded()
-                    }
-                }
+                val markEndedOnce = beginCapture(cam.id)
                 var captureSucceeded = false
                 val frame = try {
-                    markSelfCaptureStarted(cam.id)
                     captureFrame(cam.id, displayProfile, markEndedOnce).also { captureSucceeded = true }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -345,8 +352,11 @@ class OrientationProbePipeline private constructor(
                                 displayProfile = displayProfile,
                                 images = images
                             ).also { result ->
-                                // A covered first lens must not block the working lens.
-                                if (images.pending == null) images.pending = request.rescueCandidate(frame, result)
+                                val next = request.rescueCandidate(frame, result)
+                                if (next != null && next.preferredOver(images.pending)) {
+                                    images.pending?.frame?.clear()
+                                    images.pending = next
+                                }
                             }
                         } finally {
                             if (verifierReady) anatomyVerifier?.clearFrameBuffers()
@@ -359,10 +369,12 @@ class OrientationProbePipeline private constructor(
                 val first = firstResult
                 val definite = result.outcome.sawDefiniteFace()
                 val selection = if (first == null) result else {
-                    // Preserve the original fallback and its preview. Count work
-                    // on both lenses separately from the winning model path.
-                    val selected = if (definite) result else first
-                    images.discard(if (definite) first.debugRgbaBytes else result.debugRgbaBytes)
+                    // Keep the fallback, preview and rescue telemetry on the same lens.
+                    val replaceCovered = first.meanLuma < PITCH_BLACK_LUMA_THRESHOLD &&
+                        result.meanLuma >= PITCH_BLACK_LUMA_THRESHOLD && result.outcome !is ProbeOutcome.Failed
+                    val useNext = definite || images.pending?.frame === frame || replaceCovered
+                    val selected = if (useNext) result else first
+                    images.discard(if (useNext) first.debugRgbaBytes else result.debugRgbaBytes)
                     selected.copy(
                         captureMs = first.captureMs + result.captureMs,
                         inferMs = first.inferMs + result.inferMs,
@@ -443,41 +455,43 @@ class OrientationProbePipeline private constructor(
 
         val match = try {
             withTimeoutOrNull(attempt.remainingMs) {
+                request.onRescueJob?.invoke(coroutineContext[Job])
                 val single = restore(listOf(raw), burst = false)
                 // If the native restore operation itself is unavailable, a second
                 // exposure cannot reach the detector either.
                 if (single != null || !source.allowBurst || attempt.aligned == 0) return@withTimeoutOrNull single
-                val reserve = (TOTAL_DARK_RESCUE_BUDGET_MS - attempt.remainingMs).coerceIn(40L, 120L)
+                val reserve = attempt.inferenceReserveMs()
                 if (captureDarkRescueBurst == null || attempt.remainingMs - reserve < MIN_BURST_BUDGET_MS ||
-                    !current() || !awaitRescueCamera(raw.cameraId, request.settings) || !current()
-                ) {
-                    return@withTimeoutOrNull null
+                    !current()
+                ) return@withTimeoutOrNull null
+                val waitStart = elapsedRealtimeMs()
+                val available = try {
+                    awaitRescueCamera(raw.cameraId, request.settings)
+                } finally {
+                    attempt.captureMs = (elapsedRealtimeMs() - waitStart).coerceAtLeast(0L)
                 }
+                if (!available || !current()) return@withTimeoutOrNull null
                 // Leave room for native fusion and arbitration. Camera acquisition
                 // cannot use the entire deadline, even on a slow device.
                 val remaining = attempt.remainingMs
                 if (remaining - reserve < MIN_BURST_BUDGET_MS) return@withTimeoutOrNull null
-                val ended = AtomicBoolean()
-                val onClosed: () -> Unit = {
-                    if (ended.compareAndSet(false, true)) markSelfCaptureEnded()
-                }
                 val started = elapsedRealtimeMs()
+                val onClosed = beginCapture(raw.cameraId)
                 var received = false
                 attempt.burstAttempted = true
                 attempt.aligned = 0
                 val burst = try {
-                    markSelfCaptureStarted(raw.cameraId)
                     captureDarkRescueBurst.invoke(
                         raw.cameraId, profile, remaining - reserve, remaining, source.baselineLuma, onClosed
                     ).also { received = true }
                 } finally {
                     if (!received) {
-                        attempt.captureMs = elapsedRealtimeMs() - started
+                        attempt.captureMs += elapsedRealtimeMs() - started
                         onClosed()
                     }
                 }
                 try {
-                    attempt.captureMs = burst.captureDurationMs
+                    attempt.captureMs += burst.captureDurationMs
                     attempt.exposureMs = burst.maxExposureTimeNs?.let { it / 1_000_000f }
                     attempt.iso = burst.maxIso
                     if (burst.abortedPitchBlack || burst.frames.isEmpty() || !current() ||
@@ -489,11 +503,17 @@ class OrientationProbePipeline private constructor(
                     burst.clear()
                 }
             }
+        } catch (_: RescueInvalidated) {
+            // Never swallow cancellation of the enclosing probe (lock, fold, stop).
+            currentCoroutineContext().ensureActive()
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // Camera in use, unavailable enhancement or a cooperative deadline.
             null
+        } finally {
+            request.onRescueJob?.invoke(null)
         }
         val accepted = match?.takeIf { attempt.remainingMs > 0 && current() }
         return attempt.finish(original, accepted)
@@ -799,16 +819,6 @@ class OrientationProbePipeline private constructor(
                 )
             }
 
-            // NaN would bypass the opposite-margin comparison. A failed independent
-            // verification must never be counted as evidence for a rotation.
-            if (candidates.any { !it.scoreCard.blazeScore.isFinite() || !it.scoreCard.fusedScore.isFinite() }) {
-                perOrientation.values.forEach { images.discard(it.bgr) }
-                return PassEvaluation(
-                    meanLuma, isDark, ProbeOutcome.Failed("离线视觉模型输出无效"),
-                    emptyList(), null, 0, 0
-                )
-            }
-
             val (winner, outcome) = CoordinateMapper.arbitrateFourWay(
                 candidates = candidates,
                 currentOrientation = request.currentOrientation,
@@ -819,6 +829,11 @@ class OrientationProbePipeline private constructor(
                 confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
                 deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg
             )
+
+            if (outcome is ProbeOutcome.Failed) {
+                perOrientation.values.forEach { images.discard(it.bgr) }
+                return PassEvaluation(meanLuma, isDark, outcome, emptyList(), null, 0, 0)
+            }
 
             val displayProbe = if (request.includeDebugImage) {
                 val chosenOri = winner?.scoreCard?.orientation
@@ -857,6 +872,7 @@ class OrientationProbePipeline private constructor(
                 preEnhancedRescue = true,
                 forceDarkFrame = true
             )
+            rescue?.recordFullFrame()
             if (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) {
                 val partialRescue = evaluatePass(
                     enhanceLowLight = false,
@@ -1040,6 +1056,7 @@ class OrientationProbePipeline private constructor(
             markSelfCaptureStarted: () -> Unit = {},
             markSelfCaptureEnded: () -> Unit = {},
             canProbeDisplay: (DisplayGeometry) -> Boolean = { true },
+            canRunDiagnostic: () -> Boolean = { true },
             ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
             inferDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
             elapsedRealtimeMs: () -> Long = { 0L }
@@ -1053,11 +1070,16 @@ class OrientationProbePipeline private constructor(
             getRankedFrontCameras = rankedFrontCameras,
             isLearnedWinner = isLearnedWinner,
             recordCameraSuccess = recordCameraSuccess,
-            markSelfCaptureStarted = { _ -> markSelfCaptureStarted() },
-            markSelfCaptureEnded = markSelfCaptureEnded,
+            beginCapture = {
+                markSelfCaptureStarted()
+                val ended = AtomicBoolean()
+                val close: () -> Unit = { if (ended.compareAndSet(false, true)) markSelfCaptureEnded() }
+                close
+            },
             detector = detector,
             anatomyVerifier = anatomyVerifier,
             canProbeDisplay = canProbeDisplay,
+            canRunDiagnostic = canRunDiagnostic,
             ioDispatcher = ioDispatcher,
             inferDispatcher = inferDispatcher,
             elapsedRealtimeMs = elapsedRealtimeMs

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace rotateyes {
 
@@ -84,12 +85,19 @@ bool YuNetNcnnEngine::loadFromAssets(
     loaded_ = false;
     net_.clear();
     configureOptions(numThreads);
-    if (net_.load_param(assetManager, paramPath) != 0) {
-        return false;
+    // Own the handles in our exception-enabled translation unit. The prebuilt
+    // library's path overloads close them only on normal return.
+    using Asset = std::unique_ptr<AAsset, decltype(&AAsset_close)>;
+    {
+        Asset param(AAssetManager_open(assetManager, paramPath, AASSET_MODE_BUFFER), AAsset_close);
+        if (!param || net_.load_param(param.get()) != 0) return false;
     }
-    if (net_.load_model(assetManager, binPath) != 0 || !cacheBlobIndices()) {
-        net_.clear();
-        return false;
+    {
+        Asset weights(AAssetManager_open(assetManager, binPath, AASSET_MODE_STREAMING), AAsset_close);
+        if (!weights || net_.load_model(weights.get()) != 0 || !cacheBlobIndices()) {
+            net_.clear();
+            return false;
+        }
     }
     loaded_ = true;
     return true;

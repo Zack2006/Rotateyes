@@ -20,6 +20,7 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.os.Trace
 import android.util.Range
 import android.util.Size
 import dev.rotateyes.core.model.DisplayFoldProfile
@@ -32,6 +33,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -522,6 +524,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private var lastTotalElapsedMs = 0L
     private var earlyStopCandidate = false
     private var blackOnly = true
+    private var noiseFloorOnly = true
 
     private fun enoughLight(stats: YPlaneGridStats): Boolean {
         val floor = when (collected.size) {
@@ -558,7 +561,8 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
             val planes = readPlanes(image)
             val stats = sampleStats(image, planes)
             val black = stats.meanLuma < 1f && stats.maxLuma < 5
-            earlyStopCandidate = false
+            // A discarded black glitch must not invalidate metadata for the last
+            // retained exposure. Only a new retained frame replaces its AE candidate.
             if (!black || blackOnly) {
                 // A single bad read must never erase a usable exposure. A covered lens
                 // needs consecutive black samples after warm-up, not just a black frame #3.
@@ -567,6 +571,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
                 val frame = copyFrame(image, planes) ?: return null
                 if (abortBlack || !black && blackOnly) clearCollected()
                 blackOnly = black
+                noiseFloorOnly = noiseFloorOnly && stats.maxLuma <= 2
                 stamps[collected.size] = stamp
                 collected.add(frame)
                 attachMetadata(collected.lastIndex)
@@ -612,14 +617,29 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
 
     fun flushIfReady(totalElapsedMs: Long): CapturedYuvBurst? = finish(totalElapsedMs)
 
+    private fun hasNoVisibleSignal(): Boolean {
+        if (!noiseFloorOnly) return false
+        // At 25–30 fps a covered burst can hit the frame cap before the 220 ms
+        // early-abort window. Verify EVERY visible pixel, not just the grid. A lone
+        // exposure still has to be all-zero. Never inspect padding as face detail.
+        val ceiling = if (collected.size >= 2) 2 else 0
+        for (frame in collected) {
+            for (row in 0 until frame.height) {
+                val offset = row * frame.yRowStride
+                for (x in 0 until frame.width) {
+                    if ((frame.yPlane[offset + x].toInt() and 0xff) > ceiling) return false
+                }
+            }
+        }
+        return true
+    }
+
     private fun finish(elapsedMs: Long, aborted: Boolean = false): CapturedYuvBurst? {
         if (finished || collected.isEmpty()) return null
         val result = CapturedYuvBurst(
             frames = collected.toList(),
             captureDurationMs = maxOf(lastTotalElapsedMs, elapsedMs),
-            // The budget may expire before a second black exposure confirms
-            // occlusion. Never spend a full model pass on a zero-filled plane.
-            abortedPitchBlack = aborted || (blackOnly && collected.all { f -> f.yPlane.all { it == 0.toByte() } }),
+            abortedPitchBlack = aborted || hasNoVisibleSignal(),
             maxExposureTimeNs = collected.maxOf { it.exposureTimeNs ?: 0L }.takeIf { it > 0L },
             maxIso = collected.maxOf { it.iso ?: 0 }.takeIf { it > 0 }
         )
@@ -644,7 +664,7 @@ internal class BurstBudget(
     val totalMs: Long,
     private val elapsed: () -> Long
 ) {
-    private fun remainingMs(): Long = (totalMs - elapsed()).coerceAtLeast(0L)
+    fun remainingMs(): Long = (totalMs - elapsed()).coerceAtLeast(0L)
 
     fun checkRemaining() {
         if (remainingMs() == 0L) throw TimeoutException("暗光补拍预算已用尽")
@@ -804,6 +824,7 @@ class OneShotCameraCapture(context: Context) {
     private val cameraExecutor = cameraDispatcher.asExecutor()
     private val teardownScope = CoroutineScope(SupervisorJob() + cameraDispatcher)
     private val asyncCloser = AsyncCameraCloser(teardownScope)
+    private val releaseFence = CameraReleaseFence(SystemClock::elapsedRealtime)
     private val frameWorker = FrameCallbackWorker(
         create = { Handler(HandlerThread("rotateyes-cam2").apply { start() }.looper) },
         scheduleExpiry = { handler, task -> handler.postDelayed(task, FRAME_WORKER_IDLE_MS) },
@@ -887,7 +908,7 @@ class OneShotCameraCapture(context: Context) {
         } catch (failure: Throwable) {
             copied.getAndSet(null)?.let(clear)
             val inFlight = scheduledTeardown
-            if (inFlight != null) withContext(NonCancellable) { inFlight.join() }
+            if (inFlight != null && !inFlight.isCompleted) withContext(NonCancellable) { inFlight.join() }
             notifyClosedOnce()
             throw failure
         }
@@ -992,6 +1013,12 @@ class OneShotCameraCapture(context: Context) {
         scheduleTeardown: (() -> Unit) -> Unit,
         acquire: suspend (CameraCaptureSession, CaptureRequest, ImageReader, Handler) -> T
     ): T {
+        releaseFence.awaitPrevious(budget)
+        val captureJob = currentCoroutineContext().job
+        captureJob.ensureActive()
+        budget?.checkRemaining()
+        val release = CameraReleaseFence.Signal()
+        var openSubmitted = false
         val captureSize = config.optimalLowResSize
         val openedDevice = CompletableDeferred<CameraDevice>()
         val configuredSession = CompletableDeferred<CameraCaptureSession>()
@@ -1015,23 +1042,39 @@ class OneShotCameraCapture(context: Context) {
         }
 
         try {
-            currentCoroutineContext().ensureActive()
+            captureJob.ensureActive()
             budget?.checkRemaining()
             // acquireLatestImage needs two free slots even while one image awaits AE.
             val reader = ImageReader.newInstance(
                 captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 3
             ).also { imageReader = it }
 
-            currentCoroutineContext().ensureActive()
+            captureJob.ensureActive()
             budget?.checkRemaining()
             cameraManager.openCamera(frontId, cameraExecutor, object : CameraDevice.StateCallback() {
+                // Optional Perfetto intervals use actual device callbacks, not queue
+                // time, inference time or the return of CameraDevice.close().
+                private var traceName: String? = null
+
                 override fun onOpened(camera: CameraDevice) {
-                    if (closed || result.isCompleted) {
+                    if (Trace.isEnabled()) {
+                        val name = if (budget == null) "Rotateyes.camera.single" else "Rotateyes.camera.rescue"
+                        traceName = name
+                        Trace.beginAsyncSection(name, System.identityHashCode(release))
+                    }
+                    if (closed || !captureJob.isActive || result.isCompleted) {
                         runCatching { camera.close() }
                         return
                     }
                     cameraDevice = camera
                     openedDevice.complete(camera)
+                }
+
+                override fun onClosed(camera: CameraDevice) {
+                    traceName?.let { Trace.endAsyncSection(it, System.identityHashCode(release)) }
+                    traceName = null
+                    release.onClosed()
+                    if (!closed && !result.isCompleted) fail("前摄已关闭")
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -1045,11 +1088,13 @@ class OneShotCameraCapture(context: Context) {
                 }
             })
 
+            openSubmitted = true
+            captureJob.ensureActive()
             val device = budget?.awaitSetup { openedDevice.await() } ?: openedDevice.await()
             if (result.isCompleted) return result.await()
             val sessionCallback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    if (closed || result.isCompleted) {
+                    if (closed || !captureJob.isActive || result.isCompleted) {
                         runCatching { session.close() }
                         return
                     }
@@ -1066,7 +1111,7 @@ class OneShotCameraCapture(context: Context) {
                     if (!closed && !result.isCompleted) fail("Camera2 会话已中断")
                 }
             }
-            currentCoroutineContext().ensureActive()
+            captureJob.ensureActive()
             budget?.checkRemaining()
             device.createCaptureSession(
                 SessionConfiguration(
@@ -1077,10 +1122,17 @@ class OneShotCameraCapture(context: Context) {
                 )
             )
 
+            captureJob.ensureActive()
             val session = budget?.awaitSetup { configuredSession.await() } ?: configuredSession.await()
             if (result.isCompleted) return result.await()
-            currentCoroutineContext().ensureActive()
-            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            captureJob.ensureActive()
+            budget?.checkRemaining()
+            // HAL calls may block even after the gesture is superseded. Recheck
+            // before configuring the template and before installing any listener.
+            val template = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            captureJob.ensureActive()
+            budget?.checkRemaining()
+            val request = template.apply {
                 addTarget(reader.surface)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -1107,6 +1159,8 @@ class OneShotCameraCapture(context: Context) {
                     }
                 }
             }.build()
+            captureJob.ensureActive()
+            budget?.checkRemaining()
             return acquire(session, request, reader, handler).also { succeeded = true }
         } finally {
             closed = true
@@ -1114,17 +1168,23 @@ class OneShotCameraCapture(context: Context) {
             // CameraDevice.close() implicitly tears down any active session without waiting for
             // captureSession.close()'s extra synchronous flush (~20-100ms faster camera release).
             val teardown: () -> Unit = {
-                releaseImages()
+                // Stop late image callbacks before entering potentially slow HAL IPC.
+                synchronized(readerLock) {
+                    runCatching { imageReader?.setOnImageAvailableListener(null, null) }
+                    runCatching { selector.close() }
+                }
+                // An explicit rejection before onOpened owns no streaming device.
+                // A pending open, however, can still deliver a device after cancellation.
+                if (openSubmitted && (cameraDevice != null || !openedDevice.isCompleted)) {
+                    releaseFence.retire(release)
+                }
                 val dev = cameraDevice
                 if (dev != null) {
                     runCatching { dev.close() }
                 } else {
                     runCatching { captureSession?.close() }
                 }
-                synchronized(readerLock) {
-                    runCatching { imageReader?.setOnImageAvailableListener(null, null) }
-                    runCatching { imageReader?.close() }
-                }
+                synchronized(readerLock) { runCatching { imageReader?.close() } }
                 frameWorker.release(handler)
             }
             if (succeeded) {
@@ -1154,7 +1214,10 @@ class OneShotCameraCapture(context: Context) {
         onFrameCopied: (CapturedYuvFrame) -> Unit,
         scheduleTeardown: (() -> Unit) -> Unit
     ): CapturedYuvFrame {
+        val job = currentCoroutineContext().job
+        job.ensureActive()
         val frontId = frontCameraId(targetCameraId)
+        job.ensureActive()
         val config = configFor(frontId, displayProfile)
         val frameResult = CompletableDeferred<CapturedYuvFrame>()
         val readerLock = Any()
@@ -1166,7 +1229,7 @@ class OneShotCameraCapture(context: Context) {
                 return estimateYPlaneLuma(y.buffer, image.width, image.height, y.rowStride, y.pixelStride)
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
-                if (frameResult.isCompleted) return null
+                if (!job.isActive || frameResult.isCompleted) return null
                 return copyYuvImage(frontId, image, planes, config.sensorOrientation, startMs).also(onFrameCopied)
             }
         }
@@ -1184,7 +1247,7 @@ class OneShotCameraCapture(context: Context) {
                     result: TotalCaptureResult
                 ) {
                     synchronized(readerLock) {
-                        if (frameResult.isCompleted) return
+                        if (!job.isActive || frameResult.isCompleted) return
                         try {
                             val copied = frames.onResult(
                                 result.get(CaptureResult.SENSOR_TIMESTAMP),
@@ -1200,7 +1263,7 @@ class OneShotCameraCapture(context: Context) {
             reader.setOnImageAvailableListener({ r ->
                 // A concurrent ImageReader.close() invalidates even an already acquired Image.
                 synchronized(readerLock) {
-                    if (frameResult.isCompleted) return@setOnImageAvailableListener
+                    if (!job.isActive || frameResult.isCompleted) return@setOnImageAvailableListener
                     try {
                         val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                         val copied = frames.onImage(image, SystemClock.elapsedRealtime() - sessionStartMs)
@@ -1209,7 +1272,7 @@ class OneShotCameraCapture(context: Context) {
                         } else if (frames.hasPending && pendingDeadline == null) {
                             val deadline = Runnable {
                                 synchronized(readerLock) {
-                                    if (frameResult.isCompleted) return@Runnable
+                                    if (!job.isActive || frameResult.isCompleted) return@Runnable
                                     try {
                                         frames.flushPending()?.let { frameResult.publishFrame(it) }
                                     } catch (e: Exception) {
@@ -1253,7 +1316,10 @@ class OneShotCameraCapture(context: Context) {
         scheduleTeardown: (() -> Unit) -> Unit
     ): CapturedYuvBurst {
         budget.checkRemaining()
+        val job = currentCoroutineContext().job
+        job.ensureActive()
         val frontId = frontCameraId(targetCameraId)
+        job.ensureActive()
         val config = configFor(frontId, displayProfile)
         val burstResult = CompletableDeferred<CapturedYuvBurst>()
         val readerLock = Any()
@@ -1271,7 +1337,7 @@ class OneShotCameraCapture(context: Context) {
                 return estimateYPlaneGridStats(y.buffer, image.width, image.height, y.rowStride, y.pixelStride, samples)
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
-                if (burstResult.isCompleted) return null
+                if (!job.isActive || burstResult.isCompleted) return null
                 return copyYuvImage(frontId, image, planes, config.sensorOrientation, startMs)
             }
         }
@@ -1286,10 +1352,10 @@ class OneShotCameraCapture(context: Context) {
                     result: TotalCaptureResult
                 ) {
                     synchronized(readerLock) {
-                        if (burstResult.isCompleted) return
+                        if (!job.isActive || burstResult.isCompleted) return
                         try {
                             val now = SystemClock.elapsedRealtime()
-                            if (now - startMs >= budget.totalMs) return
+                            if (now - startMs > budget.totalMs) return
                             val burst = selector.onResult(
                                 sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP),
                                 aeState = result.get(CaptureResult.CONTROL_AE_STATE),
@@ -1307,10 +1373,10 @@ class OneShotCameraCapture(context: Context) {
             }
             reader.setOnImageAvailableListener({ r ->
                 synchronized(readerLock) {
-                    if (burstResult.isCompleted) return@setOnImageAvailableListener
+                    if (!job.isActive || burstResult.isCompleted) return@setOnImageAvailableListener
                     try {
                         val now = SystemClock.elapsedRealtime()
-                        if (now - startMs >= budget.totalMs) return@setOnImageAvailableListener
+                        if (now - startMs > budget.totalMs) return@setOnImageAvailableListener
                         val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                         val burst = selector.onImage(
                             image = image,

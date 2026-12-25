@@ -30,7 +30,10 @@ class DarkRescueCaptureTest {
         }
     }
 
-    private class Collector(baseline: Float? = null) :
+    private class Collector(
+        baseline: Float? = null,
+        private val createFrame: () -> CapturedYuvFrame = { frame() }
+    ) :
         DarkRescueBurstSelector<Input, Unit>(baselineMeanLuma = baseline) {
         val copies = mutableListOf<CapturedYuvFrame>()
         override fun timestamp(image: Input) = image.stamp
@@ -38,7 +41,7 @@ class DarkRescueCaptureTest {
         override fun sampleStats(image: Input, planes: Unit) = image.stats
         override fun copyFrame(image: Input, planes: Unit): CapturedYuvFrame {
             check(!image.closed)
-            return frame().also { copies += it }
+            return createFrame().also { copies += it }
         }
 
         fun feed(
@@ -314,5 +317,65 @@ class DarkRescueCaptureTest {
         assertFalse(isPlaneReadable(Int.MAX_VALUE, 1, Int.MAX_VALUE, 2, Int.MAX_VALUE))
         assertNull(chooseLowLightExposureCompensation(8, 2, 1f))
         assertNull(chooseLowLightExposureCompensation(-2, 2, 1f, Float.NaN))
+    }
+
+    @Test
+    fun aDiscardedBlackGlitchDoesNotInvalidateTheLastRetainedAeTimestamp() {
+        Collector().use { c ->
+            assertNull(c.feed(1))
+            assertNull(c.feed(2, 70f))
+            assertNull(c.feed(3, 0f))
+            assertNull(c.onResult(3, settled, 1800L, 6400))
+            val burst = checkNotNull(c.onResult(2, settled, 200L, 300))
+            assertEquals(1, burst.frames.size)
+            assertEquals(200L, burst.maxExposureTimeNs)
+            assertEquals(300, burst.maxIso)
+            burst.clear()
+            c.copies.forEach(::assertWiped)
+        }
+    }
+
+    @Test
+    fun fastCoveredBurstSkipsFusionOnlyAfterCheckingAllVisiblePixelsForDetail() {
+        for (intervalMs in listOf(33L, 40L)) for (detail in listOf(0, 1, 2, 3, 255)) {
+            Collector {
+                frame().copy(
+                    // Padding is undefined, the final row has none.
+                    yPlane = byteArrayOf(1, 2, -1, 2, detail.toByte()), yRowStride = 3
+                )
+            }.use { c ->
+                val stats = YPlaneGridStats(1.2f, 1f, 2, 2)
+                for (i in 1L..5L) {
+                    val image = Input(i, stats, false)
+                    val burst = c.onImage(image, 100 + i * intervalMs, i * intervalMs)
+                    assertTrue(image.closed)
+                    if (i < 5) assertNull(burst) else {
+                        checkNotNull(burst)
+                        assertEquals(detail <= 2, burst.abortedPitchBlack)
+                        assertEquals(4, burst.frames.size)
+                        burst.clear()
+                        c.copies.forEach(::assertWiped)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun exactDeadlineKeepsTheBoundaryImageAndItsOwnEarlierMetadata() {
+        Collector().use { c ->
+            assertNull(c.feed(1))
+            assertNull(c.onResult(2, searching, 10_000_000, 1200))
+            val image = Input(2, YPlaneGridStats(12f, 10f, 20, 30), false)
+            val burst = checkNotNull(c.onImage(image, 850L, 300L))
+            assertTrue(image.closed)
+            assertEquals(1, burst.frames.size)
+            assertEquals(10_000_000L, burst.maxExposureTimeNs)
+            assertEquals(1200, burst.maxIso)
+            assertEquals(850L, burst.captureDurationMs)
+            assertNull(c.flushIfReady(851))
+            burst.clear()
+            c.copies.forEach(::assertWiped)
+        }
     }
 }

@@ -87,10 +87,11 @@ struct FusedYuvFrame {
  * 1. Picks the best-exposed reference frame and computes physical rawMeanLuma.
  * 2. Registers translations using exposure-normalized block comparisons, rejects
  *    shake on original pixels and accumulates motion-gated 10-bit Y by row.
- * 3. Denoises Y with two sliding box passes (7x7, or 5x5 for at least three
- *    aligned frames) before the final normalization. Smooths chroma separately.
- * 4. Stretches shadow contrast with a noise floor and applies restrained 4x4
- *    tiled CLAHE only in bimodal backlight, then recombines chroma.
+ * 3. Denoises Y with two sliding box passes sharing a row ring. Uses 7x7
+ *    in deep shadow, 5x5 with temporal support, and a finer kernel for
+ *    clean screen-lit detail. Smooths chroma separately.
+ * 4. Stretches shadow contrast with a noise floor, preserves lit midtones
+ *    and applies restrained 4x4 tiled CLAHE only in bimodal backlight.
  *
  * Temporary pixel buffers and tone tables are scrubbed. The caller owns the
  * input and returned planes and is responsible for clearing them after use.

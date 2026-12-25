@@ -85,6 +85,24 @@ int main() {
                 assert(partial.bgr.size() == size_t(partial.dstWidth) * partial.dstHeight * 3);
                 assert(partial.meanLuma == frame.meanLuma);
                 assert(partial.bgr[0] == 0 && partial.bgr.back() == 0);
+                // The single-buffer expansion must match boost-then-pad:
+                // padding cannot affect the histogram or introduce a vertical reflection.
+                auto expected = frame.bgr;
+                rotateyes::applyLowLightBoostBgr(expected.data(), frame.dstWidth, frame.dstHeight, true);
+                const int left = (partial.dstWidth - frame.dstWidth) / 2;
+                const int top = (partial.dstHeight - frame.dstHeight) / 2;
+                for (int py = 0; py < partial.dstHeight; ++py) {
+                    const int row = py - top;
+                    for (int px = 0; px < partial.dstWidth; ++px) {
+                        int x = std::abs(px - left);
+                        if (x >= frame.dstWidth) x = 2 * (frame.dstWidth - 1) - x;
+                        for (int k = 0; k < 3; ++k) {
+                            const int value = (row < 0 || row >= frame.dstHeight)
+                                ? 0 : expected[(row * frame.dstWidth + x) * 3 + k];
+                            assert(partial.bgr[(py * partial.dstWidth + px) * 3 + k] == value);
+                        }
+                    }
+                }
             }
         }
         v.pop_back();
@@ -247,6 +265,40 @@ int main() {
         const int blCheek = blOut.yPlane[48 * fw + 64];
         const int blBg = blOut.yPlane[85 * fw + 115];
         assert(blCheek > blBg + 12);
+
+        // A dim room can contain a lit face entirely above the original
+        // shadow band. Distinct features must not collapse into one level.
+        auto flatScene = [&](uint8_t value) {
+            auto scene = f0;
+            std::fill(scene.y.begin(), scene.y.end(), value);
+            return scene;
+        };
+        auto screen = flatScene(10);
+        for (int row = 24; row < 72; ++row) {
+            for (int col = 32; col < 96; ++col) {
+                screen.y[row * fyStride + col] = static_cast<uint8_t>(100 + (col - 32) / 16 * 16);
+            }
+        }
+        const auto litView = viewOf(screen);
+        const auto lit = fuseAndRestoreDarkBurst(&litView, 1, fw, fh);
+        assert(lit.rawMeanLuma < 55.f);
+        for (int col : {40, 56, 72}) {
+            assert(lit.yPlane[48 * fw + col + 16] > lit.yPlane[48 * fw + col] + 10);
+        }
+
+        // A flat patch in the same midtone band is not a lit face. Keep
+        // enough contrast to resolve the dark subject next to it.
+        auto lamp = flatScene(10);
+        for (int row = 0; row < 18; ++row) {
+            for (int col = 0; col < 20; ++col) lamp.y[row * fyStride + col] = 140;
+        }
+        for (int row = 36; row < 60; ++row) {
+            for (int col = 48; col < 80; ++col) lamp.y[row * fyStride + col] = 20;
+        }
+        const auto lampView = viewOf(lamp);
+        const auto withLamp = fuseAndRestoreDarkBurst(&lampView, 1, fw, fh);
+        assert(withLamp.rawMeanLuma < 55.f);
+        assert(withLamp.yPlane[48 * fw + 64] > withLamp.yPlane[48 * fw + 16] + 100);
 
         // 6. Odd dimensions compact output feeds cleanly into preprocessYuvToRotatedBgr at all 4 rotations
         constexpr int ow = 65, oh = 49;

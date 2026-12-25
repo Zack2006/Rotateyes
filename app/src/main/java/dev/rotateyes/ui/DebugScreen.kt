@@ -737,11 +737,14 @@ fun DebugDiagnosticScreen(
                                 !report.usedDarkRescue && !settings.darkRescueEnabled -> "已关闭"
                                 !report.usedDarkRescue -> "未触发"
                                 !report.darkBurstAttempted -> if (report.darkRescueFrames > 0) "单帧增强" else "单帧增强未完成"
-                                report.darkRescueFrames == 0 -> "尝试补拍，未取得可用帧"
                                 else -> buildString {
-                                    append(if (report.darkRescueFrames > 1) "多帧融合（" else "补拍（")
-                                    append(report.darkRescueFrames)
-                                    append(" 帧")
+                                    if (report.darkRescueFrames == 0) {
+                                        append("尝试补拍，未取得可用帧")
+                                    } else {
+                                        append(if (report.darkRescueFrames > 1) "多帧融合（" else "补拍（")
+                                        append(report.darkRescueFrames)
+                                        append(" 帧）")
+                                    }
                                     report.darkRescueExposureMs?.let {
                                         append(" · 最长曝光 ")
                                         append("%.1f".format(Locale.US, it))
@@ -751,7 +754,6 @@ fun DebugDiagnosticScreen(
                                         append(" · 最高 ISO ")
                                         append(it)
                                     }
-                                    append("）")
                                 }
                             }
                             MetricLine("暗光深度兜底", darkRescueLabel)

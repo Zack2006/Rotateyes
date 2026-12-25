@@ -12,12 +12,13 @@ internal class ScreenCycle(
     private val post: (Runnable, Long) -> Boolean,
     private val remove: (Runnable) -> Unit,
     private val onPause: () -> Unit,
-    private val onUnlock: () -> Unit
+    private val onUnlock: () -> Unit,
+    private val uptimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     enum class State { ASLEEP, LOCKED, UNLOCKED }
 
     private var state: State? = null // null while detached
-    private var watch: Runnable? = null
+    private var watch: UnlockWatch? = null
 
     fun start(initiallyUnlocked: Boolean) {
         if (state != null) return
@@ -41,26 +42,69 @@ internal class ScreenCycle(
             if (next == State.LOCKED) startWatch()
             if (previous == State.UNLOCKED) onPause()
             if (next == State.UNLOCKED) onUnlock()
-        } else if (next == State.LOCKED && unlockHint && watch == null) {
-            // USER_PRESENT can precede the keyguard clearing after a long lock-screen stay.
-            // A display refresh or health check alone must never restart an exhausted watch.
-            startWatch()
+        } else if (next == State.LOCKED && unlockHint) {
+            // Display and health callbacks alone never extend the biometric window.
+            watch?.expedite() ?: startWatch()
         }
         return previous == State.UNLOCKED && state == State.UNLOCKED
     }
 
-    private fun startWatch() {
-        val task = object : Runnable {
-            private var step = 0
-            override fun run() {
-                if (watch !== this) return
-                refresh()
-                if (watch !== this) return
-                if (++step >= DELAYS_MS.size || !post(this, DELAYS_MS[step])) watch = null
+    private class Checks(var dueAt: Long, private val limit: Int) {
+        var spent = 0
+            private set
+
+        fun advance(now: Long) {
+            if (dueAt > now) return
+            dueAt = if (++spent < limit) now + DELAYS_MS[spent] else Long.MAX_VALUE
+        }
+    }
+
+    private inner class UnlockWatch(
+        private val regular: Checks = Checks(uptimeMs() + DELAYS_MS[0], DELAYS_MS.size),
+        private var hint: Checks? = null
+    ) : Runnable {
+        private fun nextDue() = minOf(regular.dueAt, hint?.dueAt ?: Long.MAX_VALUE)
+
+        fun expedite() {
+            // Keep the original deadlines. Replacing a check due in 250 ms with
+            // 200 + 300 ms can slow down a keyguard that clears after 220 ms.
+            // Reuse only spent slots, so a signal leaves at most eight checks.
+            if (regular.spent == 0) return
+            val fast = uptimeMs() + DELAYS_MS[0]
+            val queued = hint
+            if (queued != null && queued.dueAt <= fast) {
+                // A second broadcast can race the final supplemental check too.
+                if (queued.spent > 0) hint = Checks(queued.dueAt, regular.spent)
+                return
+            }
+            val early = Checks(fast, regular.spent)
+            if (regular.dueAt <= fast) {
+                hint = early
+            } else {
+                cancelWatch()
+                startWatch(UnlockWatch(regular, early))
             }
         }
+
+        fun schedule() {
+            val due = nextDue()
+            if (due == Long.MAX_VALUE || !post(this, (due - uptimeMs()).coerceAtLeast(0L))) watch = null
+        }
+
+        override fun run() {
+            if (watch !== this) return
+            val now = uptimeMs()
+            refresh()
+            if (watch !== this) return
+            regular.advance(now)
+            hint?.advance(now)
+            schedule()
+        }
+    }
+
+    private fun startWatch(task: UnlockWatch = UnlockWatch()) {
         watch = task
-        if (!post(task, DELAYS_MS[0])) watch = null
+        task.schedule()
     }
 
     private fun cancelWatch() {

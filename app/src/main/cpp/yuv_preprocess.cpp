@@ -23,19 +23,24 @@ inline int normalizeRotation(int deg) {
     return 0;
 }
 
-} // namespace
+template <typename T>
+struct TableScrubGuard {
+    T& table;
+    ~TableScrubGuard() { secureZero(&table, sizeof(table)); }
+};
 
-void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive) {
+// The center of an expanded frame can have a larger row stride. Only original
+// pixels may contribute to the contrast estimate, never the synthetic borders.
+void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressive) {
     const int pixelCount = width * height;
-    if (pixelCount <= 0) return;
-
     std::array<int, 256> hist{};
-    for (int i = 0; i < pixelCount; ++i) {
-        const int b = bgr[i * 3 + 0];
-        const int g = bgr[i * 3 + 1];
-        const int r = bgr[i * 3 + 2];
-        const int luma = (b + (g << 1) + r) >> 2;
-        hist[luma]++;
+    TableScrubGuard<decltype(hist)> histGuard{hist};
+    for (int y = 0; y < height; ++y) {
+        const auto* row = bgr + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < width * 3; x += 3) {
+            const int luma = (row[x] + (row[x + 1] << 1) + row[x + 2]) >> 2;
+            ++hist[luma];
+        }
     }
 
     const int lowTarget = std::max(1, pixelCount / 50);        // 2nd percentile
@@ -63,6 +68,7 @@ void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive)
     const float gamma = aggressive ? 0.45f : 0.52f;
 
     std::array<uint8_t, 256> lut{};
+    TableScrubGuard<decltype(lut)> lutGuard{lut};
     for (int v = 0; v < 256; ++v) {
         float norm = (static_cast<float>(v - pLow)) / denom;
         norm = std::clamp(norm, 0.0f, 1.0f);
@@ -70,68 +76,19 @@ void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive)
         lut[v] = clampByte(static_cast<int>(lifted * 255.0f + 0.5f));
     }
 
-    const int totalBytes = pixelCount * 3;
-    for (int i = 0; i < totalBytes; ++i) {
-        bgr[i] = lut[bgr[i]];
+    for (int y = 0; y < height; ++y) {
+        auto* row = bgr + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < width * 3; ++x) row[x] = lut[row[x]];
     }
-}
-
-namespace {
-
-/**
- * Expands a rotated BGR frame for partial-face / half-face / edge-cropped / close-up recovery:
- * - Left & right borders (+38% width): HORIZONTAL mirror reflection (preserves 100% upright
- *   vertical polarity while reconstructing edge-bisected half-faces into symmetric two-eye faces).
- * - Top & bottom borders (+30% height): CONSTANT dark zero padding (NEVER vertical mirror so
- *   180° polarity is never inverted; gives CNN anchors room for forehead+eyes, eyes+nose, or
- *   nose+mouth cropped faces and zooms out overly close-up faces).
- */
-void expandCanvasForPartialFaces(PreprocessedFrame& frame) {
-    const int srcW = frame.dstWidth;
-    const int srcH = frame.dstHeight;
-    if (srcW < 17 || srcH < 12 || frame.bgr.size() < static_cast<size_t>(srcW) * srcH * 3) {
-        return;
-    }
-
-    const int padX = std::clamp((srcW * 38) / 100, 16, srcW - 1);
-    const int padY = std::clamp((srcH * 30) / 100, 12, srcH);
-    const int newW = srcW + 2 * padX;
-    const int newH = srcH + 2 * padY;
-
-    std::vector<uint8_t> expanded(static_cast<size_t>(newW) * newH * 3, 0);
-
-    for (int sy = 0; sy < srcH; ++sy) {
-        const uint8_t* srcRow = frame.bgr.data() + static_cast<size_t>(sy) * srcW * 3;
-        uint8_t* dstRow = expanded.data() + static_cast<size_t>(sy + padY) * newW * 3;
-
-        // Center: original pixels
-        std::copy(srcRow, srcRow + static_cast<size_t>(srcW) * 3, dstRow + static_cast<size_t>(padX) * 3);
-
-        // Left border: horizontal reflection across x = 0 (BORDER_REFLECT_101)
-        for (int i = 0; i < padX; ++i) {
-            const int mirrorX = std::clamp(padX - i, 0, srcW - 1);
-            dstRow[i * 3 + 0] = srcRow[mirrorX * 3 + 0];
-            dstRow[i * 3 + 1] = srcRow[mirrorX * 3 + 1];
-            dstRow[i * 3 + 2] = srcRow[mirrorX * 3 + 2];
-        }
-
-        // Right border: horizontal reflection across x = srcW - 1 (BORDER_REFLECT_101)
-        for (int i = 0; i < padX; ++i) {
-            const int mirrorX = std::clamp(srcW - 2 - i, 0, srcW - 1);
-            const int dstX = padX + srcW + i;
-            dstRow[dstX * 3 + 0] = srcRow[mirrorX * 3 + 0];
-            dstRow[dstX * 3 + 1] = srcRow[mirrorX * 3 + 1];
-            dstRow[dstX * 3 + 2] = srcRow[mirrorX * 3 + 2];
-        }
-    }
-
-    secureZero(frame.bgr.data(), frame.bgr.size());
-    frame.bgr = std::move(expanded);
-    frame.dstWidth = newW;
-    frame.dstHeight = newH;
 }
 
 } // namespace
+
+void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive) {
+    if (!bgr || width <= 0 || height <= 0 ||
+        static_cast<uint64_t>(width) * height > INT32_MAX / 3) return;
+    boostBgrRows(bgr, width, height, width * 3, aggressive);
+}
 
 PreprocessedFrame preprocessYuvToRotatedBgr(
     const uint8_t* yPlane,
@@ -179,9 +136,17 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         dstH = std::max(32, static_cast<int>(std::lround(rotSrcH * scale)) & ~1);
     }
 
-    out.dstWidth = dstW;
-    out.dstHeight = dstH;
-    out.bgr.resize(static_cast<size_t>(dstW) * dstH * 3);
+    // Allocate the final canvas before writing any pixels. An allocation
+    // failure can no longer release an unscrubbed intermediate face image.
+    // The padded path also avoids copying and wiping a second BGR buffer.
+    const bool expand = expandPartialFaceCanvas && dstW >= 17 && dstH >= 12;
+    const int padX = expand ? std::clamp(dstW * 38 / 100, 16, dstW - 1) : 0;
+    const int padY = expand ? std::clamp(dstH * 30 / 100, 12, dstH) : 0;
+    out.dstWidth = dstW + 2 * padX;
+    out.dstHeight = dstH + 2 * padY;
+    const int stride = out.dstWidth * 3;
+    out.bgr.resize(static_cast<size_t>(stride) * out.dstHeight);
+    auto* center = out.bgr.data() + static_cast<size_t>(padY) * stride + 3 * padX;
 
     uint64_t lumaSum = 0;
     const float scaleX = static_cast<float>(rotSrcW) / static_cast<float>(dstW);
@@ -210,7 +175,7 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
 
     for (int dy = 0; dy < dstH; ++dy) {
         const auto base = sample(dy, rotSrcH, scaleY, rot == 180 || rot == 270, !transposed);
-        uint8_t* dstRow = out.bgr.data() + static_cast<size_t>(dy) * dstW * 3;
+        uint8_t* dstRow = center + static_cast<size_t>(dy) * stride;
 
         for (int dx = 0; dx < dstW; ++dx) {
             const size_t yIdx = base.y + columns[dx].y;
@@ -235,11 +200,19 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     out.meanLuma = static_cast<float>(lumaSum) / static_cast<float>(dstW * dstH);
 
     if (enhanceLowLight) {
-        applyLowLightBoostBgr(out.bgr.data(), dstW, dstH, expandPartialFaceCanvas);
+        boostBgrRows(center, dstW, dstH, stride, expandPartialFaceCanvas);
     }
 
-    if (expandPartialFaceCanvas) {
-        expandCanvasForPartialFaces(out);
+    if (expand) {
+        // Reflect the sides (BORDER_REFLECT_101) for cropped faces. Keep
+        // black above/below the frame to preserve the 180-degree polarity.
+        for (int y = 0; y < dstH; ++y) {
+            auto* row = center + static_cast<size_t>(y) * stride;
+            for (int i = 1; i <= padX; ++i) {
+                std::memcpy(row - i * 3, row + i * 3, 3);
+                std::memcpy(row + (dstW - 1 + i) * 3, row + (dstW - 1 - i) * 3, 3);
+            }
+        }
     }
 
     return out;
@@ -255,12 +228,6 @@ struct VectorScrubGuard {
             secureZero(buf.data(), buf.size() * sizeof(T));
         }
     }
-};
-
-template <typename T>
-struct TableScrubGuard {
-    T& table;
-    ~TableScrubGuard() { secureZero(&table, sizeof(table)); }
 };
 
 bool isValidYuvView(const YuvFrameView& f, int width, int height) {
@@ -340,7 +307,7 @@ RegistrationResult estimateTranslationShift(
                     const uint16_t* refRow = refThumb.data() + static_cast<size_t>(ty) * tw;
                     const uint16_t* candRow = candThumb.data() + static_cast<size_t>(ty + tdy) * tw;
                     for (int tx = 2; tx < tw - 2; ++tx) {
-                        const int scaled = std::min(4080, (static_cast<int>(candRow[tx + tdx]) * gainFixed) >> 8);
+                        const int scaled = std::min(4080, (static_cast<int>(candRow[tx + tdx]) * gainFixed + 128) >> 8);
                         err += static_cast<uint64_t>(std::abs(scaled - static_cast<int>(refRow[tx])));
                     }
                 }
@@ -526,43 +493,102 @@ void fuseAligned(const YuvFrameView& ref, const std::vector<AlignedInput>& input
     }
 }
 
-// Separable sliding sums. Keep the first pass unnormalised so 10-bit
-// differences survive both filters. Replicate each edge at both stages.
-template <int Kernel, bool Final>
-void boxPass(const uint16_t* src, uint16_t* dst, uint32_t* columns, int w, int h) {
-    constexpr int radius = Kernel / 2;
-    constexpr uint32_t area = Kernel * Kernel;
-    constexpr uint32_t divisor = Final ? area * area : 1;
-    static_assert((Kernel % 2) == 1 && 1020u * area <= UINT16_MAX);
-    static_assert(1020ull * area * area + divisor / 2 <= UINT32_MAX);
-    std::fill_n(columns, w, 0u);
-    for (int dy = -radius; dy <= radius; ++dy) {
-        const auto* row = src + std::max(dy, 0) * w;
-        for (int x = 0; x < w; ++x) columns[x] += row[x];
-    }
-    for (int y = 0; y < h; ++y) {
-        uint32_t sum = (radius + 1) * columns[0];
-        for (int x = 1; x <= radius; ++x) sum += columns[x];
-        auto* row = dst + y * w;
-        for (int x = 0; x < w; ++x) {
-            row[x] = static_cast<uint16_t>((sum + divisor / 2) / divisor);
-            sum -= columns[std::max(x - radius, 0)];
-            sum += columns[std::min(x + radius + 1, w - 1)];
+struct MidtoneDetail {
+    bool present = false;
+    bool fineDetail = false;
+};
+
+// A screen-lit subject can lie entirely above the shadow range. Sample
+// before smoothing so neither lamp edges nor a flat bright patch count
+// as a textured foreground. Ignore isolated outliers at both ends.
+MidtoneDetail assessMidtones(const std::vector<uint16_t>& y10, int width, int height) {
+    constexpr int low = 96, high = 180;
+    std::array<int, high - low> hist{};
+    TableScrubGuard<decltype(hist)> histGuard{hist};
+    int samples = 0, dark = 0, midtones = 0, quiet = 0;
+    const int step = std::max(2, std::max(width, height) / 64);
+    for (int y = 0; y + 1 < height; y += step) {
+        const auto* row = y10.data() + static_cast<size_t>(y) * width;
+        for (int x = 0; x + 1 < width; x += step) {
+            const int value = row[x] >> 2;
+            ++samples;
+            if (value < 45) ++dark;
+            if (value < low || value >= high) continue;
+            ++hist[value - low];
+            ++midtones;
+            // The diagonal 2x2 residual cancels a linear brightness gradient.
+            const int residual = row[x] + row[x + width + 1] - row[x + 1] - row[x + width];
+            if (std::abs(residual) <= 6 * 4) ++quiet;
         }
-        const auto* leaving = src + std::max(y - radius, 0) * w;
-        const auto* entering = src + std::min(y + radius + 1, h - 1) * w;
-        for (int x = 0; x < w; ++x) columns[x] = columns[x] - leaving[x] + entering[x];
+    }
+    if (dark * 2 < samples || midtones <= samples / 50) return {};
+    int lo = 0, hi = high - low - 1;
+    for (int trim = midtones / 10; lo < hi && (trim -= hist[lo]) >= 0; ) ++lo;
+    for (int trim = midtones / 10; hi > lo && (trim -= hist[hi]) >= 0; ) --hi;
+    if (hi - lo < 10) return {};
+    return {true, quiet * 2 > midtones};
+}
+
+template <int Kernel, uint32_t Divisor>
+inline void horizontalSum(const uint32_t* columns, uint16_t* row, int width) {
+    constexpr int radius = Kernel / 2;
+    uint32_t sum = (radius + 1) * columns[0];
+    for (int x = 1; x <= radius; ++x) sum += columns[x];
+    for (int x = 0; x < width; ++x) {
+        row[x] = static_cast<uint16_t>((sum + Divisor / 2) / Divisor);
+        sum -= columns[std::max(x - radius, 0)];
+        sum += columns[std::min(x + radius + 1, width - 1)];
     }
 }
 
+// Keep the first pass unnormalised so 10-bit differences survive both
+// filters. The second pass trails the first by one radius, allowing the
+// source pixels to be overwritten immediately after their final use.
 template <int Kernel>
-void denoiseLuma(std::vector<uint16_t>& y, int width, int height) {
-    std::vector<uint16_t> mid(y.size());
-    VectorScrubGuard<uint16_t> midGuard{mid};
-    std::vector<uint32_t> columns(static_cast<size_t>(width));
+void denoiseLuma(std::vector<uint16_t>& pixels, int width, int height) {
+    constexpr int radius = Kernel / 2;
+    constexpr uint32_t area = Kernel * Kernel;
+    constexpr uint32_t divisor = area * area;
+    static_assert((Kernel % 2) == 1 && 1020u * area <= UINT16_MAX);
+    static_assert(1020ull * divisor + divisor / 2 <= UINT32_MAX);
+    std::vector<uint16_t> ring(static_cast<size_t>(width) * Kernel);
+    std::vector<uint32_t> columns(static_cast<size_t>(width) * 2);
+    VectorScrubGuard<uint16_t> ringGuard{ring};
     VectorScrubGuard<uint32_t> columnsGuard{columns};
-    boxPass<Kernel, false>(y.data(), mid.data(), columns.data(), width, height);
-    boxPass<Kernel, true>(mid.data(), y.data(), columns.data(), width, height);
+    auto* first = columns.data();
+    auto* second = first + width;
+
+    const auto row = [&](int y) { return pixels.data() + static_cast<size_t>(y) * width; };
+    for (int dy = -radius; dy <= radius; ++dy) {
+        const auto* src = row(std::max(dy, 0));
+        for (int x = 0; x < width; ++x) first[x] += src[x];
+    }
+
+    const auto filtered = [&](int y) {
+        return ring.data() + static_cast<size_t>(y % Kernel) * width;
+    };
+    for (int y = 0; y < height + radius; ++y) {
+        // The first and last intermediate rows extend past the image edge.
+        auto* mid = filtered(std::min(y, height - 1));
+        if (y < height) horizontalSum<Kernel, 1>(first, mid, width);
+        if (y == 0) {
+            for (int x = 0; x < width; ++x) second[x] = (radius + 1) * mid[x];
+        } else {
+            for (int x = 0; x < width; ++x) second[x] += mid[x];
+        }
+
+        // Retire the original row before writing the second pass in place.
+        if (y + 1 < height) {
+            const auto* leaving = row(std::max(0, y - radius));
+            const auto* entering = row(std::min(height - 1, y + radius + 1));
+            for (int x = 0; x < width; ++x) first[x] = first[x] - leaving[x] + entering[x];
+        }
+        if (y < radius) continue;
+        horizontalSum<Kernel, divisor>(second, row(y - radius), width);
+        if (y + 1 == height + radius) break;
+        const auto* leaving = filtered(std::max(0, y - 2 * radius));
+        for (int x = 0; x < width; ++x) second[x] -= leaving[x];
+    }
 }
 
 void smoothChroma3x3(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h) {
@@ -724,10 +750,17 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         fuseAligned(ref, inputs, width, height, y10, uFused, vFused);
     }
 
-    // With at least three aligned exposures, temporal denoising lets us
-    // preserve finer spatial detail. Motion-rejected frames do not count.
-    if (alignedCount >= 3) denoiseLuma<5>(y10, width, height);
-    else denoiseLuma<7>(y10, width, height);
+    // Only change the spatial kernel when a lit foreground has visible
+    // texture and little residual noise at this resolution. In deep shadows,
+    // three aligned frames still allow the existing lighter spatial filter.
+    const auto lighting = assessMidtones(y10, width, height);
+    if (lighting.fineDetail && std::max(width, height) <= 384) {
+        denoiseLuma<3>(y10, width, height);
+    } else if (alignedCount >= 3 || lighting.fineDetail) {
+        denoiseLuma<5>(y10, width, height);
+    } else {
+        denoiseLuma<7>(y10, width, height);
+    }
     const auto& yDenoised = y10;
 
     // Measure the shadow range after smoothing, before reducing Y to 8 bits.
@@ -744,7 +777,10 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
 
     // In predominantly dark scenes, keep lamps and windows out of the
     // p02..p98 estimate. A range floor of 10 luma levels limits noise gain.
-    const int shadowEnd = darkMedian ? 96 * 4 - 1 : 1020;
+    // A small lamp alone does not establish clipping. Keep the full-range
+    // mapping for rooms above the dark-median threshold.
+    int shadowEnd = darkMedian ? 96 * 4 - 1 : 1020;
+    if (lighting.present) shadowEnd = 180 * 4 - 1;
     int shadowCount = 0;
     for (int v = 0; v <= shadowEnd; ++v) shadowCount += hist10[v];
     const int trim = std::max(1, shadowCount / 50);
@@ -758,8 +794,21 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     std::array<uint8_t, 1021> baseLut{};
     TableScrubGuard<decltype(baseLut)> baseGuard{baseLut};
     for (int v = 0; v <= 1020; ++v) {
-        const int level = std::clamp(v - shadowLo, 0, span);
-        baseLut[v] = static_cast<uint8_t>(12 + (224 * level + span / 2) / span);
+        const int level = std::max(v - shadowLo, 0);
+        if (!lighting.present) {
+            baseLut[v] = static_cast<uint8_t>(12 + (224 * std::min(level, span) + span / 2) / span);
+        } else if (level <= span) {
+            // Allocate more contrast to the lit region, while keeping a
+            // linear contribution for dimmer details. Span is at most 719.
+            const int denom = 3 * span * span;
+            const int scaled = 224 * level * (span + 2 * level);
+            baseLut[v] = static_cast<uint8_t>(12 + (scaled + denom / 2) / denom);
+        } else {
+            // Retain subtle differences above p98 rather than clipping white.
+            const int excess = level - span;
+            const int denom = excess * 14 + span;
+            baseLut[v] = static_cast<uint8_t>(236 + (224 * excess + denom / 2) / denom);
+        }
     }
 
     // Allocate everything before writing pixels to the returned planes. The
@@ -899,21 +948,25 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     // Chroma smoothing and gain adjustment can share the output planes.
     smoothChroma3x3(uFused, out.uPlane, uvW, uvH);
     smoothChroma3x3(vFused, out.vPlane, uvW, uvH);
+    // Outside local equalization, chroma gain is a pure function of
+    // the filtered 10-bit Y value. Tabulate once per frame.
+    const auto gainFor = [](int yIn, int yOut) {
+        if (yIn < 12) return 0.55f + (static_cast<float>(yIn) / 12.0f) * 0.30f;
+        return std::clamp(0.75f + 0.25f * std::sqrt(
+            static_cast<float>(yOut + 4) / static_cast<float>(yIn + 4)), 0.75f, 1.35f);
+    };
+    std::array<float, 1021> gains;
+    TableScrubGuard<decltype(gains)> gainGuard{gains};
+    if (!isBimodalBacklight) {
+        for (int v = 0; v <= 1020; ++v) gains[v] = gainFor(v >> 2, baseLut[v]);
+    }
     for (int cy = 0; cy < uvH; ++cy) {
-        const int sy = std::min(height - 1, cy * 2);
-        const size_t yRowBase = static_cast<size_t>(sy) * width;
+        const size_t yRowBase = static_cast<size_t>(cy * 2) * width;
         const size_t uvRowBase = static_cast<size_t>(cy) * uvW;
         for (int cx = 0; cx < uvW; ++cx) {
-            const int sx = std::min(width - 1, cx * 2);
-            const int yIn = yDenoised[yRowBase + sx] >> 2;
-            const int yOut = out.yPlane[yRowBase + sx];
-            const float chromaGain = (yIn < 12)
-                ? (0.55f + (static_cast<float>(yIn) / 12.0f) * 0.30f)
-                : std::clamp(
-                    0.75f + 0.25f * std::sqrt(static_cast<float>(yOut + 4) / static_cast<float>(yIn + 4)),
-                    0.75f,
-                    1.35f
-                );
+            const size_t i = yRowBase + 2 * cx;
+            const int raw = yDenoised[i];
+            const float chromaGain = isBimodalBacklight ? gainFor(raw >> 2, out.yPlane[i]) : gains[raw];
             const int du = static_cast<int>(out.uPlane[uvRowBase + cx]) - 128;
             const int dv = static_cast<int>(out.vPlane[uvRowBase + cx]) - 128;
             out.uPlane[uvRowBase + cx] = clampByte(128 + static_cast<int>(std::lround(du * chromaGain)));

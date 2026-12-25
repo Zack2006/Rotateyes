@@ -139,7 +139,6 @@ object CoordinateMapper {
             return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
         }
 
-        val byOrientation = candidates.associateBy { it.scoreCard.orientation }
         val effectiveMinFused = when {
             partialFaceMode -> minOf(minFusedScore, 0.38f)
             isDarkFrame -> minOf(minFusedScore, 0.44f)
@@ -153,8 +152,14 @@ object CoordinateMapper {
         val effectiveMinMargin = if (partialFaceMode) maxOf(minOppositeMargin, 0.10f) else minOppositeMargin
 
         // Consider candidates that have either a valid YuNet face or strong BlazeFace + FaceMesh confirmation
-        val eligible = candidates.filter { c ->
+        var best: FourWayCandidate? = null
+        var bestIndex = -1
+        for ((index, c) in candidates.withIndex()) {
             val sc = c.scoreCard
+            // Opposite evidence matters even if the candidate itself is ineligible.
+            if (!sc.fusedScore.isFinite() || !sc.blazeScore.isFinite() ||
+                !sc.meshLogit.isFinite() || !sc.meshProb.isFinite()
+            ) return null to ProbeOutcome.Failed("离线视觉模型输出无效")
             val yunetOk = c.detection != null &&
                 c.rollEvaluation != null &&
                 c.rollEvaluation.verdict != RollVerdict.REJECTED_GEOMETRY &&
@@ -164,16 +169,22 @@ object CoordinateMapper {
             val anatomyOverrideOk = hasAnatomyVerifier &&
                 c.anatomy != null &&
                 sc.anatomyOrderValid &&
+                // A mesh-only view beyond the dead zone cannot win as upright.
+                (c.rollEvaluation?.residualRollDeg ?: sc.rollDeg)?.let { abs(it) <= deadzoneMaxRollDeg } == true &&
                 sc.blazeScore >= (if (partialFaceMode) 0.52f else 0.72f) &&
                 sc.meshLogit >= (if (partialFaceMode) 2.0f else 5.0f)
-            (yunetOk || anatomyOverrideOk) && sc.fusedScore >= effectiveMinFused
+            if ((yunetOk || anatomyOverrideOk) && sc.fusedScore >= effectiveMinFused &&
+                (best == null || sc.fusedScore > best.scoreCard.fusedScore)
+            ) {
+                best = c
+                bestIndex = index
+            }
         }
 
-        val winner = eligible.maxByOrNull { it.scoreCard.fusedScore }
-            ?: return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
-
+        val winner = best ?: return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
         val winCard = winner.scoreCard
-        val opposite = byOrientation[winCard.orientation.opposite()]
+        val oppositeOrientation = winCard.orientation.opposite()
+        val opposite = candidates.lastOrNull { it.scoreCard.orientation == oppositeOrientation }
         val oppositeFused = opposite?.scoreCard?.fusedScore ?: 0f
         val marginVsOpposite = winCard.fusedScore - oppositeFused
 
@@ -220,7 +231,7 @@ object CoordinateMapper {
             orientation = winCard.orientation,
             detection = effectiveDetection,
             residualRollDeg = effectiveRoll,
-            probePassIndex = candidates.indexOf(winner),
+            probePassIndex = bestIndex,
             rotatedWidth = winner.rotatedWidth,
             rotatedHeight = winner.rotatedHeight,
             cwRotateDeg = winCard.cwRotateDeg,

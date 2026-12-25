@@ -76,4 +76,19 @@ class ForegroundStartGateTest {
         gate.complete(1L, true)
         assertTrue(replacement.await())
     }
+
+    @Test fun deadlineReleasesTheGenerationEvenIfElapsedClockLagsByAMillisecond() = runTest {
+        val gate = ForegroundStartGate { (testScheduler.currentTime - 1L).coerceAtLeast(0) }
+        gate.dispatch {}
+        val joined = async { gate.awaitPromotion() }
+        assertFalse(gate.awaitPromotion())
+        assertEquals(ForegroundStartGate.TIMEOUT_MS, testScheduler.currentTime)
+        assertFalse(gate.inFlight)
+        assertFalse(gate.owns(1L))
+        assertFalse(gate.complete(1L, true))
+        gate.dispatch {}
+        assertFalse(joined.await())
+        assertTrue(gate.owns(2L))
+        assertTrue(gate.complete(2L, true))
+    }
 }

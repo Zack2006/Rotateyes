@@ -12,6 +12,8 @@ import org.junit.Test
 
 class ScreenCycleTest {
     private var screen = State.UNLOCKED
+    private var now = 0L
+    private var nextDue = 0L
     private var paused = 0
     private var resumed = 0
     private var pending: Runnable? = null
@@ -22,17 +24,20 @@ class ScreenCycleTest {
         post = { task, delay ->
             assertNull("One pending check at most", pending)
             pending = task
+            nextDue = now + delay
             delays += delay
             true
         },
         remove = { task -> if (pending === task) pending = null },
         onPause = { paused++ },
-        onUnlock = { resumed++; onResume() }
+        onUnlock = { resumed++; onResume() },
+        uptimeMs = { now }
     )
 
     private fun tick() {
         val task = checkNotNull(pending)
         pending = null
+        now = nextDue
         task.run()
     }
 
@@ -136,5 +141,77 @@ class ScreenCycleTest {
         assertEquals(0, resumed)
         tick()
         assertEquals(1, resumed)
+    }
+
+    @Test
+    fun unlockSignalDuringSlowBackoffReplacesDelayedCheckIncludingTheLastOne() {
+        for (elapsedSteps in 5..7) {
+            screen = State.LOCKED
+            cycle.start(initiallyUnlocked = false)
+            repeat(elapsedSteps) { tick() }
+            val stale = checkNotNull(pending)
+            assertTrue(delays.last() >= 1_800L)
+            // The broadcast can arrive before isKeyguardLocked becomes false.
+            cycle.refresh(unlockHint = true)
+            assertEquals(200L, delays.last())
+            screen = State.UNLOCKED
+            stale.run()
+            assertEquals(elapsedSteps - 5, resumed)
+            tick()
+            assertEquals(elapsedSteps - 4, resumed)
+            assertNull(pending)
+            cycle.stop()
+        }
+    }
+
+    @Test
+    fun earlyUnlockHintKeepsAnImminentLastCheckAndDoesNotLeaveTheWatchExhausted() {
+        screen = State.LOCKED
+        cycle.start(initiallyUnlocked = false)
+        repeat(7) { tick() }
+        val imminent = checkNotNull(pending)
+        now = nextDue - 10L
+        repeat(20) { cycle.refresh(unlockHint = true) }
+        assertEquals(imminent, pending)
+        assertEquals(8, delays.size)
+        now += 10L
+        tick()
+        screen = State.UNLOCKED
+        tick()
+        assertEquals(1, resumed)
+        assertNull(pending)
+    }
+
+    @Test
+    fun aFastHintNeverDelaysTheExistingDeadlineOrLeavesMoreThanEightChecks() {
+        screen = State.LOCKED
+        cycle.start(initiallyUnlocked = false)
+        repeat(6) { tick() }
+        val prior = nextDue
+        now = prior - 250L
+        cycle.refresh(unlockHint = true)
+        tick()
+        assertEquals(prior, nextDue)
+        var checks = 1
+        while (pending != null) {
+            assertTrue(++checks <= 8)
+            tick()
+        }
+    }
+
+    @Test
+    fun aSecondUnlockSignalCanReachTheEndOfTheSupplementalWindow() {
+        screen = State.LOCKED
+        cycle.start(initiallyUnlocked = false)
+        repeat(7) { tick() }
+        cycle.refresh(unlockHint = true)
+        repeat(7) { tick() }
+        now = nextDue - 10L
+        cycle.refresh(unlockHint = true)
+        tick()
+        screen = State.UNLOCKED
+        tick()
+        assertEquals(1, resumed)
+        assertNull(pending)
     }
 }

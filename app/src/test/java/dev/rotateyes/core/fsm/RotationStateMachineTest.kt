@@ -5402,6 +5402,68 @@ class RotationStateMachineTest {
     }
 
     @Test
+    fun newSettlementDuringOrdinaryMissDoesNotWaitForCooldownOrYieldOnStaleEvidence() = runTest {
+        val requests = mutableListOf<Long>()
+        val fsm = RotationStateMachine(this, {
+            requests += testScheduler.currentTime
+            if (requests.size == 1) {
+                delay(160)
+                matched().copy(meanLuma = 6f, outcome = ProbeOutcome.NoFaceFound(true))
+            } else matched()
+        }, applier(onYield = { throw AssertionError("Stale miss yielded") }),
+            FakePreconditions(), { testScheduler.currentTime })
+        fsm.updateSettings(AppSettings(cooldownMs = 1_000))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        advanceTimeBy(80)
+        fsm.onMotionEvent(MotionEvent.Settled(ScreenOrientation.LANDSCAPE, 90f, 90f, 0f, true, false, false, false))
+        advanceTimeBy(90)
+        assertEquals(listOf(0L, 160L), requests)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertNull(fsm.currentSceneDiagnosticTag())
+        fsm.stop()
+    }
+
+    @Test
+    fun darkConfirmationCannotUndoRescuedFaceOrSuppressNextMotionButFreshFaceCanCorrect() = runTest {
+        for (policy in FallbackPolicy.entries) {
+            for (correct in listOf(false, true)) {
+                val decisions = mutableListOf<String>()
+                val reasons = mutableListOf<TriggerReason>()
+                val upright = ScreenOrientation.PORTRAIT
+                val gravity = ScreenOrientation.LANDSCAPE
+                val fsm = RotationStateMachine(this, { req ->
+                    reasons += req.reason
+                    if (req.reason == TriggerReason.POST_SETTLE_CONFIRM) {
+                        assertTrue(req.rescueConsumed)
+                        assertFalse(req.allowDarkRescueBurst)
+                        if (correct) matched(gravity) else matched().copy(
+                            outcome = ProbeOutcome.NoFaceFound(true), meanLuma = 9f
+                        )
+                    } else {
+                        val result = matched(upright)
+                        result.copy(
+                            outcome = (result.outcome as ProbeOutcome.FaceMatched).copy(usedDarkRescue = true),
+                            meanLuma = 9f, usedDarkRescue = true
+                        )
+                    }
+                }, applier({ decisions += it.name }, { decisions += "yield" }),
+                    FakePreconditions(), { testScheduler.currentTime })
+                fsm.updateSettings(AppSettings(fallbackPolicy = policy))
+                fsm.start(gravity)
+                fsm.onMotionEvent(MotionEvent.Settled(gravity, 80f, 80f, 5f, true, false, false, true))
+                advanceTimeBy(4_000)
+                assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM), reasons)
+                assertEquals(if (correct) gravity else upright, fsm.currentOrientation.value)
+                assertFalse(fsm.isYieldedToSystem.value)
+                assertFalse("yield" in decisions)
+                assertNull(fsm.currentSceneDiagnosticTag())
+                fsm.stop()
+            }
+        }
+    }
+
+    @Test
     fun nudgeDuringCaptureCoalescesWithoutApplyingTheOldFrameOrSurvivingScreenOff() = runTest {
         val upright = ScreenOrientation.PORTRAIT
         val gesture = MotionEvent.PitchNudge(upright,
@@ -5414,8 +5476,11 @@ class RotationStateMachineTest {
                 assertFalse(capturing)
                 capturing = true
                 requests += it.reason
-                delay(300)
-                capturing = false
+                try {
+                    delay(300)
+                } finally {
+                    capturing = false
+                }
                 matched(if (it.reason == TriggerReason.PITCH_NUDGE) upright else ScreenOrientation.LANDSCAPE)
             }, applier({ applied += it }), FakePreconditions(), { testScheduler.currentTime })
             fsm.updateSettings(AppSettings(cooldownMs = 5_000))
@@ -5424,6 +5489,8 @@ class RotationStateMachineTest {
             advanceTimeBy(100)
             repeat(3) { fsm.onMotionEvent(gesture) }
             if (off) fsm.onScreenOff()
+            runCurrent()
+            assertEquals(if (off) 1 else 2, requests.size)
             advanceTimeBy(800)
             if (off) {
                 assertEquals(listOf(TriggerReason.SERVICE_STARTED), requests)

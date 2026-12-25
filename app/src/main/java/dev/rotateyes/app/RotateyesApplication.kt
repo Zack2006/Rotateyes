@@ -166,6 +166,7 @@ class AppContainer(private val appContext: Context) {
         cameraTracker = cameraAvailabilityTracker,
         detector = faceDetector,
         anatomyVerifier = anatomyVerifier,
+        canRunDiagnostic = { powerManager.isInteractive && !keyguardManager.isKeyguardLocked },
         canProbeDisplay = { liveGeo ->
             foreground.allowsAutomaticCapture(effectiveSettings.value, liveGeo.foldProfile) &&
                 powerManager.isInteractive && !keyguardManager.isKeyguardLocked &&
@@ -175,6 +176,12 @@ class AppContainer(private val appContext: Context) {
 
     val systemSettingsController = SystemSettingsRotationController(
         context = appContext,
+        // A fold or keyguard can precede the display/broadcast callbacks.
+        verificationDisplay = {
+            if (powerManager.isInteractive && !keyguardManager.isKeyguardLocked) {
+                displayGeometryReader.readLive()?.takeUnless(::changedPanel)?.currentOrientation
+            } else null
+        },
         displayOrientationProvider = { currentDisplayOrientation() }
     )
     val overlayController = OverlayRotationController(
@@ -352,6 +359,8 @@ class AppContainer(private val appContext: Context) {
             override fun canEnableSystemAutoRotate(): Boolean = systemSettingsController.hasPermission()
             override fun isFrontCameraAvailable(): Boolean =
                 cameraAvailabilityTracker.isFrontCameraAvailable(settings.value)
+            override suspend fun awaitOwnCameraHandoff() =
+                cameraAvailabilityTracker.awaitOwnHandoff(settings.value)
         },
         displayOrientationProvider = { currentDisplayOrientation() }
     )
@@ -367,6 +376,16 @@ class AppContainer(private val appContext: Context) {
     @Volatile
     var lastFgsError: String? = null
         private set
+
+    internal fun onRecoveryNoticeTapped() {
+        // Android auto-cancels the notification before the activity can dispatch.
+        // Preserve the attempt cooldown but allow a new notice if the tap is interrupted.
+        recovery.clearNotice()
+        if (needsAutoRecoveryFastCheck() && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)) {
+            // noHistory activities can disappear before onResume when the screen turns off.
+            watchForRecoveryUnlock()
+        }
+    }
 
     internal fun markTrampolineEntered() {
         trampolineVerifyJob?.cancel()
@@ -477,7 +496,11 @@ class AppContainer(private val appContext: Context) {
             }
         )
         standaloneScreen = monitor
-        runCatching { monitor.start() }
+        runCatching { monitor.start() }.onFailure {
+            // Do not strand a transferred lock, or prevent retry on the next window.
+            releaseStandaloneController()
+            return
+        }
         runCatching { displays?.registerDisplayListener(standaloneDisplay, null) }
     }
 
@@ -813,6 +836,11 @@ class AppContainer(private val appContext: Context) {
         if (trampolineVerifyJob?.isActive == true || !settings.value.statusNotificationEnabled ||
             !needsAutoRecoveryFastCheck()
         ) return false
+        if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) {
+            // A lock can also interrupt promotion after dispatch.
+            watchForRecoveryUnlock()
+            return false
+        }
         return recovery.postNoticeOnce {
             runCatching { SmartRotateService.postRecoveryNotification(appContext) }.getOrDefault(false).also { posted ->
                 if (posted) SmartRotateService.requestTileRefresh(appContext)
@@ -1190,8 +1218,8 @@ class AppContainer(private val appContext: Context) {
             controller.attach(geometry.currentOrientation)
         }
         watchStandaloneDisplay()
-        lastStandaloneOrientation = geometry.currentOrientation
         if (standaloneScreen?.refresh() != true) return
+        lastStandaloneOrientation = geometry.currentOrientation
         standaloneFixed.value = fixed != null
         standaloneSystemControl.value = override == EffectiveForegroundOverride.ForceSystemControl
         standaloneGravity.value = override == EffectiveForegroundOverride.ForceSystemAutoRotate

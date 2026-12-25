@@ -547,5 +547,23 @@ class CoordinateMapperTest {
             deadzoneMaxRollDeg = 55f
         )
         assertTrue("Expected InRollDeadzone for 44° FaceMesh-only candidate, got $outcome", outcome is dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone)
+
+        fun arbitrate(roll: Float?, opposite: Float = 0f) = CoordinateMapper.arbitrateFourWay(
+            candidates.mapIndexed { index, c ->
+                when (index) {
+                    0 -> c.copy(scoreCard = c.scoreCard.copy(rollDeg = roll))
+                    2 -> c.copy(scoreCard = c.scoreCard.copy(fusedScore = opposite))
+                    else -> c
+                }
+            },
+            ScreenOrientation.LANDSCAPE, false, false, true
+        ).second
+        for (roll in listOf(55.01f, -56f, 90f, 180f, Float.NaN, null)) {
+            assertTrue("roll=$roll", arbitrate(roll) is dev.rotateyes.core.model.ProbeOutcome.NoFaceFound)
+        }
+        assertTrue(arbitrate(-55f) is dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone)
+        assertTrue(arbitrate(35f) is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        assertTrue(arbitrate(0f, 0.53f) is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180)
+        assertTrue(arbitrate(0f, Float.NaN) is dev.rotateyes.core.model.ProbeOutcome.Failed)
     }
 }

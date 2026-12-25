@@ -47,8 +47,14 @@ internal class ForegroundStartGate(private val nowMs: () -> Long) {
 
     suspend fun awaitPromotion(): Boolean {
         val waiting = result ?: return false
+        val id = generation
         val remaining = TIMEOUT_MS - (nowMs() - dispatchedAt)
-        return withTimeoutOrNull(remaining) { waiting.await() } == true
+        val promoted = withTimeoutOrNull(remaining) { waiting.await() }
+        if (promoted != null) return promoted
+        // The dispatcher timeout can precede the elapsed clock deadline by a tick.
+        // Release only this generation. Cancellation of one waiter still propagates.
+        complete(id, false)
+        return false
     }
 
     companion object {

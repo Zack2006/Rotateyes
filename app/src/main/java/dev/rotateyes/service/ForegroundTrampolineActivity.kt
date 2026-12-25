@@ -5,6 +5,7 @@ package dev.rotateyes.service
 
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.app.RotateyesApplication
@@ -32,9 +33,21 @@ class ForegroundTrampolineActivity : ComponentActivity() {
     private var escalatedToUserStart = false
     private var awaitingPromotion = false
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) acknowledgeRecoveryTap(intent)
+    }
+
+    private fun acknowledgeRecoveryTap(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_RESTORE_ONLY, false) == true &&
+            !intent.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
+        ) (application as RotateyesApplication).container.onRecoveryNoticeTapped()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        acknowledgeRecoveryTap(intent)
         val silent = intent.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
         val restoreOnly = intent.getBooleanExtra(EXTRA_RESTORE_ONLY, silent)
         if (!silent) escalatedToInteractive = true
