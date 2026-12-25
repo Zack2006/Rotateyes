@@ -19,7 +19,6 @@ import dev.rotateyes.core.display.ForegroundWindowTracker
 import dev.rotateyes.core.display.ManifestOrientationClass
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.WindowSignal
-import dev.rotateyes.ui.MainActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,7 +57,6 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
         tracker = ForegroundWindowTracker(
             ownPackage = packageName,
-            mainActivityClass = MainActivity::class.java.name,
             overlayViewClass = dev.rotateyes.rotation.OverlayRotationController.OVERLAY_VIEW_CLASS_NAME,
             onActivityChanged = ::refreshActivityOrientation
         )

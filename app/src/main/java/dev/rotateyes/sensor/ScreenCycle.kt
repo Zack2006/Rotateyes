@@ -18,7 +18,9 @@ internal class ScreenCycle(
     enum class State { ASLEEP, LOCKED, UNLOCKED }
 
     private var state: State? = null // null while detached
-    private var watch: UnlockWatch? = null
+    private var pendingTask: Runnable? = null
+    private var step = 0
+    private var dueAtMs = 0L
 
     fun start(initiallyUnlocked: Boolean) {
         if (state != null) return
@@ -39,82 +41,48 @@ internal class ScreenCycle(
         if (previous != next) {
             state = next
             cancelWatch()
-            if (next == State.LOCKED) startWatch()
+            if (next == State.LOCKED) scheduleStep(0)
             if (previous == State.UNLOCKED) onPause()
             if (next == State.UNLOCKED) onUnlock()
         } else if (next == State.LOCKED && unlockHint) {
             // Display and health callbacks alone never extend the biometric window.
-            watch?.expedite() ?: startWatch()
+            // Keep an imminent check (<= 200ms away) instead of pushing it back to 200ms.
+            if (pendingTask != null && (dueAtMs - uptimeMs()) <= DELAYS_MS[0]) {
+                step = 0
+            } else {
+                cancelWatch()
+                scheduleStep(0)
+            }
         }
         return previous == State.UNLOCKED && state == State.UNLOCKED
     }
 
-    private class Checks(var dueAt: Long, private val limit: Int) {
-        var spent = 0
-            private set
-
-        fun advance(now: Long) {
-            if (dueAt > now) return
-            dueAt = if (++spent < limit) now + DELAYS_MS[spent] else Long.MAX_VALUE
-        }
-    }
-
-    private inner class UnlockWatch(
-        private val regular: Checks = Checks(uptimeMs() + DELAYS_MS[0], DELAYS_MS.size),
-        private var hint: Checks? = null
-    ) : Runnable {
-        private fun nextDue() = minOf(regular.dueAt, hint?.dueAt ?: Long.MAX_VALUE)
-
-        fun expedite() {
-            // Keep the original deadlines. Replacing a check due in 250 ms with
-            // 200 + 300 ms can slow down a keyguard that clears after 220 ms.
-            // Reuse only spent slots, so a signal leaves at most eight checks.
-            if (regular.spent == 0) return
-            val fast = uptimeMs() + DELAYS_MS[0]
-            val queued = hint
-            if (queued != null && queued.dueAt <= fast) {
-                // A second broadcast can race the final supplemental check too.
-                if (queued.spent > 0) hint = Checks(queued.dueAt, regular.spent)
-                return
-            }
-            val early = Checks(fast, regular.spent)
-            if (regular.dueAt <= fast) {
-                hint = early
-            } else {
-                cancelWatch()
-                startWatch(UnlockWatch(regular, early))
+    private fun scheduleStep(index: Int) {
+        if (index >= DELAYS_MS.size) return
+        val delay = DELAYS_MS[index]
+        step = index
+        dueAtMs = uptimeMs() + delay
+        val task = object : Runnable {
+            override fun run() {
+                if (pendingTask !== this) return
+                pendingTask = null
+                val nextIndex = step + 1
+                refresh()
+                if (state == State.LOCKED && pendingTask == null) scheduleStep(nextIndex)
             }
         }
-
-        fun schedule() {
-            val due = nextDue()
-            if (due == Long.MAX_VALUE || !post(this, (due - uptimeMs()).coerceAtLeast(0L))) watch = null
-        }
-
-        override fun run() {
-            if (watch !== this) return
-            val now = uptimeMs()
-            refresh()
-            if (watch !== this) return
-            regular.advance(now)
-            hint?.advance(now)
-            schedule()
-        }
-    }
-
-    private fun startWatch(task: UnlockWatch = UnlockWatch()) {
-        watch = task
-        task.schedule()
+        pendingTask = task
+        if (!post(task, delay)) pendingTask = null
     }
 
     private fun cancelWatch() {
-        val pending = watch ?: return
-        watch = null
+        val pending = pendingTask ?: return
+        pendingTask = null
         remove(pending)
     }
 
     private companion object {
-        // Same eight biometric checks as the service, no timer on a sleeping display.
+        // Eight bounded biometric checks (~9.5s total); zero timers on a sleeping display.
         val DELAYS_MS = longArrayOf(200L, 300L, 500L, 800L, 1_200L, 1_800L, 2_200L, 2_500L)
     }
 }

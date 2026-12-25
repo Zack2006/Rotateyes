@@ -26,12 +26,28 @@ struct YuNetFace {
 };
 
 /**
- * High-efficiency Tencent ncnn runner for OpenCV Zoo YuNet (dynamic H/W, FP16 big-core).
+ * Lock-free, thread-safe, self-scrubbing ncnn allocator:
+ * - Avoids PoolAllocator mutexes (eliminating lock-leak deadlocks across -fno-exceptions frames).
+ * - Scrubs all tensor payloads (including shallow conv_0 feature maps) with secureZero() on free.
+ */
+class ScrubbingAllocator final : public ncnn::Allocator {
+public:
+    ScrubbingAllocator() = default;
+    ~ScrubbingAllocator() override = default;
+
+    void* fastMalloc(size_t size) override;
+    void fastFree(void* ptr) override;
+};
+
+/**
+ * High-efficiency Tencent ncnn runner for OpenCV Zoo YuNet (dynamic H/W, FP16).
  * Compiles identically on Android ARM64/ARMv7 and Linux x86_64 for host parity testing.
  */
 class YuNetNcnnEngine {
 public:
     YuNetNcnnEngine() = default;
+    YuNetNcnnEngine(const YuNetNcnnEngine&) = delete;
+    YuNetNcnnEngine& operator=(const YuNetNcnnEngine&) = delete;
     ~YuNetNcnnEngine();
 
 #ifdef __ANDROID__
@@ -69,6 +85,8 @@ private:
     bool cacheBlobIndices();
     static float computeIoU(const YuNetFace& a, const YuNetFace& b);
 
+    // Declared before net_ so net_ is always destroyed while allocator_ is still alive.
+    mutable ScrubbingAllocator allocator_;
     ncnn::Net net_;
     bool loaded_ = false;
     int numThreads_ = 2;

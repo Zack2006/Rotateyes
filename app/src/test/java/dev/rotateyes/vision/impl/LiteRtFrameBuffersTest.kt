@@ -12,10 +12,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import kotlin.math.floor
 import kotlin.random.Random
 
 class LiteRtFrameBuffersTest {
+    private fun FloatBuffer.toFloatArray(): FloatArray = FloatArray(capacity()) { get(it) }
+    private fun FloatBuffer.allZero(): Boolean = (0 until capacity()).all { get(it) == 0f }
+
     @Test
     fun anchorSelectionRejectsCorruptOutputsAndPreservesFirstTie() {
         val scores = java.nio.FloatBuffer.allocate(896)
@@ -39,7 +43,7 @@ class LiteRtFrameBuffersTest {
         val input = FrameBuffers(128)
         val reference = FrameBuffers(128)
         val random = Random(810)
-        var previous: FloatArray? = null
+        var previous: FloatBuffer? = null
         for ((width, height) in listOf(
             256 to 192, 192 to 256, 321 to 238, 81 to 59, 47 to 68,
             256 to 256, 1 to 9, 8 to 1, 1 to 1
@@ -61,11 +65,13 @@ class LiteRtFrameBuffersTest {
                 }
                 val expected = reference.stageBlaze(rotated, height, width, scale, padX, padY)
                 val actual = input.stageBlaze(source, width, height, scale, padX, padY, view)
-                assertArrayEquals("$view ${width}x$height", expected, actual, 0f)
+                assertEquals(0, actual.position())
+                assertArrayEquals("$view ${width}x$height", expected.toFloatArray(), actual.toFloatArray(), 0f)
                 previous?.let { assertSame(it, actual) }
                 previous = actual
                 input.clearBlaze(null, null)
-                assertTrue(actual.all { it == 0f })
+                assertTrue(actual.allZero())
+                assertTrue(input.rowBuffer.all { it == 0f })
             }
             assertArrayEquals(original, source)
         }
@@ -80,7 +86,9 @@ class LiteRtFrameBuffersTest {
         for (i in 0 until 896 * 16) regressions.put(i, Float.NaN)
         val input = buffers.stageBlaze(ByteArray(12), 2, 2, 1f, 0f, 0f)
         buffers.clearBlaze(scores, regressions)
-        assertTrue(input.all { it == 0f })
+        assertTrue(input.allZero())
+        assertTrue(buffers.rowBuffer.all { it == 0f })
+        assertEquals(0, input.position())
         assertTrue((0 until 896).all { scores.get(it) == 0f })
         assertTrue((0 until 896 * 16).all { regressions.get(it) == 0f })
 
@@ -101,7 +109,8 @@ class LiteRtFrameBuffersTest {
         val auxiliary = floatArrayOf(5f)
         val input = buffers.stageMesh(ByteArray(12) { 1 }, 2, 2, 1f, -0.5f, -0.5f)
         buffers.clearMesh(points, flag, auxiliary)
-        assertTrue(input.all { it == 0f })
+        assertTrue(input.allZero())
+        assertTrue(buffers.rowBuffer.all { it == 0f })
         assertTrue(points.all { it == 0f })
         assertEquals(0f, flag.single(), 0f)
         assertEquals(0f, auxiliary.single(), 0f)
@@ -112,7 +121,9 @@ class LiteRtFrameBuffersTest {
         val failure = runCatching { buffers.stageMesh(ByteArray(3) { 1 }, 2, 2, 1f, 0f, 0f) }
         assertTrue(failure.exceptionOrNull() is IndexOutOfBoundsException)
         buffers.clearMesh(points, flag, auxiliary)
-        assertTrue(input.all { it == 0f })
+        assertTrue(input.allZero())
+        assertTrue(buffers.rowBuffer.all { it == 0f })
+        assertEquals(0, input.position())
         assertTrue(points.all { it == 0f })
     }
 
@@ -142,7 +153,7 @@ class LiteRtFrameBuffersTest {
                 } else 0
                 (value - 127.5f) / 127.5f
             }
-            assertArrayEquals(expected, blaze.stageBlaze(bgr, w, h, scale, padX, padY), 0f)
+            assertArrayEquals(expected, blaze.stageBlaze(bgr, w, h, scale, padX, padY).toFloatArray(), 0f)
 
             for (step in listOf(0.05f, 0.492f, 1f, 1.72f)) {
                 val left = w * 0.35f - 128f * step
@@ -154,7 +165,7 @@ class LiteRtFrameBuffersTest {
                         (rgba[(y * w + x) * 4 + i % 3].toInt() and 255) / 255f
                     } else 0f
                 }
-                assertArrayEquals(crop, mesh.stageMesh(bgr, w, h, step, left, top), 0f)
+                assertArrayEquals(crop, mesh.stageMesh(bgr, w, h, step, left, top).toFloatArray(), 0f)
             }
         }
     }

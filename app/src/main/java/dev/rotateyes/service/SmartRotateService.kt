@@ -62,7 +62,6 @@ import kotlin.math.abs
 class SmartRotateService : Service() {
 
     private lateinit var container: AppContainer
-    private lateinit var powerManager: android.os.PowerManager
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var gravityMonitor: GravityMonitor? = null
@@ -80,18 +79,20 @@ class SmartRotateService : Service() {
     override fun onCreate() {
         super.onCreate()
         container = (application as RotateyesApplication).container
-        powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
         ensureNotificationChannels()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (startedForeground && ::displayGeometry.isInitialized) {
+            val awakeUnlocked = screenStateMonitor?.refresh() == true
+            if (!startedForeground) return
             val previous = displayGeometry.currentOrientation
             if (!checkForFoldTransition(forcedByHinge = false) &&
+                awakeUnlocked &&
                 displayGeometry.currentOrientation != previous
             ) container.stateMachine.onDisplayChangeHint()
-            ensureActiveAndHealthy()
+            if (awakeUnlocked) ensureActiveAndHealthy(knownAwakeUnlocked = true)
         }
     }
 
@@ -251,6 +252,10 @@ class SmartRotateService : Service() {
             initialIsNaturalLandscape = initialGeometry.isNaturalLandscape,
             initialIsLargeScreen = initialGeometry.isLargeScreen
         )
+        // Guard against a standalone overlay transferred right as the screen locked.
+        if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
+            container.overlayController.withdrawOverlayIfAttached()
+        }
 
         val gMon = GravityMonitor(
             context = this,
@@ -331,8 +336,10 @@ class SmartRotateService : Service() {
         val hMon = HingeAngleMonitor(
             context = this,
             onFoldPostureChanged = { _, _ ->
+                val awakeUnlocked = screenStateMonitor?.refresh() == true
+                if (!startedForeground) return@HingeAngleMonitor
                 checkForFoldTransition(forcedByHinge = true)
-                ensureActiveAndHealthy()
+                if (awakeUnlocked) ensureActiveAndHealthy(knownAwakeUnlocked = true)
             }
         )
         hingeAngleMonitor = hMon
@@ -359,20 +366,22 @@ class SmartRotateService : Service() {
         val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
         val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {
-                checkForFoldTransition(forcedByHinge = false)
+                screenStateMonitor?.refresh()
+                if (startedForeground) checkForFoldTransition(forcedByHinge = false)
             }
             override fun onDisplayRemoved(displayId: Int) {
-                checkForFoldTransition(forcedByHinge = false)
+                screenStateMonitor?.refresh()
+                if (startedForeground) checkForFoldTransition(forcedByHinge = false)
             }
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                    // A display change can precede or replace a power broadcast. Avoid querying
-                    // KeyguardManager for every refresh-rate change during gameplay.
-                    if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF ||
-                        !powerManager.isInteractive
-                    ) screenStateMonitor?.refresh()
+                    // Always reconcile keyguard/screen state before evaluating a fold or rotation change
+                    // so folding shut onto a lit lockscreen pauses immediately instead of probing on keyguard.
+                    val awakeUnlocked = screenStateMonitor?.refresh() == true
+                    if (!startedForeground) return
                     val previous = displayGeometry.currentOrientation
                     if (!checkForFoldTransition(forcedByHinge = false) &&
+                        awakeUnlocked &&
                         displayGeometry.currentOrientation != previous
                     ) container.stateMachine.onDisplayChangeHint()
                 }
@@ -688,10 +697,16 @@ class SmartRotateService : Service() {
                     }
                     append("\n四向：$scoresStr")
                 }
+                val darkRescueTag = when {
+                    !report.usedDarkRescue -> ""
+                    report.darkRescueFrames > 0 -> " · 暗光兜底(${report.darkRescueFrames}帧)"
+                    report.darkBurstAttempted -> " · 暗光补拍(无可用帧)"
+                    else -> ""
+                }
                 append(
                     "\n耗时：抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(java.util.Locale.US, report.meanLuma)}" +
                         (if (report.usedLowLightBoost) " · 暗光增强" else "") +
-                        (if (report.usedDarkRescue) " · 暗光兜底(${report.darkRescueFrames}帧)" else "") +
+                        darkRescueTag +
                         (if (report.usedPartialFaceExpansion) " · 半脸/局部补全" else "")
                 )
             }

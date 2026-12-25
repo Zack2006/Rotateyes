@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <memory>
 
 namespace rotateyes {
@@ -19,6 +22,11 @@ constexpr const char* kObjNames[3] = {"out3", "out4", "out5"};
 constexpr const char* kBboxNames[3] = {"out6", "out7", "out8"};
 constexpr const char* kKpsNames[3] = {"out9", "out10", "out11"};
 
+constexpr size_t kAllocAlign = NCNN_MALLOC_ALIGN > 16 ? NCNN_MALLOC_ALIGN : 16;
+constexpr size_t kAllocHeaderBytes = kAllocAlign;
+constexpr size_t kAllocOverreadBytes = NCNN_MALLOC_OVERREAD;
+static_assert(kAllocHeaderBytes >= sizeof(size_t) && (kAllocHeaderBytes % kAllocAlign) == 0);
+
 struct MatScrubGuard {
     ncnn::Mat& mat;
     ~MatScrubGuard() {
@@ -28,6 +36,29 @@ struct MatScrubGuard {
     }
 };
 } // namespace
+
+void* ScrubbingAllocator::fastMalloc(size_t size) {
+    if (size > std::numeric_limits<size_t>::max() - kAllocHeaderBytes - kAllocOverreadBytes) {
+        return nullptr;
+    }
+    const size_t total = kAllocHeaderBytes + size + kAllocOverreadBytes;
+    void* raw = nullptr;
+    if (posix_memalign(&raw, kAllocAlign, total) != 0 || !raw) {
+        return nullptr;
+    }
+    std::memcpy(raw, &size, sizeof(size));
+    return static_cast<uint8_t*>(raw) + kAllocHeaderBytes;
+}
+
+void ScrubbingAllocator::fastFree(void* ptr) {
+    if (!ptr) return;
+    uint8_t* base = static_cast<uint8_t*>(ptr) - kAllocHeaderBytes;
+    size_t size = 0;
+    std::memcpy(&size, base, sizeof(size));
+    secureZero(ptr, size + kAllocOverreadBytes);
+    secureZero(base, kAllocHeaderBytes);
+    std::free(base);
+}
 
 YuNetNcnnEngine::~YuNetNcnnEngine() {
     net_.clear();
@@ -46,6 +77,10 @@ void YuNetNcnnEngine::configureOptions(int numThreads) {
     net_.opt.use_fp16_arithmetic = true;
     net_.opt.use_packing_layout = true;
     net_.opt.lightmode = true;
+    // Route all intermediate feature maps & workspaces through the lock-free scrubbing allocator.
+    net_.opt.blob_allocator = &allocator_;
+    net_.opt.workspace_allocator = &allocator_;
+    net_.opt.use_local_pool_allocator = false;
 }
 
 bool YuNetNcnnEngine::cacheBlobIndices() {
@@ -93,7 +128,7 @@ bool YuNetNcnnEngine::loadFromAssets(
         if (!param || net_.load_param(param.get()) != 0) return false;
     }
     {
-        Asset weights(AAssetManager_open(assetManager, binPath, AASSET_MODE_STREAMING), AAsset_close);
+        Asset weights(AAssetManager_open(assetManager, binPath, AASSET_MODE_BUFFER), AAsset_close);
         if (!weights || net_.load_model(weights.get()) != 0 || !cacheBlobIndices()) {
             net_.clear();
             return false;
@@ -146,41 +181,52 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     int topK
 ) const {
     std::vector<YuNetFace> results;
-    if (!loaded_ || !bgr || width <= 0 || height <= 0 || topK <= 0) {
+    if (!loaded_ || !bgr || width <= 0 || height <= 0 || width > 4096 || height > 4096 || topK <= 0) {
         return results;
     }
 
-    // Pad bottom & right with zeros to multiple of 32 (exact OpenCV FaceDetectorYN contract)
+    // Pad bottom & right with zeros to multiple of 32 (exact OpenCV FaceDetectorYN contract).
+    // YuNet expects planar float32 BGR [0, 255] with no mean/std normalization; populate a single
+    // padded tensor directly to avoid allocating and scrubbing two float32 mats.
     const int padW = ((width - 1) / kDivisor + 1) * kDivisor;
     const int padH = ((height - 1) / kDivisor + 1) * kDivisor;
 
-    // YuNet expects float32 BGR in [0, 255] with no mean/std normalization
-    ncnn::Mat in = ncnn::Mat::from_pixels(bgr, ncnn::Mat::PIXEL_BGR, width, height);
+    ncnn::Mat in(padW, padH, 3, sizeof(float), &allocator_);
     if (in.empty()) return results;
     MatScrubGuard inGuard{in};
 
-    ncnn::Mat inPad;
-    const bool needsPad = (padW != width || padH != height);
-    if (needsPad) {
-        ncnn::copy_make_border(
-            in,
-            inPad,
-            0,
-            padH - height,
-            0,
-            padW - width,
-            ncnn::BORDER_CONSTANT,
-            0.0f
-        );
-    } else {
-        inPad = in;
+    float* chB = static_cast<float*>(in.data);
+    float* chG = chB + in.cstep;
+    float* chR = chG + in.cstep;
+    const int rightPad = padW - width;
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* srcRow = bgr + static_cast<size_t>(y) * width * 3;
+        const size_t rowOff = static_cast<size_t>(y) * padW;
+        float* dstB = chB + rowOff;
+        float* dstG = chG + rowOff;
+        float* dstR = chR + rowOff;
+        for (int x = 0; x < width; ++x) {
+            const size_t s = static_cast<size_t>(x) * 3;
+            dstB[x] = static_cast<float>(srcRow[s + 0]);
+            dstG[x] = static_cast<float>(srcRow[s + 1]);
+            dstR[x] = static_cast<float>(srcRow[s + 2]);
+        }
+        if (rightPad > 0) {
+            std::fill_n(dstB + width, rightPad, 0.0f);
+            std::fill_n(dstG + width, rightPad, 0.0f);
+            std::fill_n(dstR + width, rightPad, 0.0f);
+        }
     }
-    // Scrub padded copy separately only when it owns a distinct buffer.
-    ncnn::Mat padToScrub = needsPad ? inPad : ncnn::Mat();
-    MatScrubGuard padGuard{padToScrub};
+    if (padH > height) {
+        const size_t tailOff = static_cast<size_t>(height) * padW;
+        const size_t tailCount = static_cast<size_t>(padH - height) * padW;
+        std::fill_n(chB + tailOff, tailCount, 0.0f);
+        std::fill_n(chG + tailOff, tailCount, 0.0f);
+        std::fill_n(chR + tailOff, tailCount, 0.0f);
+    }
 
     ncnn::Extractor ex = net_.create_extractor();
-    if (inPad.empty() || ex.input(inBlobIdx_, inPad) != 0) return results;
+    if (ex.input(inBlobIdx_, in) != 0) return results;
 
     const float clampedThreshold = std::max(0.0f, scoreThreshold);
     const float threshSq = clampedThreshold * clampedThreshold;

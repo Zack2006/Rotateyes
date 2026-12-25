@@ -150,6 +150,67 @@ internal fun chooseLowLightExposureCompensation(
     return steps.takeIf { it > 0 }
 }
 
+internal const val LOW_LIGHT_SINGLE_FRAME_AE_MAX_WAIT_MS = 420L
+
+/**
+ * Selects the single-frame AE target FPS range. When [preferLowLightExposure] is true,
+ * relaxes the FPS floor while requiring an upper bound >= 24 fps so dark scenes can extend
+ * exposure on the first capture without adding latency if room lights suddenly turn on.
+ */
+internal fun resolveSingleFrameAeFpsRange(
+    targetFpsRange: Pair<Int, Int>?,
+    lowLightFpsRange: Pair<Int, Int>?,
+    preferLowLightExposure: Boolean
+): Pair<Int, Int>? = if (preferLowLightExposure) {
+    lowLightFpsRange?.takeIf { it.second >= 24 } ?: targetFpsRange
+} else {
+    targetFpsRange
+}
+
+/**
+ * Gently extends single-frame AE wait when [preferLowLightExposure] is active so the relaxed
+ * FPS floor has time to land a longer exposure on the first shot.
+ */
+internal fun resolveSingleFrameAeMaxWaitMs(
+    aeMaxWaitMs: Long,
+    preferLowLightExposure: Boolean
+): Long = if (preferLowLightExposure) maxOf(aeMaxWaitMs, LOW_LIGHT_SINGLE_FRAME_AE_MAX_WAIT_MS) else aeMaxWaitMs
+
+/**
+ * Pure-Kotlin core of [OneShotCameraCapture.chooseOptimalLowResSize]. When
+ * [activeArrayAspectRatio] is valid, mildly penalizes output aspect ratios deviating > 8%
+ * from the sensor's full active array so full-FOV sizes stay preferred over narrow crops.
+ */
+internal fun chooseOptimalLowResPair(
+    sizes: List<Pair<Int, Int>>,
+    activeArrayAspectRatio: Float? = null
+): Pair<Int, Int> {
+    if (sizes.isEmpty()) return 320 to 240
+    val viable = sizes.filter { (w, h) -> minOf(w, h) >= 180 }
+    val candidates = viable.ifEmpty { sizes }
+    val sensorRatio = activeArrayAspectRatio
+        ?.takeIf { it.isFinite() && it > 0f }
+        ?.let { if (it < 1f) 1f / it else it }
+    return candidates.minBy { (w, h) ->
+        val longEdge = maxOf(w, h)
+        val shortEdge = minOf(w, h).coerceAtLeast(1)
+        val aspectPenalty = if (longEdge * 2 > shortEdge * 3) {
+            ((longEdge * 100) / shortEdge - 150) * 2
+        } else {
+            0
+        }
+        val fovCropPenalty = if (sensorRatio != null) {
+            val sizeRatio = longEdge.toFloat() / shortEdge.toFloat()
+            val relDeviation = abs(sizeRatio - sensorRatio) / sensorRatio
+            if (relDeviation > 0.08f) ((relDeviation - 0.08f) * 1600f).toInt() else 0
+        } else {
+            0
+        }
+        abs(longEdge - 320) * 2 + abs(shortEdge - 240) * 2 +
+            (longEdge * shortEdge) / 50000 + aspectPenalty + fovCropPenalty
+    }
+}
+
 // Android can omit padding on the final row. Check the last accessible pixel, using Long
 // arithmetic before doing any Int indexing or allocating copies of sensitive data.
 internal fun isPlaneReadable(width: Int, height: Int, rowStride: Int, pixelStride: Int, size: Int): Boolean {
@@ -484,6 +545,56 @@ internal inline fun copyYuvPlanes(
     }
 }
 
+/**
+ * Copies YUV_420_888 plane buffers into owned byte arrays. Keeps zero extra overhead on valid
+ * YUV frames; if the Y plane is readable but U/V strides or sizes are malformed, degrades
+ * gracefully to neutral chroma (`128.toByte()`) instead of discarding the frame.
+ */
+internal inline fun copyYuvBuffers(
+    width: Int,
+    height: Int,
+    yBuffer: ByteBuffer,
+    yRowStride: Int,
+    yPixelStride: Int,
+    uBuffer: ByteBuffer?,
+    uRowStride: Int,
+    uPixelStride: Int,
+    vBuffer: ByteBuffer?,
+    vRowStride: Int,
+    vPixelStride: Int,
+    assemble: (y: ByteArray, u: ByteArray, v: ByteArray, uvRowStride: Int, uvPixelStride: Int) -> CapturedYuvFrame
+): CapturedYuvFrame {
+    require(yPixelStride == 1 && isPlaneReadable(width, height, yRowStride, 1, yBuffer.remaining())) {
+        "前摄 YUV 图像布局无效"
+    }
+    val uvWidth = (width + 1) / 2
+    val uvHeight = (height + 1) / 2
+    if (uBuffer != null && vBuffer != null &&
+        uPixelStride == vPixelStride &&
+        uRowStride == vRowStride &&
+        isPlaneReadable(uvWidth, uvHeight, uRowStride, uPixelStride, uBuffer.remaining()) &&
+        isPlaneReadable(uvWidth, uvHeight, vRowStride, vPixelStride, vBuffer.remaining())
+    ) {
+        return copyYuvPlanes(yBuffer, uBuffer, vBuffer) { y, u, v ->
+            assemble(y, u, v, uRowStride, uPixelStride)
+        }
+    }
+    val uvSize = uvWidth * uvHeight
+    // Allocate all destinations before copying any sensitive Y bytes.
+    val yCopy = ByteArray(yBuffer.remaining())
+    val uCopy = ByteArray(uvSize) { 128.toByte() }
+    val vCopy = ByteArray(uvSize) { 128.toByte() }
+    try {
+        yBuffer.get(yCopy)
+        return assemble(yCopy, uCopy, vCopy, uvWidth, 1)
+    } catch (failure: Throwable) {
+        yCopy.fill(0)
+        uCopy.fill(0)
+        vCopy.fill(0)
+        throw failure
+    }
+}
+
 internal fun CompletableDeferred<CapturedYuvFrame>.publishFrame(frame: CapturedYuvFrame) {
     // Disconnect, timeout or cancellation may win while the image listener is copying.
     if (!complete(frame)) frame.clear()
@@ -527,15 +638,19 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private var noiseFloorOnly = true
 
     private fun enoughLight(stats: YPlaneGridStats): Boolean {
-        val floor = when (collected.size) {
-            1 -> 42f
-            2 -> 28f
-            else -> 18f
+        // Check backlight directly without the sparse-grid meanLuma < 85 cap so a bright lamp
+        // inflating the 8x8 grid mean while shadows stay dark never inverts the early-stop veto.
+        val backlit = stats.medianLuma < 45f && stats.p96Luma >= 180
+        if (backlit || stats.meanLuma > 220f) return false
+        return when (collected.size) {
+            1 -> stats.meanLuma >= 55f &&
+                (baselineMeanLuma == null ||
+                    stats.meanLuma >= maxOf(baselineMeanLuma + 8f, baselineMeanLuma * 1.20f))
+            2 -> stats.meanLuma >= 28f &&
+                (baselineMeanLuma == null || stats.meanLuma >= baselineMeanLuma + 2f)
+            else -> stats.meanLuma >= 18f &&
+                (baselineMeanLuma == null || stats.meanLuma >= baselineMeanLuma + 1f)
         }
-        // AE convergence alone can be caused by a bright lamp. A burst that is no brighter
-        // than the failed exposure still benefits from more samples for noise reduction.
-        if (stats.meanLuma !in floor..220f || stats.isBimodalBacklight()) return false
-        return baselineMeanLuma == null || stats.meanLuma >= baselineMeanLuma + 1f
     }
 
     private fun attachMetadata(index: Int) {
@@ -571,7 +686,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
                 val frame = copyFrame(image, planes) ?: return null
                 if (abortBlack || !black && blackOnly) clearCollected()
                 blackOnly = black
-                noiseFloorOnly = noiseFloorOnly && stats.maxLuma <= 2
+                noiseFloorOnly = noiseFloorOnly && stats.p96Luma <= 2 && stats.meanLuma <= 2.2f
                 stamps[collected.size] = stamp
                 collected.add(frame)
                 attachMetadata(collected.lastIndex)
@@ -618,20 +733,37 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     fun flushIfReady(totalElapsedMs: Long): CapturedYuvBurst? = finish(totalElapsedMs)
 
     private fun hasNoVisibleSignal(): Boolean {
-        if (!noiseFloorOnly) return false
-        // At 25–30 fps a covered burst can hit the frame cap before the 220 ms
-        // early-abort window. Verify EVERY visible pixel, not just the grid. A lone
-        // exposure still has to be all-zero. Never inspect padding as face detail.
-        val ceiling = if (collected.size >= 2) 2 else 0
+        if (!noiseFloorOnly || collected.isEmpty()) return false
+        var totalPixels = 0L
+        for (frame in collected) {
+            totalPixels += frame.width.toLong() * frame.height.toLong()
+        }
+        if (totalPixels <= 0L) return false
+        // At 25–30 fps a covered burst can hit the frame cap before the 220 ms early-abort
+        // window. Inspect every visible pixel (never stride padding). A lone exposure must
+        // stay strictly all-zero; multi-frame dark bursts tolerate sparse high-ISO hot pixels
+        // (>= 99.5% <= 3, >= 95% <= 2, mean <= 2.2) while preserving real weak face detail.
+        val lone = collected.size < 2
+        val floor = if (lone) 0 else 2
+        val maxAboveFloor = if (lone) 0L else (totalPixels * 5L) / 100L
+        val maxAboveHot = if (lone) 0L else (totalPixels * 5L) / 1000L
+        var aboveFloor = 0L
+        var aboveHot = 0L
+        var lumaSum = 0L
         for (frame in collected) {
             for (row in 0 until frame.height) {
                 val offset = row * frame.yRowStride
                 for (x in 0 until frame.width) {
-                    if ((frame.yPlane[offset + x].toInt() and 0xff) > ceiling) return false
+                    val v = frame.yPlane[offset + x].toInt() and 0xff
+                    lumaSum += v
+                    if (v > floor) {
+                        if (++aboveFloor > maxAboveFloor) return false
+                        if (v > 3 && ++aboveHot > maxAboveHot) return false
+                    }
                 }
             }
         }
-        return true
+        return lone || lumaSum * 10L <= totalPixels * 22L
     }
 
     private fun finish(elapsedMs: Long, aborted: Boolean = false): CapturedYuvBurst? {
@@ -651,6 +783,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private fun clearCollected() {
         for (frame in collected) frame.clear()
         collected.clear()
+        noiseFloorOnly = true
     }
 
     override fun close() {
@@ -812,7 +945,11 @@ class OneShotCameraCapture(context: Context) {
         val aberrationMode: Int?,
         val noiseReductionMode: Int?,
         val highQualityNoiseReductionMode: Int?,
-        val antibandingAutoSupported: Boolean
+        val antibandingAutoSupported: Boolean,
+        val faceDetectOffSupported: Boolean,
+        val sceneModeDisabledSupported: Boolean,
+        val opticalStabilizationOffSupported: Boolean,
+        val highQualityHotPixelMode: Int?
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -838,12 +975,22 @@ class OneShotCameraCapture(context: Context) {
         watchdogTimeoutMs: Long = 1200L,
         aeMaxWaitMs: Long = 260L,
         aeMaxFrames: Int = 5,
+        preferLowLightExposure: Boolean = false,
         onCameraClosed: (() -> Unit)? = null
     ): CapturedYuvFrame {
         // Include serialization behind the previous camera close, setup and the actual image copy.
         val startMs = SystemClock.elapsedRealtime()
         return runCapture(watchdogTimeoutMs, null, onCameraClosed, CapturedYuvFrame::clear) { copied, teardown ->
-            capture(targetCameraId, displayProfile, startMs, aeMaxWaitMs, aeMaxFrames, copied, teardown)
+            capture(
+                targetCameraId = targetCameraId,
+                displayProfile = displayProfile,
+                startMs = startMs,
+                aeMaxWaitMs = aeMaxWaitMs,
+                aeMaxFrames = aeMaxFrames,
+                preferLowLightExposure = preferLowLightExposure,
+                onFrameCopied = copied,
+                scheduleTeardown = teardown
+            )
         }
     }
 
@@ -862,14 +1009,23 @@ class OneShotCameraCapture(context: Context) {
         maxFrames: Int = 5,
         totalBudgetMs: Long = 850L,
         baselineMeanLuma: Float? = null,
+        priorReleaseWaitMs: Long = 0L,
         onCameraClosed: (() -> Unit)? = null
     ): CapturedYuvBurst {
         val startMs = SystemClock.elapsedRealtime()
         val budget = BurstBudget(totalBudgetMs) { SystemClock.elapsedRealtime() - startMs }
         return runCapture(watchdogTimeoutMs, budget, onCameraClosed, CapturedYuvBurst::clear) { copied, teardown ->
             captureBurst(
-                targetCameraId, displayProfile, startMs, targetFrames, maxFrames,
-                budget, baselineMeanLuma, copied, teardown
+                targetCameraId = targetCameraId,
+                displayProfile = displayProfile,
+                startMs = startMs,
+                targetFrames = targetFrames,
+                maxFrames = maxFrames,
+                budget = budget,
+                baselineMeanLuma = baselineMeanLuma,
+                priorReleaseWaitMs = priorReleaseWaitMs,
+                onBurstReady = copied,
+                scheduleTeardown = teardown
             )
         }
     }
@@ -919,8 +1075,15 @@ class OneShotCameraCapture(context: Context) {
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
         val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: throw IllegalStateException("无法获取前摄输出尺寸")
+        val activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val activeArrayAspectRatio = activeArray?.let { rect ->
+            val longEdge = maxOf(rect.width(), rect.height())
+            val shortEdge = minOf(rect.width(), rect.height())
+            if (shortEdge > 0 && longEdge > 0) longEdge.toFloat() / shortEdge.toFloat() else null
+        }
         val optimalSize = chooseOptimalLowResSize(
-            streamMap.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+            sizes = streamMap.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray(),
+            activeArrayAspectRatio = activeArrayAspectRatio
         )
         val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.map { it.lower to it.upper }
@@ -971,6 +1134,22 @@ class OneShotCameraCapture(context: Context) {
         val antibandingModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
         val antibandingAutoSupported = antibandingModes != null &&
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO in antibandingModes
+        val faceDetectModes = characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+        val faceDetectOffSupported = faceDetectModes != null &&
+            CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF in faceDetectModes
+        val sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+        val sceneModeDisabledSupported = sceneModes != null &&
+            CaptureRequest.CONTROL_SCENE_MODE_DISABLED in sceneModes
+        val oisModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        val opticalStabilizationOffSupported = oisModes != null &&
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF in oisModes
+        val hotPixelModes = characteristics.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)
+        val highQualityHotPixelMode = when {
+            hotPixelModes == null -> null
+            CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY in hotPixelModes -> CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+            CaptureRequest.HOT_PIXEL_MODE_FAST in hotPixelModes -> CaptureRequest.HOT_PIXEL_MODE_FAST
+            else -> null
+        }
 
         return CachedCameraConfig(
             sensorOrientation = sensorOrientation,
@@ -982,7 +1161,11 @@ class OneShotCameraCapture(context: Context) {
             aberrationMode = aberrationMode,
             noiseReductionMode = noiseReductionMode,
             highQualityNoiseReductionMode = highQualityNoiseReductionMode,
-            antibandingAutoSupported = antibandingAutoSupported
+            antibandingAutoSupported = antibandingAutoSupported,
+            faceDetectOffSupported = faceDetectOffSupported,
+            sceneModeDisabledSupported = sceneModeDisabledSupported,
+            opticalStabilizationOffSupported = opticalStabilizationOffSupported,
+            highQualityHotPixelMode = highQualityHotPixelMode
         )
     }
 
@@ -1007,13 +1190,15 @@ class OneShotCameraCapture(context: Context) {
         frontId: String,
         config: CachedCameraConfig,
         budget: BurstBudget?,
+        preferLowLightExposure: Boolean,
+        priorReleaseWaitMs: Long,
         result: CompletableDeferred<T>,
         readerLock: Any,
         selector: AutoCloseable,
         scheduleTeardown: (() -> Unit) -> Unit,
         acquire: suspend (CameraCaptureSession, CaptureRequest, ImageReader, Handler) -> T
     ): T {
-        releaseFence.awaitPrevious(budget)
+        releaseFence.awaitPrevious(budget, priorReleaseWaitMs)
         val captureJob = currentCoroutineContext().job
         captureJob.ensureActive()
         budget?.checkRemaining()
@@ -1078,11 +1263,17 @@ class OneShotCameraCapture(context: Context) {
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    traceName?.let { Trace.endAsyncSection(it, System.identityHashCode(release)) }
+                    traceName = null
+                    release.onClosed()
                     fail("前摄已断开")
                     runCatching { camera.close() }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
+                    traceName?.let { Trace.endAsyncSection(it, System.identityHashCode(release)) }
+                    traceName = null
+                    release.onClosed()
                     fail("前摄打开失败 (code=$error)")
                     runCatching { camera.close() }
                 }
@@ -1139,10 +1330,27 @@ class OneShotCameraCapture(context: Context) {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                if (config.faceDetectOffSupported) {
+                    set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
+                }
+                if (config.sceneModeDisabledSupported) {
+                    set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+                }
+                if (config.opticalStabilizationOffSupported) {
+                    set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                    )
+                }
                 config.edgeMode?.let { set(CaptureRequest.EDGE_MODE, it) }
                 config.aberrationMode?.let { set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, it) }
                 if (budget == null) {
-                    config.targetFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                    val fpsRange = if (preferLowLightExposure) {
+                        config.lowLightFpsRange?.takeIf { it.upper >= 24 } ?: config.targetFpsRange
+                    } else {
+                        config.targetFpsRange
+                    }
+                    fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                     config.noiseReductionMode?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                 } else {
                     (config.lowLightFpsRange ?: config.targetFpsRange)?.let {
@@ -1156,6 +1364,9 @@ class OneShotCameraCapture(context: Context) {
                     }
                     (config.highQualityNoiseReductionMode ?: config.noiseReductionMode)?.let {
                         set(CaptureRequest.NOISE_REDUCTION_MODE, it)
+                    }
+                    config.highQualityHotPixelMode?.let {
+                        set(CaptureRequest.HOT_PIXEL_MODE, it)
                     }
                 }
             }.build()
@@ -1173,16 +1384,18 @@ class OneShotCameraCapture(context: Context) {
                     runCatching { imageReader?.setOnImageAvailableListener(null, null) }
                     runCatching { selector.close() }
                 }
-                // An explicit rejection before onOpened owns no streaming device.
-                // A pending open, however, can still deliver a device after cancellation.
-                if (openSubmitted && (cameraDevice != null || !openedDevice.isCompleted)) {
-                    releaseFence.retire(release)
-                }
                 val dev = cameraDevice
                 if (dev != null) {
                     runCatching { dev.close() }
                 } else {
                     runCatching { captureSession?.close() }
+                }
+                // Record the grace start AFTER synchronous dev.close() returns so a slow HAL
+                // close IPC does not consume the asynchronous onClosed grace window.
+                // An explicit rejection before onOpened owns no streaming device; a pending
+                // open, however, can still deliver a device after cancellation.
+                if (openSubmitted && (dev != null || !openedDevice.isCompleted)) {
+                    releaseFence.retire(release)
                 }
                 synchronized(readerLock) { runCatching { imageReader?.close() } }
                 frameWorker.release(handler)
@@ -1211,6 +1424,7 @@ class OneShotCameraCapture(context: Context) {
         startMs: Long,
         aeMaxWaitMs: Long,
         aeMaxFrames: Int,
+        preferLowLightExposure: Boolean = false,
         onFrameCopied: (CapturedYuvFrame) -> Unit,
         scheduleTeardown: (() -> Unit) -> Unit
     ): CapturedYuvFrame {
@@ -1219,9 +1433,10 @@ class OneShotCameraCapture(context: Context) {
         val frontId = frontCameraId(targetCameraId)
         job.ensureActive()
         val config = configFor(frontId, displayProfile)
+        val effectiveAeMaxWaitMs = resolveSingleFrameAeMaxWaitMs(aeMaxWaitMs, preferLowLightExposure)
         val frameResult = CompletableDeferred<CapturedYuvFrame>()
         val readerLock = Any()
-        val frames = object : AeFrameSelector<Image, Array<out Image.Plane>>(aeMaxFrames, aeMaxWaitMs) {
+        val frames = object : AeFrameSelector<Image, Array<out Image.Plane>>(aeMaxFrames, effectiveAeMaxWaitMs) {
             override fun timestamp(image: Image) = image.timestamp
             override fun readPlanes(image: Image) = image.planes
             override fun sampleLuma(image: Image, planes: Array<out Image.Plane>): Float {
@@ -1234,7 +1449,15 @@ class OneShotCameraCapture(context: Context) {
             }
         }
         return withCameraSession(
-            frontId, config, null, frameResult, readerLock, frames, scheduleTeardown
+            frontId = frontId,
+            config = config,
+            budget = null,
+            preferLowLightExposure = preferLowLightExposure,
+            priorReleaseWaitMs = 0L,
+            result = frameResult,
+            readerLock = readerLock,
+            selector = frames,
+            scheduleTeardown = scheduleTeardown
         ) { session, request, reader, handler ->
             // Start AE timing after setup. Only a dark/highlight candidate with missing
             // metadata ever needs a deadline callback. Healthy frame #2 is returned directly.
@@ -1282,7 +1505,7 @@ class OneShotCameraCapture(context: Context) {
                             }
                             pendingDeadline = deadline
                             val elapsed = SystemClock.elapsedRealtime() - sessionStartMs
-                            check(handler.postDelayed(deadline, (aeMaxWaitMs - elapsed).coerceAtLeast(0L))) {
+                            check(handler.postDelayed(deadline, (effectiveAeMaxWaitMs - elapsed).coerceAtLeast(0L))) {
                                 "前摄帧回调线程已退出"
                             }
                         }
@@ -1312,6 +1535,7 @@ class OneShotCameraCapture(context: Context) {
         maxFrames: Int,
         budget: BurstBudget,
         baselineMeanLuma: Float?,
+        priorReleaseWaitMs: Long = 0L,
         onBurstReady: (CapturedYuvBurst) -> Unit,
         scheduleTeardown: (() -> Unit) -> Unit
     ): CapturedYuvBurst {
@@ -1342,7 +1566,15 @@ class OneShotCameraCapture(context: Context) {
             }
         }
         return withCameraSession(
-            frontId, config, budget, burstResult, readerLock, selector, scheduleTeardown
+            frontId = frontId,
+            config = config,
+            budget = budget,
+            preferLowLightExposure = false,
+            priorReleaseWaitMs = priorReleaseWaitMs,
+            result = burstResult,
+            readerLock = readerLock,
+            selector = selector,
+            scheduleTeardown = scheduleTeardown
         ) { session, request, reader, handler ->
             val sessionStartMs = SystemClock.elapsedRealtime()
             val captureCallback = object : FrameCallback(burstResult) {
@@ -1404,20 +1636,23 @@ class OneShotCameraCapture(context: Context) {
         sensorOrientationDeg: Int,
         startMs: Long
     ): CapturedYuvFrame {
-        val (yPlane, uPlane, vPlane) = planes
-        val yBuffer = yPlane.buffer
-        val uBuffer = uPlane.buffer
-        val vBuffer = vPlane.buffer
-        val uvWidth = (image.width + 1) / 2
-        val uvHeight = (image.height + 1) / 2
-        // Downstream YUV conversion expects tightly spaced Y and shared U/V strides.
-        require(yPlane.pixelStride == 1 && uPlane.pixelStride == vPlane.pixelStride &&
-            uPlane.rowStride == vPlane.rowStride &&
-            isPlaneReadable(image.width, image.height, yPlane.rowStride, 1, yBuffer.remaining()) &&
-            isPlaneReadable(uvWidth, uvHeight, uPlane.rowStride, uPlane.pixelStride, uBuffer.remaining()) &&
-            isPlaneReadable(uvWidth, uvHeight, vPlane.rowStride, vPlane.pixelStride, vBuffer.remaining())
-        ) { "前摄 YUV 图像布局无效" }
-        return copyYuvPlanes(yBuffer, uBuffer, vBuffer) { y, u, v ->
+        require(planes.isNotEmpty()) { "前摄 YUV 图像布局无效" }
+        val yPlane = planes[0]
+        val uPlane = planes.getOrNull(1)
+        val vPlane = planes.getOrNull(2)
+        return copyYuvBuffers(
+            width = image.width,
+            height = image.height,
+            yBuffer = yPlane.buffer,
+            yRowStride = yPlane.rowStride,
+            yPixelStride = yPlane.pixelStride,
+            uBuffer = uPlane?.buffer,
+            uRowStride = uPlane?.rowStride ?: 0,
+            uPixelStride = uPlane?.pixelStride ?: 0,
+            vBuffer = vPlane?.buffer,
+            vRowStride = vPlane?.rowStride ?: 0,
+            vPixelStride = vPlane?.pixelStride ?: 0
+        ) { y, u, v, uvRowStride, uvPixelStride ->
             CapturedYuvFrame(
                 cameraId = cameraId,
                 width = image.width,
@@ -1427,8 +1662,8 @@ class OneShotCameraCapture(context: Context) {
                 uPlane = u,
                 vPlane = v,
                 yRowStride = yPlane.rowStride,
-                uvRowStride = uPlane.rowStride,
-                uvPixelStride = uPlane.pixelStride,
+                uvRowStride = uvRowStride,
+                uvPixelStride = uvPixelStride,
                 captureDurationMs = SystemClock.elapsedRealtime() - startMs
             )
         }
@@ -1443,20 +1678,21 @@ class OneShotCameraCapture(context: Context) {
          * Chooses the smallest YUV_420_888 size with short edge >= 180 and closest to 320x240,
          * mildly penalizing ultra-wide/tall aspect ratios (> 3:2) so 4:3 outputs stay preferred.
          */
-        fun chooseOptimalLowResSize(sizes: Array<Size>): Size {
+        fun chooseOptimalLowResSize(sizes: Array<Size>): Size =
+            chooseOptimalLowResSize(sizes, activeArrayAspectRatio = null)
+
+        /**
+         * Sensor-FOV-aware overload of [chooseOptimalLowResSize]. When [activeArrayAspectRatio]
+         * is valid, mildly penalizes narrow-cropped modes deviating > 8% from the sensor's full
+         * active array so close-up and side-lying faces keep maximum field of view.
+         */
+        fun chooseOptimalLowResSize(sizes: Array<Size>, activeArrayAspectRatio: Float?): Size {
             if (sizes.isEmpty()) return Size(320, 240)
-            val viable = sizes.filter { minOf(it.width, it.height) >= 180 }
-            val candidates = viable.ifEmpty { sizes.toList() }
-            return candidates.minBy { size ->
-                val longEdge = maxOf(size.width, size.height)
-                val shortEdge = minOf(size.width, size.height).coerceAtLeast(1)
-                val aspectPenalty = if (longEdge * 2 > shortEdge * 3) {
-                    ((longEdge * 100) / shortEdge - 150) * 2
-                } else {
-                    0
-                }
-                abs(longEdge - 320) * 2 + abs(shortEdge - 240) * 2 + (longEdge * shortEdge) / 50000 + aspectPenalty
-            }
+            val (width, height) = chooseOptimalLowResPair(
+                sizes = sizes.map { it.width to it.height },
+                activeArrayAspectRatio = activeArrayAspectRatio
+            )
+            return Size(width, height)
         }
     }
 }

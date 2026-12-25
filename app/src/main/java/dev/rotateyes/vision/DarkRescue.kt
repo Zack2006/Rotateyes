@@ -24,7 +24,7 @@ internal class RescueCandidate(
     fun preferredOver(first: RescueCandidate?): Boolean {
         if (first == null) return true
         if (hasFaceEvidence != first.hasFaceEvidence) return hasFaceEvidence
-        return first.shadowLuma < 8f && shadowLuma >= first.shadowLuma * 2f &&
+        return first.shadowLuma < 8f && shadowLuma >= maxOf(2f, first.shadowLuma * 2f) &&
             meanLuma >= first.meanLuma * 2f
     }
 }
@@ -47,7 +47,10 @@ internal fun ProbeRequest.rescueCandidate(
     // before rejecting a weak face whose detail fell between grid points.
     if (stats.meanLuma == stats.maxLuma.toFloat() && frame.isUniform(stats.maxLuma.toByte())) return null
     val deliberate = reason == TriggerReason.MANUAL_DEBUG || reason == TriggerReason.PITCH_NUDGE
-    val burst = allowDarkRescueBurst && !backlit && (!isFaceUpFlat || deliberate)
+    // Pitch-dark bedrooms with a small nightlight still need 4B multi-frame capture;
+    // medium-bright backlit scenes stay zero-reopen Stage 4A only.
+    val blockBurstForBacklight = backlit && !(mean < 30f && stats.medianLuma < 20f)
+    val burst = allowDarkRescueBurst && !blockBurstForBacklight && (!isFaceUpFlat || deliberate)
     return RescueCandidate(
         frame, mean, maxOf(mean, stats.meanLuma), burst, stats.medianLuma,
         result.outcome is ProbeOutcome.Ambiguous180
@@ -78,6 +81,15 @@ internal class RescueAttempt(private val now: () -> Long) {
     // reopening. Never shorten the previous allowance on fast phones.
     fun inferenceReserveMs(): Long = maxOf(fullFrameMs, (now() - started).coerceIn(40L, 120L))
 
+    /**
+     * Checks whether Stage 4A half-face expansion can run right after the full-frame pass
+     * without crowding out the minimum Stage 4B burst window plus post-burst inference reserve.
+     */
+    fun canFitHalfFaceBeforeBurst(): Boolean {
+        val projectedReserve = maxOf(fullFrameMs, ((now() - started) + fullFrameMs).coerceIn(40L, 120L))
+        return remainingMs - fullFrameMs >= OrientationProbePipeline.MIN_BURST_BUDGET_MS + projectedReserve
+    }
+
     var burstAttempted = false
     var captureMs = 0L
     var aligned = 0
@@ -90,14 +102,18 @@ internal class RescueAttempt(private val now: () -> Long) {
 
     class Expired : RuntimeException()
 
-    fun finish(original: ProbeExecutionResult, match: ProbeExecutionResult?): ProbeExecutionResult {
+    fun finish(
+        original: ProbeExecutionResult,
+        match: ProbeExecutionResult?,
+        cancelled: Boolean = false
+    ): ProbeExecutionResult {
         val extraMs = (now() - started - captureMs).coerceAtLeast(0L)
         return (match ?: original).copy(
             captureMs = original.captureMs + captureMs,
             inferMs = original.inferMs + extraMs,
             totalPasses = original.totalPasses + passes,
             usedLowLightBoost = original.usedLowLightBoost,
-            usedDarkRescue = true,
+            usedDarkRescue = match != null || !cancelled,
             darkBurstAttempted = burstAttempted,
             darkRescueFrames = aligned,
             darkRescueExposureMs = exposureMs,

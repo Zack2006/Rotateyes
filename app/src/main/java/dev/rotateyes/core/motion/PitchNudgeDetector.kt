@@ -116,10 +116,15 @@ class PitchNudgeDetector {
         wzDegPerSec: Float,
         ugx: Float,
         ugy: Float,
-        cfg: PitchNudgeConfig
+        cfg: PitchNudgeConfig,
+        peakWxDegPerSec: Float = wxDegPerSec,
+        peakWyDegPerSec: Float = wyDegPerSec,
+        peakWzDegPerSec: Float = wzDegPerSec
     ): PitchNudgeDetection? {
         if (!cfg.enabled || !wxDegPerSec.isFinite() || !wyDegPerSec.isFinite() ||
-            !wzDegPerSec.isFinite() || !ugx.isFinite() || !ugy.isFinite() ||
+            !wzDegPerSec.isFinite() || !peakWxDegPerSec.isFinite() ||
+            !peakWyDegPerSec.isFinite() || !peakWzDegPerSec.isFinite() ||
+            !ugx.isFinite() || !ugy.isFinite() ||
             !dtSec.isFinite() || dtSec <= 0f || dtSec > MAX_DT_SEC
         ) {
             resetImpulse()
@@ -129,6 +134,9 @@ class PitchNudgeDetector {
         val absWx = abs(wxDegPerSec)
         val absWy = abs(wyDegPerSec)
         val absWz = abs(wzDegPerSec)
+        val absPeakWx = abs(peakWxDegPerSec)
+        val absPeakWy = abs(peakWyDegPerSec)
+        val absPeakWz = abs(peakWzDegPerSec)
         // Most samples are idle or mid-impulse. Only compute the full speed on a settle check.
         fun isCalm() = sqrt(wxDegPerSec * wxDegPerSec + wyDegPerSec * wyDegPerSec +
             wzDegPerSec * wzDegPerSec) <= SETTLE_CALM_SPEED_DEG_PER_SEC
@@ -137,38 +145,41 @@ class PitchNudgeDetector {
             Phase.IDLE -> {
                 if ((timestampMs - lastTriggerMs) < cfg.cooldownMs) return null
                 val startThresh = (cfg.minPeakSpeedDegPerSec * START_SPEED_RATIO).coerceAtLeast(MIN_START_SPEED_DEG_PER_SEC)
-                val primaryIsX = absWx >= absWy
-                val primarySigned = if (primaryIsX) wxDegPerSec else wyDegPerSec
-                val otherAbs = if (primaryIsX) absWy else absWx
-                val primaryAbs = abs(primarySigned)
+                val primaryIsX = absPeakWx >= absPeakWy
+                val primaryPeakSigned = if (primaryIsX) peakWxDegPerSec else peakWyDegPerSec
+                val otherPeakAbs = if (primaryIsX) absPeakWy else absPeakWx
+                val primaryPeakAbs = abs(primaryPeakSigned)
 
-                if (primaryAbs < startThresh) return null
+                if (primaryPeakAbs < startThresh) return null
                 // Must be cleanly pitch-dominant from the very beginning (not a Z-axis rotation or diagonal wobble)
-                if (primaryAbs < absWz * START_Z_DOMINANCE_RATIO) return null
-                if (primaryAbs < otherAbs * START_OTHER_DOMINANCE_RATIO) return null
+                if (primaryPeakAbs < absPeakWz * START_Z_DOMINANCE_RATIO) return null
+                if (primaryPeakAbs < otherPeakAbs * START_OTHER_DOMINANCE_RATIO) return null
 
-                val sign = if (primarySigned >= 0f) 1f else -1f
+                val sign = if (primaryPeakSigned >= 0f) 1f else -1f
                 if (!isDirectionTowardFaceAllowed(primaryIsX, sign, ugx, ugy)) return null
 
+                val primaryAvgForward = ((if (primaryIsX) wxDegPerSec else wyDegPerSec) * sign).coerceAtLeast(0f)
+                val otherAvgAbs = if (primaryIsX) absWy else absWx
                 phase = Phase.TRACKING_IMPULSE
                 activeAxisIsX = primaryIsX
                 activeSign = sign
                 impulseStartMs = timestampMs
-                forwardAngleDeg = primaryAbs * dtSec
-                offOtherDeg = if (otherAbs >= GYRO_NOISE_FLOOR_DEG_PER_SEC) otherAbs * dtSec else 0f
+                forwardAngleDeg = primaryAvgForward * dtSec
+                offOtherDeg = if (otherAvgAbs >= GYRO_NOISE_FLOOR_DEG_PER_SEC) otherAvgAbs * dtSec else 0f
                 offZDeg = if (absWz >= GYRO_NOISE_FLOOR_DEG_PER_SEC) absWz * dtSec else 0f
-                peakForwardSpeedDegPerSec = primaryAbs
+                peakForwardSpeedDegPerSec = primaryPeakAbs
                 return null
             }
 
             Phase.TRACKING_IMPULSE -> {
                 val primarySigned = (if (activeAxisIsX) wxDegPerSec else wyDegPerSec) * activeSign
+                val primaryPeakSigned = (if (activeAxisIsX) peakWxDegPerSec else peakWyDegPerSec) * activeSign
                 val otherAbs = if (activeAxisIsX) absWy else absWx
                 val elapsedMs = timestampMs - impulseStartMs
 
                 if (primarySigned > GYRO_NOISE_FLOOR_DEG_PER_SEC) {
                     forwardAngleDeg += primarySigned * dtSec
-                    peakForwardSpeedDegPerSec = max(peakForwardSpeedDegPerSec, primarySigned)
+                    peakForwardSpeedDegPerSec = max(peakForwardSpeedDegPerSec, primaryPeakSigned)
                     if (otherAbs >= GYRO_NOISE_FLOOR_DEG_PER_SEC) offOtherDeg += otherAbs * dtSec
                     if (absWz >= GYRO_NOISE_FLOOR_DEG_PER_SEC) offZDeg += absWz * dtSec
                 } else {
@@ -238,7 +249,7 @@ class PitchNudgeDetector {
                 )
                 settleOffAxisDeg += settleStepOff
                 // Reject if the motion turned into a wild shake or 90° Z-axis spin
-                if (absWz > ABORT_SETTLE_Z_SPEED_DEG_PER_SEC ||
+                if (max(absWz, absPeakWz) > ABORT_SETTLE_Z_SPEED_DEG_PER_SEC ||
                     settleOffAxisDeg > cfg.maxOffAxisDeg * 1.5f
                 ) {
                     resetImpulse()

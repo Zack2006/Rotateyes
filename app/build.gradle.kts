@@ -36,8 +36,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.8.16-beta"
+        versionCode = 30
+        versionName = "0.9.0-beta"
 
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
 
@@ -110,10 +110,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -132,6 +128,12 @@ android {
                 "META-INF/*.version"
             )
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 

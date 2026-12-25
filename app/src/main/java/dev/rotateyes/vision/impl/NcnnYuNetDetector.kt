@@ -32,7 +32,7 @@ class NcnnYuNetDetector(
     private val numThreads: Int = defaultInferenceThreads()
 ) : FaceOrientationDetector {
 
-    override val engineName: String = "ncnn FP16 (大核) + YuNet"
+    override val engineName: String = "ncnn FP16 + YuNet"
 
     @Volatile
     private var nativeHandle: Long = 0L

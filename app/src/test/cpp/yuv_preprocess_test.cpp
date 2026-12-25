@@ -394,7 +394,8 @@ int main() {
         assert(aligned.yPlane == fuseAndRestoreDarkBurst(stationary, 3, fw, fh).yPlane);
 
         // 11. Independent two-dimensional convolution checks the sliding sums,
-        // replicated borders and single final rounding at both filter sizes.
+        // replicated borders and single final rounding across all three adaptive
+        // kernel sizes (3x3 clean, 5x5 >=3 frames noisy, 7x7 1-2 frames noisy).
         // The 8-level background dominates both percentiles, so the minimum
         // 10-level stretch applies. No pixel can leave that range.
         std::fill(oy.begin(), oy.end(), 8);
@@ -419,7 +420,8 @@ int main() {
         YuvFrameView copies[8];
         std::fill_n(copies, 8, oddView);
         for (int n : {1, 2, 3, 8}) {
-            const int k = n >= 3 ? 5 : 7;
+            // Clean impulse frame (noiseEst < 2.2) uses the 3x3 kernel for sharp detail.
+            const int k = 3;
             const int denom = k * k * k * k;
             const std::vector<int> src(oy.begin(), oy.end());
             const auto sums = naiveBox(naiveBox(src, k / 2), k / 2);
@@ -430,6 +432,192 @@ int main() {
                 assert(restored.yPlane[i] == 12 + (224 * (y10 - 8 * 4) + 20) / 40);
             }
         }
+        // High-frequency noisy background (mean 8, +/-6 checkerboard => noiseEst >> 4.0)
+        // exercises 7x7 for n=1,2 and 5x5 for n=3,8 with identical exact convolution check.
+        std::vector<uint8_t> oyNoisy(static_cast<size_t>(ow) * oh);
+        for (int row = 0; row < oh; ++row) {
+            for (int col = 0; col < ow; ++col) {
+                oyNoisy[static_cast<size_t>(row) * ow + col] = ((row + col) & 1) ? 2 : 14;
+            }
+        }
+        oyNoisy.front() = 17;
+        oyNoisy.back() = 16;
+        oyNoisy[ow / 2] = 14;
+        oyNoisy[ow * (oh / 2) + ow / 2] = 15;
+        YuvFrameView noisyOddView{oyNoisy.data(), oyNoisy.size(), ou.data(), ou.size(), ov.data(), ov.size(), ow, (ow + 1) / 2, 1};
+        YuvFrameView noisyCopies[8];
+        std::fill_n(noisyCopies, 8, noisyOddView);
+        for (int n : {1, 2, 3, 8}) {
+            const int k = n >= 3 ? 5 : 7;
+            const int denom = k * k * k * k;
+            const std::vector<int> src(oyNoisy.begin(), oyNoisy.end());
+            const auto sums = naiveBox(naiveBox(src, k / 2), k / 2);
+            const auto restored = fuseAndRestoreDarkBurst(noisyCopies, n, ow, oh);
+            assert(restored.alignedFrames == n && restored.yPlane.size() == src.size());
+            for (size_t i = 0; i < sums.size(); ++i) {
+                const int y10 = (sums[i] * 4 + denom / 2) / denom;
+                const int level = std::max(y10 - 8 * 4, 0);
+                assert(restored.yPlane[i] == 12 + (224 * level + 20) / 40);
+            }
+        }
+
+        // 12. Dark face (Y=18..36) + 5% soft-edged lamp halo (Y=110..150):
+        // concave-upward rational tone mapping MUST lift dark face contrast (> 30 levels)
+        // rather than crushing shadows like a downward-convex curve.
+        {
+            auto haloScene = flatScene(8);
+            // 5% soft-edged lamp halo in upper-left corner (~614 of 12288 pixels): smooth gradient 110..150
+            for (int row = 0; row < 24; ++row) {
+                for (int col = 0; col < 26; ++col) {
+                    const float dist = std::hypot(static_cast<float>(col - 12), static_cast<float>(row - 12)) / 18.0f;
+                    const int v = std::clamp(static_cast<int>(std::lround(150.0f - 40.0f * dist)), 110, 150);
+                    haloScene.y[static_cast<size_t>(row) * fyStride + col] = static_cast<uint8_t>(v);
+                }
+            }
+            // Dark face in center: cheek Y=36, eye region Y=18
+            for (int row = 32; row < 76; ++row) {
+                for (int col = 44; col < 88; ++col) {
+                    const bool eye = (row >= 44 && row <= 50 && ((col >= 52 && col <= 60) || (col >= 70 && col <= 78)));
+                    haloScene.y[static_cast<size_t>(row) * fyStride + col] = eye ? 18 : 36;
+                }
+            }
+            const auto haloView = viewOf(haloScene);
+            const auto haloOut = fuseAndRestoreDarkBurst(&haloView, 1, fw, fh);
+            const int eyeOut = haloOut.yPlane[47 * fw + 56];
+            const int cheekOut = haloOut.yPlane[62 * fw + 66];
+            assert(cheekOut - eyeOut > 30);
+        }
+
+        // 13. Bright-screen close-up face (Y=180..220 4 steps + dark background Y=10):
+        // all 4 facial gradation steps must remain distinct without collapsing into clipped white.
+        {
+            auto brightFace = flatScene(10);
+            for (int row = 20; row < 76; ++row) {
+                for (int col = 28; col < 100; ++col) {
+                    const int band = (col - 28) / 18; // 0, 1, 2, 3
+                    brightFace.y[static_cast<size_t>(row) * fyStride + col] = static_cast<uint8_t>(180 + band * 13);
+                }
+            }
+            const auto bfView = viewOf(brightFace);
+            const auto bfOut = fuseAndRestoreDarkBurst(&bfView, 1, fw, fh);
+            assert(bfOut.rawMeanLuma < 80.0f);
+            const int s0 = bfOut.yPlane[48 * fw + 37];
+            const int s1 = bfOut.yPlane[48 * fw + 55];
+            const int s2 = bfOut.yPlane[48 * fw + 73];
+            const int s3 = bfOut.yPlane[48 * fw + 91];
+            assert(s1 >= s0 + 5);
+            assert(s2 >= s1 + 5);
+            assert(s3 >= s2 + 5);
+            assert(s3 - s0 >= 18);
+        }
+
+        // 14. High-resolution 640x480 burst automatically pre-downsamples 2x2 to 320x240,
+        // preserves sharp facial contrast and chroma, and returns exact compact dimensions.
+        {
+            constexpr int hw = 640, hh = 480;
+            constexpr int hUvW = hw / 2, hUvH = hh / 2;
+            std::vector<uint8_t> hy(static_cast<size_t>(hw) * hh, 8);
+            std::vector<uint8_t> hu(static_cast<size_t>(hUvW) * hUvH, 120);
+            std::vector<uint8_t> hv(static_cast<size_t>(hUvW) * hUvH, 138);
+            // Draw face (Y=26) and dark eyes (Y=10) at 640x480 coordinates
+            for (int r = 140; r < 340; ++r) {
+                for (int c = 220; c < 420; ++c) {
+                    const bool leftEye = (r >= 200 && r <= 220 && c >= 260 && c <= 290);
+                    const bool rightEye = (r >= 200 && r <= 220 && c >= 350 && c <= 380);
+                    hy[static_cast<size_t>(r) * hw + c] = (leftEye || rightEye) ? 10 : 26;
+                }
+            }
+            YuvFrameView hiView{hy.data(), hy.size(), hu.data(), hu.size(), hv.data(), hv.size(), hw, hUvW, 1};
+            YuvFrameView hiBurst[2] = {hiView, hiView};
+            const auto hiOut = fuseAndRestoreDarkBurst(hiBurst, 2, hw, hh);
+            assert(hiOut.width == 320 && hiOut.height == 240);
+            assert(hiOut.uvWidth == 160 && hiOut.uvHeight == 120);
+            assert(hiOut.yPlane.size() == 320u * 240u);
+            assert(hiOut.uPlane.size() == 160u * 120u);
+            assert(hiOut.vPlane.size() == 160u * 120u);
+            assert(hiOut.alignedFrames == 2 && hiOut.droppedFrames == 0);
+            // At 320x240, left eye is at (130..145, 100..110), cheek at (160, 135), bg at (20, 20)
+            const int dsBg = hiOut.yPlane[20 * 320 + 20];
+            const int dsEye = hiOut.yPlane[105 * 320 + 137];
+            const int dsCheek = hiOut.yPlane[135 * 320 + 160];
+            assert(dsCheek > dsBg + 120);
+            assert(dsCheek > dsEye + 100);
+            // Feeds directly into preprocessYuvToRotatedBgr using compact output dims
+            const auto hiBgr = preprocessYuvToRotatedBgr(
+                hiOut.yPlane.data(), hiOut.yPlane.size(),
+                hiOut.uPlane.data(), hiOut.uPlane.size(),
+                hiOut.vPlane.data(), hiOut.vPlane.size(),
+                hiOut.width, hiOut.height, hiOut.width, hiOut.uvWidth, 1,
+                270, 256, false, false
+            );
+            assert(!hiBgr.bgr.empty());
+        }
+
+        // 15. Low-noise 320x240 small face (3-4px tall eyes, clean sensor):
+        // must route to lightweight 3x3 denoise and preserve sharp eye-socket vs cheek contrast.
+        {
+            constexpr int sw = 320, sh = 240;
+            constexpr int sUvW = sw / 2, sUvH = sh / 2;
+            std::vector<uint8_t> sy(static_cast<size_t>(sw) * sh, 6);
+            std::vector<uint8_t> su(static_cast<size_t>(sUvW) * sUvH, 128);
+            std::vector<uint8_t> sv(static_cast<size_t>(sUvW) * sUvH, 128);
+            // Small ~52x60 face centered at (160, 120) with 4px-tall eye sockets (Y=12) on cheek (Y=26)
+            for (int r = 90; r < 150; ++r) {
+                for (int c = 134; c < 186; ++c) {
+                    const bool leftEye = (r >= 108 && r < 112 && c >= 144 && c < 152);
+                    const bool rightEye = (r >= 108 && r < 112 && c >= 168 && c < 176);
+                    sy[static_cast<size_t>(r) * sw + c] = (leftEye || rightEye) ? 12 : 26;
+                }
+            }
+            YuvFrameView smView{sy.data(), sy.size(), su.data(), su.size(), sv.data(), sv.size(), sw, sUvW, 1};
+            const auto smOut = fuseAndRestoreDarkBurst(&smView, 1, sw, sh);
+            assert(smOut.width == sw && smOut.height == sh);
+            // Under 7x7 two-pass (13x13 footprint), a 4px eye would be nearly obliterated;
+            // under 3x3 two-pass (5x5 footprint), eye center stays deeply darker than cheek.
+            const int eyeCenter = smOut.yPlane[110 * sw + 148];
+            const int cheek = smOut.yPlane[125 * sw + 160];
+            assert(cheek - eyeCenter > 100);
+        }
+
+        // 16. 1280x720 multi-pass 2x2 downsampling (to 320x180) + non-dark room guard:
+        // a non-dark room (median >= 45) with textured midtones must keep full [0, 1020] range
+        // instead of clamping highlights down to shadowEnd = 719.
+        {
+            constexpr int w720 = 1280, h720 = 720;
+            constexpr int uvW720 = w720 / 2, uvH720 = h720 / 2;
+            std::vector<uint8_t> y720(static_cast<size_t>(w720) * h720, 12);
+            std::vector<uint8_t> u720(static_cast<size_t>(uvW720) * uvH720, 128);
+            std::vector<uint8_t> v720(static_cast<size_t>(uvW720) * uvH720, 128);
+            for (int r = 200; r < 520; ++r) {
+                for (int c = 440; c < 840; ++c) {
+                    y720[static_cast<size_t>(r) * w720 + c] = 32;
+                }
+            }
+            YuvFrameView view720{y720.data(), y720.size(), u720.data(), u720.size(), v720.data(), v720.size(), w720, uvW720, 1};
+            const auto out720 = fuseAndRestoreDarkBurst(&view720, 1, w720, h720);
+            assert(out720.width == 320 && out720.height == 180);
+            assert(out720.uvWidth == 160 && out720.uvHeight == 90);
+            assert(out720.yPlane[90 * 320 + 160] > out720.yPlane[10 * 320 + 10] + 120);
+
+            // Non-dark room (median ~65) containing both textured midtones (110..150) and bright window (195..230)
+            auto brightRoom = flatScene(65);
+            for (int row = 0; row < 48; ++row) {
+                for (int col = 0; col < 64; ++col) {
+                    brightRoom.y[static_cast<size_t>(row) * fyStride + col] = static_cast<uint8_t>(110 + (col / 16) * 12);
+                }
+            }
+            for (int row = 48; row < 96; ++row) {
+                for (int col = 64; col < 128; ++col) {
+                    brightRoom.y[static_cast<size_t>(row) * fyStride + col] = (col < 96) ? 195 : 230;
+                }
+            }
+            const auto brView = viewOf(brightRoom);
+            const auto brOut = fuseAndRestoreDarkBurst(&brView, 1, fw, fh);
+            const int hi195 = brOut.yPlane[72 * fw + 80];
+            const int hi230 = brOut.yPlane[72 * fw + 112];
+            assert(hi230 - hi195 >= 35);
+        }
     }
 }
+
 

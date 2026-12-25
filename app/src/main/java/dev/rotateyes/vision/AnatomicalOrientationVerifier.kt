@@ -49,9 +49,6 @@ interface AnatomicalOrientationVerifier : Closeable {
         clockwise: Boolean
     ): BlazeFaceDetection? = null
 
-    fun scoreBlazeFace(bgr: ByteArray, width: Int, height: Int): Float =
-        detectBlazeFace(bgr, width, height).score
-
     /**
      * Crops a 1.45x padded square around [faceBox] (capturing forehead, hair, ears, and chin),
      * runs 478-pt FaceMesh, and verifies anatomical top-to-bottom polarity (including partial faces).

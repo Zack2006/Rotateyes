@@ -42,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -83,6 +84,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +104,8 @@ import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+private val IconDecodeDispatcher = Dispatchers.IO.limitedParallelism(3)
+
 /** Independent per-app overrides. Foldables maintain a separate choice for each display. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -116,7 +120,7 @@ fun AppRulesScreen(
     onRequestOverlay: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
-    val context = LocalContext.current
+    val appContext = LocalContext.current.applicationContext
     val settings by container.settings.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val ruleTrace by container.ruleTrace.collectAsStateWithLifecycle()
@@ -135,6 +139,7 @@ fun AppRulesScreen(
     var onlyConfigured by rememberSaveable { mutableStateOf(false) }
     var editingPackage by rememberSaveable { mutableStateOf<String?>(null) }
     var editingLabel by rememberSaveable { mutableStateOf("") }
+    var editingLaunchable by rememberSaveable { mutableStateOf(true) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     val iconCache = catalog.icons
 
@@ -325,6 +330,7 @@ fun AppRulesScreen(
                         onClick = {
                             editingPackage = app.packageName
                             editingLabel = app.label
+                            editingLaunchable = app.launchable
                         }
                     )
                 }
@@ -345,7 +351,7 @@ fun AppRulesScreen(
                 TextButton(onClick = {
                     confirmClear = false
                     container.clearAllPerAppRulesAndApply {
-                        Toast.makeText(context, "已清空应用规则", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appContext, "已清空应用规则", Toast.LENGTH_SHORT).show()
                     }
                 }) {
                     Text("全部清空", color = MaterialTheme.colorScheme.error)
@@ -355,7 +361,7 @@ fun AppRulesScreen(
     }
 
     editingPackage?.let { packageName ->
-        val targetApp = RuleApp(packageName, editingLabel)
+        val targetApp = RuleApp(packageName, editingLabel, launchable = editingLaunchable)
         AppRulePickerDialog(
             app = targetApp,
             initialRules = rules[packageName] ?: AppScreenRules(),
@@ -378,7 +384,7 @@ fun AppRulesScreen(
                         } else {
                             "已删除规则"
                         }
-                        Toast.makeText(context, "${targetApp.label}  $message", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appContext, "${targetApp.label}  $message", Toast.LENGTH_SHORT).show()
                     }
                 )
             },
@@ -432,17 +438,17 @@ private fun AppRuleRow(
     summary: String?,
     onClick: () -> Unit
 ) {
-    // Decode only visible rows; scrolling back reuses the shared container-level icon cache.
-    val context = LocalContext.current
+    // Decode only visible rows with bounded parallelism; scrolling back reuses the shared cache.
+    val appContext = LocalContext.current.applicationContext
     val iconKey = remember(app.packageName, iconPx) { "${app.packageName}:$iconPx" }
     var icon by remember(iconKey, iconCache) {
         mutableStateOf(if (app.launchable) iconCache.get(iconKey) else null)
     }
     LaunchedEffect(app.packageName, iconPx, iconCache) {
         if (!app.launchable || icon != null) return@LaunchedEffect
-        val loaded = withContext(Dispatchers.IO) {
+        val loaded = withContext(IconDecodeDispatcher) {
             runCatching {
-                val drawable = context.packageManager.getApplicationIcon(app.packageName)
+                val drawable = appContext.packageManager.getApplicationIcon(app.packageName)
                 drawableToSmallBitmap(drawable, iconPx)?.asImageBitmap()
             }.getOrNull()
         }
@@ -483,6 +489,21 @@ private fun AppRuleRow(
                             .size(38.dp)
                             .clip(RoundedCornerShape(10.dp))
                     )
+                } else if (!app.launchable) {
+                    Surface(
+                        modifier = Modifier.size(38.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                 } else {
                     Surface(
                         modifier = Modifier.size(38.dp),
@@ -581,13 +602,25 @@ private fun AppRulePickerDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(
-                app.label,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    app.label,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!app.launchable) {
+                    Text(
+                        text = app.packageName,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         },
         text = {
             // Keep the save action visible while the entire editor scrolls on short displays.

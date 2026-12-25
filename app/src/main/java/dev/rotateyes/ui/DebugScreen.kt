@@ -81,15 +81,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.BuildConfig
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.model.AnatomyLandmarks
+import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.OrientationScoreCard
+import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.rotation.SystemRotationSnapshot
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -121,8 +124,16 @@ fun DebugDiagnosticScreen(
     val configuration = LocalConfiguration.current
 
     var diagRefreshTick by remember { mutableIntStateOf(0) }
+    var pendingDiagRefreshJob by remember { mutableStateOf<Job?>(null) }
+    val scheduleDiagRefresh: (Long) -> Unit = { waitMs ->
+        pendingDiagRefreshJob?.cancel()
+        pendingDiagRefreshJob = scope.launch {
+            delay(waitMs)
+            diagRefreshTick++
+        }
+    }
 
-    val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, Triple(lastReport?.timestampMs, configuration, diagRefreshTick))
+    val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, configuration to diagRefreshTick)
     val displayGeo = remember(configuration, currentOrientation, lastReport?.timestampMs, diagRefreshTick) {
         container.currentDisplayGeometry()
     }
@@ -130,6 +141,7 @@ fun DebugDiagnosticScreen(
         container.currentDeviceFormFactor(displayGeo)
     }
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
+    val isTablet = formFactor == DeviceFormFactor.TABLET
     val isTrackingCameraAvailability = remember(state, diagRefreshTick) {
         container.cameraAvailabilityTracker.isTrackingAvailability
     }
@@ -332,13 +344,24 @@ fun DebugDiagnosticScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         SectionSubheader("自启与权限")
                         val overlayGranted = permissions.overlayGranted
+                        val hasActiveAppRules = settings.perAppRules.values.any { rules ->
+                            if (isFoldable) rules.outer != AppRotationRule.DEFAULT || rules.inner != AppRotationRule.DEFAULT
+                            else if (isTablet) rules.inner != AppRotationRule.DEFAULT
+                            else rules.outer != AppRotationRule.DEFAULT
+                        }
+                        val overlayNeeded = (!isTablet && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) ||
+                            hasActiveAppRules
                         MetricLine(
                             label = "悬浮窗权限",
-                            value = if (overlayGranted) "已允许（固定方向强锁可用）" else "未允许（锁死方向的应用将无法强锁）",
-                            valueColor = if (overlayGranted) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.error
+                            value = when {
+                                overlayGranted -> "已允许（应用规则强控可用）"
+                                overlayNeeded -> "未允许（应用规则与强锁模式需要此权限）"
+                                else -> "未允许（当前原生通道无需此权限）"
+                            },
+                            valueColor = when {
+                                overlayGranted -> MaterialTheme.colorScheme.onSurface
+                                overlayNeeded -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
                         if (hyperOsPopup != null) {
@@ -368,17 +391,11 @@ fun DebugDiagnosticScreen(
                             currentOrientation = displayGeo.currentOrientation,
                             onSelectOrientation = { target ->
                                 container.applyDiagnosticOrientation(target)
-                                scope.launch {
-                                    delay(350L)
-                                    diagRefreshTick++
-                                }
+                                scheduleDiagRefresh(350L)
                             },
                             onYield = {
                                 container.yieldDiagnosticRotation()
-                                scope.launch {
-                                    delay(250L)
-                                    diagRefreshTick++
-                                }
+                                scheduleDiagRefresh(250L)
                             }
                         )
                     }
@@ -732,31 +749,34 @@ fun DebugDiagnosticScreen(
                             SectionSubheader("推理与画面")
                             MetricLine("本帧推理耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
                             MetricLine("画面平均亮度 (Y)", "${"%.1f".format(Locale.US, report.meanLuma)} / 255")
-                            MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
-                            val darkRescueLabel = when {
-                                !report.usedDarkRescue && !settings.darkRescueEnabled -> "已关闭"
-                                !report.usedDarkRescue -> "未触发"
-                                !report.darkBurstAttempted -> if (report.darkRescueFrames > 0) "单帧增强" else "单帧增强未完成"
-                                else -> buildString {
-                                    if (report.darkRescueFrames == 0) {
-                                        append("尝试补拍，未取得可用帧")
-                                    } else {
-                                        append(if (report.darkRescueFrames > 1) "多帧融合（" else "补拍（")
-                                        append(report.darkRescueFrames)
-                                        append(" 帧）")
-                                    }
-                                    report.darkRescueExposureMs?.let {
-                                        append(" · 最长曝光 ")
-                                        append("%.1f".format(Locale.US, it))
-                                        append("ms")
-                                    }
-                                    report.darkRescueIso?.let {
-                                        append(" · 最高 ISO ")
-                                        append(it)
+                            val darkEnhancementLabel = when {
+                                report.usedDarkRescue -> when {
+                                    !report.darkBurstAttempted ->
+                                        if (report.darkRescueFrames > 0) "深度兜底 · 单帧增强" else "深度兜底 · 单帧未完成"
+                                    else -> buildString {
+                                        if (report.darkRescueFrames == 0) {
+                                            append("深度兜底 · 补拍未取得可用帧")
+                                        } else {
+                                            append(if (report.darkRescueFrames > 1) "深度兜底 · 多帧融合（" else "深度兜底 · 补拍（")
+                                            append(report.darkRescueFrames)
+                                            append(" 帧）")
+                                        }
+                                        report.darkRescueExposureMs?.let {
+                                            append(" · 最长曝光 ")
+                                            append("%.1f".format(Locale.US, it))
+                                            append("ms")
+                                        }
+                                        report.darkRescueIso?.let {
+                                            append(" · 最高 ISO ")
+                                            append(it)
+                                        }
                                     }
                                 }
+                                report.usedLowLightBoost -> "轻量提亮已触发"
+                                report.outcome is ProbeOutcome.FaceMatched -> "未触发（常规已命中）"
+                                else -> "未触发 / 未启用"
                             }
-                            MetricLine("暗光深度兜底", darkRescueLabel)
+                            MetricLine("暗光识别增强", darkEnhancementLabel)
                             MetricLine(
                                 "半脸/边缘局部补全",
                                 if (report.usedPartialFaceExpansion) "已启用（Pass 3 镜像补全）" else "未触发（常规直出）"

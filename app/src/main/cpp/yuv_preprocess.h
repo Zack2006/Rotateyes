@@ -84,14 +84,19 @@ struct FusedYuvFrame {
 
 /**
  * Multi-frame (N = 1..8) low-light restoration kernel in compact YUV_420_888 space:
- * 1. Picks the best-exposed reference frame and computes physical rawMeanLuma.
- * 2. Registers translations using exposure-normalized block comparisons, rejects
+ * 1. Pre-downsamples high-resolution inputs (max(width, height) > 384) via 2x2 box
+ *    passes until the long edge is <= 384 (keeping min edge >= 32), returning compact
+ *    output dimensions and scrubbing all temporary buffers.
+ * 2. Picks the best-exposed reference frame and computes physical rawMeanLuma.
+ * 3. Registers translations using exposure-normalized block comparisons, rejects
  *    shake on original pixels and accumulates motion-gated 10-bit Y by row.
- * 3. Denoises Y with two sliding box passes sharing a row ring. Uses 7x7
- *    in deep shadow, 5x5 with temporal support, and a finer kernel for
- *    clean screen-lit detail. Smooths chroma separately.
- * 4. Stretches shadow contrast with a noise floor, preserves lit midtones
- *    and applies restrained 4x4 tiled CLAHE only in bimodal backlight.
+ * 4. Estimates residual 8-bit luma noise sigma via trimmed 2x2 diagonal residuals
+ *    and selects a 3x3 (clean/low-noise), 5x5 (medium noise or >=3 aligned frames),
+ *    or 7x7 (1-2 frames with heavy shot noise) two-pass box filter. Smooths chroma.
+ * 5. Applies pure linear shadow mapping when span <= 96*4, smoothly transitions to a
+ *    concave-upward rational curve when lit midtones/bright-screen faces widen the
+ *    span, compresses highlights smoothly into [236, 250], and applies restrained
+ *    4x4 tiled CLAHE only in bimodal backlight.
  *
  * Temporary pixel buffers and tone tables are scrubbed. The caller owns the
  * input and returned planes and is responsible for clearing them after use.

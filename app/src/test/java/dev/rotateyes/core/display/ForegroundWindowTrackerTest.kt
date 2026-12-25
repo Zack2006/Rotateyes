@@ -22,7 +22,7 @@ class ForegroundWindowTrackerTest {
     private val own = "dev.rotateyes.debug"
     private val main = "dev.rotateyes.ui.MainActivity"
     private val activityChanges = mutableListOf<Pair<String, String>>()
-    private val tracker = ForegroundWindowTracker(own, main, onActivityChanged = { pkg, cls ->
+    private val tracker = ForegroundWindowTracker(own, onActivityChanged = { pkg, cls ->
         activityChanges += pkg to cls
     })
     private val rules = mapOf(game to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))
@@ -269,7 +269,7 @@ class ForegroundWindowTrackerTest {
 
     @Test
     fun obfuscatedOverlayViewClassNameNeverDisplacesConfiguredGame() {
-        val minifiedTracker = ForegroundWindowTracker(own, main, overlayViewClass = "p0.a")
+        val minifiedTracker = ForegroundWindowTracker(own, overlayViewClass = "p0.a")
         assertEquals(
             WindowCategory.NORMAL_APP,
             minifiedTracker.accept(WindowSignal.STATE, 100L, 10, game, "GameActivity", setOf(home), rules) { "" }

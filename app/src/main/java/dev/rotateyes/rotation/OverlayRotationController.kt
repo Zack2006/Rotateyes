@@ -33,6 +33,11 @@ class OverlayRotationController(
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var lastAttachedAtMs = 0L
+    private var lastReassertAtMs = 0L
+    private var lastReassertTarget: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var cachedWindowContextDisplayId: Int = android.view.Display.INVALID_DISPLAY
+    private var cachedWindowContext: Context? = null
+    private var cachedWindowManager: WindowManager? = null
 
     private class OrientationOverlayView(context: Context) : View(context)
 
@@ -40,10 +45,12 @@ class OverlayRotationController(
         internal val OVERLAY_VIEW_CLASS_NAME: String = OrientationOverlayView::class.java.name
         private const val PENDING_ATTACH_GRACE_MS = 80L
         private const val REASSERT_ANIMATION_GRACE_MS = 450L
+        private const val FORCE_SYSTEM_CONTROL_REASSERT_COOLDOWN_MS = 1_500L
     }
 
     internal fun resetPulseForNewWindow() {
         systemSettingsFallback.resetPulseForNewWindow()
+        runOnMain { resetReassertCooldownOnMain() }
     }
 
     override fun hasPermission(): Boolean = Settings.canDrawOverlays(context)
@@ -54,9 +61,26 @@ class OverlayRotationController(
         }
     }
 
-    private fun shouldBridgeToSystemSettings(geometry: DisplayGeometry): Boolean {
-        return (geometry.isLargeScreen || geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) &&
-            systemSettingsFallback.hasPermission()
+    /**
+     * Single source of truth deciding whether [OverlayRotationController] mounts a 1x1 overlay
+     * window for [target] on [geometry]. Shared by [applyTarget], [reapplyOrientation],
+     * [needsReassert], and [activeBackendLabel] so large-screen (>=600dp) behavior never drifts.
+     */
+    private fun shouldUseOverlay(
+        geometry: DisplayGeometry,
+        target: ScreenOrientation,
+        forceFixed: Boolean,
+        canWrite: Boolean
+    ): Boolean {
+        if (!hasPermission()) return false
+        if (forceFixed) return true
+        if (geometry.isLargeScreen) return false
+        if (canWrite && (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED ||
+                target == ScreenOrientation.PORTRAIT)
+        ) {
+            return false
+        }
+        return true
     }
 
     private fun isAttachedOrPending(view: View?): Boolean {
@@ -67,12 +91,10 @@ class OverlayRotationController(
 
     override fun needsReassert(desiredOrientation: ScreenOrientation): Boolean {
         val geometry = displayGeometryReader.read()
-        if (shouldBridgeToSystemSettings(geometry) ||
-            (desiredOrientation == ScreenOrientation.PORTRAIT && systemSettingsFallback.hasPermission())
-        ) {
-            return systemSettingsFallback.needsReassert(desiredOrientation)
+        val canWrite = systemSettingsFallback.hasPermission()
+        if (!shouldUseOverlay(geometry, desiredOrientation, forceFixed = false, canWrite = canWrite)) {
+            return if (canWrite) systemSettingsFallback.needsReassert(desiredOrientation) else false
         }
-        if (!hasPermission()) return false
         val expectedActivityOrient = geometry.toActivityOrientation(desiredOrientation)
         return !isAttachedOrPending(overlayView) || layoutParams?.screenOrientation != expectedActivityOrient ||
             (systemSettingsFallback.holdsSnapshot && systemSettingsFallback.needsReassert(desiredOrientation))
@@ -94,10 +116,7 @@ class OverlayRotationController(
     private fun applyTarget(orientation: ScreenOrientation, forceFixed: Boolean) {
         val geometry = displayGeometryReader.read()
         val canWrite = systemSettingsFallback.hasPermission()
-        val useOverlay = hasPermission() &&
-            (forceFixed || (!geometry.isLargeScreen &&
-                (geometry.foldProfile != DisplayFoldProfile.INNER_UNFOLDED || !canWrite) &&
-                (orientation != ScreenOrientation.PORTRAIT || !canWrite)))
+        val useOverlay = shouldUseOverlay(geometry, orientation, forceFixed, canWrite)
         if (canWrite) {
             if (forceFixed) {
                 systemSettingsFallback.applyForceFixedOrientation(orientation)
@@ -115,25 +134,45 @@ class OverlayRotationController(
         }
     }
 
-    private fun showOverlay(target: Int, reassert: Boolean = false) = runOnMain {
+    private fun showOverlay(
+        target: Int,
+        reassert: Boolean = false,
+        reassertCooldownMs: Long = REASSERT_ANIMATION_GRACE_MS
+    ) = runOnMain {
         val view = overlayView
         val params = layoutParams
         val wm = activeWindowManager
-        // Give a freshly attached overlay >= 450 ms to finish the Android rotation animation
-        // before tearing down its window token (which momentarily hands control back to the game).
-        val recentlyAttached = (android.os.SystemClock.elapsedRealtime() - lastAttachedAtMs) < REASSERT_ANIMATION_GRACE_MS
-        if (view == null || params == null || wm == null || !isAttachedOrPending(view) ||
-            (reassert && params.screenOrientation == target && !recentlyAttached)
-        ) {
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (view == null || params == null || wm == null || !isAttachedOrPending(view)) {
             removeOverlayOnMain()
             attachOverlayOnMain(target)
-        } else if (params.screenOrientation != target) {
+            return@runOnMain
+        }
+        if (params.screenOrientation != target) {
+            resetReassertCooldownOnMain()
             runCatching {
                 params.screenOrientation = target
                 wm.updateViewLayout(view, params)
-                lastAttachedAtMs = android.os.SystemClock.elapsedRealtime()
+                lastAttachedAtMs = nowMs
                 lastOverlayStatus = "悬浮窗已更新(ori=$target)"
             }.onFailure {
+                invalidateWindowContextCacheOnMain()
+                removeOverlayOnMain()
+                attachOverlayOnMain(target)
+            }
+            return@runOnMain
+        }
+        if (reassert) {
+            // Give a freshly attached overlay >= 450 ms to finish the Android rotation animation,
+            // and enforce caller-requested backoff (e.g. 1500 ms for ForceSystemControl) so a
+            // hard-locked app never triggers rapid removeViewImmediate + addView flickering.
+            val minWaitMs = maxOf(REASSERT_ANIMATION_GRACE_MS, reassertCooldownMs)
+            val recentlyAttached = (nowMs - lastAttachedAtMs) < minWaitMs
+            val recentlyReassertedSameTarget = lastReassertTarget == target &&
+                (nowMs - lastReassertAtMs) < reassertCooldownMs
+            if (!recentlyAttached && !recentlyReassertedSameTarget) {
+                lastReassertAtMs = nowMs
+                lastReassertTarget = target
                 removeOverlayOnMain()
                 attachOverlayOnMain(target)
             }
@@ -149,13 +188,10 @@ class OverlayRotationController(
         if (canWrite) {
             systemSettingsFallback.reapplyOrientation(actualCurrentOrientation, desiredOrientation)
         }
-        if (!hasPermission() || geometry.isLargeScreen ||
-            (canWrite && (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED ||
-                desiredOrientation == ScreenOrientation.PORTRAIT))
-        ) {
-            removeOverlayOnly()
-        } else {
+        if (shouldUseOverlay(geometry, desiredOrientation, forceFixed = false, canWrite = canWrite)) {
             showOverlay(geometry.toActivityOrientation(desiredOrientation))
+        } else {
+            removeOverlayOnly()
         }
     }
 
@@ -239,7 +275,11 @@ class OverlayRotationController(
             )
             val reassert = live.accelerometerRotation == 0 &&
                 geometry.currentOrientation != ScreenOrientation.fromSurfaceRotation(live.userRotation ?: 0)
-            showOverlay(target, reassert = reassert)
+            showOverlay(
+                target = target,
+                reassert = reassert,
+                reassertCooldownMs = FORCE_SYSTEM_CONTROL_REASSERT_COOLDOWN_MS
+            )
         } else {
             removeOverlayOnly()
         }
@@ -260,28 +300,56 @@ class OverlayRotationController(
     }
 
     override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
-        removeOverlayOnly()
+        runOnMain {
+            removeOverlayOnMain()
+            invalidateWindowContextCacheOnMain()
+            resetReassertCooldownOnMain()
+        }
         systemSettingsFallback.onFoldProfileChanged(newProfile)
     }
 
     override fun yieldToSystem() {
-        removeOverlayOnly()
+        runOnMain {
+            removeOverlayOnMain()
+            resetReassertCooldownOnMain()
+        }
         // Withdrawing the view on lock does not end the underlying system lock.
         // Only the snapshot owner knows whether there is anything left to restore.
         systemSettingsFallback.yieldToSystem()
     }
 
-    override fun release() = yieldToSystem()
+    override fun release() {
+        runOnMain {
+            removeOverlayOnMain()
+            invalidateWindowContextCacheOnMain()
+            resetReassertCooldownOnMain()
+        }
+        systemSettingsFallback.release()
+    }
 
     override fun activeBackendLabel(): String {
         val geometry = displayGeometryReader.read()
+        val canWrite = systemSettingsFallback.hasPermission()
+        val usesOverlay = shouldUseOverlay(
+            geometry = geometry,
+            target = ScreenOrientation.LANDSCAPE,
+            forceFixed = false,
+            canWrite = canWrite
+        )
         return when {
-            shouldBridgeToSystemSettings(geometry) ->
-                "大屏自动桥接 USER_ROTATION（绕过 ≥600dp 悬浮窗屏蔽）"
-            geometry.isLargeScreen || geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED ->
-                "透明悬浮窗（大屏建议同时授 WRITE_SETTINGS 避免系统忽略）"
-            else ->
+            usesOverlay -> if (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) {
+                "透明悬浮窗（内屏建议同时授 WRITE_SETTINGS 避免系统忽略）"
+            } else {
                 "1×1 透明悬浮窗（强力模式）"
+            }
+            canWrite && (geometry.isLargeScreen || geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) ->
+                "大屏自动桥接 USER_ROTATION（绕过 ≥600dp 悬浮窗屏蔽）"
+            geometry.isLargeScreen ->
+                "大屏需授 WRITE_SETTINGS（≥600dp 系统屏蔽全局悬浮窗方向）"
+            canWrite ->
+                "系统 USER_ROTATION（缺少悬浮窗权限，已回退系统通道）"
+            else ->
+                "缺少悬浮窗与修改系统设置权限"
         }
     }
 
@@ -311,7 +379,8 @@ class OverlayRotationController(
         }
 
     private fun attachOverlayOnMain(targetActivityOrientation: Int) {
-        val (windowContext, manager) = resolveDisplayWindowManager()
+        val usedCached = cachedWindowContext != null
+        val (windowContext, manager) = resolveDisplayWindowManager(forceRebuild = false)
         fun attach(owner: Context, wm: WindowManager) {
             val params = buildOverlayParams(targetActivityOrientation)
             val view = OrientationOverlayView(owner).apply {
@@ -327,10 +396,23 @@ class OverlayRotationController(
         }
         try {
             attach(windowContext, manager)
+            return
         } catch (first: RuntimeException) {
+            invalidateWindowContextCacheOnMain()
+            var lastAttemptedCtx = windowContext
+            if (usedCached) {
+                val (rebuiltCtx, rebuiltWm) = resolveDisplayWindowManager(forceRebuild = true)
+                lastAttemptedCtx = rebuiltCtx
+                try {
+                    attach(rebuiltCtx, rebuiltWm)
+                    return
+                } catch (_: RuntimeException) {
+                    invalidateWindowContextCacheOnMain()
+                }
+            }
             // A failing default WindowManager cannot be its own fallback.
             try {
-                if (windowContext === context) throw first
+                if (lastAttemptedCtx === context) throw first
                 attach(context, context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
             } catch (failure: RuntimeException) {
                 lastOverlayStatus = "悬浮窗挂载失败 (${failure.javaClass.simpleName})"
@@ -339,25 +421,48 @@ class OverlayRotationController(
         }
     }
 
-    private fun resolveDisplayWindowManager(): Pair<Context, WindowManager> {
+    private fun resolveDisplayWindowManager(forceRebuild: Boolean = false): Pair<Context, WindowManager> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val display = displayGeometryReader.defaultDisplay()
             if (display != null) {
+                val displayId = display.displayId
+                val cachedCtx = cachedWindowContext
+                val cachedWm = cachedWindowManager
+                if (!forceRebuild && cachedCtx != null && cachedWm != null &&
+                    cachedWindowContextDisplayId == displayId
+                ) {
+                    return cachedCtx to cachedWm
+                }
                 val winCtx = runCatching {
                     context.createDisplayContext(display).createWindowContext(
                         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null
                     )
                 }.getOrNull()
-                if (winCtx != null) {
-                    val wm = winCtx.getSystemService(WindowManager::class.java)
-                    if (wm != null) {
-                        return winCtx to wm
-                    }
+                val wm = winCtx?.getSystemService(WindowManager::class.java)
+                if (winCtx != null && wm != null) {
+                    cachedWindowContextDisplayId = displayId
+                    cachedWindowContext = winCtx
+                    cachedWindowManager = wm
+                    return winCtx to wm
                 }
+                invalidateWindowContextCacheOnMain()
+            } else {
+                invalidateWindowContextCacheOnMain()
             }
         }
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return context to wm
+    }
+
+    private fun invalidateWindowContextCacheOnMain() {
+        cachedWindowContextDisplayId = android.view.Display.INVALID_DISPLAY
+        cachedWindowContext = null
+        cachedWindowManager = null
+    }
+
+    private fun resetReassertCooldownOnMain() {
+        lastReassertAtMs = 0L
+        lastReassertTarget = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
     private fun removeOverlayOnly() {

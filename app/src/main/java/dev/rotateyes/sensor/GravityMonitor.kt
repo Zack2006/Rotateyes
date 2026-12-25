@@ -100,15 +100,10 @@ class GravityMonitor(
     private var hasQuat = false
     private var lastQuatWallMs = 0L
 
-    private var lastGyroX = 0f
-    private var lastGyroY = 0f
-    private var lastGyroZ = 0f
+    private val gyroWindow = GyroWindowIntegrator()
     @Volatile
     private var hasGyro = false
     private var lastGyroWallMs = 0L
-    private var gyroSeq = 0L
-    private var lastConsumedGyroSeq = 0L
-    private var gyroReuseCount = 0
 
     private var lastAccelMs = 0L
     private var lastFeedMs = 0L
@@ -128,12 +123,7 @@ class GravityMonitor(
         hasFilterInit = false
         hasQuat = false
         hasGyro = false
-        lastGyroX = 0f
-        lastGyroY = 0f
-        lastGyroZ = 0f
-        gyroSeq = 0L
-        lastConsumedGyroSeq = 0L
-        gyroReuseCount = 0
+        gyroWindow.resetAll()
         lastAccelMs = 0L
         gravityClock.reset()
         quatClock.reset()
@@ -171,9 +161,7 @@ class GravityMonitor(
         hasRotationSensorRegistered = false
         hasQuat = false
         hasGyro = false
-        gyroSeq = 0L
-        lastConsumedGyroSeq = 0L
-        gyroReuseCount = 0
+        gyroWindow.resetAll()
         lastAccelMs = 0L
         gravityClock.reset()
         quatClock.reset()
@@ -311,12 +299,14 @@ class GravityMonitor(
             }
             Sensor.TYPE_GYROSCOPE -> {
                 if (!gyroClock.advance(event.timestamp, wallNowMs)) return
-                lastGyroX = event.values[0]
-                lastGyroY = event.values[1]
-                lastGyroZ = event.values[2]
+                gyroWindow.onGyroSample(
+                    timestampNs = event.timestamp,
+                    wallMs = wallNowMs,
+                    wx = event.values[0],
+                    wy = event.values[1],
+                    wz = event.values[2]
+                )
                 lastGyroWallMs = wallNowMs
-                gyroSeq++
-                gyroReuseCount = 0
                 hasGyro = true
                 return
             }
@@ -341,7 +331,10 @@ class GravityMonitor(
         }
 
         if (hasQuat && (wallNowMs - lastQuatWallMs) > QUAT_MAX_AGE_MS) hasQuat = false
-        if (hasGyro && (wallNowMs - lastGyroWallMs) > GYRO_MAX_AGE_MS) hasGyro = false
+        if (hasGyro && (wallNowMs - lastGyroWallMs) > GYRO_MAX_AGE_MS) {
+            hasGyro = false
+            gyroWindow.resetAll()
+        }
 
         val curOrient = currentOrientationProvider()
         CoordinateMapper.computeGravityOrientationInto(
@@ -365,23 +358,19 @@ class GravityMonitor(
             return
         }
 
+        val prevFeedMs = lastFeedMs
         lastFeedMs = sampleMs
 
-        // Never repeatedly integrate a stalled non-zero gyro sample across multiple ticks,
-        // while tolerating a single-tick delivery phase beat between 20 Hz gravity & gyro.
-        val freshGyro = if (hasGyro) {
-            if (gyroSeq != lastConsumedGyroSeq) {
-                lastConsumedGyroSeq = gyroSeq
-                gyroReuseCount = 0
-                true
-            } else if (gyroReuseCount < 1) {
-                gyroReuseCount++
-                true
-            } else {
-                false
-            }
+        // Consume the true hardware-timestamp gyro integral since the previous gravity tick.
+        // Dividing accumulated angle by gravityDtSec conserves total angular displacement across
+        // arbitrary gyro/gravity cadence ratios, while passing window peak components prevents
+        // 12.5 Hz (80ms) averaging from hiding crisp PitchNudge peaks. Empty windows feed 0
+        // (eliminating the old single-tick reuse that double-counted angular displacement).
+        val gravityDtSec = if (prevFeedMs != 0L) (sampleMs - prevFeedMs).coerceAtLeast(1L) / 1000f else 0f
+        if (hasGyro && gravityDtSec > 0f) {
+            gyroWindow.consume(gravityDtSec)
         } else {
-            false
+            gyroWindow.consume(0f)
         }
 
         val motionEvent = tracker.onRawSample(
@@ -394,11 +383,14 @@ class GravityMonitor(
             qz = lastQz,
             qw = lastQw,
             hasQuaternion = hasQuat,
-            gyroXRadPerSec = lastGyroX,
-            gyroYRadPerSec = lastGyroY,
-            gyroZRadPerSec = lastGyroZ,
-            hasGyroscope = freshGyro,
-            proposedOrientation = gravityScratch.proposedOrientation
+            gyroXRadPerSec = gyroWindow.outAvgX,
+            gyroYRadPerSec = gyroWindow.outAvgY,
+            gyroZRadPerSec = gyroWindow.outAvgZ,
+            hasGyroscope = hasGyro,
+            proposedOrientation = gravityScratch.proposedOrientation,
+            peakGyroXRadPerSec = gyroWindow.outPeakX,
+            peakGyroYRadPerSec = gyroWindow.outPeakY,
+            peakGyroZRadPerSec = gyroWindow.outPeakZ
         )
         if (motionEvent != null) {
             onMotionEvent(motionEvent)
@@ -426,6 +418,127 @@ class GravityMonitor(
 
         internal fun resolveSampleTimestampMs(eventTimestampNs: Long, wallFallbackMs: Long): Long =
             if (eventTimestampNs > 0L) eventTimestampNs / 1_000_000L else wallFallbackMs
+    }
+}
+
+/**
+ * Zero-allocation hardware-timestamp gyroscope window integrator.
+ *
+ * Accumulates real angular displacement (`sumAngle += w * dtSec`) and signed peak angular
+ * velocity components across all gyroscope events arriving between two gravity ticks, rejecting
+ * deep-sleep / pause gaps (`dtSec > MAX_GYRO_SAMPLE_DT_SEC`). On consumption, emits the
+ * equivalent average velocity (`sumAngle / gravityDtSec`) alongside the window's true peak
+ * components so total angular displacement is physically conserved without losing 80ms peaks.
+ */
+internal class GyroWindowIntegrator {
+    var sumAngleX: Float = 0f
+        private set
+    var sumAngleY: Float = 0f
+        private set
+    var sumAngleZ: Float = 0f
+        private set
+    var sumDtSec: Float = 0f
+        private set
+    var peakX: Float = 0f
+        private set
+    var peakY: Float = 0f
+        private set
+    var peakZ: Float = 0f
+        private set
+    var sampleCount: Int = 0
+        private set
+
+    var outAvgX: Float = 0f
+        private set
+    var outAvgY: Float = 0f
+        private set
+    var outAvgZ: Float = 0f
+        private set
+    var outPeakX: Float = 0f
+        private set
+    var outPeakY: Float = 0f
+        private set
+    var outPeakZ: Float = 0f
+        private set
+
+    private var lastSampleNs: Long = 0L
+    private var lastWallMs: Long = 0L
+    private var hasPrevious: Boolean = false
+
+    fun resetAll() {
+        resetWindow()
+        outAvgX = 0f
+        outAvgY = 0f
+        outAvgZ = 0f
+        outPeakX = 0f
+        outPeakY = 0f
+        outPeakZ = 0f
+        lastSampleNs = 0L
+        lastWallMs = 0L
+        hasPrevious = false
+    }
+
+    fun resetWindow() {
+        sumAngleX = 0f
+        sumAngleY = 0f
+        sumAngleZ = 0f
+        sumDtSec = 0f
+        peakX = 0f
+        peakY = 0f
+        peakZ = 0f
+        sampleCount = 0
+    }
+
+    fun onGyroSample(
+        timestampNs: Long,
+        wallMs: Long,
+        wx: Float,
+        wy: Float,
+        wz: Float
+    ) {
+        val dtSec = when {
+            lastSampleNs > 0L && timestampNs > 0L -> (timestampNs - lastSampleNs) * 1e-9f
+            hasPrevious -> (wallMs - lastWallMs).coerceAtLeast(1L) / 1000f
+            else -> 0f
+        }
+        lastSampleNs = if (timestampNs > 0L) timestampNs else 0L
+        lastWallMs = wallMs
+        hasPrevious = true
+        if (dtSec > 0f && dtSec <= MAX_GYRO_SAMPLE_DT_SEC) {
+            sumAngleX += wx * dtSec
+            sumAngleY += wy * dtSec
+            sumAngleZ += wz * dtSec
+            sumDtSec += dtSec
+            if (kotlin.math.abs(wx) > kotlin.math.abs(peakX)) peakX = wx
+            if (kotlin.math.abs(wy) > kotlin.math.abs(peakY)) peakY = wy
+            if (kotlin.math.abs(wz) > kotlin.math.abs(peakZ)) peakZ = wz
+            sampleCount++
+        }
+    }
+
+    fun consume(gravityDtSec: Float): Boolean {
+        if (sampleCount > 0 && sumDtSec > 0f && gravityDtSec > 0f) {
+            outAvgX = sumAngleX / gravityDtSec
+            outAvgY = sumAngleY / gravityDtSec
+            outAvgZ = sumAngleZ / gravityDtSec
+            outPeakX = peakX
+            outPeakY = peakY
+            outPeakZ = peakZ
+            resetWindow()
+            return true
+        }
+        outAvgX = 0f
+        outAvgY = 0f
+        outAvgZ = 0f
+        outPeakX = 0f
+        outPeakY = 0f
+        outPeakZ = 0f
+        resetWindow()
+        return false
+    }
+
+    companion object {
+        internal const val MAX_GYRO_SAMPLE_DT_SEC = 0.15f
     }
 }
 

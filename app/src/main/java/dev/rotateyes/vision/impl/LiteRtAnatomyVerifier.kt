@@ -57,11 +57,11 @@ class LiteRtAnatomyVerifier(
 
     internal enum class BlazeView { DIRECT, CLOCKWISE, COUNTERCLOCKWISE }
 
-    // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode and release on close().
+    // Keep ~960 KiB of direct pixel buffers out of the camera-free standalone rules mode and release on close().
     internal class FrameBuffers(private val size: Int) {
-        private val staging = FloatArray(size * size * 3)
+        internal val rowBuffer = FloatArray(size * 3)
         private val columns = IntArray(size)
-        private val bytes = ByteBuffer.allocateDirect(staging.size * 4).order(ByteOrder.nativeOrder())
+        private val bytes = ByteBuffer.allocateDirect(size * size * 3 * 4).order(ByteOrder.nativeOrder())
         private val floats: FloatBuffer = bytes.asFloatBuffer()
         private val inputs = arrayOf<Any>(bytes)
         private var dirty = false
@@ -69,7 +69,7 @@ class LiteRtAnatomyVerifier(
         fun stageBlaze(
             bgr: ByteArray, width: Int, height: Int, scale: Float, padX: Float, padY: Float,
             view: BlazeView = BlazeView.DIRECT
-        ): FloatArray {
+        ): FloatBuffer {
             val turned = view != BlazeView.DIRECT
             // Letterbox the view first. A quarter turn swaps the two byte strides, then
             // reverses one sampled axis. All mapping stays outside the inner pixel loop.
@@ -88,7 +88,7 @@ class LiteRtAnatomyVerifier(
             )
         }
 
-        fun stageMesh(bgr: ByteArray, width: Int, height: Int, step: Float, cropX: Float, cropY: Float) =
+        fun stageMesh(bgr: ByteArray, width: Int, height: Int, step: Float, cropX: Float, cropY: Float): FloatBuffer =
             stagePixels(bgr, width, height, UNIT_NORM_LUT, 0f,
                 sourceX = { floor(cropX + (it + 0.5f) * step).toInt() },
                 sourceY = { floor(cropY + (it + 0.5f) * step).toInt() }
@@ -98,51 +98,57 @@ class LiteRtAnatomyVerifier(
             bgr: ByteArray, width: Int, height: Int, lut: FloatArray, padding: Float,
             columnStride: Int = 3, rowStride: Int = width * 3,
             sourceX: (Int) -> Int, sourceY: (Int) -> Int
-        ): FloatArray {
+        ): FloatBuffer {
             // A partial conversion or interpreter failure still requires clearing this model.
             dirty = true
             for (dx in columns.indices) {
                 val sx = sourceX(dx)
                 columns[dx] = if (sx in 0 until width) sx * columnStride else -1
             }
-            val rowSize = size * 3
-            var previousY = -1
-            var outIdx = 0
-            val dst = staging
+            val dst = rowBuffer
+            floats.clear()
+            var previousY = Int.MIN_VALUE
+            var rowFilledWithPadding = false
             for (dy in 0 until size) {
                 val sy = sourceY(dy)
                 if (sy !in 0 until height) {
-                    dst.fill(padding, outIdx, outIdx + rowSize)
-                    outIdx += rowSize
-                } else if (sy == previousY) {
-                    // Upscaling a small face often samples the same source row several times.
-                    System.arraycopy(dst, outIdx - rowSize, dst, outIdx, rowSize)
-                    outIdx += rowSize
-                } else {
-                    val rowBase = sy * rowStride
-                    for (xOff in columns) {
-                        if (xOff >= 0) {
-                            val idx = rowBase + xOff
-                            // The native detector supplies packed BGR. Both LiteRT models consume RGB.
-                            dst[outIdx] = lut[bgr[idx + 2].toInt() and 0xFF]
-                            dst[outIdx + 1] = lut[bgr[idx + 1].toInt() and 0xFF]
-                            dst[outIdx + 2] = lut[bgr[idx].toInt() and 0xFF]
-                        } else {
-                            dst[outIdx] = padding
-                            dst[outIdx + 1] = padding
-                            dst[outIdx + 2] = padding
-                        }
-                        outIdx += 3
+                    if (!rowFilledWithPadding) {
+                        dst.fill(padding)
+                        rowFilledWithPadding = true
                     }
+                    floats.put(dst)
+                    previousY = Int.MIN_VALUE
+                } else {
+                    if (sy != previousY) {
+                        // Upscaling a small face often samples the same source row several times;
+                        // only recompute rowBuffer when sy advances.
+                        val rowBase = sy * rowStride
+                        var outIdx = 0
+                        for (xOff in columns) {
+                            if (xOff >= 0) {
+                                val idx = rowBase + xOff
+                                // The native detector supplies packed BGR. Both LiteRT models consume RGB.
+                                dst[outIdx] = lut[bgr[idx + 2].toInt() and 0xFF]
+                                dst[outIdx + 1] = lut[bgr[idx + 1].toInt() and 0xFF]
+                                dst[outIdx + 2] = lut[bgr[idx].toInt() and 0xFF]
+                            } else {
+                                dst[outIdx] = padding
+                                dst[outIdx + 1] = padding
+                                dst[outIdx + 2] = padding
+                            }
+                            outIdx += 3
+                        }
+                        rowFilledWithPadding = false
+                        previousY = sy
+                    }
+                    floats.put(dst)
                 }
-                previousY = sy
             }
-            return dst
+            floats.rewind()
+            return floats
         }
 
         fun run(interpreter: Interpreter, outputs: Map<Int, Any>) {
-            floats.rewind()
-            floats.put(staging)
             bytes.rewind()
             interpreter.runForMultipleInputsOutputs(inputs, outputs)
         }
@@ -151,9 +157,12 @@ class LiteRtAnatomyVerifier(
             // Skip the entire input and output scrub for models unused since the last frame.
             if (!dirty) return false
             columns.fill(0)
-            staging.fill(0f)
+            rowBuffer.fill(0f)
+            floats.clear()
+            for (dy in 0 until size) {
+                floats.put(rowBuffer)
+            }
             floats.rewind()
-            floats.put(staging)
             dirty = false
             return true
         }
@@ -235,7 +244,6 @@ class LiteRtAnatomyVerifier(
             }
             val scoreBuf = blazeScoresBytes ?: throw IllegalStateException("Missing BlazeFace score tensor")
             val regBuf = blazeRegBytes ?: throw IllegalStateException("Missing BlazeFace regression tensor")
-            if (regOutputIdx < 0) regOutputIdx = if (blazeScoreOutputIdx == 0) 1 else 0
             blazeOutputsMap.clear()
             blazeOutputsMap[blazeScoreOutputIdx] = scoreBuf
             blazeOutputsMap[regOutputIdx] = regBuf
@@ -264,6 +272,12 @@ class LiteRtAnatomyVerifier(
         } catch (error: Throwable) {
             runCatching { blaze?.close() }
             runCatching { mesh?.close() }
+            blazeScoresBytes = null
+            blazeScoresFloats = null
+            blazeRegBytes = null
+            blazeRegFloats = null
+            blazeOutputsMap.clear()
+            meshOutputsMap.clear()
             if (error !is Exception && error !is LinkageError) throw error
             return false
         }
@@ -389,14 +403,22 @@ class LiteRtAnatomyVerifier(
             val cropX1 = cx - cropSide * 0.5f
             val cropY1 = cy - cropSide * 0.5f
             val step = cropSide / MESH_SIZE.toFloat()
+            if (!cropX1.isFinite() || !cropY1.isFinite() || !step.isFinite() || step <= 0f) {
+                return INVALID_MESH
+            }
 
             input.stageMesh(bgr, width, height, step, cropX1, cropY1)
             input.run(interp, meshOutputsMap)
 
             val logit = meshFlagOut[0][0][0][0]
+            if (!logit.isFinite()) return INVALID_MESH
             val prob = CoordinateMapper.meshLogitToProb(logit)
+            if (!prob.isFinite()) return INVALID_MESH
 
             val pts = meshPtsOut[0][0][0]
+            for (v in pts) {
+                if (!v.isFinite()) return INVALID_MESH
+            }
             val invMeshSize = 1f / MESH_SIZE.toFloat()
             fun mapLandmark(landmarkIdx: Int): Point2D {
                 val base = landmarkIdx * 3
@@ -415,6 +437,19 @@ class LiteRtAnatomyVerifier(
             val chin = mapLandmark(152)
             val rightEar = mapLandmark(234)
             val leftEar = mapLandmark(454)
+
+            val anatomy = AnatomyLandmarks(
+                forehead = forehead,
+                rightEyeOuter = rightEyeOuter,
+                leftEyeOuter = leftEyeOuter,
+                noseTip = noseTip,
+                upperLip = upperLip,
+                lowerLip = lowerLip,
+                chin = chin,
+                rightEar = rightEar,
+                leftEar = leftEar
+            )
+            if (!isAnatomyFinite(anatomy)) return INVALID_MESH
 
             val eyeMidY = (rightEyeOuter.y + leftEyeOuter.y) * 0.5f
             val lipMidY = (upperLip.y + lowerLip.y) * 0.5f
@@ -440,23 +475,14 @@ class LiteRtAnatomyVerifier(
                     (leftEyeOuter.x - rightEyeOuter.x).toDouble()
                 )
             ).toFloat()
+            if (!eyeRoll.isFinite()) return INVALID_MESH
 
             return MeshVerificationResult(
                 faceFlagLogit = logit,
                 faceFlagProb = prob,
                 anatomyOrderValid = anatomyValid,
                 meshRollDeg = eyeRoll,
-                anatomy = AnatomyLandmarks(
-                    forehead = forehead,
-                    rightEyeOuter = rightEyeOuter,
-                    leftEyeOuter = leftEyeOuter,
-                    noseTip = noseTip,
-                    upperLip = upperLip,
-                    lowerLip = lowerLip,
-                    chin = chin,
-                    rightEar = rightEar,
-                    leftEar = leftEar
-                )
+                anatomy = anatomy
             )
         }
     }
@@ -515,6 +541,20 @@ class LiteRtAnatomyVerifier(
             return best
         }
 
+        private fun isPointFinite(p: Point2D): Boolean = p.x.isFinite() && p.y.isFinite()
+
+        private fun isAnatomyFinite(a: AnatomyLandmarks): Boolean =
+            isPointFinite(a.forehead) &&
+                isPointFinite(a.rightEyeOuter) &&
+                isPointFinite(a.leftEyeOuter) &&
+                isPointFinite(a.noseTip) &&
+                isPointFinite(a.upperLip) &&
+                isPointFinite(a.lowerLip) &&
+                isPointFinite(a.chin) &&
+                isPointFinite(a.rightEar) &&
+                isPointFinite(a.leftEar)
+
+        private val INVALID_MESH = MeshVerificationResult(Float.NaN, Float.NaN, false, null, null)
         private const val BLAZE_SIZE = 128
         private const val MESH_SIZE = 256
         private val ZERO_CHUNK = FloatArray(1024)

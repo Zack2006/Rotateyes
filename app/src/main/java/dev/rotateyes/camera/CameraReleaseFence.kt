@@ -32,12 +32,15 @@ internal class CameraReleaseFence(private val nowMs: () -> Long) {
         retiredAt = nowMs()
     }
 
-    suspend fun awaitPrevious(budget: BurstBudget?) {
+    suspend fun awaitPrevious(budget: BurstBudget?, priorWaitMs: Long = 0L) {
         val signal = closing ?: return
         if (!signal.closed) {
-            // Time already spent in close() and inference consumes the entire grace.
-            // A missing OEM callback must never permanently block future probes.
-            val remaining = RescueCameraGate.MAX_WAIT_MS - (nowMs() - retiredAt)
+            // Time already spent after close() and any upstream availability wait
+            // (e.g. RescueCameraGate) share the same grace window so the two fences
+            // never stack into a 240 ms double wait. A missing OEM callback must
+            // never permanently block future probes.
+            val elapsed = maxOf((nowMs() - retiredAt).coerceAtLeast(0L), priorWaitMs.coerceAtLeast(0L))
+            val remaining = RescueCameraGate.MAX_WAIT_MS - elapsed
             val waitMs = minOf(remaining, budget?.remainingMs() ?: Long.MAX_VALUE)
             if (waitMs > 0L) {
                 val ready = CompletableDeferred<Unit>()

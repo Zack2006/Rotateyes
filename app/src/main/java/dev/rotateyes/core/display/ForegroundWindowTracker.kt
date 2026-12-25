@@ -26,7 +26,6 @@ internal fun needsRulePanelSample(
  */
 internal class ForegroundWindowTracker(
     private val ownPackage: String,
-    private val mainActivityClass: String,
     private val overlayViewClass: String = "",
     private val onActivityChanged: (String, String) -> Unit = { _, _ -> }
 ) {

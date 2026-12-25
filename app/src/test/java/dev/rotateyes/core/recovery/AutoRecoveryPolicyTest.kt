@@ -266,4 +266,31 @@ class AutoRecoveryPolicyTest {
         repeat(5) { session.postNoticeOnce { notices++; true } }
         assertEquals(2, notices)
     }
+
+    @Test
+    fun switchToEcoPowerSaveExitTriggersRecoveryEvenThoughDesiredRemainedEnabled() {
+        val persisted = dev.rotateyes.core.model.AppSettings(
+            serviceDesiredEnabled = true,
+            powerSaveModePolicy = dev.rotateyes.core.model.PowerSaveModePolicy.SWITCH_TO_ECO
+        )
+        val prev = dev.rotateyes.core.model.PowerSavePolicyResolver.resolve(persisted, isSystemPowerSaveMode = true)
+        val next = dev.rotateyes.core.model.PowerSavePolicyResolver.resolve(persisted, isSystemPowerSaveMode = false)
+        val shouldRecover = (!prev.effectiveSettings.serviceDesiredEnabled && next.effectiveSettings.serviceDesiredEnabled) ||
+            (prev.isSystemPowerSaveMode && !next.isSystemPowerSaveMode && next.effectiveSettings.serviceDesiredEnabled)
+        assertEquals(true, shouldRecover)
+        assertEquals(
+            RecoveryAction.LAUNCH_SILENT_TRAMPOLINE,
+            AutoRecoveryPolicy.decide(
+                isServiceActive = false,
+                serviceDesiredEnabled = next.effectiveSettings.serviceDesiredEnabled,
+                hasRequiredPermissions = true,
+                isScreenInteractive = true,
+                isKeyguardLocked = false,
+                hasAccessibilityPrivilege = true,
+                lastAttemptUsedAccessibility = false,
+                nowMs = 10_000L,
+                lastTrampolineAttemptAtMs = 0L
+            )
+        )
+    }
 }

@@ -493,40 +493,177 @@ void fuseAligned(const YuvFrameView& ref, const std::vector<AlignedInput>& input
     }
 }
 
-struct MidtoneDetail {
-    bool present = false;
-    bool fineDetail = false;
+struct OwnedYuvFrame {
+    std::vector<uint8_t> y;
+    std::vector<uint8_t> u;
+    std::vector<uint8_t> v;
+    VectorScrubGuard<uint8_t> yGuard{y};
+    VectorScrubGuard<uint8_t> uGuard{u};
+    VectorScrubGuard<uint8_t> vGuard{v};
+    int width = 0;
+    int height = 0;
+    int uvWidth = 0;
+    int uvHeight = 0;
+
+    OwnedYuvFrame() = default;
+    OwnedYuvFrame(const OwnedYuvFrame&) = delete;
+    OwnedYuvFrame& operator=(const OwnedYuvFrame&) = delete;
+
+    void scrub() noexcept {
+        if (!y.empty()) secureZero(y.data(), y.size());
+        if (!u.empty()) secureZero(u.data(), u.size());
+        if (!v.empty()) secureZero(v.data(), v.size());
+    }
+
+    YuvFrameView view() const {
+        return YuvFrameView{
+            y.data(), y.size(),
+            u.data(), u.size(),
+            v.data(), v.size(),
+            width, uvWidth, 1
+        };
+    }
 };
 
-// A screen-lit subject can lie entirely above the shadow range. Sample
-// before smoothing so neither lamp edges nor a flat bright patch count
-// as a textured foreground. Ignore isolated outliers at both ends.
-MidtoneDetail assessMidtones(const std::vector<uint16_t>& y10, int width, int height) {
-    constexpr int low = 96, high = 180;
-    std::array<int, high - low> hist{};
-    TableScrubGuard<decltype(hist)> histGuard{hist};
-    int samples = 0, dark = 0, midtones = 0, quiet = 0;
-    const int step = std::max(2, std::max(width, height) / 64);
-    for (int y = 0; y + 1 < height; y += step) {
+void downsampleBox2x(const YuvFrameView& src, int srcW, int srcH, OwnedYuvFrame& dst) {
+    // Scrub any prior larger frame before shrinking so no tail bytes linger in vector capacity.
+    dst.scrub();
+    const int dstW = srcW / 2;
+    const int dstH = srcH / 2;
+    const int srcUvW = (srcW + 1) / 2;
+    const int srcUvH = (srcH + 1) / 2;
+    const int dstUvW = (dstW + 1) / 2;
+    const int dstUvH = (dstH + 1) / 2;
+
+    dst.width = dstW;
+    dst.height = dstH;
+    dst.uvWidth = dstUvW;
+    dst.uvHeight = dstUvH;
+    dst.y.resize(static_cast<size_t>(dstW) * dstH);
+    dst.u.resize(static_cast<size_t>(dstUvW) * dstUvH);
+    dst.v.resize(static_cast<size_t>(dstUvW) * dstUvH);
+
+    for (int dy = 0; dy < dstH; ++dy) {
+        const uint8_t* r0 = src.yPlane + static_cast<size_t>(dy * 2) * src.yRowStride;
+        const uint8_t* r1 = r0 + src.yRowStride;
+        uint8_t* outRow = dst.y.data() + static_cast<size_t>(dy) * dstW;
+        for (int dx = 0; dx < dstW; ++dx) {
+            const int sx = dx * 2;
+            outRow[dx] = static_cast<uint8_t>((r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2) >> 2);
+        }
+    }
+
+    for (int cy = 0; cy < dstUvH; ++cy) {
+        const int sy0 = std::min(cy * 2, srcUvH - 1);
+        const int sy1 = std::min(cy * 2 + 1, srcUvH - 1);
+        const size_t r0 = static_cast<size_t>(sy0) * src.uvRowStride;
+        const size_t r1 = static_cast<size_t>(sy1) * src.uvRowStride;
+        uint8_t* outU = dst.u.data() + static_cast<size_t>(cy) * dstUvW;
+        uint8_t* outV = dst.v.data() + static_cast<size_t>(cy) * dstUvW;
+        for (int cx = 0; cx < dstUvW; ++cx) {
+            const size_t sx0 = static_cast<size_t>(std::min(cx * 2, srcUvW - 1)) * src.uvPixelStride;
+            const size_t sx1 = static_cast<size_t>(std::min(cx * 2 + 1, srcUvW - 1)) * src.uvPixelStride;
+            const int uSum = src.uPlane[r0 + sx0] + src.uPlane[r0 + sx1] +
+                             src.uPlane[r1 + sx0] + src.uPlane[r1 + sx1];
+            const int vSum = src.vPlane[r0 + sx0] + src.vPlane[r0 + sx1] +
+                             src.vPlane[r1 + sx0] + src.vPlane[r1 + sx1];
+            outU[cx] = static_cast<uint8_t>((uSum + 2) >> 2);
+            outV[cx] = static_cast<uint8_t>((vSum + 2) >> 2);
+        }
+    }
+}
+
+struct LitForeground {
+    bool midtonePresent = false;
+    bool brightFacePresent = false;
+};
+
+// Detect textured lit subjects (midtone screen-lit faces in [96, 180) or close-up
+// bright-screen faces occupying >= 8% in [180, 240]) before spatial smoothing, while
+// rejecting flat lamp patches and small (< 8%) bright bulbs.
+LitForeground assessLitForeground(const std::vector<uint16_t>& y10, int width, int height) {
+    constexpr int kMidLo = 96, kMidHi = 180;
+    constexpr int kBrightLo = 180, kBrightHi = 240;
+    std::array<int, kMidHi - kMidLo> midHist{};
+    std::array<int, kBrightHi - kBrightLo + 1> brightHist{};
+    TableScrubGuard<decltype(midHist)> midGuard{midHist};
+    TableScrubGuard<decltype(brightHist)> brightGuard{brightHist};
+
+    int samples = 0, dark = 0, midCount = 0, brightCount = 0;
+    const int step = std::max(1, std::max(width, height) / 64);
+    for (int y = 0; y < height; y += step) {
         const auto* row = y10.data() + static_cast<size_t>(y) * width;
-        for (int x = 0; x + 1 < width; x += step) {
+        for (int x = 0; x < width; x += step) {
             const int value = row[x] >> 2;
             ++samples;
             if (value < 45) ++dark;
-            if (value < low || value >= high) continue;
-            ++hist[value - low];
-            ++midtones;
-            // The diagonal 2x2 residual cancels a linear brightness gradient.
-            const int residual = row[x] + row[x + width + 1] - row[x + 1] - row[x + width];
-            if (std::abs(residual) <= 6 * 4) ++quiet;
+            if (value >= kMidLo && value < kMidHi) {
+                ++midHist[static_cast<size_t>(value - kMidLo)];
+                ++midCount;
+            } else if (value >= kBrightLo && value <= kBrightHi) {
+                ++brightHist[static_cast<size_t>(value - kBrightLo)];
+                ++brightCount;
+            }
         }
     }
-    if (dark * 2 < samples || midtones <= samples / 50) return {};
-    int lo = 0, hi = high - low - 1;
-    for (int trim = midtones / 10; lo < hi && (trim -= hist[lo]) >= 0; ) ++lo;
-    for (int trim = midtones / 10; hi > lo && (trim -= hist[hi]) >= 0; ) --hi;
-    if (hi - lo < 10) return {};
-    return {true, quiet * 2 > midtones};
+    if (samples == 0 || dark * 2 < samples) return {};
+
+    auto trimmedSpread = [](const auto& hist, int count) -> int {
+        int lo = 0;
+        int hi = static_cast<int>(hist.size()) - 1;
+        for (int trim = count / 10; lo < hi && (trim -= hist[static_cast<size_t>(lo)]) >= 0; ) ++lo;
+        for (int trim = count / 10; hi > lo && (trim -= hist[static_cast<size_t>(hi)]) >= 0; ) --hi;
+        return hi - lo;
+    };
+
+    LitForeground res;
+    if (midCount > samples / 50 && trimmedSpread(midHist, midCount) >= 10) {
+        res.midtonePresent = true;
+    }
+    if (brightCount * 100 >= samples * 8 && trimmedSpread(brightHist, brightCount) >= 10) {
+        res.brightFacePresent = true;
+    }
+    return res;
+}
+
+// Estimates global residual 8-bit luma noise sigma on the 10-bit fused frame via
+// 2x2 diagonal residuals |a + d - b - c| (cancels linear shading slopes).
+// Excludes near-saturated highlights (>= 245) and trims the top 15% tail to resist
+// sharp edges and fine facial corners.
+float estimateResidualNoise8Bit(const std::vector<uint16_t>& y10, int width, int height) {
+    if (width < 2 || height < 2) return 0.0f;
+    std::array<int, 256> diagHist{};
+    TableScrubGuard<decltype(diagHist)> histGuard{diagHist};
+    const int step = std::max(1, std::max(width, height) / 64);
+    int samples = 0;
+    for (int y = 0; y + 1 < height; y += step) {
+        const uint16_t* r0 = y10.data() + static_cast<size_t>(y) * width;
+        const uint16_t* r1 = r0 + width;
+        for (int x = 0; x + 1 < width; x += step) {
+            const int a = r0[x];
+            const int b = r0[x + 1];
+            const int c = r1[x];
+            const int d = r1[x + 1];
+            if (a >= 245 * 4 || b >= 245 * 4 || c >= 245 * 4 || d >= 245 * 4) continue;
+            const int diag = std::min(255, std::abs(a + d - b - c));
+            ++diagHist[static_cast<size_t>(diag)];
+            ++samples;
+        }
+    }
+    if (samples == 0) return 0.0f;
+    // Keep the lowest 85% residuals to reject strong edges/corners.
+    // For i.i.d. Gaussian noise with 8-bit sigma (10-bit sigma_10 = 4 * sigma):
+    //   E[|a + d - b - c|] = 8 * sqrt(2/pi) * sigma ≈ 6.383 * sigma
+    //   E[|a + d - b - c| | <= q_0.85] ≈ 4.845 * sigma
+    const int keep = std::max(1, (samples * 85 + 50) / 100);
+    int remaining = keep;
+    uint64_t diagSum = 0;
+    for (int v = 0; v < 256 && remaining > 0; ++v) {
+        const int take = std::min(remaining, diagHist[static_cast<size_t>(v)]);
+        diagSum += static_cast<uint64_t>(take) * static_cast<uint64_t>(v);
+        remaining -= take;
+    }
+    return static_cast<float>(diagSum) / (static_cast<float>(keep) * 4.845f);
 }
 
 template <int Kernel, uint32_t Divisor>
@@ -547,6 +684,7 @@ inline void horizontalSum(const uint32_t* columns, uint16_t* row, int width) {
 template <int Kernel>
 void denoiseLuma(std::vector<uint16_t>& pixels, int width, int height) {
     constexpr int radius = Kernel / 2;
+    if (width <= radius || height <= radius) return;
     constexpr uint32_t area = Kernel * Kernel;
     constexpr uint32_t divisor = area * area;
     static_assert((Kernel % 2) == 1 && 1020u * area <= UINT16_MAX);
@@ -626,17 +764,51 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         return out;
     }
 
-    std::array<int, kMaxFrames> validIndices{};
-    std::array<float, kMaxFrames> means{};
+    std::array<YuvFrameView, kMaxFrames> workViews{};
     size_t validCount = 0;
     for (int i = 0; i < numFrames; ++i) {
         if (isValidYuvView(frames[i], width, height)) {
-            validIndices[validCount] = i;
-            means[validCount] = computeMeanLuma(frames[i], width, height);
-            ++validCount;
+            workViews[validCount++] = frames[i];
         }
     }
     if (!validCount) return out;
+
+    // Pre-downsample high-resolution bursts (e.g. 640x480 / 1280x720) via 2x2 box passes
+    // so registration, 10-bit fusion, denoising, and tone mapping operate on compact frames.
+    int workW = width;
+    int workH = height;
+    int downsamplePasses = 0;
+    while (std::max(workW, workH) > 384 && workW >= 64 && workH >= 64) {
+        workW /= 2;
+        workH /= 2;
+        ++downsamplePasses;
+    }
+
+    std::array<OwnedYuvFrame, kMaxFrames> downsampledFrames;
+    if (downsamplePasses > 0) {
+        OwnedYuvFrame scratch;
+        for (size_t i = 0; i < validCount; ++i) {
+            int curW = width;
+            int curH = height;
+            YuvFrameView curView = workViews[i];
+            for (int p = 0; p < downsamplePasses; ++p) {
+                const bool toFinal = ((downsamplePasses - 1 - p) & 1) == 0;
+                OwnedYuvFrame& target = toFinal ? downsampledFrames[i] : scratch;
+                downsampleBox2x(curView, curW, curH, target);
+                curW = target.width;
+                curH = target.height;
+                curView = target.view();
+            }
+            workViews[i] = downsampledFrames[i].view();
+        }
+        width = workW;
+        height = workH;
+    }
+
+    std::array<float, kMaxFrames> means{};
+    for (size_t i = 0; i < validCount; ++i) {
+        means[i] = computeMeanLuma(workViews[i], width, height);
+    }
 
     // Choose the latest settled frame within 1.5 levels of the brightest
     // remaining reference. Pairwise "near ties" are not a strict sort order.
@@ -666,7 +838,7 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         plan.pos = candPos;
         plan.accepted[static_cast<size_t>(candPos)] = true;
 
-        const YuvFrameView& candRef = frames[validIndices[static_cast<size_t>(candPos)]];
+        const YuvFrameView& candRef = workViews[static_cast<size_t>(candPos)];
         const float candRefMean = means[static_cast<size_t>(candPos)];
         std::vector<uint16_t> thumb;
         VectorScrubGuard<uint16_t> thumbGuard{thumb};
@@ -677,7 +849,7 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         const float shakeRejectMad = std::clamp(0.42f * candRefMean + 8.0f, 10.0f, 28.0f);
         for (size_t i = 0; i < validCount; ++i) {
             if (static_cast<int>(i) == candPos) continue;
-            const YuvFrameView& cand = frames[validIndices[i]];
+            const YuvFrameView& cand = workViews[i];
             const float gain = std::clamp((candRefMean + 2.0f) / (means[i] + 2.0f), 0.5f, 2.5f);
             const RegistrationResult reg = estimateTranslationShift(
                 candRef, thumb, tw, th, cand, width, height, gain
@@ -703,9 +875,8 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         }
     }
     const int bestPos = chosenPlan.pos;
-    const int refFrameIdx = validIndices[static_cast<size_t>(bestPos)];
     const float refMean = means[static_cast<size_t>(bestPos)];
-    const YuvFrameView& ref = frames[refFrameIdx];
+    const YuvFrameView& ref = workViews[static_cast<size_t>(bestPos)];
 
     const size_t pixelCount = static_cast<size_t>(width) * height;
     const int uvW = (width + 1) / 2;
@@ -745,18 +916,17 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         size_t index = 0;
         for (size_t i = 0; i < validCount; ++i) {
             if (static_cast<int>(i) == bestPos || !chosenPlan.accepted[i]) continue;
-            prepareInput(inputs[index++], frames[validIndices[i]], chosenPlan.regs[i], refMean, means[i]);
+            prepareInput(inputs[index++], workViews[i], chosenPlan.regs[i], refMean, means[i]);
         }
         fuseAligned(ref, inputs, width, height, y10, uFused, vFused);
     }
 
-    // Only change the spatial kernel when a lit foreground has visible
-    // texture and little residual noise at this resolution. In deep shadows,
-    // three aligned frames still allow the existing lighter spatial filter.
-    const auto lighting = assessMidtones(y10, width, height);
-    if (lighting.fineDetail && std::max(width, height) <= 384) {
+    // Assess lit foreground texture and true residual shot noise before spatial filtering.
+    const auto litFg = assessLitForeground(y10, width, height);
+    const float noiseEst = estimateResidualNoise8Bit(y10, width, height);
+    if (noiseEst < 2.2f) {
         denoiseLuma<3>(y10, width, height);
-    } else if (alignedCount >= 3 || lighting.fineDetail) {
+    } else if (alignedCount >= 3 || noiseEst < 4.0f) {
         denoiseLuma<5>(y10, width, height);
     } else {
         denoiseLuma<7>(y10, width, height);
@@ -775,12 +945,19 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     const bool darkMedian = darkCount >= static_cast<int>(pixelCount / 2);
     const bool isBimodalBacklight = darkMedian && brightCount > static_cast<int>(pixelCount / 25);
 
-    // In predominantly dark scenes, keep lamps and windows out of the
-    // p02..p98 estimate. A range floor of 10 luma levels limits noise gain.
-    // A small lamp alone does not establish clipping. Keep the full-range
-    // mapping for rooms above the dark-median threshold.
-    int shadowEnd = darkMedian ? 96 * 4 - 1 : 1020;
-    if (lighting.present) shadowEnd = 180 * 4 - 1;
+    // In predominantly dark scenes, keep small bulbs and windows out of the p02..p98
+    // estimate while preserving screen-lit midtones and close-up bright-screen faces.
+    // Non-dark rooms always retain the full [0, 1020] range.
+    int shadowEnd = 1020;
+    if (darkMedian) {
+        if (litFg.brightFacePresent) {
+            shadowEnd = 240 * 4;
+        } else if (litFg.midtonePresent) {
+            shadowEnd = 180 * 4 - 1;
+        } else {
+            shadowEnd = 96 * 4 - 1;
+        }
+    }
     int shadowCount = 0;
     for (int v = 0; v <= shadowEnd; ++v) shadowCount += hist10[v];
     const int trim = std::max(1, shadowCount / 50);
@@ -791,23 +968,37 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     while (shadowLo < shadowEnd && (left -= hist10[shadowLo]) > 0) ++shadowLo;
     while (shadowHi > 0 && (right -= hist10[shadowHi]) > 0) --shadowHi;
     const int span = std::max(40, shadowHi - shadowLo);
+
+    // Keep pure linear mapping for normal dark rooms (span <= 96*4) and non-dark rooms.
+    // When lit midtones / bright-screen faces / soft halos widen a dark room's span,
+    // smoothly engage a concave-upward physical rational curve f(t) = 12 + 224*(1+k)*t/(1+k*t)
+    // in Q4 fixed-point (k = kNum / 16) so dark faces are lifted rather than crushed, while
+    // screen-lit facial gradation stays cleanly separated.
+    int kNum = 0;
+    if (darkMedian && span > 96 * 4) {
+        const int over = span - 96 * 4;
+        kNum = std::min(22, (over * 20 + 64) / 128);
+    }
+    const int shoulderStart = std::min(1020, shadowLo + span);
+    const int64_t shoulderKnee = std::max<int64_t>(128, (1020 - shoulderStart) / 3);
+
     std::array<uint8_t, 1021> baseLut{};
     TableScrubGuard<decltype(baseLut)> baseGuard{baseLut};
     for (int v = 0; v <= 1020; ++v) {
         const int level = std::max(v - shadowLo, 0);
-        if (!lighting.present) {
-            baseLut[v] = static_cast<uint8_t>(12 + (224 * std::min(level, span) + span / 2) / span);
-        } else if (level <= span) {
-            // Allocate more contrast to the lit region, while keeping a
-            // linear contribution for dimmer details. Span is at most 719.
-            const int denom = 3 * span * span;
-            const int scaled = 224 * level * (span + 2 * level);
-            baseLut[v] = static_cast<uint8_t>(12 + (scaled + denom / 2) / denom);
+        if (level <= span) {
+            if (kNum == 0) {
+                baseLut[v] = static_cast<uint8_t>(12 + (224 * level + span / 2) / span);
+            } else {
+                const int64_t num = 224LL * (16 + kNum) * level;
+                const int64_t denom = 16LL * span + static_cast<int64_t>(kNum) * level;
+                baseLut[v] = static_cast<uint8_t>(12 + (num + denom / 2) / denom);
+            }
         } else {
-            // Retain subtle differences above p98 rather than clipping white.
-            const int excess = level - span;
-            const int denom = excess * 14 + span;
-            baseLut[v] = static_cast<uint8_t>(236 + (224 * excess + denom / 2) / denom);
+            // Smooth rational highlight shoulder into [236, 250] — zero hard clip cliff.
+            const int64_t excess = level - span;
+            const int64_t denom = excess + shoulderKnee;
+            baseLut[v] = static_cast<uint8_t>(236 + (14LL * excess + denom / 2) / denom);
         }
     }
 

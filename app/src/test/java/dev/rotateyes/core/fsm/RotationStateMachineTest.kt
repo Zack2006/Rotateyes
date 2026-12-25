@@ -678,15 +678,15 @@ class RotationStateMachineTest {
             sleepAndWake()
             if (!explicit) {
                 assertTrue(fsm.isGravityPassThroughActive.value)
-                assertEquals(listOf("auto"), actions)
+                assertEquals(listOf("auto", "withdraw"), actions)
                 fsm.onLiveGravitySample(28f, false, portrait)
                 assertFalse(fsm.isGravityPassThroughActive.value)
                 sleepAndWake()
-                assertEquals(listOf("auto", "lock"), actions)
+                assertEquals(listOf("auto", "withdraw", "lock", "withdraw"), actions)
                 fsm.onMotionEvent(MotionEvent.Settled(portrait, 4f, 12f, 2f, false, false, false, false))
                 advanceTimeBy(8_000)
                 assertTrue(fsm.isGravityPassThroughActive.value)
-                assertEquals(listOf("auto", "lock", "auto"), actions)
+                assertEquals(listOf("auto", "withdraw", "lock", "withdraw", "auto"), actions)
             } else {
                 // Explicit FOLLOW_ROTATEYES never drops to gravity pass-through, withdraws overlay
                 // on screen off, and re-applies forced overlay cleanly on unlock.
@@ -5656,5 +5656,683 @@ class RotationStateMachineTest {
             fsm.stop()
         }
     }
+
+    @Test
+    fun v090_bimodalBacklight4aHit_confirmNoFaceIsDarkFalse_keepsOrientationPreservesReportAndSkipsBackoff() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val gravity = ScreenOrientation.LANDSCAPE
+        val actions = mutableListOf<String>()
+        val reasons = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                if (req.reason == TriggerReason.POST_SETTLE_CONFIRM) {
+                    assertTrue(req.rescueConsumed)
+                    assertFalse(req.allowDarkRescueBurst)
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270,
+                        captureMs = 95L,
+                        inferMs = 15L,
+                        totalPasses = 4,
+                        meanLuma = 62f,
+                        usedLowLightBoost = false,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = false)
+                    )
+                } else {
+                    val base = matched(upright)
+                    base.copy(
+                        meanLuma = 62f,
+                        usedLowLightBoost = true,
+                        usedDarkRescue = true,
+                        darkRescueFrames = 1,
+                        darkBurstAttempted = false,
+                        darkRescueExposureMs = 33f,
+                        darkRescueIso = 1600,
+                        outcome = (base.outcome as ProbeOutcome.FaceMatched).copy(usedDarkRescue = true)
+                    )
+                }
+            },
+            rotationApplier = applier(
+                onApply = { actions += "apply-${it.degrees}" },
+                onYield = { actions += "yield" }
+            ),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM
+            )
+        )
+        fsm.start(gravity)
+
+        // Bed posture with gravity mismatch triggers 4A rescue hit + scheduled POST_SETTLE_CONFIRM.
+        fsm.onMotionEvent(MotionEvent.Settled(gravity, 80f, 80f, 5f, true, false, false, true))
+        advanceTimeBy(4_000L)
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM), reasons)
+        assertEquals(upright, fsm.currentOrientation.value)
+        assertFalse(fsm.isYieldedToSystem.value)
+        assertFalse("Inconclusive confirmation must never yield: $actions", "yield" in actions)
+        assertNull("Inconclusive confirmation must not arm dark backoff", fsm.currentSceneDiagnosticTag())
+
+        // Telemetry from the successful 4A dark-rescue hit must be preserved intact.
+        val report = checkNotNull(fsm.lastReport.value)
+        assertTrue(report.outcome is ProbeOutcome.FaceMatched)
+        assertTrue(report.usedDarkRescue)
+        assertEquals(1, report.darkRescueFrames)
+        assertEquals(33f, report.darkRescueExposureMs)
+        assertEquals(1600, report.darkRescueIso)
+        fsm.stop()
+    }
+
+    @Test
+    fun v090_darkBurst4bHighConfidenceUprightHit_skipsConfirm_whileTiltedOrLowMarginStillConfirms() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val gravity = ScreenOrientation.LANDSCAPE
+        val cases = listOf(
+            // (label, darkBurstAttempted, rollDeg, margin, expectConfirm)
+            arrayOf("4B upright high margin", true, 8f, 0.45f, false),
+            arrayOf("4B boundary roll=15 margin=0.30", true, 15f, 0.30f, false),
+            arrayOf("4B tilted >15 deg", true, 18f, 0.55f, true),
+            arrayOf("4B low margin <0.30", true, 6f, 0.25f, true),
+            arrayOf("4A single frame upright", false, 4f, 0.70f, true)
+        )
+        for (c in cases) {
+            val label = c[0] as String
+            val burst = c[1] as Boolean
+            val roll = c[2] as Float
+            val margin = c[3] as Float
+            val expectConfirm = c[4] as Boolean
+
+            val reasons = mutableListOf<TriggerReason>()
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { req ->
+                    reasons += req.reason
+                    val base = matched(upright)
+                    base.copy(
+                        meanLuma = 9f,
+                        usedLowLightBoost = true,
+                        usedDarkRescue = true,
+                        darkRescueFrames = if (burst) 4 else 1,
+                        darkBurstAttempted = burst,
+                        outcome = (base.outcome as ProbeOutcome.FaceMatched).copy(
+                            residualRollDeg = roll,
+                            marginVsOpposite = margin,
+                            usedDarkRescue = true
+                        )
+                    )
+                },
+                rotationApplier = applier(),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime }
+            )
+            fsm.updateSettings(AppSettings(sensitivityProfile = SensitivityProfile.RESPONSIVE))
+            fsm.start(gravity)
+
+            // Bed posture + face != gravity would normally always schedule POST_SETTLE_CONFIRM.
+            fsm.onMotionEvent(MotionEvent.Settled(gravity, 80f, 80f, 5f, true, false, false, true))
+            advanceTimeBy(4_000L)
+            runCurrent()
+
+            val expected = if (expectConfirm) {
+                listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM)
+            } else {
+                listOf(TriggerReason.POSTURE_SETTLED)
+            }
+            assertEquals(label, expected, reasons)
+            assertEquals(label, upright, fsm.currentOrientation.value)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v090_cooldownPitchNudgeSupersededBySettled_replaysDeferredSettledAfterCooldownWithoutLoss() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val landscape = ScreenOrientation.LANDSCAPE
+        val reverseLandscape = ScreenOrientation.REVERSE_LANDSCAPE
+        val nudge = MotionEvent.PitchNudge(
+            proposedGravity = upright,
+            detection = PitchNudgeDetection(PitchNudgeAxis.X_POS, 16f, 120f, 2f, 0.89f),
+            isFaceUpFlat = false,
+            isFaceDownFlat = false,
+            isBedPosture = false
+        )
+        val reasons = mutableListOf<TriggerReason>()
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                when (reasons.size) {
+                    1 -> matched(landscape)
+                    2 -> {
+                        delay(100L)
+                        matched().copy(meanLuma = 80f, outcome = ProbeOutcome.NoFaceFound(isDark = false))
+                    }
+                    else -> matched(reverseLandscape)
+                }
+            },
+            rotationApplier = applier(),
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                cooldownMs = 1_000L,
+                postSettleRecheckEnabled = false,
+                fallbackPolicy = FallbackPolicy.KEEP_CURRENT
+            )
+        )
+        fsm.start(upright)
+
+        // 1. Initial probe succeeds and enters 1000ms COOLDOWN (cooldownUntilMs = 1000).
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        assertEquals(ServiceState.COOLDOWN, fsm.state.value)
+
+        // 2. At t=200ms (inside cooldown), PitchNudge launches a new capture.
+        advanceTimeBy(200L)
+        fsm.onMotionEvent(nudge)
+        runCurrent()
+        assertEquals(ServiceState.CAPTURING, fsm.state.value)
+
+        // 3. At t=250ms (mid-capture), a new Settled arrives -> stored as deferredSettledEvent.
+        advanceTimeBy(50L)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(reverseLandscape, 90f, 90f, 0f, true, false, false, false)
+        )
+
+        // 4. At t=300ms (still < cooldownUntilMs=1000ms!), PitchNudge misses (supersededMiss=true)
+        //    and synchronously replays deferredSettledEvent via onMotionEvent(pending).
+        advanceTimeBy(55L)
+        runCurrent()
+        assertEquals("Replayed Settled inside cooldown must enter COOLDOWN timer", ServiceState.COOLDOWN, fsm.state.value)
+
+        // 5. After cooldown expires at t=1000ms, deferredSettledEvent MUST dispatch cleanly!
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(
+            listOf(TriggerReason.SERVICE_STARTED, TriggerReason.PITCH_NUDGE, TriggerReason.POSTURE_SETTLED),
+            reasons
+        )
+        assertEquals(reverseLandscape, fsm.currentOrientation.value)
+
+        // 6. Also verify skipReason != null during COOLDOWN cancels the stale cooldown probeJob so a
+        //    later Settled within cooldownUntilMs still dispatches instead of being stranded.
+        reasons.clear()
+        advanceTimeBy(2_000L)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        runCurrent()
+        assertEquals(ServiceState.COOLDOWN, fsm.state.value)
+
+        advanceTimeBy(100L)
+        pre.keyguardLocked = true
+        fsm.triggerManualProbe(TriggerReason.MANUAL_TILE)
+        runCurrent()
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+
+        pre.keyguardLocked = false
+        advanceTimeBy(100L) // still inside 1000ms cooldown window
+        fsm.onMotionEvent(MotionEvent.Settled(landscape, 90f, 90f, 0f, true, false, false, false))
+        assertEquals(ServiceState.COOLDOWN, fsm.state.value)
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.MANUAL_NOTIFICATION, TriggerReason.POSTURE_SETTLED), reasons)
+        fsm.stop()
+    }
+
+    @Test
+    fun v090_pitchNudgeTailBounceWithin260ms_preservesDarkRescue_whileLargeTurnInterruptsImmediately() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val landscape = ScreenOrientation.LANDSCAPE
+        val nudge = MotionEvent.PitchNudge(
+            proposedGravity = landscape,
+            detection = PitchNudgeDetection(PitchNudgeAxis.X_POS, 16f, 120f, 2f, 0.89f),
+            isFaceUpFlat = false,
+            isFaceDownFlat = false,
+            isBedPosture = false
+        )
+
+        for (largeTurn in listOf(false, true)) {
+            var rescueCancelled = false
+            var rescueStillCurrentAtEnd = false
+            val applied = mutableListOf<ScreenOrientation>()
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { req ->
+                    val completed = try {
+                        kotlinx.coroutines.withTimeoutOrNull(800L) {
+                            req.onRescueJob?.invoke(coroutineContext[kotlinx.coroutines.Job])
+                            delay(400L)
+                            true
+                        } == true
+                    } catch (_: RescueInvalidated) {
+                        rescueCancelled = true
+                        false
+                    } finally {
+                        req.onRescueJob?.invoke(null)
+                    }
+                    rescueStillCurrentAtEnd = req.isRescueCurrent?.invoke() == true
+                    val base = matched(landscape)
+                    if (completed) {
+                        base.copy(
+                            meanLuma = 8f,
+                            usedLowLightBoost = true,
+                            usedDarkRescue = true,
+                            darkRescueFrames = 4,
+                            darkBurstAttempted = true,
+                            outcome = (base.outcome as ProbeOutcome.FaceMatched).copy(usedDarkRescue = true)
+                        )
+                    } else {
+                        base.copy(
+                            meanLuma = 8f,
+                            usedLowLightBoost = true,
+                            usedDarkRescue = true,
+                            darkBurstAttempted = true,
+                            outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                        )
+                    }
+                },
+                rotationApplier = applier(onApply = { applied += it }),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime }
+            )
+            fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false))
+            fsm.start(upright)
+
+            fsm.onMotionEvent(nudge)
+            runCurrent()
+            assertEquals(ServiceState.CAPTURING, fsm.state.value)
+
+            // 100ms after PitchNudge (inside 260ms tail guard):
+            // - Mild wrist recoil (32°/s, 10°) must NOT kill dark rescue;
+            // - Real large turn (75°/s, 30°) MUST interrupt dark rescue immediately.
+            advanceTimeBy(100L)
+            if (largeTurn) {
+                fsm.onMotionEvent(MotionEvent.Moving(upright, speedDegPerSec = 75f, peakExcursionDeg = 30f))
+            } else {
+                fsm.onMotionEvent(MotionEvent.Moving(landscape, speedDegPerSec = 32f, peakExcursionDeg = 10f))
+            }
+            runCurrent()
+            advanceTimeBy(1_200L)
+            runCurrent()
+
+            if (largeTurn) {
+                assertTrue("Large turn must interrupt dark rescue immediately", rescueCancelled)
+                assertFalse("Large turn must mark rescue non-current", rescueStillCurrentAtEnd)
+                assertTrue("Interrupted rescue must not apply stale orientation", applied.isEmpty())
+            } else {
+                assertFalse("Mild tail bounce within 260ms must NOT cancel dark rescue", rescueCancelled)
+                assertTrue("Mild tail bounce must keep rescue current", rescueStillCurrentAtEnd)
+                assertEquals(listOf(landscape), applied)
+                assertEquals(landscape, fsm.currentOrientation.value)
+            }
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v090_foldProfileChangedWhileKeyguardLocked_skipsSyncAndNeverMountsOverlayOrWritesSettings() = runTest {
+        for (outerRule in listOf(AppRotationRule.FORCE_LANDSCAPE_RIGHT, AppRotationRule.FOLLOW_ROTATEYES)) {
+            val pre = FakePreconditions(interactive = true, keyguardLocked = false)
+            val actions = mutableListOf<String>()
+            val reasons = mutableListOf<TriggerReason>()
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { req ->
+                    reasons += req.reason
+                    matched(ScreenOrientation.LANDSCAPE)
+                },
+                rotationApplier = object : RotationApplier {
+                    override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+                    override fun applyForceFixedOrientation(orientation: ScreenOrientation) { actions += "fixed-${orientation.degrees}" }
+                    override fun applyForceFaceOrientation(orientation: ScreenOrientation) { actions += "force-face-${orientation.degrees}" }
+                    override fun forceSystemControl() { actions += "sys-ctrl" }
+                    override fun forceSystemAutoRotate() { actions += "sys-auto" }
+                    override fun yieldToSystem() { actions += "yield" }
+                },
+                preconditions = pre,
+                clockMs = { testScheduler.currentTime }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    perAppRules = mapOf(
+                        "com.example.app" to AppScreenRules(
+                            outer = outerRule,
+                            inner = AppRotationRule.DEFAULT
+                        )
+                    ),
+                    postSettleRecheckEnabled = false
+                )
+            )
+            fsm.start(
+                initialOrientation = ScreenOrientation.PORTRAIT,
+                initialFoldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+                initialIsNaturalLandscape = true
+            )
+            fsm.onForegroundAppChanged("com.example.app", WindowCategory.NORMAL_APP)
+            actions.clear()
+            reasons.clear()
+
+            // Fold shut straight onto a locked cover screen BEFORE onScreenOff() arrives!
+            pre.keyguardLocked = true
+            fsm.onFoldProfileChanged(
+                newProfile = DisplayFoldProfile.OUTER_OR_SLAB,
+                liveOrientation = ScreenOrientation.PORTRAIT,
+                isNaturalLandscape = false
+            )
+            advanceTimeBy(1_000L)
+            runCurrent()
+
+            assertTrue("Locked cover fold must never write Settings or mount overlays ($outerRule): $actions", actions.isEmpty())
+            assertTrue("Locked cover fold must never open camera ($outerRule): $reasons", reasons.isEmpty())
+            assertEquals(ServiceState.PAUSED_SCREEN_OFF, fsm.state.value)
+            assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+
+            // Unlocking the cover screen later applies the outer rule / fold recalibration cleanly.
+            pre.keyguardLocked = false
+            fsm.onScreenUnlocked()
+            advanceTimeBy(1_000L)
+            runCurrent()
+            if (outerRule == AppRotationRule.FORCE_LANDSCAPE_RIGHT) {
+                assertEquals(listOf("fixed-270"), actions)
+                assertTrue(reasons.isEmpty())
+            } else {
+                assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), reasons)
+                assertTrue("Expected force-face-90 after unlock: $actions", "force-face-90" in actions)
+            }
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v090_followRotateyesUnlockWithDeferredRecheck_synchronouslyReattachesOverlayBeforeAsyncProbe() = runTest {
+        val pre = FakePreconditions()
+        val actions = mutableListOf<String>()
+        val reasons = mutableListOf<TriggerReason>()
+        var probeIndex = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                probeIndex++
+                if (probeIndex == 1) {
+                    matched(ScreenOrientation.LANDSCAPE)
+                } else {
+                    // Simulate UNLOCK_RECHECK resolving to KeepOnly (InRollDeadzone)
+                    matched(ScreenOrientation.LANDSCAPE).copy(
+                        outcome = ProbeOutcome.InRollDeadzone(
+                            candidateOrientation = ScreenOrientation.LANDSCAPE,
+                            detection = sampleFace(),
+                            residualRollDeg = 44f,
+                            rotatedWidth = 240,
+                            rotatedHeight = 180,
+                            cwRotateDeg = 0
+                        )
+                    )
+                }
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+                override fun applyForceFaceOrientation(orientation: ScreenOrientation) { actions += "force-face-${orientation.degrees}" }
+                override fun withdrawForcedOverlay() { actions += "withdraw" }
+                override fun yieldToSystem() { actions += "yield" }
+            },
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                recheckOnUnlock = true,
+                postSettleRecheckEnabled = false,
+                perAppRules = mapOf("com.tencent.mm" to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES))
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("com.tencent.mm", WindowCategory.NORMAL_APP)
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertTrue("force-face-90" in actions)
+
+        // Screen off withdraws forced overlay cleanly.
+        actions.clear()
+        reasons.clear()
+        pre.interactive = false
+        fsm.onScreenOff()
+        assertEquals(listOf("withdraw"), actions)
+
+        // Unlock with 220ms deferral (Tiers 1-4): MUST synchronously re-attach force-face-90
+        // BEFORE the deferred UNLOCK_RECHECK runs so the app never flashes back to portrait!
+        actions.clear()
+        pre.interactive = true
+        fsm.onScreenUnlocked(deferIfMovingDelayMs = 220L)
+        assertEquals(listOf("force-face-90"), actions)
+        assertTrue("Deferred UNLOCK_RECHECK must not have fired synchronously", reasons.isEmpty())
+
+        // After 220ms deferral, UNLOCK_RECHECK runs and resolves to KeepOnly; lock remains intact.
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.UNLOCK_RECHECK), reasons)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertFalse("yield" in actions)
+        fsm.stop()
+    }
+
+    @Test
+    fun v090_darkRoomMemory_passesPreferLowLightExposureWithin60s_andClearsOnBrightOrScreenOff() = runTest {
+        val observedPreferLowLight = mutableListOf<Boolean>()
+        var nextLuma = 12f
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                observedPreferLowLight += req.preferLowLightExposure
+                matched(ScreenOrientation.PORTRAIT).copy(meanLuma = nextLuma)
+            },
+            rotationApplier = applier(),
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                lowLightBoostEnabled = true,
+                darkRescueEnabled = true,
+                recheckOnUnlock = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 200L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. First probe in dark room (luma=12f): no prior memory -> false, records dark-room timestamp.
+        nextLuma = 12f
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false), observedPreferLowLight)
+
+        // 2. 30s later (within 60s window): preferLowLightExposure == true!
+        advanceTimeBy(30_000L)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false, true), observedPreferLowLight)
+
+        // 3. 61s later (expired > 60s window): preferLowLightExposure == false, refreshes dark memory with luma=15f.
+        advanceTimeBy(61_000L)
+        nextLuma = 15f
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false, true, false), observedPreferLowLight)
+
+        // 4. 5s later with bright scene (luma=40f >= 35f): sees true on launch, then clears dark memory!
+        advanceTimeBy(5_000L)
+        nextLuma = 40f
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false, true, false, true), observedPreferLowLight)
+
+        // 5. 5s after bright scene: dark memory was cleared -> false! Re-arm with luma=10f.
+        advanceTimeBy(5_000L)
+        nextLuma = 10f
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false, true, false, true, false), observedPreferLowLight)
+
+        // 6. Screen off clears dark-room memory -> first probe after unlock has preferLowLightExposure == false!
+        pre.interactive = false
+        fsm.onScreenOff()
+        pre.interactive = true
+        fsm.onScreenUnlocked()
+        advanceTimeBy(1_000L)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false, true, false, true, false, false), observedPreferLowLight)
+
+        // 7. When both lowLightBoostEnabled and darkRescueEnabled are OFF, preferLowLightExposure stays false.
+        fsm.updateSettings(
+            AppSettings(
+                lowLightBoostEnabled = false,
+                darkRescueEnabled = false,
+                recheckOnUnlock = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 200L
+            )
+        )
+        advanceTimeBy(5_000L)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION)
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(listOf(false, true, false, true, false, false, false), observedPreferLowLight)
+        fsm.stop()
+    }
+
+    @Test
+    fun v090_slowHalOwnCameraHandoff_avoidsFalseYieldAndRecoversOnRelease() = runTest {
+        val upright = ScreenOrientation.PORTRAIT
+        val landscape = ScreenOrientation.LANDSCAPE
+        val pre = FakePreconditions()
+        val actions = mutableListOf<String>()
+        val reasons = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                if (reasons.size == 1) {
+                    delay(200L)
+                    matched(upright).copy(meanLuma = 8f, outcome = ProbeOutcome.NoFaceFound(isDark = true))
+                } else {
+                    matched(landscape)
+                }
+            },
+            rotationApplier = applier(
+                onApply = { actions += "apply-${it.degrees}" },
+                onYield = { actions += "yield" }
+            ),
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                cameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(upright)
+
+        // Initial capture runs, superseded by a new Settled mid-capture.
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        advanceTimeBy(100L)
+        fsm.onMotionEvent(MotionEvent.Settled(landscape, 90f, 90f, 0f, true, false, false, false))
+        // Simulate a slow HAL (>120ms): camera is still unavailable when the replayed Settled checks Camera2.
+        pre.cameraAvailable = false
+        advanceTimeBy(120L)
+        runCurrent()
+
+        assertFalse("Slow own-camera HAL handoff must NOT flash yieldToSystem(): $actions", "yield" in actions)
+        assertFalse(fsm.isYieldedToSystem.value)
+
+        // HAL finishes releasing 200ms later -> recovers cleanly and applies landscape!
+        advanceTimeBy(200L)
+        pre.cameraAvailable = true
+        assertTrue(fsm.onCameraAvailableHint())
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+        assertEquals(landscape, fsm.currentOrientation.value)
+        assertFalse("yield" in actions)
+        fsm.stop()
+    }
+
+    @Test
+    fun v090_holdingFixedInRecents_preservesBeforeFixedAcrossExternalCameraBusy_andSelfHealDelegatesGlobalUnlock() = runTest {
+        val calls = RecentsApplier()
+        val pre = FakePreconditions()
+        val reasons = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                matched(ScreenOrientation.LANDSCAPE)
+            },
+            rotationApplier = calls,
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf("game" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT)),
+                cameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
+                gravityAlignedPassThroughEnabled = false,
+                recheckOnUnlock = true,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Enter ForceFixed game (270°), swipe to Recents (holdingFixedInRecents == true),
+        // then encounter external camera busy -> must NOT wipe beforeFixed!
+        fsm.onForegroundAppChanged("game", WindowCategory.NORMAL_APP)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.RECENTS_OVERVIEW)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, fsm.currentOrientation.value)
+
+        pre.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(busy = true)
+        assertTrue(fsm.isYieldedToSystem.value)
+
+        // Exiting Recents to an ordinary app restores the saved pre-game orientation (90°), not 270°!
+        fsm.onForegroundAppChanged("reader", WindowCategory.NORMAL_APP)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Global-mode checkHealthSelfHeal() from PAUSED_SCREEN_OFF delegates to onScreenUnlocked()
+        // so unlock/fold calibration is never skipped when USER_PRESENT broadcast was missed.
+        pre.cameraAvailable = true
+        pre.interactive = false
+        fsm.onScreenOff()
+        reasons.clear()
+        fsm.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED, ScreenOrientation.PORTRAIT)
+        pre.interactive = true
+        assertTrue(fsm.checkHealthSelfHeal())
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), reasons)
+        fsm.stop()
+    }
 }
+
 

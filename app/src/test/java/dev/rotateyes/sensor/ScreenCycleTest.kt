@@ -183,20 +183,38 @@ class ScreenCycleTest {
     }
 
     @Test
-    fun aFastHintNeverDelaysTheExistingDeadlineOrLeavesMoreThanEightChecks() {
+    fun aFastHintNeverDelaysAnImminentDeadlineOrLeavesMoreThanEightChecks() {
         screen = State.LOCKED
         cycle.start(initiallyUnlocked = false)
         repeat(6) { tick() }
         val prior = nextDue
-        now = prior - 250L
+        // 50ms remaining (<= 200ms): keep the imminent check without pushing it back to 200ms.
+        now = prior - 50L
+        val imminent = checkNotNull(pending)
         cycle.refresh(unlockHint = true)
-        tick()
+        assertEquals(imminent, pending)
         assertEquals(prior, nextDue)
-        var checks = 1
+        var checks = 0
         while (pending != null) {
             assertTrue(++checks <= 8)
             tick()
         }
+        assertEquals(8, checks)
+
+        // > 200ms remaining: cancel slow wait and expedite immediately to 200ms (< prior).
+        cycle.stop()
+        cycle.start(initiallyUnlocked = false)
+        repeat(6) { tick() }
+        val slowDue = nextDue
+        now = slowDue - 250L
+        cycle.refresh(unlockHint = true)
+        assertEquals(slowDue - 50L, nextDue)
+        var expeditedChecks = 0
+        while (pending != null) {
+            assertTrue(++expeditedChecks <= 8)
+            tick()
+        }
+        assertEquals(8, expeditedChecks)
     }
 
     @Test

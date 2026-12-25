@@ -312,13 +312,40 @@ enum class SensitivityProfile(
     val allowConfirmRecheck: Boolean
         get() = confirmMode != ConfirmMode.NONE
 
-    val maxUncertainRetries: Int
-        get() = maxOf(maxAmbiguousRetries, maxNoFaceRetries)
-
     companion object {
         fun fromLevel(level: Int): SensitivityProfile =
             entries.firstOrNull { it.level == level } ?: RESPONSIVE
     }
+}
+
+/**
+ * 面向用户的统一暗光增强层级（底层仍原子映射至 `lowLightBoostEnabled` 与 `darkRescueEnabled`，
+ * 100% 兼容历史配置升级，同时彻底消除“关闭轻量提亮反触发重度多帧补拍”的倒挂体验）。
+ */
+enum class DarkEnhancementMode(
+    val labelZh: String,
+    val descZh: String,
+    val lowLightBoostEnabled: Boolean,
+    val darkRescueEnabled: Boolean
+) {
+    DEEP_RESCUE(
+        labelZh = "深度兜底（推荐）",
+        descZh = "暗光与逆光自动增亮，即将回退时介入单帧降噪拉伸与多帧长曝光融合（常规光线零开销）",
+        lowLightBoostEnabled = true,
+        darkRescueEnabled = true
+    ),
+    LIGHT_BOOST_ONLY(
+        labelZh = "仅轻量提亮（旧版模式）",
+        descZh = "仅对单帧做轻量暗光增亮，不介入深度降噪与多帧补拍，沿用旧版低光降级逻辑",
+        lowLightBoostEnabled = true,
+        darkRescueEnabled = false
+    ),
+    OFF(
+        labelZh = "关闭",
+        descZh = "不做暗光增强，弱光未识别时直接按回退策略处理",
+        lowLightBoostEnabled = false,
+        darkRescueEnabled = false
+    )
 }
 
 enum class CameraBusyPolicy(val labelZh: String, val descZh: String) {
@@ -567,6 +594,13 @@ data class AppSettings(
     val hasFaceRules: Boolean = perAppRules.values.any {
         it.outer == AppRotationRule.FOLLOW_ROTATEYES || it.inner == AppRotationRule.FOLLOW_ROTATEYES
     }
+
+    val darkEnhancementMode: DarkEnhancementMode
+        get() = when {
+            darkRescueEnabled -> DarkEnhancementMode.DEEP_RESCUE
+            lowLightBoostEnabled -> DarkEnhancementMode.LIGHT_BOOST_ONLY
+            else -> DarkEnhancementMode.OFF
+        }
 
     /**
      * Derives a non-destructive runtime copy with updated effective global enablement and

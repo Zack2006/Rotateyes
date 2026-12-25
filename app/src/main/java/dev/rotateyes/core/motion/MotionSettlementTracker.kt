@@ -81,7 +81,6 @@ data class SettlementConfig(
     val movingSpeedThresholdDegPerSec: Float = 26f,
     val quietDriftThresholdDeg: Float = 7.5f,
     val motionEpisodeStartDeg: Float = 10f,
-    val motionEpisodeStartSpeedDegPerSec: Float = 28f,
     val maxMotionHoldMs: Long = 1600L,
     val maxHoldSettleSpeedDegPerSec: Float = 75f,
     val settleTrigger3DDeg: Float = 26f,
@@ -273,7 +272,10 @@ class MotionSettlementTracker(
         gyroYRadPerSec: Float,
         gyroZRadPerSec: Float,
         hasGyroscope: Boolean,
-        proposedOrientation: ScreenOrientation?
+        proposedOrientation: ScreenOrientation?,
+        peakGyroXRadPerSec: Float = gyroXRadPerSec,
+        peakGyroYRadPerSec: Float = gyroYRadPerSec,
+        peakGyroZRadPerSec: Float = gyroZRadPerSec
     ): MotionEvent? {
         // Do not let invalid samples poison the filter or overwrite the anchor's gravity bucket.
         if (hasSmoothedPose && timestampMs <= prevTimestampMs) return null
@@ -342,10 +344,16 @@ class MotionSettlementTracker(
             val wx = gyroXRadPerSec
             val wy = gyroYRadPerSec
             val wz = gyroZRadPerSec
+            val pwx = peakGyroXRadPerSec
+            val pwy = peakGyroYRadPerSec
+            val pwz = peakGyroZRadPerSec
             if (cfg.pitchNudge.enabled) {
                 val wxDeg = (wx * RAD_TO_DEG).toFloat()
                 val wyDeg = (wy * RAD_TO_DEG).toFloat()
                 val wzDeg = (wz * RAD_TO_DEG).toFloat()
+                val peakWxDeg = (pwx * RAD_TO_DEG).toFloat()
+                val peakWyDeg = (pwy * RAD_TO_DEG).toFloat()
+                val peakWzDeg = (pwz * RAD_TO_DEG).toFloat()
                 val nudge = pitchNudgeDetector.onSample(
                     timestampMs = timestampMs,
                     dtSec = dtSec,
@@ -354,7 +362,10 @@ class MotionSettlementTracker(
                     wzDegPerSec = wzDeg,
                     ugx = currPose.ugx,
                     ugy = currPose.ugy,
-                    cfg = cfg.pitchNudge
+                    cfg = cfg.pitchNudge,
+                    peakWxDegPerSec = peakWxDeg,
+                    peakWyDegPerSec = peakWyDeg,
+                    peakWzDegPerSec = peakWzDeg
                 )
                 if (nudge != null) {
                     val isFaceUpFlat = currPose.ugz >= cfg.faceUpFlatZRatio
@@ -387,12 +398,15 @@ class MotionSettlementTracker(
                 pitchNudgeDetector.reset()
             }
 
-            val gyroMagDeg = (sqrt(wx * wx + wy * wy + wz * wz) * RAD_TO_DEG).toFloat()
+            val gyroMagDeg = (sqrt(pwx * pwx + pwy * pwy + pwz * pwz) * RAD_TO_DEG).toFloat()
             if (gyroMagDeg.isFinite() && gyroMagDeg >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
                 gyroSpeedDegPerSec = gyroMagDeg
             }
             val yawRateDeg = ((wx * currPose.ugx + wy * currPose.ugy + wz * currPose.ugz) * RAD_TO_DEG).toFloat()
-            if (yawRateDeg.isFinite() && abs(yawRateDeg) >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
+            if (gyroSpeedDegPerSec >= GYRO_YAW_DEADBAND_DEG_PER_SEC &&
+                yawRateDeg.isFinite() &&
+                abs(yawRateDeg) >= GYRO_YAW_DEADBAND_DEG_PER_SEC
+            ) {
                 val stepYawDeg = yawRateDeg * dtSec
                 integratedYawDeg += stepYawDeg
                 quietIntegratedYawDeg += stepYawDeg
@@ -650,7 +664,8 @@ class MotionSettlementTracker(
     }
 
     private fun angleDegrees(cosAngle: Float): Float {
-        if (cosAngle == 1f) return 0f
+        if (cosAngle >= 1f) return 0f
+        if (cosAngle <= -1f) return 180f
         return (acos(cosAngle.toDouble()) * RAD_TO_DEG).toFloat()
     }
 

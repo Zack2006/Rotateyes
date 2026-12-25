@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -18,6 +17,7 @@ import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
+import dev.rotateyes.core.model.DarkEnhancementMode
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
@@ -73,7 +73,6 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val SERVICE_DESIRED_ENABLED = booleanPreferencesKey("service_desired_enabled")
         val PREFERRED_OUTER_CAMERA_ID = stringPreferencesKey("preferred_outer_camera_id")
         val PREFERRED_INNER_CAMERA_ID = stringPreferencesKey("preferred_inner_camera_id")
-        val GRAVITY_THRESHOLD_DEG = floatPreferencesKey("gravity_threshold_deg")
     }
 
     private val readFailure = MutableStateFlow(false)
@@ -112,9 +111,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 excludeFromRecentsEnabled = prefs.read(Keys.EXCLUDE_FROM_RECENTS) ?: defaults.excludeFromRecentsEnabled,
                 serviceDesiredEnabled = prefs.read(Keys.SERVICE_DESIRED_ENABLED) ?: defaults.serviceDesiredEnabled,
                 preferredOuterCameraId = prefs.read(Keys.PREFERRED_OUTER_CAMERA_ID).orEmpty(),
-                preferredInnerCameraId = prefs.read(Keys.PREFERRED_INNER_CAMERA_ID).orEmpty(),
-                gravitySwitchThresholdDeg = prefs.read(Keys.GRAVITY_THRESHOLD_DEG)?.takeIf { it in 0f..90f }
-                    ?: defaults.gravitySwitchThresholdDeg
+                preferredInnerCameraId = prefs.read(Keys.PREFERRED_INNER_CAMERA_ID).orEmpty()
             )
             readFailure.value = false
             settings
@@ -231,6 +228,13 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setDarkRescueEnabled(enabled: Boolean) {
         store.edit { it[Keys.DARK_RESCUE_ENABLED] = enabled }
+    }
+
+    suspend fun setDarkEnhancementMode(mode: DarkEnhancementMode) {
+        store.edit {
+            it[Keys.LOW_LIGHT_BOOST] = mode.lowLightBoostEnabled
+            it[Keys.DARK_RESCUE_ENABLED] = mode.darkRescueEnabled
+        }
     }
 
     suspend fun setPostSettleRecheckEnabled(enabled: Boolean) {

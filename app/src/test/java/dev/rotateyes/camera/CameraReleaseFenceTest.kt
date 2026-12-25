@@ -90,4 +90,76 @@ class CameraReleaseFenceTest {
         fence.awaitPrevious(null)
         assertEquals(120L, testScheduler.currentTime)
     }
+
+    @Test
+    fun priorWaitSharesGraceWindowWithoutStackingAndRespectsBurstBudget() = runTest {
+        val fence = CameraReleaseFence { testScheduler.currentTime }
+        val first = CameraReleaseFence.Signal()
+        fence.retire(first)
+        delay(10)
+        // Upstream RescueCameraGate already waited 90 ms; fence may only wait the remaining 30 ms.
+        val firstBudget = BurstBudget(500) { testScheduler.currentTime }
+        fence.awaitPrevious(firstBudget, priorWaitMs = 90L)
+        assertEquals(40L, testScheduler.currentTime)
+        assertNull(first.waiter)
+
+        // When upstream already spent the full 120 ms grace, fence waits 0 ms.
+        val second = CameraReleaseFence.Signal()
+        fence.retire(second)
+        val secondStart = testScheduler.currentTime
+        val secondBudget = BurstBudget(500) { testScheduler.currentTime - secondStart }
+        fence.awaitPrevious(secondBudget, priorWaitMs = RescueCameraGate.MAX_WAIT_MS)
+        assertEquals(secondStart, testScheduler.currentTime)
+        assertNull(second.waiter)
+
+        // When remaining BurstBudget (15 ms) is tighter than remaining grace (40 ms), budget wins.
+        val third = CameraReleaseFence.Signal()
+        fence.retire(third)
+        val thirdStart = testScheduler.currentTime
+        val tightBudget = BurstBudget(15) { testScheduler.currentTime - thirdStart }
+        val failure = runCatching { fence.awaitPrevious(tightBudget, priorWaitMs = 80L) }.exceptionOrNull()
+        assertTrue(failure is TimeoutException)
+        assertEquals(thirdStart + 15L, testScheduler.currentTime)
+        assertNull(third.waiter)
+    }
+
+    @Test
+    fun errorOrDisconnectReleaseClearsFenceImmediatelyWithoutWaiting() = runTest {
+        val fence = CameraReleaseFence { testScheduler.currentTime }
+        // onError/onDisconnected fires before retire() -> zero wait.
+        val failedBeforeRetire = CameraReleaseFence.Signal()
+        failedBeforeRetire.onClosed()
+        fence.retire(failedBeforeRetire)
+        fence.awaitPrevious(null)
+        assertEquals(0L, testScheduler.currentTime)
+
+        // Cancelled openCamera retired, then onError/onDisconnected triggers onClosed() at +12 ms.
+        val cancelledOpen = CameraReleaseFence.Signal()
+        fence.retire(cancelledOpen)
+        val next = async { fence.awaitPrevious(null) }
+        runCurrent()
+        assertFalse(next.isCompleted)
+        delay(12)
+        cancelledOpen.onClosed()
+        next.await()
+        assertEquals(12L, testScheduler.currentTime)
+        assertNull(cancelledOpen.waiter)
+    }
+
+    @Test
+    fun retiringAfterSlowCloseStartsGraceFromPostCloseTime() = runTest {
+        val fence = CameraReleaseFence { testScheduler.currentTime }
+        val release = CameraReleaseFence.Signal()
+        // Simulate a slow synchronous dev.close() taking 150 ms before retire().
+        delay(150)
+        fence.retire(release)
+        val next = async { fence.awaitPrevious(null) }
+        runCurrent()
+        assertFalse(next.isCompleted)
+        delay(15)
+        release.onClosed()
+        next.await()
+        assertEquals(165L, testScheduler.currentTime)
+        assertNull(release.waiter)
+    }
 }

@@ -8,6 +8,7 @@ import android.app.ActivityManager
 import android.app.NotificationManager
 import android.app.StatusBarManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
@@ -32,7 +33,6 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,11 +48,13 @@ import dev.rotateyes.core.display.FaceServiceMode
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.SmartRotateService
 import dev.rotateyes.service.SmartRotateTileService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class PermissionSnapshot(
     val cameraGranted: Boolean,
@@ -62,7 +64,8 @@ data class PermissionSnapshot(
     val ignoringBatteryOptimizations: Boolean,
     val accessibilityGuardEnabled: Boolean,
     val hyperOsBackgroundPopupAllowed: Boolean? = null,
-    val minimalNotifChannelHidden: Boolean = false
+    val minimalNotifChannelHidden: Boolean = false,
+    val loaded: Boolean = false
 )
 
 class MainActivity : ComponentActivity() {
@@ -77,11 +80,13 @@ class MainActivity : ComponentActivity() {
             ignoringBatteryOptimizations = false,
             accessibilityGuardEnabled = false,
             hyperOsBackgroundPopupAllowed = null,
-            minimalNotifChannelHidden = false
+            minimalNotifChannelHidden = true,
+            loaded = false
         )
     )
-    private var selectedTab by mutableIntStateOf(0)
+    private var selectedTab by mutableStateOf(AppTab.CONTROL)
     private var resumeJob: Job? = null
+    private var permissionRefreshJob: Job? = null
 
     private val requestCameraLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -108,8 +113,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        selectedTab = savedInstanceState?.getInt("selectedTab") ?: 0
+        selectedTab = savedInstanceState?.getString("selectedTab")
+            ?.let { name -> AppTab.entries.firstOrNull { it.name == name } }
+            ?: AppTab.CONTROL
         container = (application as RotateyesApplication).container
+        refreshPermissions()
 
         // Keep ActivityManager recents-hiding preference synced live and across restarts
         lifecycleScope.launch {
@@ -132,7 +140,7 @@ class MainActivity : ComponentActivity() {
                     permissions = permissionSnapshot,
                     selectedTab = selectedTab,
                     onSelectTab = { newTab ->
-                        if (selectedTab == 1 && newTab != 1) {
+                        if (selectedTab == AppTab.DEBUG && newTab != AppTab.DEBUG) {
                             container.leaveDiagnostics(switchingTabs = true)
                         }
                         selectedTab = newTab
@@ -206,14 +214,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putInt("selectedTab", selectedTab)
+        outState.putString("selectedTab", selectedTab.name)
         super.onSaveInstanceState(outState)
     }
 
     override fun onStop() {
         // Immediately scrub RAM-only diagnostic preview when truly backgrounding (not during rotation).
         if (!isChangingConfigurations) {
-            if (selectedTab == 1) container.leaveDiagnostics()
+            if (selectedTab == AppTab.DEBUG) container.leaveDiagnostics()
             else container.stateMachine.cancelDebugCapture()
         }
         super.onStop()
@@ -336,7 +344,7 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(
                 this,
-                "请在「已下载的应用」中开启「Rotateyes 桌面防乱序感知」（若提示受限设置，先去应用详情右上角允许受限设置）",
+                "请在「已下载的应用」中开启「${getString(R.string.accessibility_launcher_guard_label)}」（若提示受限设置，先去应用详情右上角允许受限设置）",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -420,29 +428,40 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshPermissions() {
+        val appCtx = applicationContext
+        permissionRefreshJob?.cancel()
+        permissionRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+            val snapshot = readPermissionSnapshot(appCtx)
+            withContext(Dispatchers.Main) {
+                permissionSnapshot = snapshot
+            }
+        }
+    }
+
+    private fun readPermissionSnapshot(appCtx: Context): PermissionSnapshot {
         val cameraGranted = ContextCompat.checkSelfPermission(
-            this,
+            appCtx,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val nm = appCtx.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         val runtimeNotifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
-                this,
+                appCtx,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
         val notificationsGranted = runtimeNotifGranted && nm.areNotificationsEnabled()
-        val writeSettingsGranted = Settings.System.canWrite(this)
-        val overlayGranted = Settings.canDrawOverlays(this)
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
-        val accessibilityGuard = LauncherGuardAccessibilityService.isEnabledInSettings(this)
-        val hyperOsPopup = dev.rotateyes.service.OemBackgroundStartHelper.isHyperOsBackgroundPopupAllowed(this)
-        val minimalNotifHidden = SmartRotateService.isMinimalNotificationChannelHidden(this)
+        val writeSettingsGranted = Settings.System.canWrite(appCtx)
+        val overlayGranted = Settings.canDrawOverlays(appCtx)
+        val pm = appCtx.getSystemService(POWER_SERVICE) as PowerManager
+        val ignoringBattery = pm.isIgnoringBatteryOptimizations(appCtx.packageName)
+        val accessibilityGuard = LauncherGuardAccessibilityService.isEnabledInSettings(appCtx)
+        val hyperOsPopup = dev.rotateyes.service.OemBackgroundStartHelper.isHyperOsBackgroundPopupAllowed(appCtx)
+        val minimalNotifHidden = SmartRotateService.isMinimalNotificationChannelHidden(appCtx)
 
-        permissionSnapshot = PermissionSnapshot(
+        return PermissionSnapshot(
             cameraGranted = cameraGranted,
             notificationsGranted = notificationsGranted,
             writeSettingsGranted = writeSettingsGranted,
@@ -450,7 +469,8 @@ class MainActivity : ComponentActivity() {
             ignoringBatteryOptimizations = ignoringBattery,
             accessibilityGuardEnabled = accessibilityGuard,
             hyperOsBackgroundPopupAllowed = hyperOsPopup,
-            minimalNotifChannelHidden = minimalNotifHidden
+            minimalNotifChannelHidden = minimalNotifHidden,
+            loaded = true
         )
     }
 }
@@ -458,11 +478,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun DebugPreviewFlagSecureGuard(
     container: AppContainer,
-    selectedTab: Int,
+    selectedTab: AppTab,
     window: Window
 ) {
     val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-    val hasLiveDebugPreview = selectedTab == 1 && latestReport?.debugRgbaBytes != null
+    val hasLiveDebugPreview = selectedTab == AppTab.DEBUG && latestReport?.debugRgbaBytes != null
     // Prevent recents thumbnail and screen capture from ever persisting a live face frame,
     // while still letting users screenshot text-only sensor/score diagnostics for bug reports.
     if (hasLiveDebugPreview) {

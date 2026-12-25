@@ -71,8 +71,13 @@ class DarkRescueCaptureTest {
 
     @Test
     fun oneTwoAndThreeFrameEarlyStopsRequireTheirOwnExposureResultInEitherOrder() {
-        for ((count, luma) in listOf(1 to 42f, 2 to 28f, 3 to 18f)) for (imageFirst in listOf(false, true)) {
-            Collector(luma - 1f).use { c ->
+        val cases = listOf(
+            Triple(1, 55f, 45f), // 55 >= maxOf(45 + 8, 45 * 1.20) = 54
+            Triple(2, 28f, 26f), // 28 >= 26 + 2
+            Triple(3, 18f, 17f)  // 18 >= 17 + 1
+        )
+        for ((count, luma, baseline) in cases) for (imageFirst in listOf(false, true)) {
+            Collector(baseline).use { c ->
                 assertNull(c.feed(1))
                 for (i in 2..count) assertNull(c.feed(i.toLong()))
                 val stamp = 1L + count
@@ -97,7 +102,7 @@ class DarkRescueCaptureTest {
 
     @Test
     fun unchangedExposureStillCollectsForFusionAndNeverExceedsFourFrames() {
-        for (luma in listOf(20f, 35f, 50f)) Collector(luma).use { c ->
+        for (luma in listOf(20f, 35f, 50f, 60f)) Collector(luma).use { c ->
             assertNull(c.feed(1))
             for (stamp in 2L..4L) {
                 assertNull(c.onResult(stamp, settled))
@@ -119,8 +124,10 @@ class DarkRescueCaptureTest {
             assertNull(c.feed(2, 250f))
             assertNull(c.feed(3, stats = YPlaneGridStats(65f, 44f, 120, 210, 180)))
             assertNull(c.onResult(3, settled))
+            // Sparse-grid meanLuma >= 85f with dark shadows + bright lamp must still veto early stop.
             assertNull(c.onResult(4, settled))
-            checkNotNull(c.feed(4, 42f)).clear()
+            assertNull(c.feed(4, stats = YPlaneGridStats(95f, 40f, 120, 220, 190)))
+            checkNotNull(c.feed(5, 42f)).clear()
         }
     }
 
@@ -376,6 +383,102 @@ class DarkRescueCaptureTest {
             assertNull(c.flushIfReady(851))
             burst.clear()
             c.copies.forEach(::assertWiped)
+        }
+    }
+
+    @Test
+    fun weakExposureGainsDoNotAuthorizeOneOrTwoFrameEarlyStop() {
+        // 1. Old 42f floor is no longer enough for a 1-frame early stop (requires >= 55f).
+        Collector(baseline = 20f).use { c ->
+            assertNull(c.feed(1))
+            assertNull(c.onResult(2, settled))
+            assertNull(c.feed(2, 42f))
+            // 2. Baseline 48f needs maxOf(48+8, 48*1.20) = 57.6f on frame 1; 55f is insufficient.
+            c.close()
+        }
+        Collector(baseline = 48f).use { c ->
+            assertNull(c.feed(1))
+            assertNull(c.onResult(2, settled))
+            assertNull(c.feed(2, 55f))
+            c.close()
+        }
+        Collector(baseline = 50f).use { c ->
+            assertNull(c.feed(1))
+            assertNull(c.onResult(2, settled))
+            assertNull(c.feed(2, 58f)) // < 50 * 1.20 = 60f
+            c.close()
+        }
+        // 3. 2-frame early stop requires >= baseline + 2f (28f vs baseline 27f must keep collecting).
+        Collector(baseline = 27f).use { c ->
+            assertNull(c.feed(1))
+            assertNull(c.feed(2, 20f))
+            assertNull(c.onResult(3, settled))
+            assertNull(c.feed(3, 28f))
+            c.close()
+        }
+    }
+
+    @Test
+    fun clearCollectedResetsNoiseFloorAndHasNoVisibleSignalToleratesHotPixelsWithoutKillingWeakFaces() {
+        fun yuv64x48(fill: (Int) -> Int): CapturedYuvFrame = CapturedYuvFrame(
+            cameraId = "1",
+            width = 64,
+            height = 48,
+            sensorOrientationDeg = 270,
+            yPlane = ByteArray(64 * 48) { idx -> fill(idx).toByte() },
+            uPlane = ByteArray(32 * 24) { 128.toByte() },
+            vPlane = ByteArray(32 * 24) { 128.toByte() },
+            yRowStride = 64,
+            uvRowStride = 32,
+            uvPixelStride = 1,
+            captureDurationMs = 80L
+        )
+
+        // 1. Cold black frame with elevated grid max (p96=3, max=4) gets discarded via clearCollected()
+        //    when real noise-floor frames arrive; noiseFloorOnly must reset instead of staying poisoned.
+        Collector(createFrame = { yuv64x48 { 1 } }).use { c ->
+            assertNull(c.onImage(Input(1, YPlaneGridStats(0f, 0f, 0, 0), false), 40L, 20L))
+            assertNull(c.onImage(Input(2, YPlaneGridStats(0.8f, 0f, 3, 4), false), 80L, 60L))
+            assertNull(c.onImage(Input(3, YPlaneGridStats(1.2f, 1f, 2, 2), false), 120L, 100L))
+            assertNull(c.onImage(Input(4, YPlaneGridStats(1.2f, 1f, 2, 2), false), 160L, 140L))
+            val burst = checkNotNull(c.onImage(Input(5, YPlaneGridStats(1.2f, 1f, 2, 2), false), 200L, 180L))
+            assertTrue(burst.abortedPitchBlack)
+            assertEquals(3, burst.frames.size)
+            burst.clear()
+            c.copies.forEach(::assertWiped)
+        }
+
+        // 2. Covered lens with sparse high-ISO single hot pixels (5/3072 = 0.16% at Y=80) still aborts pitch-black.
+        Collector(createFrame = {
+            yuv64x48 { idx -> if (idx % 600 == 17) 80 else (idx % 3) }
+        }).use { c ->
+            val stats = YPlaneGridStats(1.3f, 1f, 2, 80, p96Luma = 2)
+            for (i in 1L..5L) {
+                val burst = c.onImage(Input(i, stats, false), 100L + i * 33L, i * 33L)
+                if (i < 5L) assertNull(burst) else {
+                    checkNotNull(burst)
+                    assertTrue(burst.abortedPitchBlack)
+                    burst.clear()
+                    c.copies.forEach(::assertWiped)
+                }
+            }
+        }
+
+        // 3. Dim OLED bedroom with 4% weak face detail (Y=8..12 on Y=1..2 background) must NEVER be killed.
+        Collector(createFrame = {
+            val weakFaceCount = (64 * 48 * 4) / 100
+            yuv64x48 { idx -> if (idx < weakFaceCount) 8 + (idx % 5) else 1 + (idx % 2) }
+        }).use { c ->
+            val stats = YPlaneGridStats(1.5f, 1f, 2, 2, p96Luma = 2)
+            for (i in 1L..5L) {
+                val burst = c.onImage(Input(i, stats, false), 100L + i * 33L, i * 33L)
+                if (i < 5L) assertNull(burst) else {
+                    checkNotNull(burst)
+                    assertFalse(burst.abortedPitchBlack)
+                    burst.clear()
+                    c.copies.forEach(::assertWiped)
+                }
+            }
         }
     }
 }

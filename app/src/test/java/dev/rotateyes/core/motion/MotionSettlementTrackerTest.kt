@@ -628,4 +628,112 @@ class MotionSettlementTrackerTest {
         assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, flipSettled!!.proposedGravity)
         assertTrue("Expected delta3DDeg >= 140°, got ${flipSettled.delta3DDeg}", flipSettled.delta3DDeg >= 140f)
     }
+
+    @Test
+    fun gyroWindowIntegrator_conservesAngularDisplacementWithoutDoubleCounting_andPreserves12HzPeak() {
+        val integrator = dev.rotateyes.sensor.GyroWindowIntegrator()
+        val degToRad = (PI / 180.0).toFloat()
+
+        // 1. Seed initial gyro timestamp at t=0ms
+        integrator.onGyroSample(timestampNs = 0L, wallMs = 1_000L, wx = 0f, wy = 0f, wz = 0f)
+        // First real hardware timestamp at t=1000ms
+        integrator.onGyroSample(timestampNs = 1_000_000_000L, wallMs = 1_050L, wx = 0f, wy = 0f, wz = 0f)
+        integrator.consume(0.050f)
+
+        // 2. Phase-beat sequence at 20 Hz gravity (50ms ticks) with steady 100°/s yaw:
+        //    - Tick 1: 1 sample (dt=50ms) -> 5.0°
+        //    - Tick 2: 0 samples (phase beat) -> MUST emit 0 (no 2x double counting!)
+        //    - Tick 3: 2 samples (dt=52ms + dt=48ms = 100ms) -> 10.0°
+        //    Total integrated angle across 150ms MUST be exact 15.0°!
+        val w100 = 100f * degToRad
+        var totalIntegratedYawRad = 0f
+
+        integrator.onGyroSample(1_050_000_000L, 1_100L, 0f, 0f, w100)
+        assertTrue(integrator.consume(0.050f))
+        totalIntegratedYawRad += integrator.outAvgZ * 0.050f
+
+        // Empty window -> returns false and outputs 0
+        assertFalse(integrator.consume(0.050f))
+        assertEquals(0f, integrator.outAvgZ, 1e-6f)
+        assertEquals(0f, integrator.outPeakZ, 1e-6f)
+        totalIntegratedYawRad += integrator.outAvgZ * 0.050f
+
+        // Catch-up window with 2 gyro samples spanning 100ms inside a 50ms gravity tick
+        integrator.onGyroSample(1_102_000_000L, 1_152L, 0f, 0f, w100)
+        integrator.onGyroSample(1_150_000_000L, 1_200L, 0f, 0f, w100)
+        assertTrue(integrator.consume(0.050f))
+        totalIntegratedYawRad += integrator.outAvgZ * 0.050f
+        // True hardware peak must stay 100°/s, NOT doubled to 200°/s!
+        assertEquals(w100, integrator.outPeakZ, 1e-4f)
+        assertEquals(15.0f, (totalIntegratedYawRad * 180.0 / PI).toFloat(), 0.05f)
+
+        // 3. Deep-sleep / pause jump (> 0.15s) must NOT integrate bogus angle
+        integrator.onGyroSample(1_650_000_000L, 1_700L, 0f, 0f, 5.0f) // dt = 0.50s > 0.15s
+        assertFalse(integrator.consume(0.050f))
+        assertEquals(0f, integrator.outAvgZ, 1e-6f)
+
+        // 4. Tier 1 POWER_SAVER (12.5 Hz = 80ms gravity window) with 50 Hz gyro (20ms samples):
+        //    A brief crisp pitch-nudge peak of 120°/s inside an 80ms window (avg=75°/s < 95°/s)
+        //    MUST preserve its 120°/s peak while conserving exact pitch angle!
+        val tier1 = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER
+        val tracker = MotionSettlementTracker {
+            SettlementConfig(
+                stillnessWindowMs = tier1.stillnessWindowMs,
+                pitchNudge = PitchNudgeConfig(
+                    enabled = true,
+                    minPeakSpeedDegPerSec = tier1.nudgeMinPeakSpeedDegPerSec,
+                    minAngleDeg = tier1.nudgeMinAngleDeg,
+                    maxAngleDeg = tier1.nudgeMaxAngleDeg,
+                    minAxisPurity = tier1.nudgeMinAxisPurity,
+                    maxOffAxisDeg = tier1.nudgeMaxOffAxisDeg,
+                    maxRollZDeg = tier1.nudgeMaxRollZDeg,
+                    maxImpulseMs = tier1.nudgeMaxImpulseMs,
+                    cooldownMs = tier1.nudgeCooldownMs
+                )
+            )
+        }
+        integrator.resetAll()
+        var tMs = 2_000L
+        // Establish upright portrait anchor
+        tracker.onRawSample(
+            timestampMs = tMs, gx = 0f, gy = 9.81f, gz = 0f,
+            qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+            gyroXRadPerSec = 0f, gyroYRadPerSec = 0f, gyroZRadPerSec = 0f,
+            hasGyroscope = true, proposedOrientation = ScreenOrientation.PORTRAIT
+        )
+        integrator.onGyroSample(tMs * 1_000_000L, tMs, 0f, 0f, 0f)
+
+        // Two 80ms windows of 20ms gyro samples (BOTH windows avg < 95°/s, but peak = 120°/s, total angle = 14.6°!)
+        val subSamplesPerWindow = listOf(
+            listOf(40f, 120f, 110f, 90f), // 80ms -> avg = 90.0°/s (< 95°/s), peak = 120°/s, angle = 7.2°
+            listOf(110f, 110f, 80f, 70f), // 80ms -> avg = 92.5°/s (< 95°/s), peak = 110°/s, angle = 7.4° (total 14.6°)
+            listOf(0f, 0f, 0f, 0f)        // calm -> fires!
+        )
+        var detected: MotionEvent.PitchNudge? = null
+        var gyroMs = tMs
+        for (window in subSamplesPerWindow) {
+            for (wxDeg in window) {
+                gyroMs += 20L
+                integrator.onGyroSample(gyroMs * 1_000_000L, gyroMs, wxDeg * degToRad, 0f, 0f)
+            }
+            tMs += 80L
+            integrator.consume(0.080f)
+            val ev = tracker.onRawSample(
+                timestampMs = tMs, gx = 0f, gy = 9.81f, gz = 0f,
+                qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+                gyroXRadPerSec = integrator.outAvgX,
+                gyroYRadPerSec = integrator.outAvgY,
+                gyroZRadPerSec = integrator.outAvgZ,
+                hasGyroscope = true,
+                proposedOrientation = ScreenOrientation.PORTRAIT,
+                peakGyroXRadPerSec = integrator.outPeakX,
+                peakGyroYRadPerSec = integrator.outPeakY,
+                peakGyroZRadPerSec = integrator.outPeakZ
+            )
+            if (ev is MotionEvent.PitchNudge) detected = ev
+        }
+        assertNotNull("12.5 Hz 80ms window must preserve 120°/s peak and fire Tier 1 PitchNudge", detected)
+        assertEquals(14.6f, detected!!.detection.pitchAngleDeg, 0.2f)
+        assertEquals(120f, detected.detection.peakSpeedDegPerSec, 0.5f)
+    }
 }

@@ -134,7 +134,6 @@ class AppContainer(private val appContext: Context) {
     private val _systemPowerSaveMode = MutableStateFlow(
         runCatching { powerManager.isPowerSaveMode }.getOrDefault(false)
     )
-    val systemPowerSaveMode: StateFlow<Boolean> = _systemPowerSaveMode.asStateFlow()
     private val currentEffectivePowerSaveState = MutableStateFlow(
         PowerSavePolicyResolver.resolve(currentSettings.value, _systemPowerSaveMode.value)
     )
@@ -371,6 +370,9 @@ class AppContainer(private val appContext: Context) {
     private val recovery = RecoverySession()
     private var trampolineVerifyJob: Job? = null
     private var unlockRecoveryMonitor: ScreenStateMonitor? = null
+    private var pendingRecoveryTapCheck = false
+    private var recoveryNoticeUnavailableCycleAtMs: Long = -1L
+    private var recoveryNoticePostedCycleAtMs: Long = -1L
     internal val foregroundStart = ForegroundStartGate(SystemClock::elapsedRealtime)
 
     @Volatile
@@ -381,8 +383,26 @@ class AppContainer(private val appContext: Context) {
         // Android auto-cancels the notification before the activity can dispatch.
         // Preserve the attempt cooldown but allow a new notice if the tap is interrupted.
         recovery.clearNotice()
+        recoveryNoticeUnavailableCycleAtMs = -1L
+        recoveryNoticePostedCycleAtMs = -1L
+        if (!hasLoadedSettings) {
+            pendingRecoveryTapCheck = true
+            return
+        }
         if (needsAutoRecoveryFastCheck() && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)) {
             // noHistory activities can disappear before onResume when the screen turns off.
+            watchForRecoveryUnlock()
+        }
+    }
+
+    internal fun onRecoveryTapInterrupted() {
+        if (!hasLoadedSettings) {
+            pendingRecoveryTapCheck = true
+            return
+        }
+        if (!isServiceActive() && wantsFaceService() && hasPermissionsToStartService() &&
+            (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)
+        ) {
             watchForRecoveryUnlock()
         }
     }
@@ -668,9 +688,9 @@ class AppContainer(private val appContext: Context) {
                     cancelPendingAutoRecovery()
                 }
             } else if (allowBackgroundRecovery &&
-                !prev.effectiveSettings.serviceDesiredEnabled &&
-                next.effectiveSettings.serviceDesiredEnabled &&
-                !isServiceActive()
+                !isServiceActive() &&
+                ((!prev.effectiveSettings.serviceDesiredEnabled && next.effectiveSettings.serviceDesiredEnabled) ||
+                    (prev.isSystemPowerSaveMode && !next.isSystemPowerSaveMode && next.effectiveSettings.serviceDesiredEnabled))
             ) {
                 attemptAutoRecovery(reason = reason)
             }
@@ -693,16 +713,15 @@ class AppContainer(private val appContext: Context) {
                 val newSettings = if (desired == rawSettings.serviceDesiredEnabled) rawSettings
                     else rawSettings.copy(serviceDesiredEnabled = desired)
                 val previous = settings.value
+                if (hasLoadedSettings && previous == newSettings) return@collect
                 currentSettings.value = newSettings
-                val saving = runCatching { powerManager.isPowerSaveMode }.getOrDefault(_systemPowerSaveMode.value)
-                val saverExited = _systemPowerSaveMode.value && !saving
-                _systemPowerSaveMode.value = saving
-                if (hasLoadedSettings && previous == newSettings &&
-                    currentEffectivePowerSaveState.value.isSystemPowerSaveMode == saving
-                ) return@collect
                 val engineChanged = previous.outerRotationEngine != newSettings.outerRotationEngine
                 if (engineChanged) endDiagnosticSession()
                 val active = isServiceActive()
+                if (previous.statusNotificationEnabled != newSettings.statusNotificationEnabled) {
+                    recoveryNoticeUnavailableCycleAtMs = -1L
+                    recoveryNoticePostedCycleAtMs = -1L
+                }
                 if (!newSettings.statusNotificationEnabled && (!hasLoadedSettings || previous.statusNotificationEnabled)) {
                     recovery.clearNotice()
                     if (!active) SmartRotateService.cancelVisibleStatusNotifications(appContext)
@@ -723,7 +742,7 @@ class AppContainer(private val appContext: Context) {
                 recomputeEffectiveState(
                     reason = "settings_updated",
                     forceReapplyForeground = engineChanged || foregroundChanged,
-                    allowBackgroundRecovery = saverExited
+                    allowBackgroundRecovery = false
                 )
                 // DataStore can be the first callback to see a panel swap. Reapply that panel's
                 // rule here even when neither preference changed, before the display event arrives.
@@ -731,6 +750,14 @@ class AppContainer(private val appContext: Context) {
                     applyStandaloneRuleForCurrentApp(lastForegroundPackage, lastForegroundCategory, standaloneGeometry)
                 }
                 settingsLoaded.complete(Unit)
+                if (pendingRecoveryTapCheck) {
+                    pendingRecoveryTapCheck = false
+                    if (!isServiceActive() && wantsFaceService() && hasPermissionsToStartService() &&
+                        (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)
+                    ) {
+                        watchForRecoveryUnlock()
+                    }
+                }
             }
         }
     }
@@ -821,6 +848,9 @@ class AppContainer(private val appContext: Context) {
     private fun cancelPendingAutoRecovery() {
         trampolineVerifyJob?.cancel()
         trampolineVerifyJob = null
+        pendingRecoveryTapCheck = false
+        recoveryNoticeUnavailableCycleAtMs = -1L
+        recoveryNoticePostedCycleAtMs = -1L
         recovery.reset()
         stopUnlockRecoveryWatch()
         SmartRotateService.cancelRecoveryNotification(appContext)
@@ -836,16 +866,29 @@ class AppContainer(private val appContext: Context) {
         if (trampolineVerifyJob?.isActive == true || !settings.value.statusNotificationEnabled ||
             !needsAutoRecoveryFastCheck()
         ) return false
+        val attemptAtMs = recovery.lastAttemptAtMs
+        if (attemptAtMs > 0L && recoveryNoticeUnavailableCycleAtMs == attemptAtMs) {
+            return false
+        }
         if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) {
             // A lock can also interrupt promotion after dispatch.
             watchForRecoveryUnlock()
             return false
         }
-        return recovery.postNoticeOnce {
-            runCatching { SmartRotateService.postRecoveryNotification(appContext) }.getOrDefault(false).also { posted ->
-                if (posted) SmartRotateService.requestTileRefresh(appContext)
+        val posted = recovery.postNoticeOnce {
+            runCatching { SmartRotateService.postRecoveryNotification(appContext) }.getOrDefault(false).also { ok ->
+                if (ok) SmartRotateService.requestTileRefresh(appContext)
             }
         }
+        if (attemptAtMs > 0L) {
+            if (posted) {
+                recoveryNoticeUnavailableCycleAtMs = -1L
+                recoveryNoticePostedCycleAtMs = attemptAtMs
+            } else {
+                recoveryNoticeUnavailableCycleAtMs = attemptAtMs
+            }
+        }
+        return posted
     }
 
     /**
@@ -853,6 +896,22 @@ class AppContainer(private val appContext: Context) {
      * reconnect (e.g. after exiting HyperOS deep power saving), Battery Saver exit, or unlock.
      */
     fun attemptAutoRecovery(reason: String): Boolean {
+        // Skip repeated Binder IPC on every Accessibility window switch while inside the active
+        // recovery cooldown when notification posting is off, already posted, or unavailable.
+        val lastAttemptAtMs = recovery.lastAttemptAtMs
+        if (reason == "accessibility_window" && lastAttemptAtMs > 0L) {
+            val hasAccessibilityNow = LauncherGuardAccessibilityService.activeService() != null
+            val gainedPrivilege = hasAccessibilityNow && !recovery.usedAccessibility
+            val inCooldown = (SystemClock.elapsedRealtime() - lastAttemptAtMs) <
+                AutoRecoveryPolicy.DEFAULT_TRAMPOLINE_COOLDOWN_MS && !gainedPrivilege
+            if (inCooldown &&
+                (!settings.value.statusNotificationEnabled ||
+                    recoveryNoticeUnavailableCycleAtMs == lastAttemptAtMs ||
+                    recoveryNoticePostedCycleAtMs == lastAttemptAtMs)
+            ) {
+                return false
+            }
+        }
         // This caller owns recovery. Saver exit must not recursively launch another attempt.
         refreshSystemPowerSaveMode(reason, allowBackgroundRecovery = false)
         if (!needsAutoRecoveryFastCheck()) return false
@@ -884,6 +943,8 @@ class AppContainer(private val appContext: Context) {
             RecoveryAction.LAUNCH_SILENT_TRAMPOLINE -> {
                 trampolineVerifyJob?.cancel()
                 trampolineVerifyJob = null
+                recoveryNoticeUnavailableCycleAtMs = -1L
+                recoveryNoticePostedCycleAtMs = -1L
                 recovery.begin(nowMs, hasAccessibility)
                 stopUnlockRecoveryWatch()
                 val launchContext: Context = liveAccessibility ?: appContext
@@ -930,7 +991,7 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
-    private fun watchForRecoveryUnlock() {
+    internal fun watchForRecoveryUnlock() {
         if (unlockRecoveryMonitor != null) return
         val monitor = ScreenStateMonitor(
             appContext,
@@ -1390,7 +1451,13 @@ class AppContainer(private val appContext: Context) {
                 .ifBlank { pkg }
             entries += RuleApp(pkg, label)
         }
-        entries.sortWith(compareBy({ it.normalizedLabel }, { it.packageName }))
+        val collator = java.text.Collator.getInstance(java.util.Locale.CHINA).apply {
+            strength = java.text.Collator.PRIMARY
+        }
+        entries.sortWith { a, b ->
+            val cmp = collator.compare(a.label, b.label)
+            if (cmp != 0) cmp else a.packageName.compareTo(b.packageName)
+        }
         return entries
     }
 

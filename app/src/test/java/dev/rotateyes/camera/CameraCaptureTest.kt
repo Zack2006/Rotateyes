@@ -620,4 +620,131 @@ class CameraCaptureTest {
         assertTrue(job.isCompleted)
         assertEquals(listOf("close-1-end"), events)
     }
+
+    @Test
+    fun singleFrameLowLightExposureRelaxesFpsFloorAndExtendsAeWait() {
+        assertEquals(30 to 30, resolveSingleFrameAeFpsRange(30 to 30, 10 to 30, preferLowLightExposure = false))
+        assertEquals(10 to 30, resolveSingleFrameAeFpsRange(30 to 30, 10 to 30, preferLowLightExposure = true))
+        assertEquals(8 to 24, resolveSingleFrameAeFpsRange(30 to 30, 8 to 24, preferLowLightExposure = true))
+        // Low-light ranges capped below 24 fps would add bright-room latency, so fall back to targetFpsRange.
+        assertEquals(30 to 30, resolveSingleFrameAeFpsRange(30 to 30, 8 to 15, preferLowLightExposure = true))
+        assertEquals(30 to 30, resolveSingleFrameAeFpsRange(30 to 30, null, preferLowLightExposure = true))
+        assertNull(resolveSingleFrameAeFpsRange(null, null, preferLowLightExposure = true))
+
+        assertEquals(260L, resolveSingleFrameAeMaxWaitMs(260L, preferLowLightExposure = false))
+        assertEquals(LOW_LIGHT_SINGLE_FRAME_AE_MAX_WAIT_MS, resolveSingleFrameAeMaxWaitMs(260L, preferLowLightExposure = true))
+        assertEquals(500L, resolveSingleFrameAeMaxWaitMs(500L, preferLowLightExposure = true))
+    }
+
+    @Test
+    fun chooseOptimalLowResPairPrefersFullSensorAspectOverNarrowCropsWithoutJumpingToHeavyModes() {
+        assertEquals(320 to 240, chooseOptimalLowResPair(emptyList(), activeArrayAspectRatio = 4f / 3f))
+
+        // On a 4:3 sensor, full-FOV 4:3 beats same-width 16:9 narrow crops.
+        assertEquals(640 to 480, chooseOptimalLowResPair(listOf(640 to 360, 640 to 480), activeArrayAspectRatio = 4f / 3f))
+        assertEquals(480 to 360, chooseOptimalLowResPair(listOf(480 to 270, 480 to 360), activeArrayAspectRatio = 4f / 3f))
+        assertEquals(480 to 360, chooseOptimalLowResPair(listOf(480 to 270, 480 to 360), activeArrayAspectRatio = 3f / 4f))
+        assertEquals(480 to 360, chooseOptimalLowResPair(listOf(320 to 180, 480 to 360), activeArrayAspectRatio = 4f / 3f))
+
+        // Penalty stays mild and never forces a jump to heavyweight HD modes.
+        assertEquals(320 to 180, chooseOptimalLowResPair(listOf(320 to 180, 1280 to 960), activeArrayAspectRatio = 4f / 3f))
+
+        // On a native 16:9 sensor, 16:9 is full FOV and remains preferred.
+        assertEquals(640 to 360, chooseOptimalLowResPair(listOf(640 to 360, 640 to 480), activeArrayAspectRatio = 16f / 9f))
+
+        // Null or invalid sensor ratios preserve the single-arg legacy scoring verbatim.
+        val legacy = chooseOptimalLowResPair(listOf(640 to 360, 640 to 480), activeArrayAspectRatio = null)
+        for (invalid in listOf(0f, -1.5f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(legacy, chooseOptimalLowResPair(listOf(640 to 360, 640 to 480), activeArrayAspectRatio = invalid))
+        }
+    }
+
+    @Test
+    fun copyYuvBuffersDegradesGracefullyToNeutralChromaWhenUvIsMalformed() {
+        // 1. Normal path keeps exact U/V bytes and strides.
+        val normal = copyYuvBuffers(
+            width = 4, height = 2,
+            yBuffer = ByteBuffer.wrap(byteArrayOf(10, 20, 30, 40, 50, 60, 70, 80)), yRowStride = 4, yPixelStride = 1,
+            uBuffer = ByteBuffer.wrap(byteArrayOf(11, 0, 22)), uRowStride = 4, uPixelStride = 2,
+            vBuffer = ByteBuffer.wrap(byteArrayOf(33, 0, 44)), vRowStride = 4, vPixelStride = 2
+        ) { y, u, v, uvRowStride, uvPixelStride ->
+            CapturedYuvFrame("1", 4, 2, 270, y, u, v, 4, uvRowStride, uvPixelStride, 50L)
+        }
+        assertArrayEquals(byteArrayOf(10, 20, 30, 40, 50, 60, 70, 80), normal.yPlane)
+        assertArrayEquals(byteArrayOf(11, 0, 22), normal.uPlane)
+        assertArrayEquals(byteArrayOf(33, 0, 44), normal.vPlane)
+        assertEquals(4, normal.uvRowStride)
+        assertEquals(2, normal.uvPixelStride)
+
+        // 2. Valid Y with mismatched UV strides, truncated V buffer, or missing UV planes degrades to 128 neutral chroma.
+        val oddY = ByteArray(5 * 3) { (it + 1).toByte() }
+        val malformedCases = listOf(
+            // Mismatched UV rowStride
+            copyYuvBuffers(
+                width = 5, height = 3,
+                yBuffer = ByteBuffer.wrap(oddY), yRowStride = 5, yPixelStride = 1,
+                uBuffer = ByteBuffer.wrap(ByteArray(6) { 9 }), uRowStride = 3, uPixelStride = 1,
+                vBuffer = ByteBuffer.wrap(ByteArray(8) { 9 }), vRowStride = 4, vPixelStride = 1
+            ) { y, u, v, uvRowStride, uvPixelStride ->
+                CapturedYuvFrame("1", 5, 3, 270, y, u, v, 5, uvRowStride, uvPixelStride, 50L)
+            },
+            // Truncated V plane
+            copyYuvBuffers(
+                width = 5, height = 3,
+                yBuffer = ByteBuffer.wrap(oddY), yRowStride = 5, yPixelStride = 1,
+                uBuffer = ByteBuffer.wrap(ByteArray(6) { 9 }), uRowStride = 3, uPixelStride = 1,
+                vBuffer = ByteBuffer.wrap(ByteArray(2) { 9 }), vRowStride = 3, vPixelStride = 1
+            ) { y, u, v, uvRowStride, uvPixelStride ->
+                CapturedYuvFrame("1", 5, 3, 270, y, u, v, 5, uvRowStride, uvPixelStride, 50L)
+            },
+            // Missing U/V buffers
+            copyYuvBuffers(
+                width = 5, height = 3,
+                yBuffer = ByteBuffer.wrap(oddY), yRowStride = 5, yPixelStride = 1,
+                uBuffer = null, uRowStride = 0, uPixelStride = 0,
+                vBuffer = null, vRowStride = 0, vPixelStride = 0
+            ) { y, u, v, uvRowStride, uvPixelStride ->
+                CapturedYuvFrame("1", 5, 3, 270, y, u, v, 5, uvRowStride, uvPixelStride, 50L)
+            }
+        )
+        val expectedNeutral = ByteArray(3 * 2) { 128.toByte() }
+        for (degraded in malformedCases) {
+            assertArrayEquals(oddY, degraded.yPlane)
+            assertArrayEquals(expectedNeutral, degraded.uPlane)
+            assertArrayEquals(expectedNeutral, degraded.vPlane)
+            assertEquals(3, degraded.uvRowStride)
+            assertEquals(1, degraded.uvPixelStride)
+        }
+
+        // 3. Invalid Y plane must still fail fast.
+        val badY = runCatching {
+            copyYuvBuffers(
+                width = 4, height = 2,
+                yBuffer = ByteBuffer.wrap(ByteArray(4)), yRowStride = 4, yPixelStride = 1,
+                uBuffer = ByteBuffer.wrap(ByteArray(2)), uRowStride = 2, uPixelStride = 1,
+                vBuffer = ByteBuffer.wrap(ByteArray(2)), vRowStride = 2, vPixelStride = 1
+            ) { y, u, v, uvRowStride, uvPixelStride ->
+                CapturedYuvFrame("1", 4, 2, 270, y, u, v, 4, uvRowStride, uvPixelStride, 50L)
+            }
+        }.exceptionOrNull()
+        assertTrue(badY is IllegalArgumentException)
+
+        // 4. Failure during assembly on the degraded path still scrubs every allocated plane.
+        var capturedPlanes = emptyList<ByteArray>()
+        val assembleFailure = IllegalStateException("metadata lost")
+        val thrown = runCatching {
+            copyYuvBuffers(
+                width = 4, height = 2,
+                yBuffer = ByteBuffer.wrap(ByteArray(8) { 77 }), yRowStride = 4, yPixelStride = 1,
+                uBuffer = null, uRowStride = 0, uPixelStride = 0,
+                vBuffer = null, vRowStride = 0, vPixelStride = 0
+            ) { y, u, v, _, _ ->
+                capturedPlanes = listOf(y, u, v)
+                throw assembleFailure
+            }
+        }.exceptionOrNull()
+        assertSame(assembleFailure, thrown)
+        assertEquals(3, capturedPlanes.size)
+        assertTrue(capturedPlanes.all { plane -> plane.isNotEmpty() && plane.all { it == 0.toByte() } })
+    }
 }

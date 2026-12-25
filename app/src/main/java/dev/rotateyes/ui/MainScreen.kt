@@ -3,6 +3,7 @@
 
 package dev.rotateyes.ui
 
+import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -84,6 +85,7 @@ import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
+import dev.rotateyes.core.model.DarkEnhancementMode
 import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
@@ -99,15 +101,19 @@ import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.OemBackgroundStartHelper
 import dev.rotateyes.service.SmartRotateService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+
+enum class AppTab { CONTROL, RULES, DEBUG }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RotateyesAppScaffold(
     container: AppContainer,
     permissions: PermissionSnapshot,
-    selectedTab: Int,
-    onSelectTab: (Int) -> Unit,
+    selectedTab: AppTab,
+    onSelectTab: (AppTab) -> Unit,
     onRefreshPermissions: () -> Unit,
     onToggleService: (Boolean) -> Unit,
     onRequestAddQuickSettingsTile: () -> Unit,
@@ -132,7 +138,7 @@ fun RotateyesAppScaffold(
 
     val tabContent: @Composable (Modifier) -> Unit = { contentModifier ->
         when (selectedTab) {
-            0 -> MainControlScreen(
+            AppTab.CONTROL -> MainControlScreen(
                 modifier = contentModifier,
                 container = container,
                 permissions = permissions,
@@ -150,10 +156,10 @@ fun RotateyesAppScaffold(
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onOpenAppDetails = onOpenAppDetails
             )
-            2 -> AppRulesScreen(
+            AppTab.RULES -> AppRulesScreen(
                 modifier = contentModifier,
                 onRequestCamera = onRequestCamera,
-                onOpenDiagnostics = { onSelectTab(1) },
+                onOpenDiagnostics = { onSelectTab(AppTab.DEBUG) },
                 container = container,
                 permissions = permissions,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
@@ -161,7 +167,7 @@ fun RotateyesAppScaffold(
                 onRequestOverlay = onRequestOverlay,
                 onOpenAppDetails = onOpenAppDetails
             )
-            else -> DebugDiagnosticScreen(
+            AppTab.DEBUG -> DebugDiagnosticScreen(
                 modifier = contentModifier,
                 container = container,
                 permissions = permissions,
@@ -172,7 +178,7 @@ fun RotateyesAppScaffold(
     }
 
     val contentBody: @Composable (Modifier) -> Unit = { modifier ->
-        tabState.SaveableStateProvider(selectedTab) { tabContent(modifier) }
+        tabState.SaveableStateProvider(selectedTab.name) { tabContent(modifier) }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -195,22 +201,22 @@ fun RotateyesAppScaffold(
                 ) {
                     Spacer(modifier = Modifier.height(16.dp))
                     NavigationRailItem(
-                        selected = selectedTab == 0,
-                        onClick = { onSelectTab(0) },
+                        selected = selectedTab == AppTab.CONTROL,
+                        onClick = { onSelectTab(AppTab.CONTROL) },
                         icon = { Icon(Icons.Default.Home, contentDescription = null) },
                         label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     NavigationRailItem(
-                        selected = selectedTab == 2,
-                        onClick = { onSelectTab(2) },
+                        selected = selectedTab == AppTab.RULES,
+                        onClick = { onSelectTab(AppTab.RULES) },
                         icon = appsIcon,
                         label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     NavigationRailItem(
-                        selected = selectedTab == 1,
-                        onClick = { onSelectTab(1) },
+                        selected = selectedTab == AppTab.DEBUG,
+                        onClick = { onSelectTab(AppTab.DEBUG) },
                         icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
                         label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
@@ -265,20 +271,20 @@ fun RotateyesAppScaffold(
                         windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
                     ) {
                         NavigationBarItem(
-                            selected = selectedTab == 0,
-                            onClick = { onSelectTab(0) },
+                            selected = selectedTab == AppTab.CONTROL,
+                            onClick = { onSelectTab(AppTab.CONTROL) },
                             icon = { Icon(Icons.Default.Home, contentDescription = null) },
                             label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
                         NavigationBarItem(
-                            selected = selectedTab == 2,
-                            onClick = { onSelectTab(2) },
+                            selected = selectedTab == AppTab.RULES,
+                            onClick = { onSelectTab(AppTab.RULES) },
                             icon = appsIcon,
                             label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
                         NavigationBarItem(
-                            selected = selectedTab == 1,
-                            onClick = { onSelectTab(1) },
+                            selected = selectedTab == AppTab.DEBUG,
+                            onClick = { onSelectTab(AppTab.DEBUG) },
                             icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
                             label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
@@ -318,12 +324,14 @@ private fun MasterControlCard(
     displayGeometry: DisplayGeometry,
     isFoldable: Boolean,
     accessibilityLive: Boolean,
+    permissionsLoaded: Boolean,
     canStart: Boolean,
     missingForStart: List<String>,
     onToggleService: (Boolean) -> Unit,
     onRequestAddQuickSettingsTile: () -> Unit
 ) {
     // Isolate live FSM flows here so posture/probe updates never recompose the settings cards below.
+    val context = LocalContext.current
     val serviceState by container.stateMachine.state.collectAsStateWithLifecycle()
     val powerState by container.effectivePowerSaveState.collectAsStateWithLifecycle()
     val currentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
@@ -384,11 +392,14 @@ private fun MasterControlCard(
                             isRunning -> "${screenPrefix}${serviceState.labelZh} · $controlStatus"
                             powerState.isPausedByPowerSave ->
                                 "退出系统省电模式后自动恢复（原设置：${settings.sensitivityProfile.labelZh}）"
-                            settings.serviceDesiredEnabled -> "服务未运行，可关闭自动恢复或检查权限"
+                            settings.serviceDesiredEnabled && canStart ->
+                                "服务未运行，可点击下方重新启动"
+                            settings.serviceDesiredEnabled ->
+                                "服务未运行，请先检查下方所需权限"
                             settings.hasFaceRules && canStart && serviceReady && accessibilityLive ->
                                 "仅在指定应用和屏幕上识别人脸"
                             settings.hasFaceRules && canStart && accessibilityLive ->
-                                "按应用识别待恢复，可重新打开本页自动拉起"
+                                "按应用识别未运行，可点击下方重新启动"
                             settings.hasFaceRules -> "按应用识别未就绪，请检查权限"
                             settings.perAppRules.isNotEmpty() && accessibilityLive -> "已配置的应用仍按各自规则旋转"
                             else -> "${screenPrefix}$controlStatus"
@@ -403,7 +414,7 @@ private fun MasterControlCard(
                 )
             }
 
-            if (!canStart) {
+            if (permissionsLoaded && !canStart) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "请在下方开启${missingForStart.joinToString("和")}权限",
@@ -429,6 +440,26 @@ private fun MasterControlCard(
                         Icon(Icons.Default.Refresh, contentDescription = null)
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("立即校准")
+                    }
+                } else if (settings.serviceDesiredEnabled && !powerState.isPausedByPowerSave && canStart) {
+                    FilledTonalButton(
+                        onClick = { onToggleService(true) }
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("重新启动")
+                    }
+                } else if (!settings.serviceDesiredEnabled && settings.hasFaceRules &&
+                    !serviceReady && canStart && accessibilityLive
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            SmartRotateService.startFromForeground(context, restoreOnly = true)
+                        }
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("重新启动")
                     }
                 }
                 OutlinedButton(onClick = onRequestAddQuickSettingsTile) {
@@ -461,10 +492,14 @@ private fun MainControlScreen(
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
-    val context = LocalContext.current
     val settings by container.settings.collectAsStateWithLifecycle()
     val powerState by container.effectivePowerSaveState.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
+    val serviceRunning by remember(container) {
+        container.stateMachine.state
+            .map { it != ServiceState.STOPPED && it != ServiceState.DEGRADED }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = container.isServiceActive())
 
     val displayGeometry = remember(LocalConfiguration.current) {
         container.currentDisplayGeometry()
@@ -506,6 +541,7 @@ private fun MainControlScreen(
                 displayGeometry = displayGeometry,
                 isFoldable = isFoldable,
                 accessibilityLive = accessibilityLive,
+                permissionsLoaded = permissions.loaded,
                 canStart = canStart,
                 missingForStart = missingForStart,
                 onToggleService = onToggleService,
@@ -660,20 +696,28 @@ private fun MainControlScreen(
                 }
             }
 
+            val isPreTiramisu = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            val serviceActiveOrEnabled = serviceRunning || settings.serviceDesiredEnabled
             val missingNotifications = settings.statusNotificationEnabled && !permissions.notificationsGranted
-            val forcedSilentNotifVisible = !settings.statusNotificationEnabled && !permissions.minimalNotifChannelHidden
+            val showMinimalChannelGuide = serviceActiveOrEnabled &&
+                !settings.statusNotificationEnabled &&
+                !permissions.minimalNotifChannelHidden
             SettingsGroup(
                 title = "省电联动、后台与通知",
                 summary = when {
-                    missingNotifications -> "实时状态通知需要通知权限"
-                    forcedSilentNotifVisible -> "系统仍强制显示前台占位通知 · 点此彻底关闭"
+                    permissions.loaded && missingNotifications -> "实时状态通知需要通知权限"
+                    permissions.loaded && showMinimalChannelGuide && !isPreTiramisu ->
+                        "系统仍显示前台占位通知 · 点此隐藏"
+                    permissions.loaded && showMinimalChannelGuide ->
+                        "可隐藏系统前台占位通知 · 省电时${settings.powerSaveModePolicy.shortLabel}"
                     permissions.hyperOsBackgroundPopupAllowed == false -> "自动恢复需允许后台弹出界面"
                     powerState.isPausedByPowerSave -> "系统省电模式生效中 · 已暂停全局识别"
                     powerState.isDowngradedToEcoByPowerSave -> "系统省电模式生效中 · 已临时切至 1档能效"
                     settings.statusNotificationEnabled -> "实时状态通知已开启 · 省电时${settings.powerSaveModePolicy.shortLabel}"
                     else -> "省电时${settings.powerSaveModePolicy.shortLabel} · 自启动与通知"
                 },
-                needsAttention = missingNotifications || forcedSilentNotifVisible
+                needsAttention = permissions.loaded &&
+                    (missingNotifications || (showMinimalChannelGuide && !isPreTiramisu))
             ) {
                 Text(
                     text = if (powerState.isSystemPowerSaveMode) "系统省电模式联动（当前省电模式已开启）" else "系统省电模式联动",
@@ -698,45 +742,55 @@ private fun MainControlScreen(
                     SettingToggleRow(
                         title = "实时状态通知",
                         subtitle = when {
-                            settings.statusNotificationEnabled && !permissions.notificationsGranted ->
-                                "请在下方开启通知权限"
+                            missingNotifications -> "请在下方开启通知权限"
                             settings.statusNotificationEnabled ->
                                 "在通知栏显示实时判定、快捷校准按钮及恢复提醒"
                             permissions.minimalNotifChannelHidden ->
-                                "已彻底关闭，不向通知中心推送任何通知"
+                                "已关闭，通知栏零打扰"
                             else ->
-                                "应用内已关闭推送；系统因曾授权通知权限仍会显示前台占位卡片"
+                                "关闭后不推送状态详情，仅保留系统前台服务所需占位通道"
                         },
                         checked = settings.statusNotificationEnabled,
                         onCheckedChange = { enabled ->
-                            if (!enabled) {
-                                SmartRotateService.cancelVisibleStatusNotifications(context)
-                            }
                             container.saveSetting { setStatusNotificationEnabled(enabled) }
                             if (enabled && !permissions.notificationsGranted) {
                                 onRequestNotifications()
                             }
                         }
                     )
-                    if (forcedSilentNotifVisible) {
+                    if (permissions.loaded && showMinimalChannelGuide) {
+                        val guideContainer = if (isPreTiramisu) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        }
+                        val guideContent = if (isPreTiramisu) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        }
                         Surface(
                             shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.errorContainer
+                            color = guideContainer
                         ) {
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "为什么通知栏里还会弹出「Rotateyes 运行中」？",
+                                    text = "隐藏系统前台占位通知",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                    color = guideContent
                                 )
                                 Text(
-                                    text = "Android 规定已获通知权限的相机前台服务必须展示系统通知，即使手动划掉，服务每次启动或恢复时系统都会重新弹出。关闭下方「后台服务占位」通道，或直接关闭本应用系统通知，即可永久消失且完全不影响后台运行。",
+                                    text = if (isPreTiramisu) {
+                                        "Android 10–12 默认开启应用通知，前台服务运行期间系统会在通知栏展示「Rotateyes 运行中」。关闭「后台服务占位」通道或关闭本应用通知即可永久隐藏，不影响后台运行。"
+                                    } else {
+                                        "当前已开启本应用通知权限，Android 会为前台相机服务展示「Rotateyes 运行中」占位卡片。关闭「后台服务占位」通道或关闭本应用通知即可永久隐藏，不影响后台运行。"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                    color = guideContent
                                 )
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
@@ -746,13 +800,13 @@ private fun MainControlScreen(
                                         onClick = onHideMinimalNotification,
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                     ) {
-                                        Text("关闭系统占位通道", style = MaterialTheme.typography.labelSmall)
+                                        Text("关闭占位通道", style = MaterialTheme.typography.labelSmall)
                                     }
                                     OutlinedButton(
                                         onClick = onOpenAppNotificationSettings,
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                     ) {
-                                        Text("彻底关闭本应用通知", style = MaterialTheme.typography.labelSmall)
+                                        Text("关闭应用通知", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }
@@ -777,17 +831,18 @@ private fun MainControlScreen(
                         granted = permissions.notificationsGranted,
                         onGrant = onRequestNotifications
                     )
-                } else if (permissions.notificationsGranted) {
+                } else if (!showMinimalChannelGuide) {
                     PermissionRow(
-                        title = "系统通知权限（已开启）",
-                        subtitle = "不需要通知栏提示时，可在系统设置中关闭且不影响服务运行",
-                        actionLabel = "去关闭",
-                        onGrant = onOpenAppNotificationSettings
-                    )
-                } else {
-                    PermissionRow(
-                        title = "系统通知权限（未开启 · 推荐）",
-                        subtitle = "未授权通知权限时，前台服务同样正常运行且通知栏零打扰",
+                        title = if (permissions.minimalNotifChannelHidden) {
+                            "系统通知（已静默 · 推荐）"
+                        } else {
+                            "系统通知设置"
+                        },
+                        subtitle = if (permissions.minimalNotifChannelHidden) {
+                            "通知栏零打扰，前台服务仍正常运行"
+                        } else {
+                            "服务运行时如需隐藏通知栏占位卡片，可关闭「后台服务占位」通道"
+                        },
                         actionLabel = "去设置",
                         onGrant = onOpenAppNotificationSettings
                     )
@@ -848,19 +903,26 @@ private fun MainControlScreen(
                     onCheckedChange = { container.saveSetting { setPostSettleRecheckEnabled(it) } }
                 )
 
-                SettingToggleRow(
-                    title = "暗光提亮增强",
-                    subtitle = "低亮度环境自动增亮补检",
-                    checked = settings.lowLightBoostEnabled,
-                    onCheckedChange = { container.saveSetting { setLowLightBoostEnabled(it) } }
-                )
+                HorizontalDivider()
 
-                SettingToggleRow(
-                    title = "暗光深度兜底",
-                    subtitle = "暗光或逆光下看不清时，先增强已有画面。仅在暗光下按需补拍，关闭后沿用常规回退策略",
-                    checked = settings.darkRescueEnabled,
-                    onCheckedChange = { container.saveSetting { setDarkRescueEnabled(it) } }
+                Text(
+                    text = "暗光识别增强",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
                 )
+                Column(modifier = Modifier.selectableGroup()) {
+                    DarkEnhancementMode.entries.forEach { mode ->
+                        PolicyOption(
+                            label = mode.labelZh,
+                            description = mode.descZh,
+                            selected = settings.darkEnhancementMode == mode,
+                            onSelect = { container.saveSetting { setDarkEnhancementMode(mode) } }
+                        )
+                    }
+                }
+
+                HorizontalDivider()
 
                 SettingToggleRow(
                     title = "解锁自动校准",
@@ -1188,11 +1250,12 @@ private fun PermissionsCard(
     SettingsGroup(
         title = "权限设置",
         summary = when {
+            !permissions.loaded -> "正在检查权限状态…"
             gaps.isNotEmpty() -> "待开启 · ${gaps.joinToString("、")}"
             !accessibilityLive -> "智能旋转已就绪 · 应用规则需开启无障碍"
             else -> "智能旋转与应用规则已就绪"
         },
-        needsAttention = gaps.isNotEmpty()
+        needsAttention = permissions.loaded && gaps.isNotEmpty()
     ) {
         PermissionRow(
             title = "相机权限（智能旋转必需）",

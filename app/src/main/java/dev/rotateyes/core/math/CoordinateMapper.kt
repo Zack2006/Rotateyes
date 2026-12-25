@@ -77,6 +77,10 @@ object CoordinateMapper {
         hasAnatomyVerifier: Boolean,
         blazeActiveAcrossFrame: Boolean = true
     ): Float {
+        // Reject non-finite model outputs before coerceIn() can silently clamp +Inf/-Inf into 1f/0f.
+        if (!yunetScore.isFinite() || !blazeScore.isFinite() ||
+            !meshLogit.isFinite() || !meshProb.isFinite()
+        ) return Float.NaN
         if (!hasAnatomyVerifier) return yunetScore
         // In dim screen-glow bedrooms, BlazeFace (128x128) can miss all 4 orientations while YuNet
         // still sees the face cleanly. Redistribute BlazeFace's weight dynamically so low-light
@@ -157,7 +161,7 @@ object CoordinateMapper {
         for ((index, c) in candidates.withIndex()) {
             val sc = c.scoreCard
             // Opposite evidence matters even if the candidate itself is ineligible.
-            if (!sc.fusedScore.isFinite() || !sc.blazeScore.isFinite() ||
+            if (!sc.fusedScore.isFinite() || !sc.yunetScore.isFinite() || !sc.blazeScore.isFinite() ||
                 !sc.meshLogit.isFinite() || !sc.meshProb.isFinite()
             ) return null to ProbeOutcome.Failed("离线视觉模型输出无效")
             val yunetOk = c.detection != null &&

@@ -566,4 +566,72 @@ class CoordinateMapperTest {
         assertTrue(arbitrate(0f, 0.53f) is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180)
         assertTrue(arbitrate(0f, Float.NaN) is dev.rotateyes.core.model.ProbeOutcome.Failed)
     }
+
+    @Test
+    fun computeFusedUprightScore_nonFiniteInputsReturnNaNInsteadOfClampingToOne() {
+        for (bad in listOf(Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN)) {
+            assertTrue(
+                "yunet=$bad",
+                CoordinateMapper.computeFusedUprightScore(bad, 0.8f, 10f, 0.9f, true, true).isNaN()
+            )
+            assertTrue(
+                "yunet=$bad noVerifier",
+                CoordinateMapper.computeFusedUprightScore(bad, 0f, -50f, 0f, false, false).isNaN()
+            )
+            assertTrue(
+                "blaze=$bad",
+                CoordinateMapper.computeFusedUprightScore(0.8f, bad, 10f, 0.9f, true, true).isNaN()
+            )
+            assertTrue(
+                "meshLogit=$bad",
+                CoordinateMapper.computeFusedUprightScore(0.8f, 0.8f, bad, 0.9f, true, true).isNaN()
+            )
+            assertTrue(
+                "meshProb=$bad",
+                CoordinateMapper.computeFusedUprightScore(0.8f, 0.8f, 10f, bad, true, true).isNaN()
+            )
+        }
+    }
+
+    @Test
+    fun arbitrateFourWay_nonFiniteYunetScoreReturnsFailed() {
+        val base = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.90f, 0.88f, +14f, true),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.1f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.1f, -15f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.1f, -50f, false)
+        )
+        for (bad in listOf(Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN)) {
+            // Even if fusedScore was clamped or spoofed to a finite 1.0f, non-finite yunetScore MUST fail.
+            val corruptedDirect = base.mapIndexed { idx, c ->
+                if (idx == 0) c.copy(scoreCard = c.scoreCard.copy(yunetScore = bad, fusedScore = 1.0f)) else c
+            }
+            val (_, directOutcome) = CoordinateMapper.arbitrateFourWay(
+                candidates = corruptedDirect,
+                currentOrientation = ScreenOrientation.LANDSCAPE,
+                allowReversePortrait = false,
+                isDarkFrame = false,
+                hasAnatomyVerifier = true
+            )
+            assertTrue("direct yunet=$bad expected Failed, got $directOutcome",
+                directOutcome is dev.rotateyes.core.model.ProbeOutcome.Failed)
+
+            // Also verify non-finite yunetScore flowing through computeFusedUprightScore fails cleanly.
+            val corruptedOpposite = base.mapIndexed { idx, c ->
+                if (idx == 2) {
+                    val fused = CoordinateMapper.computeFusedUprightScore(bad, 0.1f, -15f, 0.05f, false, true)
+                    c.copy(scoreCard = c.scoreCard.copy(yunetScore = bad, fusedScore = fused))
+                } else c
+            }
+            val (_, oppOutcome) = CoordinateMapper.arbitrateFourWay(
+                candidates = corruptedOpposite,
+                currentOrientation = ScreenOrientation.LANDSCAPE,
+                allowReversePortrait = false,
+                isDarkFrame = false,
+                hasAnatomyVerifier = true
+            )
+            assertTrue("opposite yunet=$bad expected Failed, got $oppOutcome",
+                oppOutcome is dev.rotateyes.core.model.ProbeOutcome.Failed)
+        }
+    }
 }

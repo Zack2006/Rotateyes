@@ -32,6 +32,8 @@ class ForegroundTrampolineActivity : ComponentActivity() {
     private var escalatedToInteractive = false
     private var escalatedToUserStart = false
     private var awaitingPromotion = false
+    private var recoveryNoticeTapped = false
+    private var serviceStartConfirmed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,7 +43,10 @@ class ForegroundTrampolineActivity : ComponentActivity() {
     private fun acknowledgeRecoveryTap(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_RESTORE_ONLY, false) == true &&
             !intent.getBooleanExtra(EXTRA_SILENT_AUTO_RECOVERY, false)
-        ) (application as RotateyesApplication).container.onRecoveryNoticeTapped()
+        ) {
+            recoveryNoticeTapped = true
+            (application as RotateyesApplication).container.onRecoveryNoticeTapped()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -71,8 +76,7 @@ class ForegroundTrampolineActivity : ComponentActivity() {
             lifecycleScope.launch {
                 val settings = container.awaitSettings()
                 if (isFinishing || isDestroyed) return@launch
-                val locked = getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
-                    getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
+                val locked = !isScreenAwakeAndUnlocked()
                 if (locked || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
                     if (locked && container.needsAutoRecoveryFastCheck()) {
                         if (initialSilent) container.retryAfterInterruptedLaunch()
@@ -84,6 +88,7 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 val silentAutoRecovery = initialSilent && !escalatedToInteractive
                 val restoreOnly = initialRestoreOnly && !escalatedToUserStart
                 if (container.isServiceActive()) {
+                    serviceStartConfirmed = true
                     if (!restoreOnly) SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)
                     finishSilently()
                     return@launch
@@ -105,6 +110,7 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 if (dispatched || initialSilent) container.markTrampolineEntered()
                 if (dispatched && !restoreOnly && container.effectivePowerSaveState.value.isPausedByPowerSave) {
                     // The tile enabled a paused preference. No camera service was requested.
+                    serviceStartConfirmed = true
                     finishSilently()
                     return@launch
                 }
@@ -115,6 +121,7 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 val finalSilent = initialSilent && !escalatedToInteractive
 
                 if (promoted) {
+                    serviceStartConfirmed = true
                     if (finalSilent) {
                         container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
                     }
@@ -137,7 +144,30 @@ class ForegroundTrampolineActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        if (recoveryNoticeTapped && !serviceStartConfirmed) {
+            (application as RotateyesApplication).container.onRecoveryTapInterrupted()
+        }
+        super.onDestroy()
+    }
+
+    private fun isScreenAwakeAndUnlocked(): Boolean =
+        getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
+            getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
+
     private fun openMainActivity() {
+        val container = (application as RotateyesApplication).container
+        if (!isScreenAwakeAndUnlocked()) {
+            // Never launch MainActivity over a locked or sleeping screen; watch for unlock instead.
+            if (container.hasLoadedSettings) {
+                if (container.needsAutoRecoveryFastCheck()) {
+                    container.watchForRecoveryUnlock()
+                }
+            } else if (recoveryNoticeTapped) {
+                container.onRecoveryTapInterrupted()
+            }
+            return
+        }
         startActivity(
             Intent(this@ForegroundTrampolineActivity, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
