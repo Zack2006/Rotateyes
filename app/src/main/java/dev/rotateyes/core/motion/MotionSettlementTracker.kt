@@ -57,7 +57,10 @@ sealed class MotionEvent {
         val gravityBucketChanged: Boolean,
         val isFaceUpFlat: Boolean,
         val isFaceDownFlat: Boolean,
-        val isBedPosture: Boolean
+        val isBedPosture: Boolean,
+        val wasFaceUpFlat: Boolean = false,
+        val wasBedPosture: Boolean = false,
+        val yawDeltaDeg: Float = 0f
     ) : MotionEvent()
 
     /**
@@ -83,6 +86,7 @@ data class SettlementConfig(
     val maxHoldSettleSpeedDegPerSec: Float = 75f,
     val settleTrigger3DDeg: Float = 26f,
     val peakExcursionTriggerDeg: Float = 34f,
+    val flatYawTriggerDeg: Float = 30f,
     val faceUpFlatZRatio: Float = 0.88f,
     val faceDownFlatZRatio: Float = -0.88f,
     val bedPostureZRatio: Float = -0.35f,
@@ -501,6 +505,8 @@ class MotionSettlementTracker(
         val isFaceUpFlat = currPose.ugz >= cfg.faceUpFlatZRatio
         val isFaceDownFlat = currPose.ugz <= cfg.faceDownFlatZRatio
         val isBedPosture = currPose.ugz <= cfg.bedPostureZRatio
+        val wasFaceUpFlat = anchorPose.ugz >= cfg.faceUpFlatZRatio
+        val wasBedPosture = anchorPose.ugz <= cfg.bedPostureZRatio
         val pitchDeltaDeg = abs(currPose.pitchDeg - anchorPose.pitchDeg)
 
         val event = MotionEvent.Settled(
@@ -511,7 +517,10 @@ class MotionSettlementTracker(
             gravityBucketChanged = bucketChanged,
             isFaceUpFlat = isFaceUpFlat,
             isFaceDownFlat = isFaceDownFlat,
-            isBedPosture = isBedPosture
+            isBedPosture = isBedPosture,
+            wasFaceUpFlat = wasFaceUpFlat,
+            wasBedPosture = wasBedPosture,
+            yawDeltaDeg = integratedYawDeg
         )
 
         inMotionEpisode = false
@@ -521,8 +530,9 @@ class MotionSettlementTracker(
         quietStartPose.copyFrom(currPose)
         quietMaxSpeedDegPerSec = 0f
         quietIntegratedYawDeg = 0f
+        val flatResetThreshold = max(cfg.settleTrigger3DDeg, cfg.flatYawTriggerDeg)
         if (isFaceUpFlat &&
-            (deltaFromAnchor >= cfg.settleTrigger3DDeg || peakExcursionDeg >= cfg.peakExcursionTriggerDeg)
+            (deltaFromAnchor >= flatResetThreshold || peakExcursionDeg >= flatResetThreshold + 8f)
         ) {
             anchorPose.copyFrom(currPose)
             anchorGravityBucket = currentBucket

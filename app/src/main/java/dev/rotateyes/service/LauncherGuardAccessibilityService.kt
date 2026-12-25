@@ -16,6 +16,7 @@ import android.view.accessibility.AccessibilityEvent
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.ForegroundWindowTracker
+import dev.rotateyes.core.display.ManifestOrientationClass
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.WindowSignal
 import dev.rotateyes.ui.MainActivity
@@ -38,7 +39,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     private val activityOrientationCache = LruCache<String, Int>(ACTIVITY_ORIENTATION_CACHE_SIZE)
     private var activeNormalAppPkg: String = ""
-    private var activeActivityManifestLandscapeOnly: Boolean = false
+    private var activeActivityManifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
 
     private var tracker: ForegroundWindowTracker? = null
     private var connectionJob: Job? = null
@@ -54,7 +55,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         refreshHomePackages()
         activityOrientationCache.evictAll()
         activeNormalAppPkg = ""
-        activeActivityManifestLandscapeOnly = false
+        activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
         tracker = ForegroundWindowTracker(
             ownPackage = packageName,
             mainActivityClass = MainActivity::class.java.name,
@@ -149,6 +150,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         dispatchWindow(app, signal, event.eventTime, event.windowId, pkg, event.className, event)
     }
 
+    private fun manifestDiagSuffix(orientation: ManifestOrientationClass): String = when (orientation) {
+        ManifestOrientationClass.LANDSCAPE_ONLY -> "（纯横屏）"
+        ManifestOrientationClass.PORTRAIT_ONLY -> "（声明竖屏）"
+        ManifestOrientationClass.FLEXIBLE -> ""
+    }
+
     private fun dispatchWindow(
         app: RotateyesApplication, signal: WindowSignal, time: Long, id: Int, pkg: String,
         cls: CharSequence?, event: AccessibilityEvent?
@@ -168,20 +175,19 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             }
         }
         if (category == null) {
-            // Same-package Activity transition in an unconfigured app (e.g. portrait SplashActivity ->
-            // landscape MainGameActivity): refresh manifest landscape-only status without re-triggering rules.
+            // Same-package Activity transition in an unconfigured app (e.g. SplashActivity -> MainGameActivity,
+            // or LauncherUI -> ImageGalleryUI): refresh manifest orientation class without re-triggering rules.
             if (signal == WindowSignal.STATE && pkg == activeNormalAppPkg &&
                 activeNormalAppPkg.isNotEmpty() && pkg != packageName
             ) {
                 val rawOrient = resolveActivityScreenOrientation(pkg, cls)
                 if (rawOrient != ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS) {
-                    val nextLandscapeOnly = ActivityOrientationPolicy.isManifestLandscapeOnly(rawOrient)
-                    if (nextLandscapeOnly != activeActivityManifestLandscapeOnly) {
-                        activeActivityManifestLandscapeOnly = nextLandscapeOnly
+                    val nextClass = ActivityOrientationPolicy.classifyManifestOrientation(rawOrient)
+                    if (nextClass != activeActivityManifestOrientation) {
+                        activeActivityManifestOrientation = nextClass
                         val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
-                        val landSuffix = if (nextLandscapeOnly) "（纯横屏）" else ""
-                        _lastWindowDiagnostic.value = "$pkg/$shortCls → 普通应用$landSuffix"
-                        app.container.onForegroundActivityOrientationChanged(pkg, nextLandscapeOnly)
+                        _lastWindowDiagnostic.value = "$pkg/$shortCls → 普通应用${manifestDiagSuffix(nextClass)}"
+                        app.container.onForegroundActivityOrientationChanged(pkg, nextClass)
                     }
                 }
             }
@@ -190,16 +196,16 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
         if (category != WindowCategory.NORMAL_APP) {
             activeNormalAppPkg = ""
-            activeActivityManifestLandscapeOnly = false
+            activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
         } else {
             if (pkg != activeNormalAppPkg) {
                 activeNormalAppPkg = pkg
-                activeActivityManifestLandscapeOnly = false
+                activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
             }
             if (signal == WindowSignal.STATE && pkg != packageName) {
                 val rawOrient = resolveActivityScreenOrientation(pkg, cls)
                 if (rawOrient != ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS) {
-                    activeActivityManifestLandscapeOnly = ActivityOrientationPolicy.isManifestLandscapeOnly(rawOrient)
+                    activeActivityManifestOrientation = ActivityOrientationPolicy.classifyManifestOrientation(rawOrient)
                 }
             }
         }
@@ -209,7 +215,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         val catLabel = when (category) {
             WindowCategory.HOME_DESKTOP -> "系统桌面"
             WindowCategory.RECENTS_OVERVIEW -> "系统多任务"
-            WindowCategory.NORMAL_APP -> if (activeActivityManifestLandscapeOnly) "普通应用（纯横屏）" else "普通应用"
+            WindowCategory.NORMAL_APP -> "普通应用${manifestDiagSuffix(activeActivityManifestOrientation)}"
             WindowCategory.IGNORE -> "忽略"
         }
         _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
@@ -219,7 +225,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             packageName = pkg,
             windowCategory = category,
             confirmed = signal != WindowSignal.CONTENT,
-            manifestLandscapeOnly = activeActivityManifestLandscapeOnly
+            manifestOrientation = activeActivityManifestOrientation
         )
         if (app.container.needsAutoRecoveryFastCheck()) {
             app.container.attemptAutoRecovery(reason = "accessibility_window")
@@ -270,7 +276,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         delayedContent = null
         tracker = null
         activeNormalAppPkg = ""
-        activeActivityManifestLandscapeOnly = false
+        activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
         activityOrientationCache.evictAll()
         // onDestroy may follow onUnbind, or arrive after a replacement has connected.
         if (liveServiceRef?.get() !== this) return
@@ -281,7 +287,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         app.container.onForegroundAppChanged(
             packageName = "",
             windowCategory = WindowCategory.NORMAL_APP,
-            manifestLandscapeOnly = false
+            manifestOrientation = ManifestOrientationClass.FLEXIBLE
         )
         if (!app.container.settings.value.serviceDesiredEnabled && app.container.settings.value.hasFaceRules) {
             app.container.stopUnusedFaceService()

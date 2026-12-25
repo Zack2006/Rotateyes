@@ -39,7 +39,7 @@ class LiteRtAnatomyVerifier(
     private val context: Context,
     private val blazeAssetPath: String = "models/blaze_face_short_range.tflite",
     private val meshAssetPath: String = "models/face_landmarks_detector.tflite",
-    private val numThreads: Int = 2
+    private val numThreads: Int = defaultInferenceThreads()
 ) : AnatomicalOrientationVerifier {
 
     private val runLock = Any()

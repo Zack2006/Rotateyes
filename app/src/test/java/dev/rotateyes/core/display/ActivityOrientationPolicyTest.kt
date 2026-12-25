@@ -79,4 +79,65 @@ class ActivityOrientationPolicyTest {
         assertFalse(evaluate(liveDisplayOrientation = ScreenOrientation.PORTRAIT))
         assertFalse(evaluate(liveDisplayOrientation = ScreenOrientation.REVERSE_PORTRAIT))
     }
+
+    @Test
+    fun classifyManifestOrientation_andPortraitSameBucketFilter_enforceSafetyGuards() {
+        val portraitConstants = setOf(
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_PORTRAIT,          // 1
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_SENSOR_PORTRAIT,   // 7
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_REVERSE_PORTRAIT,  // 9
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_USER_PORTRAIT      // 12
+        )
+        val landscapeConstants = setOf(
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_LANDSCAPE,          // 0
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,   // 6
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,  // 8
+            ActivityOrientationPolicy.SCREEN_ORIENTATION_USER_LANDSCAPE      // 11
+        )
+        for (value in -2..14) {
+            val expected = when (value) {
+                in landscapeConstants -> ManifestOrientationClass.LANDSCAPE_ONLY
+                in portraitConstants -> ManifestOrientationClass.PORTRAIT_ONLY
+                else -> ManifestOrientationClass.FLEXIBLE
+            }
+            org.junit.Assert.assertEquals("Unexpected class for constant $value", expected, ActivityOrientationPolicy.classifyManifestOrientation(value))
+            org.junit.Assert.assertEquals(value in portraitConstants, ActivityOrientationPolicy.isManifestPortraitOnly(value))
+        }
+        org.junit.Assert.assertEquals(
+            ManifestOrientationClass.FLEXIBLE,
+            ActivityOrientationPolicy.classifyManifestOrientation(ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS)
+        )
+
+        fun evalPortrait(
+            manifestOrientation: ManifestOrientationClass = ManifestOrientationClass.PORTRAIT_ONLY,
+            foregroundRule: AppRotationRule = AppRotationRule.DEFAULT,
+            windowCategory: WindowCategory = WindowCategory.NORMAL_APP,
+            outerRotationEngine: OuterRotationEngine = OuterRotationEngine.SYSTEM_COHERENT,
+            foldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
+            isLargeScreen: Boolean = false,
+            liveDisplayOrientation: ScreenOrientation = ScreenOrientation.PORTRAIT,
+            isNaturalLandscape: Boolean = false
+        ): Boolean = ActivityOrientationPolicy.shouldUsePortraitSameBucketFilter(
+            manifestOrientation = manifestOrientation,
+            foregroundRule = foregroundRule,
+            windowCategory = windowCategory,
+            outerRotationEngine = outerRotationEngine,
+            foldProfile = foldProfile,
+            isLargeScreen = isLargeScreen,
+            liveDisplayOrientation = liveDisplayOrientation,
+            isNaturalLandscape = isNaturalLandscape
+        )
+
+        assertTrue(evalPortrait())
+        assertFalse(evalPortrait(manifestOrientation = ManifestOrientationClass.FLEXIBLE))
+        assertFalse(evalPortrait(manifestOrientation = ManifestOrientationClass.LANDSCAPE_ONLY))
+        assertFalse(evalPortrait(foregroundRule = AppRotationRule.FOLLOW_ROTATEYES))
+        assertFalse(evalPortrait(outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY))
+        assertFalse(evalPortrait(foldProfile = DisplayFoldProfile.INNER_UNFOLDED))
+        assertFalse(evalPortrait(isLargeScreen = true))
+        assertFalse(evalPortrait(isNaturalLandscape = true))
+        assertFalse(evalPortrait(liveDisplayOrientation = ScreenOrientation.LANDSCAPE))
+        assertFalse(evalPortrait(liveDisplayOrientation = ScreenOrientation.REVERSE_LANDSCAPE))
+        assertFalse(evalPortrait(liveDisplayOrientation = ScreenOrientation.REVERSE_PORTRAIT))
+    }
 }

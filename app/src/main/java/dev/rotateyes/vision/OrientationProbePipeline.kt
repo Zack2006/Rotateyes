@@ -7,6 +7,7 @@ import android.os.SystemClock
 import dev.rotateyes.camera.CameraAvailabilityTracker
 import dev.rotateyes.camera.CapturedYuvFrame
 import dev.rotateyes.camera.OneShotCameraCapture
+import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.fsm.ProbeExecutionResult
 import dev.rotateyes.core.fsm.ProbeExecutor
 import dev.rotateyes.core.fsm.ProbeRequest
@@ -14,57 +15,157 @@ import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.math.FaceRollEvaluation
 import dev.rotateyes.core.math.FourWayCandidate
 import dev.rotateyes.core.math.RollVerdict
+import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FaceDetection
+import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.TriggerReason
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+
+/**
+ * Ultra-strict opposite-pair dual-model shortcut predicate:
+ * Allows skipping the 2 perpendicular orientations (and 478-pt FaceMesh) ONLY when the first
+ * candidate orientation has high-confidence, well-centered, tightly-aligned dual-model consensus
+ * in good lighting AND its 180° opposite has zero face / low BlazeFace score.
+ */
+internal fun canShortCircuitOppositePair(
+    orientation: ScreenOrientation,
+    primaryFace: FaceDetection?,
+    rollEval: FaceRollEvaluation?,
+    imageWidth: Int,
+    blazeScore: Float,
+    oppositeFace: FaceDetection?,
+    oppositeBlazeScore: Float,
+    isDarkFrame: Boolean,
+    allowReversePortrait: Boolean
+): Boolean {
+    if (isDarkFrame) return false
+    if (primaryFace == null || primaryFace.score < 0.85f) return false
+    if (rollEval == null || rollEval.verdict != RollVerdict.CONFIRMED_UPRIGHT) return false
+    if (abs(rollEval.residualRollDeg) > 18f) return false
+    if (blazeScore < 0.78f) return false
+    if (oppositeFace != null || oppositeBlazeScore >= 0.30f) return false
+    if (imageWidth <= 0 || primaryFace.width < imageWidth * 0.14f) return false
+    if (!allowReversePortrait && orientation == ScreenOrientation.REVERSE_PORTRAIT) return false
+    return true
+}
 
 /**
  * V0.4.0 Foldable-Aware 3-Model Anti-180° Visual Probe Pipeline:
  * 1. Detects current display profile (unfolded inner screen vs outer/slab) and ranks available
  *    front cameras; automatically falls back to a secondary front camera on foldables if the first
  *    camera fails to open or sees no face, and caches the winning camera per display profile.
- * 2. One-shot Camera2 low-res YUV capture -> immediate camera close before inference.
- * 3. Exhaustive 4-way scan (0°, 90°, 180°, 270°) with ncnn YuNet + BlazeFace + 478-pt FaceMesh.
+ * 2. One-shot Camera2 low-res YUV capture overlapped with cold model init -> async serialized
+ *    camera close off the inference critical path.
+ * 3. Ultra-strict opposite-pair dual-model fast-path on unambiguous upright faces, falling through
+ *    seamlessly to exhaustive 4-way scan (0°, 90°, 180°, 270°) with ncnn YuNet + BlazeFace + 478-pt FaceMesh.
  * 4. Dynamic dim-light weight redistribution so low-screen-brightness bedrooms remain accurate
  *    even when BlazeFace is dark-blind, plus Pass-2 Native Gamma boost when luma < 55.
  */
-class OrientationProbePipeline(
-    private val cameraCapture: OneShotCameraCapture,
-    private val cameraTracker: CameraAvailabilityTracker,
+class OrientationProbePipeline private constructor(
+    private val captureFrame: suspend (cameraId: String, displayProfile: DisplayFoldProfile, onCameraClosed: () -> Unit) -> CapturedYuvFrame,
+    private val currentDisplayProfile: () -> DisplayFoldProfile,
+    private val currentDisplayGeometry: () -> DisplayGeometry,
+    private val getRankedFrontCameras: (AppSettings, DisplayFoldProfile) -> List<FrontCameraInfo>,
+    private val isLearnedWinner: (DisplayFoldProfile, String) -> Boolean,
+    private val recordCameraSuccess: (DisplayFoldProfile, String) -> Unit,
+    private val markSelfCaptureStarted: () -> Unit,
+    private val markSelfCaptureEnded: () -> Unit,
     private val detector: FaceOrientationDetector,
-    private val anatomyVerifier: AnatomicalOrientationVerifier? = null,
-    private val canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true }
+    private val anatomyVerifier: AnatomicalOrientationVerifier?,
+    private val canProbeDisplay: (DisplayFoldProfile) -> Boolean,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val inferDispatcher: CoroutineDispatcher,
+    private val elapsedRealtimeMs: () -> Long
 ) : ProbeExecutor {
 
-    private val activeProbes = java.util.concurrent.atomic.AtomicInteger(0)
+    constructor(
+        cameraCapture: OneShotCameraCapture,
+        cameraTracker: CameraAvailabilityTracker,
+        detector: FaceOrientationDetector,
+        anatomyVerifier: AnatomicalOrientationVerifier? = null,
+        canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true }
+    ) : this(
+        captureFrame = { camId, profile, onClosed ->
+            cameraCapture.captureSingleFrame(
+                targetCameraId = camId,
+                displayProfile = profile,
+                onCameraClosed = onClosed
+            )
+        },
+        currentDisplayProfile = cameraTracker::currentDisplayProfile,
+        currentDisplayGeometry = cameraTracker::currentDisplayGeometry,
+        getRankedFrontCameras = cameraTracker::getRankedFrontCameras,
+        isLearnedWinner = cameraTracker::isLearnedWinner,
+        recordCameraSuccess = cameraTracker::recordCameraSuccess,
+        markSelfCaptureStarted = cameraTracker::markSelfCaptureStarted,
+        markSelfCaptureEnded = cameraTracker::markSelfCaptureEnded,
+        detector = detector,
+        anatomyVerifier = anatomyVerifier,
+        canProbeDisplay = canProbeDisplay,
+        ioDispatcher = Dispatchers.IO,
+        inferDispatcher = Dispatchers.Default,
+        elapsedRealtimeMs = SystemClock::elapsedRealtime
+    )
+
+    private val engineLifecycleMutex = Mutex()
+    private val activeProbes = AtomicInteger(0)
 
     fun isProbing(): Boolean = activeProbes.get() > 0
 
+    /**
+     * Releases offline vision engines only when no probe is in flight and [shouldSkip] is false.
+     * Serialized via [engineLifecycleMutex] against [execute] acquisition so `close()` can never
+     * tear down a native handle underneath a concurrently starting probe.
+     */
+    suspend fun releaseIdleEnginesIfInactive(shouldSkip: () -> Boolean = { false }) {
+        engineLifecycleMutex.withLock {
+            if (activeProbes.get() > 0 || shouldSkip()) return
+            runCatching { detector.close() }
+            runCatching { anatomyVerifier?.close() }
+        }
+    }
+
     private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null) =
-        requireProbeDisplay(reason, target, cameraTracker::currentDisplayProfile, canProbeDisplay)
+        requireProbeDisplay(reason, target, currentDisplayProfile, canProbeDisplay)
 
     override suspend fun execute(request: ProbeRequest): ProbeExecutionResult {
-        activeProbes.incrementAndGet()
+        engineLifecycleMutex.withLock {
+            activeProbes.incrementAndGet()
+        }
         return try {
             ProbeImages().use { images ->
                 val target = authorizedDisplay(request.reason)
                 val result = runProbe(request, images, target)
                 // A panel swap or rule change during inference invalidates even a successful match.
                 authorizedDisplay(request.reason, target)
-                if (result.outcome.sawDefiniteFace()) cameraTracker.recordCameraSuccess(target, result.cameraId)
+                if (result.outcome.sawDefiniteFace()) recordCameraSuccess(target, result.cameraId)
                 images.transfer(result.debugRgbaBytes)
                 result
             }
         } finally {
-            activeProbes.decrementAndGet()
+            withContext(NonCancellable) {
+                engineLifecycleMutex.withLock {
+                    activeProbes.decrementAndGet()
+                }
+            }
         }
     }
 
@@ -76,26 +177,8 @@ class OrientationProbePipeline(
         images: ProbeImages,
         displayProfile: DisplayFoldProfile
     ): ProbeExecutionResult {
-        if (!detector.isInitialized()) {
-            val ok = detector.initialize()
-            if (!ok) {
-                return ProbeExecutionResult(
-                    sensorOrientationDeg = -1,
-                    captureMs = 0L,
-                    inferMs = 0L,
-                    totalPasses = 0,
-                    meanLuma = 0f,
-                    usedLowLightBoost = false,
-                    outcome = ProbeOutcome.Failed("离线视觉模型初始化失败")
-                )
-            }
-        }
-        val verifierReady = anatomyVerifier?.let { v ->
-            if (!v.isInitialized()) v.initialize() else true
-        } ?: false
-
-        val rankedCameras = withContext(Dispatchers.IO) {
-            cameraTracker.getRankedFrontCameras(request.settings, displayProfile)
+        val rankedCameras = withContext(ioDispatcher) {
+            getRankedFrontCameras(request.settings, displayProfile)
         }
         if (rankedCameras.isEmpty()) {
             return ProbeExecutionResult(
@@ -116,67 +199,127 @@ class OrientationProbePipeline(
         }
         val maxCamerasToTry = if (rankedCameras.first().id == pinnedId) 1 else minOf(2, rankedCameras.size)
 
-        var firstResult: ProbeExecutionResult? = null
-        var lastError: Throwable? = null
-
-        for (camIdx in 0 until maxCamerasToTry) {
-            val cam = rankedCameras[camIdx]
-            val wasLearnedBefore = cameraTracker.isLearnedWinner(displayProfile, cam.id)
-
-            // Ranking and the first camera can both suspend. Recheck before *each*
-            // attempt, outside the camera error handler so denial never triggers a retry.
+        return coroutineScope {
             authorizedDisplay(request.reason, displayProfile)
-            val frame = try {
-                cameraTracker.markSelfCaptureStarted()
-                cameraCapture.captureSingleFrame(targetCameraId = cam.id)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                lastError = t
-                continue
-            } finally {
-                cameraTracker.markSelfCaptureEnded()
-            }
 
-            val result = try {
-                withContext(Dispatchers.Default) {
+            // Overlap cold model initialization (ncnn YuNet + LiteRT BlazeFace/FaceMesh) with Camera2 open/AE.
+            val detInit: Deferred<Boolean>? = if (!detector.isInitialized()) {
+                async(ioDispatcher) {
                     try {
-                        evaluateCapturedFrame(frame, request, verifierReady, displayProfile, images)
-                    } finally {
-                        if (verifierReady) anatomyVerifier?.clearFrameBuffers()
+                        detector.initialize()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        false
                     }
                 }
-            } finally {
-                // Also runs if cancellation wins before the inference dispatcher starts.
-                frame.clear()
+            } else {
+                null
+            }
+            val verInit: Deferred<Boolean>? = if (anatomyVerifier != null && !anatomyVerifier.isInitialized()) {
+                async(ioDispatcher) {
+                    try {
+                        anatomyVerifier.initialize()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            } else {
+                null
             }
 
-            if (result.outcome.sawDefiniteFace()) return result
+            var firstResult: ProbeExecutionResult? = null
+            var lastError: Throwable? = null
 
-            if (firstResult == null) {
-                firstResult = result
+            for (camIdx in 0 until maxCamerasToTry) {
+                val cam = rankedCameras[camIdx]
+                val wasLearnedBefore = isLearnedWinner(displayProfile, cam.id)
+
+                // Ranking and the first camera can both suspend. Recheck before *each*
+                // attempt, outside the camera error handler so denial never triggers a retry.
+                authorizedDisplay(request.reason, displayProfile)
+
+                val endedMarked = AtomicBoolean(false)
+                val markEndedOnce = {
+                    if (endedMarked.compareAndSet(false, true)) {
+                        markSelfCaptureEnded()
+                    }
+                }
+                var captureSucceeded = false
+                val frame = try {
+                    markSelfCaptureStarted()
+                    captureFrame(cam.id, displayProfile, markEndedOnce).also { captureSucceeded = true }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastError = t
+                    continue
+                } finally {
+                    if (!captureSucceeded) {
+                        markEndedOnce()
+                    }
+                }
+
+                val result = try {
+                    val detOk = detInit?.await() ?: detector.isInitialized()
+                    if (!detOk) {
+                        verInit?.cancel()
+                        return@coroutineScope ProbeExecutionResult(
+                            sensorOrientationDeg = -1,
+                            captureMs = 0L,
+                            inferMs = 0L,
+                            totalPasses = 0,
+                            meanLuma = 0f,
+                            usedLowLightBoost = false,
+                            displayProfile = displayProfile,
+                            outcome = ProbeOutcome.Failed("离线视觉模型初始化失败")
+                        )
+                    }
+                    val verifierReady = verInit?.await() ?: (anatomyVerifier?.isInitialized() == true)
+
+                    withContext(inferDispatcher) {
+                        try {
+                            evaluateCapturedFrame(frame, request, verifierReady, displayProfile, images)
+                        } finally {
+                            if (verifierReady) anatomyVerifier?.clearFrameBuffers()
+                        }
+                    }
+                } finally {
+                    // Also runs if cancellation wins before the inference dispatcher starts.
+                    frame.clear()
+                }
+
+                if (result.outcome.sawDefiniteFace()) return@coroutineScope result
+
+                if (firstResult == null) {
+                    firstResult = result
+                }
+
+                // Decide whether to try a secondary front camera (foldable inner vs outer auto-discovery):
+                // Skip secondary camera if this camera was already verified for this fold profile and
+                // opened cleanly (except on explicit MANUAL_DEBUG so user can always auto-discover).
+                val shouldTryNext = (camIdx + 1 < maxCamerasToTry) &&
+                    (!wasLearnedBefore || request.reason == TriggerReason.MANUAL_DEBUG)
+                if (!shouldTryNext) {
+                    return@coroutineScope result
+                }
             }
 
-            // Decide whether to try a secondary front camera (foldable inner vs outer auto-discovery):
-            // Skip secondary camera if this camera was already verified for this fold profile and
-            // opened cleanly (except on explicit MANUAL_DEBUG so user can always auto-discover).
-            val shouldTryNext = (camIdx + 1 < maxCamerasToTry) &&
-                (!wasLearnedBefore || request.reason == TriggerReason.MANUAL_DEBUG)
-            if (!shouldTryNext) {
-                return result
-            }
+            detInit?.cancel()
+            verInit?.cancel()
+            firstResult ?: ProbeExecutionResult(
+                sensorOrientationDeg = -1,
+                captureMs = 0L,
+                inferMs = 0L,
+                totalPasses = 0,
+                meanLuma = 0f,
+                usedLowLightBoost = false,
+                displayProfile = displayProfile,
+                outcome = ProbeOutcome.Failed(lastError?.message ?: "前摄抓拍失败")
+            )
         }
-
-        return firstResult ?: ProbeExecutionResult(
-            sensorOrientationDeg = -1,
-            captureMs = 0L,
-            inferMs = 0L,
-            totalPasses = 0,
-            meanLuma = 0f,
-            usedLowLightBoost = false,
-            displayProfile = displayProfile,
-            outcome = ProbeOutcome.Failed(lastError?.message ?: "前摄抓拍失败")
-        )
     }
 
     private suspend fun evaluateCapturedFrame(
@@ -187,10 +330,10 @@ class OrientationProbePipeline(
         images: ProbeImages
     ): ProbeExecutionResult {
         val context = currentCoroutineContext()
-        val display = cameraTracker.currentDisplayGeometry()
+        val display = currentDisplayGeometry()
         if (display.foldProfile != displayProfile) throw CancellationException("Display changed during capture")
         val allow180 = display.shouldAllowRotation180(request.settings.allowReversePortrait)
-        val inferStartMs = SystemClock.elapsedRealtime()
+        val inferStartMs = elapsedRealtimeMs()
         val orientations = CoordinateMapper.buildAllFourOrientations(
             proposedGravity = request.proposedGravityOrientation,
             currentOrientation = request.currentOrientation
@@ -203,10 +346,10 @@ class OrientationProbePipeline(
             partialFaceExpand: Boolean = false
         ): PassEvaluation {
             val perOrientation = LinkedHashMap<ScreenOrientation, RawOrientationProbe>(4)
+            val blazeEvaluated = HashSet<ScreenOrientation>(4)
             var meanLuma = 0f
 
-            // Step A: Ultra-fast 4-way ncnn FP16 YuNet scan (~4-5ms per orientation)
-            for (orientation in orientations) {
+            fun scanOrientation(orientation: ScreenOrientation): RawOrientationProbe {
                 context.ensureActive()
                 val cwRotate = CoordinateMapper.frontCameraCwRotationDeg(
                     sensorOrientationDeg = frame.sensorOrientationDeg,
@@ -256,7 +399,7 @@ class OrientationProbePipeline(
                     primaryEval = primaryFace?.let { pf -> validFaces.first { it.first === pf }.second }
                 }
 
-                perOrientation[orientation] = RawOrientationProbe(
+                return RawOrientationProbe(
                     orientation = orientation,
                     cwRotateDeg = cwRotate,
                     width = yunetRes.rotatedWidth,
@@ -269,13 +412,149 @@ class OrientationProbePipeline(
                 )
             }
 
+            fun runBlazeIfNeeded(ori: ScreenOrientation) {
+                if (!blazeEvaluated.add(ori)) return
+                context.ensureActive()
+                val probe = perOrientation[ori] ?: return
+                val bgr = probe.bgr ?: return
+                val blazeRes = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
+                perOrientation[ori] = probe.copy(
+                    blazeScore = blazeRes.score,
+                    blazeBox = blazeRes.detection
+                )
+            }
+
+            // Ultra-strict opposite-pair dual-model fast-path (ori0 + ori0.opposite()):
+            // On a bright, high-confidence, tightly-aligned face at orientations[0] with a clean
+            // 180° opposite, skip the 2 perpendicular YuNet scans and FaceMesh (~50% faster).
+            if (!request.includeDebugImage &&
+                !partialFaceExpand &&
+                !enhanceLowLight &&
+                verifierReady &&
+                orientations.size == 4
+            ) {
+                val ori0 = orientations[0]
+                val opp0 = ori0.opposite()
+                val raw0 = scanOrientation(ori0)
+                perOrientation[ori0] = raw0
+                val ori0PreCheckOk = meanLuma >= LOW_LIGHT_LUMA_THRESHOLD &&
+                    raw0.primaryFace != null &&
+                    raw0.primaryFace.score >= 0.85f &&
+                    raw0.rollEval != null &&
+                    raw0.rollEval.verdict == RollVerdict.CONFIRMED_UPRIGHT &&
+                    abs(raw0.rollEval.residualRollDeg) <= 18f &&
+                    raw0.width > 0 &&
+                    raw0.primaryFace.width >= raw0.width * 0.14f &&
+                    (allow180 || ori0 != ScreenOrientation.REVERSE_PORTRAIT)
+
+                if (ori0PreCheckOk) {
+                    val rawOpp = scanOrientation(opp0)
+                    perOrientation[opp0] = rawOpp
+                    if (rawOpp.primaryFace == null && meanLuma >= LOW_LIGHT_LUMA_THRESHOLD) {
+                        runBlazeIfNeeded(ori0)
+                        runBlazeIfNeeded(opp0)
+                        val p0 = perOrientation.getValue(ori0)
+                        val pOpp = perOrientation.getValue(opp0)
+                        if (canShortCircuitOppositePair(
+                                orientation = ori0,
+                                primaryFace = p0.primaryFace,
+                                rollEval = p0.rollEval,
+                                imageWidth = p0.width,
+                                blazeScore = p0.blazeScore,
+                                oppositeFace = pOpp.primaryFace,
+                                oppositeBlazeScore = pOpp.blazeScore,
+                                isDarkFrame = meanLuma < LOW_LIGHT_LUMA_THRESHOLD,
+                                allowReversePortrait = allow180
+                            )
+                        ) {
+                            val face0 = p0.primaryFace!!
+                            val roll0 = p0.rollEval!!
+                            val fused0 = (0.55f * face0.score + 0.45f * p0.blazeScore).coerceIn(0f, 1f)
+                            val fusedOpp = (0.45f * pOpp.blazeScore).coerceIn(0f, 1f)
+                            val marginVsOpposite = (fused0 - fusedOpp).coerceAtLeast(0f)
+                            val scoreCards = orientations.map { ori ->
+                                when (ori) {
+                                    ori0 -> OrientationScoreCard(
+                                        orientation = ori0,
+                                        cwRotateDeg = p0.cwRotateDeg,
+                                        yunetScore = face0.score,
+                                        blazeScore = p0.blazeScore,
+                                        meshLogit = NO_MESH.faceFlagLogit,
+                                        meshProb = NO_MESH.faceFlagProb,
+                                        fusedScore = fused0,
+                                        rollDeg = roll0.residualRollDeg,
+                                        anatomyOrderValid = false
+                                    )
+                                    opp0 -> OrientationScoreCard(
+                                        orientation = opp0,
+                                        cwRotateDeg = pOpp.cwRotateDeg,
+                                        yunetScore = 0f,
+                                        blazeScore = pOpp.blazeScore,
+                                        meshLogit = NO_MESH.faceFlagLogit,
+                                        meshProb = NO_MESH.faceFlagProb,
+                                        fusedScore = fusedOpp,
+                                        rollDeg = null,
+                                        anatomyOrderValid = false
+                                    )
+                                    else -> OrientationScoreCard(
+                                        orientation = ori,
+                                        cwRotateDeg = CoordinateMapper.frontCameraCwRotationDeg(
+                                            sensorOrientationDeg = frame.sensorOrientationDeg,
+                                            candidateDisplayOrientation = ori
+                                        ),
+                                        yunetScore = 0f,
+                                        blazeScore = 0f,
+                                        meshLogit = NO_MESH.faceFlagLogit,
+                                        meshProb = NO_MESH.faceFlagProb,
+                                        fusedScore = 0f,
+                                        rollDeg = null,
+                                        anatomyOrderValid = false
+                                    )
+                                }
+                            }.sortedBy { it.orientation.degrees }
+
+                            images.discard(p0.bgr)
+                            images.discard(pOpp.bgr)
+                            return PassEvaluation(
+                                meanLuma = meanLuma,
+                                isDark = false,
+                                outcome = ProbeOutcome.FaceMatched(
+                                    orientation = ori0,
+                                    detection = face0,
+                                    residualRollDeg = roll0.residualRollDeg,
+                                    probePassIndex = 0,
+                                    rotatedWidth = p0.width,
+                                    rotatedHeight = p0.height,
+                                    cwRotateDeg = p0.cwRotateDeg,
+                                    fusedScore = fused0,
+                                    marginVsOpposite = marginVsOpposite,
+                                    anatomy = null,
+                                    usedPartialFaceExpansion = false
+                                ),
+                                scoreCards = scoreCards,
+                                debugBgr = null,
+                                debugWidth = 0,
+                                debugHeight = 0
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Step A: Ultra-fast ncnn FP16 YuNet scan for any orientations not yet evaluated
+            for (orientation in orientations) {
+                if (perOrientation.containsKey(orientation)) continue
+                perOrientation[orientation] = scanOrientation(orientation)
+            }
+
             // Step B: Keep the original orientation order, including opposite-pair verification.
             if (verifierReady) {
                 val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand) {
                     orientations
                 } else {
                     buildSet<ScreenOrientation> {
-                        for ((ori, probe) in perOrientation) {
+                        for (ori in orientations) {
+                            val probe = perOrientation[ori] ?: continue
                             if (probe.primaryFace == null) continue
                             add(ori)
                             add(ori.opposite())
@@ -283,17 +562,11 @@ class OrientationProbePipeline(
                     }.ifEmpty { orientations }
                 }
                 for (ori in blazeTargets) {
-                    context.ensureActive()
-                    val probe = perOrientation[ori] ?: continue
-                    val bgr = probe.bgr ?: continue
-                    val blazeRes = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
-                    perOrientation[ori] = probe.copy(
-                        blazeScore = blazeRes.score,
-                        blazeBox = blazeRes.detection
-                    )
+                    runBlazeIfNeeded(ori)
                 }
             }
 
+            val isDark = meanLuma < LOW_LIGHT_LUMA_THRESHOLD
             val maxBlazeScore = perOrientation.values.maxOfOrNull { it.blazeScore } ?: 0f
             val blazeActive = maxBlazeScore >= 0.35f
 
@@ -302,19 +575,36 @@ class OrientationProbePipeline(
             val topYunetProbe = perOrientation.values
                 .filter { it.primaryFace != null }
                 .maxByOrNull { it.primaryFace!!.score }
+            val singleYunetDetection = topYunetProbe != null &&
+                perOrientation.values.count { it.primaryFace != null } == 1
+            val perpendicularBlazeClean = topYunetProbe != null &&
+                perOrientation.values.all { probe ->
+                    probe.orientation == topYunetProbe.orientation ||
+                        probe.orientation == topYunetProbe.orientation.opposite() ||
+                        probe.blazeScore < 0.30f
+                }
             val unanimousFastPath = !request.includeDebugImage &&
                 !partialFaceExpand &&
+                !isDark &&
                 verifierReady &&
-                topYunetProbe != null &&
-                topYunetProbe.primaryFace!!.score >= 0.78f &&
-                topYunetProbe.blazeScore >= 0.70f &&
-                perOrientation[topYunetProbe.orientation.opposite()]?.let { opp ->
-                    opp.primaryFace == null && opp.blazeScore < 0.35f
-                } == true
+                singleYunetDetection &&
+                perpendicularBlazeClean &&
+                canShortCircuitOppositePair(
+                    orientation = topYunetProbe.orientation,
+                    primaryFace = topYunetProbe.primaryFace,
+                    rollEval = topYunetProbe.rollEval,
+                    imageWidth = topYunetProbe.width,
+                    blazeScore = topYunetProbe.blazeScore,
+                    oppositeFace = perOrientation[topYunetProbe.orientation.opposite()]?.primaryFace,
+                    oppositeBlazeScore = perOrientation[topYunetProbe.orientation.opposite()]?.blazeScore ?: 0f,
+                    isDarkFrame = false,
+                    allowReversePortrait = allow180
+                )
 
             val meshBoxes = HashMap<ScreenOrientation, FaceDetection>()
             if (verifierReady && !unanimousFastPath) {
-                for ((ori, probe) in perOrientation) {
+                for (ori in orientations) {
+                    val probe = perOrientation.getValue(ori)
                     val face = probe.primaryFace ?: probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f } ?: continue
                     meshBoxes[ori] = face
                     val opp = ori.opposite()
@@ -391,7 +681,6 @@ class OrientationProbePipeline(
                 )
             }
 
-            val isDark = meanLuma < LOW_LIGHT_LUMA_THRESHOLD
             val (winner, outcome) = CoordinateMapper.arbitrateFourWay(
                 candidates = candidates,
                 currentOrientation = request.currentOrientation,
@@ -426,7 +715,7 @@ class OrientationProbePipeline(
             )
         }
 
-        // Pass 1: Standard fast 4-way multi-model evaluation (0 extra overhead on normal full faces)
+        // Pass 1: Standard fast multi-model evaluation (opposite-pair fast-path or 4-way arbitration)
         var eval = evaluatePass(enhanceLowLight = false, partialFaceExpand = false)
         var usedBoost = false
         var usedPartial = false
@@ -479,7 +768,7 @@ class OrientationProbePipeline(
 
         context.ensureActive()
         val preview = eval.debugBgr?.let { images.renderPreview(it, eval.debugWidth, eval.debugHeight) }
-        val inferMs = SystemClock.elapsedRealtime() - inferStartMs
+        val inferMs = elapsedRealtimeMs() - inferStartMs
         return ProbeExecutionResult(
             sensorOrientationDeg = frame.sensorOrientationDeg,
             captureMs = frame.captureDurationMs,
@@ -526,6 +815,41 @@ class OrientationProbePipeline(
         // ultra-dim OLED bedrooms (mean luma ~2-6) still run full Pass 2/3 recovery.
         const val PITCH_BLACK_LUMA_THRESHOLD = 1.2f
         private val NO_MESH = MeshVerificationResult(-50f, 0f, false, null, null)
+
+        internal fun createForTest(
+            captureFrame: suspend (cameraId: String, onCameraClosed: () -> Unit) -> CapturedYuvFrame,
+            detector: FaceOrientationDetector,
+            anatomyVerifier: AnatomicalOrientationVerifier? = null,
+            displayGeometry: () -> DisplayGeometry = {
+                DisplayGeometry.fromMetrics(1080, 2400, 3f, ScreenOrientation.PORTRAIT.surfaceRotation)
+            },
+            rankedFrontCameras: (AppSettings, DisplayFoldProfile) -> List<FrontCameraInfo> = { _, _ ->
+                listOf(FrontCameraInfo(id = "1", sensorOrientationDeg = 270, isAvailable = true))
+            },
+            isLearnedWinner: (DisplayFoldProfile, String) -> Boolean = { _, _ -> false },
+            recordCameraSuccess: (DisplayFoldProfile, String) -> Unit = { _, _ -> },
+            markSelfCaptureStarted: () -> Unit = {},
+            markSelfCaptureEnded: () -> Unit = {},
+            canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true },
+            ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+            inferDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+            elapsedRealtimeMs: () -> Long = { 0L }
+        ): OrientationProbePipeline = OrientationProbePipeline(
+            captureFrame = { camId, _, onClosed -> captureFrame(camId, onClosed) },
+            currentDisplayProfile = { displayGeometry().foldProfile },
+            currentDisplayGeometry = displayGeometry,
+            getRankedFrontCameras = rankedFrontCameras,
+            isLearnedWinner = isLearnedWinner,
+            recordCameraSuccess = recordCameraSuccess,
+            markSelfCaptureStarted = markSelfCaptureStarted,
+            markSelfCaptureEnded = markSelfCaptureEnded,
+            detector = detector,
+            anatomyVerifier = anatomyVerifier,
+            canProbeDisplay = canProbeDisplay,
+            ioDispatcher = ioDispatcher,
+            inferDispatcher = inferDispatcher,
+            elapsedRealtimeMs = elapsedRealtimeMs
+        )
     }
 }
 

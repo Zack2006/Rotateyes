@@ -767,11 +767,15 @@ private fun MainControlScreen(
                 summary = if (isTablet) "躺卧复核、暗光增强与解锁校准" else "躺卧复核、暗光增强、解锁校准与倒置"
             ) {
                 SettingToggleRow(
-                    title = "躺卧二次复核",
-                    subtitle = if (settings.sensitivityProfile.allowConfirmRecheck) {
-                        "大角度躺下后延迟复核一次，防止首拍未躺稳"
-                    } else {
-                        "1档省电模式下自动关闭"
+                    title = "躺卧与临界复核",
+                    subtitle = when (settings.sensitivityProfile.confirmMode) {
+                        dev.rotateyes.core.model.ConfirmMode.NONE -> "当前档位已关闭二次复核"
+                        dev.rotateyes.core.model.ConfirmMode.BORDERLINE_ONLY ->
+                            "1档仅在角度极度歪斜时补拍单次确认，日常清晰识别不重复开相机"
+                        dev.rotateyes.core.model.ConfirmMode.HIGH_RISK_ONLY ->
+                            "仅在仰躺、侧躺冲突或歪头临界角时复核，坐姿清晰转屏只拍一帧"
+                        dev.rotateyes.core.model.ConfirmMode.FULL ->
+                            "大角度转动及躺卧后均延迟复核一次，防止首拍未稳"
                     },
                     enabled = settings.sensitivityProfile.allowConfirmRecheck,
                     checked = settings.postSettleRecheckEnabled && settings.sensitivityProfile.allowConfirmRecheck,
@@ -918,15 +922,17 @@ private fun ResponseCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text("响应灵敏度", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
             FlowRow(
                 modifier = Modifier.fillMaxWidth().selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                maxItemsInEachRow = if (fontScale >= 1.5f) 3 else Int.MAX_VALUE
             ) {
                 SensitivityProfile.entries.forEach { tier ->
                     val selected = tier == profile
                     Surface(
-                        modifier = Modifier.weight(1f).widthIn(min = 48.dp),
+                        modifier = Modifier.weight(1f).widthIn(min = 42.dp),
                         shape = MaterialTheme.shapes.medium,
                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
                     ) {
@@ -937,26 +943,17 @@ private fun ResponseCard(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = when (tier) {
-                                    SensitivityProfile.POWER_SAVER -> "省电"
-                                    SensitivityProfile.BALANCED -> "均衡"
-                                    SensitivityProfile.RESPONSIVE -> "敏捷"
-                                    SensitivityProfile.ULTRA_RESPONSIVE -> "极速"
-                                },
-                                style = MaterialTheme.typography.labelLarge
+                                text = tier.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
                 }
             }
-            val description = when (profile) {
-                SensitivityProfile.POWER_SAVER -> "减少重复识别，关闭躺卧复核"
-                SensitivityProfile.BALANCED -> "兼顾响应速度和耗电量"
-                SensitivityProfile.RESPONSIVE -> "轻转即可识别，适合日常使用"
-                SensitivityProfile.ULTRA_RESPONSIVE -> "对小幅转动更敏感，前摄使用更频繁"
-            }
             Text(
-                text = "${profile.level} 档 · $description",
+                text = "${profile.level} 档 · ${profile.descZh}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

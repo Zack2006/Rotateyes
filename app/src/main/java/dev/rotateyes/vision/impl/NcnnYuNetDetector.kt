@@ -13,6 +13,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
+ * Adaptive CPU thread budget for one-shot offline inference (2 on quad-core, 3 on hexa-core,
+ * 4 on octa-core+ SoCs) to accelerate one-shot vision passes without saturating UI threads.
+ */
+internal fun defaultInferenceThreads(
+    availableProcessors: Int = Runtime.getRuntime().availableProcessors()
+): Int = (availableProcessors / 2).coerceIn(2, 4)
+
+/**
  * High-efficiency offline face + 5-point landmark detector powered by Tencent ncnn
  * (C++ ARMv8.2 FP16 + big-core pinning) running OpenCV Zoo YuNet weights.
  */
@@ -20,7 +28,7 @@ class NcnnYuNetDetector(
     private val context: Context,
     private val paramAssetPath: String = "models/yunet.ncnn.param",
     private val binAssetPath: String = "models/yunet.ncnn.bin",
-    private val numThreads: Int = 2
+    private val numThreads: Int = defaultInferenceThreads()
 ) : FaceOrientationDetector {
 
     override val engineName: String = "ncnn FP16 (大核) + YuNet"

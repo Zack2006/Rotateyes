@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
+package dev.rotateyes.vision
+
+import dev.rotateyes.camera.CapturedYuvFrame
+import dev.rotateyes.core.fsm.ProbeRequest
+import dev.rotateyes.core.math.CoordinateMapper
+import dev.rotateyes.core.math.FaceRollEvaluation
+import dev.rotateyes.core.math.RollVerdict
+import dev.rotateyes.core.model.AnatomyLandmarks
+import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.FaceDetection
+import dev.rotateyes.core.model.Point2D
+import dev.rotateyes.core.model.ProbeOutcome
+import dev.rotateyes.core.model.ScreenOrientation
+import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.vision.impl.defaultInferenceThreads
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.cos
+import kotlin.math.sin
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class OrientationProbePipelineSpeedTest {
+
+    private val sensorOrientationDeg = 270
+
+    private fun cwFor(orientation: ScreenOrientation): Int =
+        CoordinateMapper.frontCameraCwRotationDeg(sensorOrientationDeg, orientation)
+
+    private fun orientationForCw(cw: Int): ScreenOrientation =
+        ScreenOrientation.entries.first { cwFor(it) == cw }
+
+    private fun makeFace(
+        score: Float = 0.92f,
+        rollDeg: Float = 5f,
+        boxWidth: Float = 80f,
+        cx: Float = 128f,
+        cy: Float = 96f
+    ): FaceDetection {
+        val rad = Math.toRadians(rollDeg.toDouble())
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+        fun pt(lx: Float, ly: Float) = Point2D(cx + lx * c - ly * s, cy + lx * s + ly * c)
+
+        val halfEye = boxWidth * 0.25f
+        val eyeY = -boxWidth * 0.15f
+        val mouthY = boxWidth * 0.25f
+        val halfMouth = boxWidth * 0.14f
+        return FaceDetection(
+            x = cx - boxWidth * 0.5f,
+            y = cy - boxWidth * 0.5f,
+            width = boxWidth,
+            height = boxWidth,
+            score = score,
+            rightEye = pt(-halfEye, eyeY),
+            leftEye = pt(halfEye, eyeY),
+            nose = pt(0f, 0f),
+            rightMouth = pt(-halfMouth, mouthY),
+            leftMouth = pt(halfMouth, mouthY)
+        )
+    }
+
+    private fun makeUprightAnatomy(): AnatomyLandmarks = AnatomyLandmarks(
+        forehead = Point2D(128f, 56f),
+        rightEyeOuter = Point2D(104f, 84f),
+        leftEyeOuter = Point2D(152f, 84f),
+        noseTip = Point2D(128f, 100f),
+        upperLip = Point2D(128f, 118f),
+        lowerLip = Point2D(128f, 124f),
+        chin = Point2D(128f, 144f),
+        rightEar = Point2D(88f, 96f),
+        leftEar = Point2D(168f, 96f)
+    )
+
+    private fun makeFrame(): CapturedYuvFrame = CapturedYuvFrame(
+        cameraId = "1",
+        width = 320,
+        height = 240,
+        sensorOrientationDeg = sensorOrientationDeg,
+        yPlane = ByteArray(320 * 240) { 120 },
+        uPlane = ByteArray(160 * 120) { 128.toByte() },
+        vPlane = ByteArray(160 * 120) { 128.toByte() },
+        yRowStride = 320,
+        uvRowStride = 160,
+        uvPixelStride = 1,
+        captureDurationMs = 95L
+    )
+
+    private fun makeRequest(
+        proposed: ScreenOrientation? = ScreenOrientation.PORTRAIT,
+        current: ScreenOrientation = ScreenOrientation.PORTRAIT,
+        includeDebugImage: Boolean = false,
+        allowReversePortrait: Boolean = false
+    ): ProbeRequest = ProbeRequest(
+        reason = TriggerReason.POSTURE_SETTLED,
+        proposedGravityOrientation = proposed,
+        currentOrientation = current,
+        settings = AppSettings(allowReversePortrait = allowReversePortrait),
+        includeDebugImage = includeDebugImage
+    )
+
+    private inner class FakeDetector(
+        initiallyInitialized: Boolean = true,
+        private val initDelayMs: Long = 0L,
+        private val initResult: Boolean = true,
+        private val meanLuma: Float = 120f,
+        private val detectionsByOrientation: Map<ScreenOrientation, List<FaceDetection>>
+    ) : FaceOrientationDetector {
+        override val engineName: String = "fake-yunet"
+        private var initialized = initiallyInitialized
+        val scannedOrientations = mutableListOf<ScreenOrientation>()
+        val emittedBgrs = mutableListOf<ByteArray>()
+
+        override suspend fun initialize(): Boolean {
+            if (initDelayMs > 0L) delay(initDelayMs)
+            initialized = initResult
+            return initResult
+        }
+
+        override fun isInitialized(): Boolean = initialized
+
+        override fun detectFromYuv(
+            frame: CapturedYuvFrame,
+            cwRotateDeg: Int,
+            maxLongEdge: Int,
+            scoreThreshold: Float,
+            nmsThreshold: Float,
+            enhanceLowLight: Boolean,
+            returnBgr: Boolean,
+            expandPartialFaceCanvas: Boolean
+        ): DetectorFrameResult {
+            val ori = orientationForCw(cwRotateDeg)
+            scannedOrientations.add(ori)
+            val width = 256
+            val height = 192
+            val bgr = if (returnBgr) {
+                ByteArray(width * height * 3) { 42 }.also { bytes ->
+                    bytes[0] = (ori.ordinal + 1).toByte()
+                    emittedBgrs.add(bytes)
+                }
+            } else {
+                null
+            }
+            return DetectorFrameResult(
+                detections = detectionsByOrientation[ori].orEmpty(),
+                rotatedWidth = width,
+                rotatedHeight = height,
+                meanLuma = meanLuma,
+                bgr = bgr
+            )
+        }
+
+        override fun close() {
+            initialized = false
+        }
+    }
+
+    private inner class FakeVerifier(
+        initiallyInitialized: Boolean = true,
+        private val initDelayMs: Long = 0L,
+        private val initResult: Boolean = true,
+        private val blazeScores: Map<ScreenOrientation, Float>,
+        private val uprightOrientation: ScreenOrientation = ScreenOrientation.PORTRAIT
+    ) : AnatomicalOrientationVerifier {
+        private var initialized = initiallyInitialized
+        val blazeCalls = mutableListOf<ScreenOrientation>()
+        val meshCalls = mutableListOf<ScreenOrientation>()
+
+        private fun orientationFromTag(bgr: ByteArray): ScreenOrientation {
+            val idx = (bgr[0].toInt() and 0xFF) - 1
+            return ScreenOrientation.entries[idx]
+        }
+
+        override suspend fun initialize(): Boolean {
+            if (initDelayMs > 0L) delay(initDelayMs)
+            initialized = initResult
+            return initResult
+        }
+
+        override fun isInitialized(): Boolean = initialized
+
+        override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection {
+            val ori = orientationFromTag(bgr)
+            blazeCalls.add(ori)
+            return BlazeFaceDetection(score = blazeScores[ori] ?: 0.05f, detection = null)
+        }
+
+        override fun verifyFaceMesh(
+            bgr: ByteArray,
+            width: Int,
+            height: Int,
+            faceBox: FaceDetection
+        ): MeshVerificationResult {
+            val ori = orientationFromTag(bgr)
+            meshCalls.add(ori)
+            return if (ori == uprightOrientation) {
+                MeshVerificationResult(
+                    faceFlagLogit = 16f,
+                    faceFlagProb = 0.96f,
+                    anatomyOrderValid = true,
+                    meshRollDeg = 0f,
+                    anatomy = makeUprightAnatomy()
+                )
+            } else {
+                MeshVerificationResult(
+                    faceFlagLogit = -18f,
+                    faceFlagProb = 0.03f,
+                    anatomyOrderValid = false,
+                    meshRollDeg = 180f,
+                    anatomy = null
+                )
+            }
+        }
+
+        override fun close() {
+            initialized = false
+        }
+    }
+
+    @Test
+    fun highConfidenceOri0AndCleanOppositeShortCircuitsAtTwoPasses() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 6f, boxWidth = 84f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.88f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.06f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed ->
+                onClosed()
+                makeFrame()
+            },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest())
+
+        val matched = result.outcome as ProbeOutcome.FaceMatched
+        assertEquals(ScreenOrientation.PORTRAIT, matched.orientation)
+        assertEquals(2, result.totalPasses)
+        assertEquals(
+            listOf(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT),
+            detector.scannedOrientations
+        )
+        assertEquals(
+            listOf(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT),
+            verifier.blazeCalls
+        )
+        assertTrue("FaceMesh must be skipped on opposite-pair fast-path", verifier.meshCalls.isEmpty())
+        assertEquals(
+            listOf(
+                ScreenOrientation.PORTRAIT,
+                ScreenOrientation.LANDSCAPE,
+                ScreenOrientation.REVERSE_PORTRAIT,
+                ScreenOrientation.REVERSE_LANDSCAPE
+            ),
+            result.orientationScores.map { it.orientation }
+        )
+        val skipped90 = result.orientationScores.first { it.orientation == ScreenOrientation.LANDSCAPE }
+        val skipped270 = result.orientationScores.first { it.orientation == ScreenOrientation.REVERSE_LANDSCAPE }
+        assertEquals(0f, skipped90.fusedScore, 0f)
+        assertEquals(0f, skipped270.fusedScore, 0f)
+        assertTrue(detector.emittedBgrs.all { bytes -> bytes.all { it == 0.toByte() } })
+    }
+
+    @Test
+    fun borderlineRollFallsBackToFullFourWayScanAndFaceMesh() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 22f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.88f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.05f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest())
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, detector.scannedOrientations.toSet().size)
+        assertEquals(2, verifier.blazeCalls.size)
+        assertEquals(
+            setOf(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT),
+            verifier.meshCalls.toSet()
+        )
+    }
+
+    @Test
+    fun lowerYunetScoreFallsBackToFullFourWayScanAndFaceMesh() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.80f, rollDeg = 4f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.88f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.05f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest())
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, detector.scannedOrientations.toSet().size)
+        assertEquals(2, verifier.blazeCalls.size)
+        assertEquals(2, verifier.meshCalls.size)
+    }
+
+    @Test
+    fun lowerBlazeFaceFallsBackWithoutDuplicatingOppositePairWork() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 4f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.72f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.05f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest())
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, detector.scannedOrientations.size)
+        assertEquals(4, detector.scannedOrientations.toSet().size)
+        // BlazeFace ran once on ori0 and opp0 during fast-path check and must NOT run a second time.
+        assertEquals(2, verifier.blazeCalls.size)
+        assertEquals(2, verifier.meshCalls.size)
+    }
+
+    @Test
+    fun oppositeBlazeFaceAtOrAboveThresholdFallsBackToFullScanAndFaceMesh() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 4f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.88f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.30f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest())
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, detector.scannedOrientations.size)
+        assertEquals(2, verifier.blazeCalls.size)
+        assertEquals(2, verifier.meshCalls.size)
+    }
+
+    @Test
+    fun includeDebugImageAlwaysRunsAllFourOrientationsAndFaceMesh() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.94f, rollDeg = 2f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.90f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.04f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest(includeDebugImage = true))
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, verifier.blazeCalls.size)
+        assertEquals(2, verifier.meshCalls.size)
+        assertNotNull(result.debugRgbaBytes)
+    }
+
+    @Test
+    fun darkFrameNeverShortCircuitsAndRunsFullFourWayWithFaceMesh() = runTest {
+        val detector = FakeDetector(
+            meanLuma = 32f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 3f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.88f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.04f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest())
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, detector.scannedOrientations.toSet().size)
+        assertEquals(2, verifier.meshCalls.size)
+    }
+
+    @Test
+    fun coldModelInitOverlapsConcurrentlyWithCameraCapture() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val detInitDelayMs = 120L
+        val verInitDelayMs = 150L
+        val captureDelayMs = 100L
+
+        val detector = FakeDetector(
+            initiallyInitialized = false,
+            initDelayMs = detInitDelayMs,
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 3f))
+            )
+        )
+        val verifier = FakeVerifier(
+            initiallyInitialized = false,
+            initDelayMs = verInitDelayMs,
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.89f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.04f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed ->
+                delay(captureDelayMs)
+                onClosed()
+                makeFrame()
+            },
+            detector = detector,
+            anatomyVerifier = verifier,
+            ioDispatcher = dispatcher,
+            inferDispatcher = dispatcher,
+            elapsedRealtimeMs = { testScheduler.currentTime }
+        )
+
+        val startMs = currentTime
+        val result = pipeline.execute(makeRequest())
+        val totalTimeMs = currentTime - startMs
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(2, result.totalPasses)
+        assertEquals(maxOf(detInitDelayMs, verInitDelayMs, captureDelayMs), totalTimeMs)
+        assertTrue(
+            "Expected overlapped totalTime ($totalTimeMs) < initDelay + captureDelay",
+            totalTimeMs < detInitDelayMs + captureDelayMs && totalTimeMs < verInitDelayMs + captureDelayMs
+        )
+    }
+
+    @Test
+    fun selfCaptureEndedMarksExactlyOnceOnSuccessFailureAndCancellation() = runTest {
+        val started = AtomicInteger(0)
+        val ended = AtomicInteger(0)
+        val detector = FakeDetector(
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 3f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(ScreenOrientation.PORTRAIT to 0.90f)
+        )
+
+        // 1. Success path: onCameraClosed fires asynchronously (or on close) exactly once.
+        var deferredClose: (() -> Unit)? = null
+        val successPipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed ->
+                deferredClose = onClosed
+                makeFrame()
+            },
+            detector = detector,
+            anatomyVerifier = verifier,
+            markSelfCaptureStarted = { started.incrementAndGet() },
+            markSelfCaptureEnded = { ended.incrementAndGet() }
+        )
+        val ok = successPipeline.execute(makeRequest())
+        assertTrue(ok.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(1, started.get())
+        assertEquals(0, ended.get()) // Still waiting for async CameraDevice.close()!
+        deferredClose!!.invoke()
+        deferredClose!!.invoke() // Idempotent guard
+        assertEquals(1, ended.get())
+
+        // 2. Capture error path: finally marks ended once even if capture throws before onClosed.
+        val failPipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, _ -> throw IllegalStateException("camera busy") },
+            detector = detector,
+            anatomyVerifier = verifier,
+            markSelfCaptureStarted = { started.incrementAndGet() },
+            markSelfCaptureEnded = { ended.incrementAndGet() }
+        )
+        val failed = failPipeline.execute(makeRequest())
+        assertTrue(failed.outcome is ProbeOutcome.Failed)
+        assertEquals(2, started.get())
+        assertEquals(2, ended.get())
+
+        // 3. Cancellation path: finally marks ended once and propagates CancellationException.
+        val cancelPipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, _ -> throw CancellationException("screen off") },
+            detector = detector,
+            anatomyVerifier = verifier,
+            markSelfCaptureStarted = { started.incrementAndGet() },
+            markSelfCaptureEnded = { ended.incrementAndGet() }
+        )
+        val cancelErr = runCatching { cancelPipeline.execute(makeRequest()) }.exceptionOrNull()
+        assertTrue(cancelErr is CancellationException)
+        assertEquals(3, started.get())
+        assertEquals(3, ended.get())
+    }
+
+    @Test
+    fun shortCircuitPredicateGuardsFaceSizeDisallowed180AndRollVerdict() {
+        val goodFace = makeFace(score = 0.90f, rollDeg = 5f, boxWidth = 60f)
+        val tinyFace = makeFace(score = 0.90f, rollDeg = 5f, boxWidth = 24f) // 24 / 256 = 9.4% < 14%
+        val goodRoll = FaceRollEvaluation(RollVerdict.CONFIRMED_UPRIGHT, 5f)
+        val deadzoneRoll = FaceRollEvaluation(RollVerdict.DEADZONE, 15f)
+
+        assertTrue(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.PORTRAIT,
+                primaryFace = goodFace,
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.80f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false
+            )
+        )
+        assertFalse(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.PORTRAIT,
+                primaryFace = tinyFace,
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.80f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false
+            )
+        )
+        assertFalse(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.PORTRAIT,
+                primaryFace = goodFace,
+                rollEval = deadzoneRoll,
+                imageWidth = 256,
+                blazeScore = 0.80f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false
+            )
+        )
+        assertFalse(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.REVERSE_PORTRAIT,
+                primaryFace = goodFace,
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.80f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false
+            )
+        )
+        assertTrue(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.REVERSE_PORTRAIT,
+                primaryFace = goodFace,
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.80f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = true
+            )
+        )
+    }
+
+    @Test
+    fun adaptiveDefaultInferenceThreadsScalesWithinSafeBounds() {
+        assertEquals(2, defaultInferenceThreads(availableProcessors = 1))
+        assertEquals(2, defaultInferenceThreads(availableProcessors = 2))
+        assertEquals(2, defaultInferenceThreads(availableProcessors = 4))
+        assertEquals(3, defaultInferenceThreads(availableProcessors = 6))
+        assertEquals(4, defaultInferenceThreads(availableProcessors = 8))
+        assertEquals(4, defaultInferenceThreads(availableProcessors = 12))
+    }
+
+    @Test
+    fun unanimousFastPathRunsFaceMeshWhenCompetingPerpendicularFaceExists() = runTest {
+        // ori0 = PORTRAIT has no face, so opposite-pair shortcut misses and scans all 4 orientations;
+        // LANDSCAPE has a strong face AND PORTRAIT/REVERSE_PORTRAIT or LANDSCAPE/REVERSE_LANDSCAPE
+        // has a competing perpendicular detection -> unanimousFastPath must NOT skip FaceMesh!
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.LANDSCAPE to listOf(makeFace(score = 0.92f, rollDeg = 4f)),
+                ScreenOrientation.REVERSE_PORTRAIT to listOf(makeFace(score = 0.80f, rollDeg = 8f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.LANDSCAPE to 0.90f,
+                ScreenOrientation.REVERSE_LANDSCAPE to 0.05f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.70f,
+                ScreenOrientation.PORTRAIT to 0.05f
+            ),
+            uprightOrientation = ScreenOrientation.LANDSCAPE
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest(proposed = ScreenOrientation.PORTRAIT))
+
+        assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, result.totalPasses)
+        assertTrue(
+            "Competing perpendicular detection must run FaceMesh instead of unanimousFastPath",
+            verifier.meshCalls.isNotEmpty()
+        )
+    }
+
+    @Test
+    fun releaseIdleEnginesIfInactiveSkipsWhileProbeIsActiveAndClosesWhenIdle() = runTest {
+        val captureStarted = CompletableDeferred<Unit>()
+        val allowCaptureFinish = CompletableDeferred<Unit>()
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.92f, rollDeg = 2f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.90f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.05f
+            )
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed ->
+                captureStarted.complete(Unit)
+                allowCaptureFinish.await()
+                onClosed()
+                makeFrame()
+            },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val probeJob = launch { pipeline.execute(makeRequest()) }
+        captureStarted.await()
+
+        // Release attempt while probe is active must NOT close initialized engines!
+        pipeline.releaseIdleEnginesIfInactive(shouldSkip = { false })
+        assertTrue("Detector must remain initialized while probe is active", detector.isInitialized())
+
+        allowCaptureFinish.complete(Unit)
+        probeJob.join()
+
+        // Once idle, release cleanly closes both engines.
+        pipeline.releaseIdleEnginesIfInactive(shouldSkip = { false })
+        assertFalse("Detector must close once idle", detector.isInitialized())
+        assertFalse("Verifier must close once idle", verifier.isInitialized())
+    }
+}

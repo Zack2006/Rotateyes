@@ -3,10 +3,10 @@
 
 package dev.rotateyes.core.fsm
 
-import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.ForegroundWindow
 import dev.rotateyes.core.display.LauncherGuardPolicy
+import dev.rotateyes.core.display.ManifestOrientationClass
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
@@ -17,9 +17,12 @@ import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ScreenOrientation
+import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
+import dev.rotateyes.core.motion.ForegroundScene
 import dev.rotateyes.core.motion.MotionEvent
+import dev.rotateyes.core.motion.MotionTriggerPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -32,7 +35,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import kotlin.math.abs
 
 data class ProbeRequest(
     val reason: TriggerReason,
@@ -232,47 +234,83 @@ class RotationStateMachine(
     @Volatile private var currentIsLargeScreen: Boolean = false
     @Volatile private var currentForegroundPackage: String = ""
     @Volatile private var currentWindowCategory: WindowCategory = WindowCategory.NORMAL_APP
-    @Volatile private var currentManifestLandscapeOnly: Boolean = false
+    @Volatile private var currentManifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
     private var pendingFoldRecheck: Boolean = false
     private var pendingFoldGravity: ScreenOrientation? = null
+    private var pendingUnlockRecheck: Boolean = false
+    private var unlockDeferJob: Job? = null
+    private var unlockDeferDeadlineMs: Long = 0L
+    private var unlockDeferProposedGravity: ScreenOrientation? = null
+    private var darkBackoffUntilMs: Long = 0L
+    private var movedDuringExternalCameraBusy: Boolean = false
+    private var gravityBeforeExternalCameraBusy: ScreenOrientation? = null
+    private var flatBeforeExternalCameraBusy: Boolean = false
     private var lastKnownGravity: ScreenOrientation? = null
     private var lastKnownIsFlat: Boolean = false
     private var preLockedFromPassThrough: Boolean = false
     private var withheldPassThroughBecauseFlat: Boolean = false
+
+    private fun isInDarkBackoff(): Boolean {
+        val backoff = settings.sensitivityProfile.darkBackoffMs
+        return backoff > 0L && clockMs() < darkBackoffUntilMs
+    }
+
+    private fun clearDarkBackoff() {
+        darkBackoffUntilMs = 0L
+    }
+
+    private fun cancelUnlockDeferral() {
+        pendingUnlockRecheck = false
+        unlockDeferDeadlineMs = 0L
+        unlockDeferProposedGravity = null
+        unlockDeferJob?.cancel()
+        unlockDeferJob = null
+    }
+
+    fun currentForegroundScene(): ForegroundScene {
+        val activeSettings = settings
+        val profile = currentFoldProfile
+        val rule = activeSettings.perAppRules[currentForegroundPackage]?.ruleFor(profile)
+            ?: AppRotationRule.DEFAULT
+        val liveOrient = displayOrientationProvider?.invoke() ?: _currentOrientation.value
+        return MotionTriggerPolicy.resolveScene(
+            override = _activeForegroundOverride.value,
+            isExplicitFaceRuleActive = isExplicitFaceRuleActive,
+            foregroundRule = rule,
+            windowCategory = currentWindowCategory,
+            manifestOrientation = currentManifestOrientation,
+            outerRotationEngine = activeSettings.outerRotationEngine,
+            foldProfile = profile,
+            isLargeScreen = currentIsLargeScreen,
+            isNaturalLandscape = currentIsNaturalLandscape,
+            liveDisplayOrientation = liveOrient
+        )
+    }
 
     /**
      * True while all 4 safety guards hold for a manifest landscape-only foreground app on an
      * outer/slab phone (`SYSTEM_COHERENT`, `DEFAULT` rule, non-large portrait-natural display,
      * live display currently in `90°`/`270°` landscape).
      *
-     * Short-circuits on [currentManifestLandscapeOnly] first (1 volatile read on normal apps).
+     * Short-circuits on [currentManifestOrientation] first (1 volatile read on normal apps).
      */
     val isLandscapeCoarseMotionActive: Boolean
         get() {
-            if (!currentManifestLandscapeOnly) return false
-            val category = currentWindowCategory
-            if (category != WindowCategory.NORMAL_APP) return false
-            val activeSettings = settings
-            val profile = currentFoldProfile
-            val rule = activeSettings.perAppRules[currentForegroundPackage]?.ruleFor(profile)
-                ?: AppRotationRule.DEFAULT
-            if (rule != AppRotationRule.DEFAULT) return false
-            if (activeSettings.outerRotationEngine != OuterRotationEngine.SYSTEM_COHERENT) return false
-            val largeScreen = currentIsLargeScreen
-            val naturalLandscape = currentIsNaturalLandscape
-            if (profile != DisplayFoldProfile.OUTER_OR_SLAB || largeScreen || naturalLandscape) return false
-            val liveOrient = displayOrientationProvider?.invoke() ?: _currentOrientation.value
-            return ActivityOrientationPolicy.shouldUseLandscapeCoarseMotion(
-                manifestLandscapeOnly = true,
-                foregroundRule = rule,
-                windowCategory = category,
-                outerRotationEngine = activeSettings.outerRotationEngine,
-                foldProfile = profile,
-                isLargeScreen = largeScreen,
-                liveDisplayOrientation = liveOrient,
-                isNaturalLandscape = naturalLandscape
-            )
+            if (currentManifestOrientation != ManifestOrientationClass.LANDSCAPE_ONLY) return false
+            return currentForegroundScene() == ForegroundScene.LANDSCAPE_ONLY_GAME
         }
+
+    fun currentSceneDiagnosticTag(): String? {
+        val st = _state.value
+        if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED || st == ServiceState.PAUSED_SCREEN_OFF) {
+            return null
+        }
+        return MotionTriggerPolicy.sceneDiagnosticTag(
+            scene = currentForegroundScene(),
+            profile = settings.sensitivityProfile,
+            inDarkBackoff = isInDarkBackoff()
+        )
+    }
 
     fun updateSettings(
         newSettings: AppSettings,
@@ -283,6 +321,13 @@ class RotationStateMachine(
         val engineChanged = settings.outerRotationEngine != newSettings.outerRotationEngine
         val previousOverride = _activeForegroundOverride.value
         settings = newSettings
+        // Clamp or clear any in-flight dark backoff window when switching to a shorter-backoff tier.
+        val newDarkBackoffMs = newSettings.sensitivityProfile.darkBackoffMs
+        if (newDarkBackoffMs <= 0L) {
+            clearDarkBackoff()
+        } else if (darkBackoffUntilMs > 0L) {
+            darkBackoffUntilMs = minOf(darkBackoffUntilMs, clockMs() + newDarkBackoffMs)
+        }
         this.restrictToFaceRules = restrictToFaceRules
         syncForegroundOverrideState(forceReapplyCurrentOverride = forceReapplyForeground || engineChanged)
         val st = _state.value
@@ -400,6 +445,10 @@ class RotationStateMachine(
         _activeForegroundOverride.value = EffectiveForegroundOverride.None
         hasAppliedControl = false
         externalCameraBusy = false
+        movedDuringExternalCameraBusy = false
+        gravityBeforeExternalCameraBusy = null
+        flatBeforeExternalCameraBusy = false
+        clearDarkBackoff()
         pendingFoldRecheck = false
         pendingFoldGravity = null
         lastKnownGravity = null
@@ -434,6 +483,10 @@ class RotationStateMachine(
         isDeviceMoving = false
         hasAppliedControl = false
         externalCameraBusy = false
+        movedDuringExternalCameraBusy = false
+        gravityBeforeExternalCameraBusy = null
+        flatBeforeExternalCameraBusy = false
+        clearDarkBackoff()
         _isYieldedToSystem.value = false
         _isLauncherGuarded.value = false
         _isGravityPassThroughActive.value = false
@@ -460,14 +513,23 @@ class RotationStateMachine(
         // Ordinary face control still owns its system snapshot. Preserve both AUTO=1
         // and its temporary pre-lock so the first fresh sample can guard or resume it.
         externalCameraBusy = false
+        movedDuringExternalCameraBusy = false
+        gravityBeforeExternalCameraBusy = null
+        flatBeforeExternalCameraBusy = false
+        clearDarkBackoff()
         _isLauncherGuarded.value = false
         _activeForegroundOverride.value = EffectiveForegroundOverride.None
         _state.value = ServiceState.PAUSED_SCREEN_OFF
     }
 
-    fun onScreenUnlocked(proposedGravity: ScreenOrientation? = null) {
+    fun onScreenUnlocked(
+        proposedGravity: ScreenOrientation? = null,
+        deferIfMovingDelayMs: Long = 0L
+    ) {
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) return
         if (!preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) return
+        clearDarkBackoff()
+        cancelUnlockDeferral()
         isDeviceMoving = false
         lastKnownGravity = proposedGravity
         _state.value = ServiceState.IDLE_MONITORING
@@ -490,6 +552,58 @@ class RotationStateMachine(
         if (settings.recheckOnUnlock || shouldForceFold) {
             pendingFoldRecheck = false
             pendingFoldGravity = null
+            if (!shouldForceFold &&
+                deferIfMovingDelayMs > 0L &&
+                settings.sensitivityProfile.deferUnlockWhileMoving
+            ) {
+                pendingUnlockRecheck = true
+                unlockDeferProposedGravity = proposedGravity
+                val deadline = clockMs() + UNLOCK_DEFER_FALLBACK_MS
+                unlockDeferDeadlineMs = deadline
+                unlockDeferJob = scope.launch {
+                    delay(deferIfMovingDelayMs)
+                    if (!pendingUnlockRecheck) return@launch
+                    if (isDeviceMoving) {
+                        val remaining = (unlockDeferDeadlineMs - clockMs()).coerceAtLeast(0L)
+                        if (remaining > 0L) delay(remaining)
+                    }
+                    if (!pendingUnlockRecheck) return@launch
+                    val targetGravity = lastKnownGravity ?: unlockDeferProposedGravity
+                    pendingUnlockRecheck = false
+                    unlockDeferDeadlineMs = 0L
+                    unlockDeferProposedGravity = null
+                    unlockDeferJob = null
+                    val st = _state.value
+                    if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED ||
+                        st == ServiceState.PAUSED_SCREEN_OFF || st == ServiceState.CAPTURING ||
+                        st == ServiceState.INFERRING || _activeForegroundOverride.value.suspendsFaceProbes()
+                    ) {
+                        return@launch
+                    }
+                    followUpJob?.cancel()
+                    followUpJob = null
+                    debounceJob?.cancel()
+                    debounceJob = null
+                    pendingGravityCandidate = null
+                    deferredSettledEvent = null
+                    onAnchorAcknowledged?.invoke()
+                    launchProbe(
+                        reason = TriggerReason.UNLOCK_RECHECK,
+                        proposedGravity = targetGravity,
+                        includeDebugImage = false,
+                        settleContext = SettleContext(
+                            proposedGravity = targetGravity,
+                            delta3DDeg = 0f,
+                            pitchDeltaDeg = 0f,
+                            isBedPosture = false,
+                            allowConfirmation = false,
+                            attempt = 0,
+                            isConfirmation = false
+                        )
+                    )
+                }
+                return
+            }
             onAnchorAcknowledged?.invoke()
             launchProbe(
                 reason = if (shouldForceFold) TriggerReason.FOLD_STATE_CHANGED else TriggerReason.UNLOCK_RECHECK,
@@ -530,8 +644,10 @@ class RotationStateMachine(
         if (incoming != null) {
             currentForegroundPackage = incoming.pkg
             currentWindowCategory = incoming.category
-            currentManifestLandscapeOnly = incoming.manifestLandscapeOnly
+            currentManifestOrientation = incoming.manifestOrientation
         }
+        clearDarkBackoff()
+        cancelUnlockDeferral()
         currentFoldProfile = newProfile
         currentIsNaturalLandscape = isNaturalLandscape
         currentIsLargeScreen = isLargeScreen
@@ -609,11 +725,11 @@ class RotationStateMachine(
     fun onForegroundAppChanged(
         packageName: String,
         windowCategory: WindowCategory,
-        manifestLandscapeOnly: Boolean = false
+        manifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
     ) {
         if (windowCategory == WindowCategory.IGNORE) return
         if (currentForegroundPackage == packageName && currentWindowCategory == windowCategory) {
-            currentManifestLandscapeOnly = manifestLandscapeOnly
+            currentManifestOrientation = manifestOrientation
             if (currentRule() == AppRotationRule.FOLLOW_ROTATEYES) syncForegroundOverrideState()
             if (_activeForegroundOverride.value is EffectiveForegroundOverride.ForceFixed) {
                 fixedGuard.onNewWindow()
@@ -625,19 +741,54 @@ class RotationStateMachine(
         val pkgChanged = currentForegroundPackage != packageName
         currentForegroundPackage = packageName
         currentWindowCategory = windowCategory
-        currentManifestLandscapeOnly = manifestLandscapeOnly
+        currentManifestOrientation = manifestOrientation
+        if (pkgChanged) {
+            clearDarkBackoff()
+        }
         syncForegroundOverrideState(forceReapplyCurrentOverride = pkgChanged)
         // Reuse a still-valid face decision immediately on the next rotatable window.
         if (pendingDesiredOrientation != null) onDisplayChangeHint()
     }
 
+    /** Convenience overload preserving source compatibility for boolean landscape-only callers. */
+    fun onForegroundAppChanged(
+        packageName: String,
+        windowCategory: WindowCategory,
+        manifestLandscapeOnly: Boolean
+    ) {
+        onForegroundAppChanged(
+            packageName = packageName,
+            windowCategory = windowCategory,
+            manifestOrientation = if (manifestLandscapeOnly) {
+                ManifestOrientationClass.LANDSCAPE_ONLY
+            } else {
+                ManifestOrientationClass.FLEXIBLE
+            }
+        )
+    }
+
+    fun onForegroundActivityOrientationChanged(
+        packageName: String,
+        manifestOrientation: ManifestOrientationClass
+    ) {
+        if (currentForegroundPackage == packageName && currentWindowCategory == WindowCategory.NORMAL_APP) {
+            currentManifestOrientation = manifestOrientation
+        }
+    }
+
+    /** Convenience overload preserving source compatibility for boolean landscape-only callers. */
     fun onForegroundActivityOrientationChanged(
         packageName: String,
         manifestLandscapeOnly: Boolean
     ) {
-        if (currentForegroundPackage == packageName && currentWindowCategory == WindowCategory.NORMAL_APP) {
-            currentManifestLandscapeOnly = manifestLandscapeOnly
-        }
+        onForegroundActivityOrientationChanged(
+            packageName = packageName,
+            manifestOrientation = if (manifestLandscapeOnly) {
+                ManifestOrientationClass.LANDSCAPE_ONLY
+            } else {
+                ManifestOrientationClass.FLEXIBLE
+            }
+        )
     }
 
     /** Convenience overload kept for backward compatibility with unit tests. */
@@ -1155,6 +1306,9 @@ class RotationStateMachine(
         val activeSettings = settings
 
         if (busy) {
+            movedDuringExternalCameraBusy = false
+            gravityBeforeExternalCameraBusy = lastKnownGravity
+            flatBeforeExternalCameraBusy = lastKnownIsFlat
             cancelPendingWork()
             _state.value = ServiceState.IDLE_MONITORING
 
@@ -1199,10 +1353,47 @@ class RotationStateMachine(
                 yieldedToSystem = _isYieldedToSystem.value
             )
         } else {
+            val movedWhileBusy = movedDuringExternalCameraBusy
+            val gravityBeforeBusy = gravityBeforeExternalCameraBusy
+            val flatBeforeBusy = flatBeforeExternalCameraBusy
+            movedDuringExternalCameraBusy = false
+            gravityBeforeExternalCameraBusy = null
+            flatBeforeExternalCameraBusy = false
             // External app released front camera -> schedule a single clean recovery probe after 450ms
+            // when state may have drifted (yielded, fold pending, uncalibrated, moved/flat/gravity/display changed, or EXTREME).
             if (!preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) return
             if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) return
-            if (isDeviceMoving) return
+            if (isDeviceMoving || pendingUnlockRecheck) return
+
+            val curOrient = _currentOrientation.value
+            val effectiveGravityNow = proposedGravity ?: lastKnownGravity
+            val postureChanged = flatBeforeBusy != lastKnownIsFlat || gravityBeforeBusy != effectiveGravityNow
+            val displayAligned = (displayOrientationProvider == null || displayOrientationProvider.invoke() == curOrient) &&
+                !needsActiveFaceReassert(curOrient)
+            val canSkipStationaryRecovery = activeSettings.sensitivityProfile != SensitivityProfile.EXTREME &&
+                !pendingFoldRecheck &&
+                !_isYieldedToSystem.value &&
+                hasAppliedControl &&
+                !movedWhileBusy &&
+                !postureChanged &&
+                displayAligned
+            if (canSkipStationaryRecovery) {
+                if (!_isGravityPassThroughActive.value &&
+                    canUseGravityAlignedPassThrough(
+                        targetOrientation = curOrient,
+                        proposedGravity = effectiveGravityNow,
+                        isFlatPosture = lastKnownIsFlat,
+                        activeSettings = activeSettings
+                    )
+                ) {
+                    _isGravityPassThroughActive.value = true
+                    preLockedFromPassThrough = false
+                    withheldPassThroughBecauseFlat = false
+                    clearPendingReapply()
+                    rotationApplier.enableGravityAlignedPassThrough(curOrient)
+                }
+                return
+            }
 
             val recoveryReason = if (pendingFoldRecheck) {
                 TriggerReason.FOLD_STATE_CHANGED
@@ -1241,6 +1432,7 @@ class RotationStateMachine(
         var healed = false
         if (currentState == ServiceState.PAUSED_SCREEN_OFF) {
             if (preconditions.isScreenInteractive() && !preconditions.isKeyguardLocked()) {
+                clearDarkBackoff()
                 if (restrictToFaceRules || currentRule() == AppRotationRule.FOLLOW_ROTATEYES) {
                     onScreenUnlocked()
                     return true
@@ -1315,17 +1507,30 @@ class RotationStateMachine(
             return
         }
         if (externalCameraBusy) {
-            if (event is MotionEvent.Moving) {
-                motionGeneration++
-                isDeviceMoving = true
-            } else {
-                isDeviceMoving = false
+            when (event) {
+                is MotionEvent.Moving -> {
+                    motionGeneration++
+                    isDeviceMoving = true
+                    movedDuringExternalCameraBusy = true
+                }
+                is MotionEvent.Settled -> {
+                    isDeviceMoving = false
+                    if (event.delta3DDeg >= 10f || event.gravityBucketChanged) {
+                        movedDuringExternalCameraBusy = true
+                    }
+                }
+                is MotionEvent.PitchNudge -> {
+                    isDeviceMoving = false
+                    movedDuringExternalCameraBusy = true
+                }
             }
             return
         }
 
         when (event) {
             is MotionEvent.PitchNudge -> {
+                clearDarkBackoff()
+                cancelUnlockDeferral()
                 isDeviceMoving = false
                 val nudgeIsFlat = event.isFaceUpFlat || event.isFaceDownFlat
                 lastKnownIsFlat = nudgeIsFlat
@@ -1398,6 +1603,7 @@ class RotationStateMachine(
                     val grav = event.proposedGravity ?: pendingFoldGravity
                     pendingFoldRecheck = false
                     pendingFoldGravity = null
+                    cancelUnlockDeferral()
                     followUpJob?.cancel()
                     followUpJob = null
                     debounceJob?.cancel()
@@ -1423,64 +1629,56 @@ class RotationStateMachine(
                     return
                 }
 
+                // Pocket-pull unlock deferral: hands settled after biometric unlock -> run the
+                // single clean UNLOCK_RECHECK probe now instead of wasting a blind mid-air frame.
+                if (pendingUnlockRecheck) {
+                    if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
+                        return
+                    }
+                    val targetGravity = event.proposedGravity ?: unlockDeferProposedGravity ?: lastKnownGravity
+                    cancelUnlockDeferral()
+                    followUpJob?.cancel()
+                    followUpJob = null
+                    debounceJob?.cancel()
+                    debounceJob = null
+                    pendingGravityCandidate = null
+                    deferredSettledEvent = null
+                    onAnchorAcknowledged?.invoke()
+                    launchProbe(
+                        reason = TriggerReason.UNLOCK_RECHECK,
+                        proposedGravity = targetGravity,
+                        includeDebugImage = false,
+                        settleContext = SettleContext(
+                            proposedGravity = targetGravity,
+                            delta3DDeg = event.delta3DDeg,
+                            pitchDeltaDeg = event.pitchDeltaDeg,
+                            isBedPosture = event.isBedPosture,
+                            allowConfirmation = false,
+                            attempt = 0,
+                            isConfirmation = false,
+                            isFaceUpFlat = event.isFaceUpFlat
+                        )
+                    )
+                    return
+                }
+
                 val activeSettings = settings
                 val curOrient = _currentOrientation.value
                 val liveDisplayOrient = displayOrientationProvider?.invoke() ?: curOrient
-                val landscapeCoarseActive = currentManifestLandscapeOnly &&
-                    ActivityOrientationPolicy.shouldUseLandscapeCoarseMotion(
-                        manifestLandscapeOnly = true,
-                        foregroundRule = currentRule(),
-                        windowCategory = currentWindowCategory,
-                        outerRotationEngine = activeSettings.outerRotationEngine,
-                        foldProfile = currentFoldProfile,
-                        isLargeScreen = currentIsLargeScreen,
-                        liveDisplayOrientation = liveDisplayOrient,
-                        isNaturalLandscape = currentIsNaturalLandscape
-                    )
-                val bucketActionable = if (landscapeCoarseActive) {
-                    // Manifest landscape-only apps can only flip 180° (90° <-> 270°); tilting
-                    // briefly toward portrait never rotates them and must not wake the camera.
-                    event.gravityBucketChanged &&
-                        event.proposedGravity != null &&
-                        event.proposedGravity == liveDisplayOrient.opposite()
-                } else {
-                    event.gravityBucketChanged &&
-                        event.proposedGravity != null &&
-                        event.proposedGravity != curOrient
-                }
-                val normalPeakThreshold = activeSettings.sensitivityProfile.peakExcursionTriggerDeg
-                    .coerceAtLeast(activeSettings.postureShiftTriggerDeg + 6f)
-                val shiftThreshold = if (landscapeCoarseActive) {
-                    maxOf(activeSettings.postureShiftTriggerDeg, ActivityOrientationPolicy.LANDSCAPE_COARSE_SHIFT_DEG)
-                } else {
-                    activeSettings.postureShiftTriggerDeg
-                }
-                val peakThreshold = if (landscapeCoarseActive) {
-                    maxOf(normalPeakThreshold, ActivityOrientationPolicy.LANDSCAPE_COARSE_PEAK_DEG)
-                } else {
-                    normalPeakThreshold
-                }
-                // Tier 1 (POWER_SAVER) saves 50%+ daytime camera bursts with ZERO added latency on real
-                // rotations: upright pitch shifts where gravity already agrees with the verified screen
-                // orientation (and never crossed a bucket, flat desk, or bed/overhead posture) cannot
-                // require a rotation change — skip opening the camera and gently follow the anchor.
-                val redundantUprightSameBucket = !landscapeCoarseActive &&
-                    activeSettings.sensitivityProfile.skipSameGravityUprightProbes &&
-                    !event.gravityBucketChanged &&
-                    !event.isFaceUpFlat &&
-                    !event.isFaceDownFlat &&
-                    !event.isBedPosture &&
-                    !_isYieldedToSystem.value &&
-                    event.proposedGravity != null &&
-                    event.proposedGravity == curOrient
-                val shouldTrigger = !redundantUprightSameBucket && (
-                    event.delta3DDeg >= shiftThreshold ||
-                        event.peakExcursionDeg >= peakThreshold ||
-                        bucketActionable
-                    )
+                val scene = currentForegroundScene()
+                val decision = MotionTriggerPolicy.evaluateSettled(
+                    event = event,
+                    scene = scene,
+                    settings = activeSettings,
+                    currentOrientation = curOrient,
+                    liveDisplayOrientation = liveDisplayOrient,
+                    hasAppliedControl = hasAppliedControl,
+                    isYieldedToSystem = _isYieldedToSystem.value,
+                    inDarkBackoff = isInDarkBackoff()
+                )
 
-                if (!shouldTrigger) {
-                    if (redundantUprightSameBucket) {
+                if (!decision.shouldTrigger) {
+                    if (decision.shouldAcknowledgeAnchor) {
                         onAnchorAcknowledged?.invoke()
                     }
                     // Two zero-camera pass-through resume paths when the phone settles upright/tilted
@@ -1532,19 +1730,23 @@ class RotationStateMachine(
                     return
                 }
 
-                dispatchSettledProbe(event)
+                dispatchSettledProbe(event, allowConfirmationOverride = decision.allowConfirmation)
             }
         }
     }
 
-    private fun dispatchSettledProbe(event: MotionEvent.Settled) {
+    private fun dispatchSettledProbe(
+        event: MotionEvent.Settled,
+        allowConfirmationOverride: Boolean? = null
+    ) {
         followUpJob?.cancel()
         followUpJob = null
         debounceJob?.cancel()
         debounceJob = null
         pendingGravityCandidate = null
         onAnchorAcknowledged?.invoke()
-        val allowConfirm = !isLandscapeCoarseMotionActive
+        val allowConfirm = allowConfirmationOverride
+            ?: (!isLandscapeCoarseMotionActive && settings.sensitivityProfile.allowConfirmRecheck)
         launchProbe(
             reason = TriggerReason.POSTURE_SETTLED,
             proposedGravity = event.proposedGravity,
@@ -1638,6 +1840,10 @@ class RotationStateMachine(
         if (!bypassCooldown && clockMs() < cooldownUntilMs) {
             return
         }
+        if (reason != TriggerReason.MANUAL_DEBUG) {
+            clearDarkBackoff()
+            cancelUnlockDeferral()
+        }
         debounceJob?.cancel()
         debounceJob = null
         followUpJob?.cancel()
@@ -1689,7 +1895,10 @@ class RotationStateMachine(
                 // existing interactive health check recover this entry even when stationary.
                 if (cameraBusyOnly && faceRuleOwner != null &&
                     (reason == TriggerReason.APP_RULE || reason == TriggerReason.CAMERA_RELEASED_RECHECK)
-                ) externalCameraBusy = true
+                ) {
+                    externalCameraBusy = true
+                    movedDuringExternalCameraBusy = true
+                }
                 // During brief unlock Face-Auth HAL teardown or foldable inner/outer camera swap,
                 // keep existing rotation lock intact instead of flipping ACCELEROMETER_ROTATION=1!
                 val isTransientSystemHandoff = reason == TriggerReason.UNLOCK_RECHECK ||
@@ -1741,6 +1950,7 @@ class RotationStateMachine(
                     val plan = computeFollowUpPlan(
                         outcome = skippedOutcome,
                         appliedOrientation = curOrientation,
+                        meanLuma = 0f,
                         context = settleContext,
                         settings = requestSettings
                     )
@@ -1837,7 +2047,8 @@ class RotationStateMachine(
                 currentOrientation = curOrientation,
                 proposedGravity = proposedGravity,
                 policy = activeSettings.fallbackPolicy,
-                isFaceUpFlat = settleContext?.isFaceUpFlat == true
+                isFaceUpFlat = settleContext?.isFaceUpFlat == true,
+                usedTwoModelFastPath = execResult.totalPasses == 2
             )
 
             var yieldedNow = _isYieldedToSystem.value
@@ -1981,6 +2192,23 @@ class RotationStateMachine(
                 }
             }
 
+            if (!isDebug) {
+                when (val out = execResult.outcome) {
+                    is ProbeOutcome.NoFaceFound -> {
+                        if (out.isDark) {
+                            val backoffMs = activeSettings.sensitivityProfile.darkBackoffMs
+                            darkBackoffUntilMs = if (backoffMs > 0L) clockMs() + backoffMs else 0L
+                        } else {
+                            clearDarkBackoff()
+                        }
+                    }
+                    is ProbeOutcome.FaceMatched,
+                    is ProbeOutcome.InRollDeadzone,
+                    is ProbeOutcome.DisallowedOrientation -> clearDarkBackoff()
+                    else -> Unit
+                }
+            }
+
             // Actively zero out any previous in-memory preview frame before replacing report
             _lastReport.value?.debugRgbaBytes?.fill(0)
             val keepPreview = isDebug && includeDebugImage && startPreviewGeneration == previewGeneration
@@ -2039,6 +2267,7 @@ class RotationStateMachine(
                 computeFollowUpPlan(
                     outcome = execResult.outcome,
                     appliedOrientation = decision.targetOrientation,
+                    meanLuma = execResult.meanLuma,
                     context = settleContext,
                     settings = activeSettings
                 )
@@ -2099,22 +2328,12 @@ class RotationStateMachine(
     private fun computeFollowUpPlan(
         outcome: ProbeOutcome,
         appliedOrientation: ScreenOrientation,
+        meanLuma: Float,
         context: SettleContext,
         settings: AppSettings
     ): FollowUpPlan? {
         val profile = settings.sensitivityProfile
         if (context.isConfirmation || context.attempt >= 2) return null
-
-        // When placed face-up flat on a desk showing only the ceiling (NoFaceFound),
-        // never spam follow-up retries staring at the ceiling.
-        if (context.isFaceUpFlat && outcome is ProbeOutcome.NoFaceFound) return null
-
-        // Under YIELD_TO_SYSTEM, pitch-black no-face or low-confidence ambiguity yields immediately
-        // without flashing the camera repeatedly in the dark.
-        if (settings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM) {
-            if (outcome is ProbeOutcome.NoFaceFound && outcome.isDark) return null
-            if (outcome is ProbeOutcome.Ambiguous180) return null
-        }
 
         val isUncertain = outcome is ProbeOutcome.NoFaceFound ||
             outcome is ProbeOutcome.InRollDeadzone ||
@@ -2122,14 +2341,13 @@ class RotationStateMachine(
             outcome is ProbeOutcome.Skipped
 
         if (isUncertain) {
-            val baseMaxRetries = if (settings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
-                outcome is ProbeOutcome.NoFaceFound
-            ) {
-                1
-            } else {
-                2
-            }
-            val maxRetries = minOf(baseMaxRetries, profile.maxUncertainRetries)
+            val maxRetries = MotionTriggerPolicy.maxRetriesForOutcome(
+                profile = profile,
+                fallbackPolicy = settings.fallbackPolicy,
+                outcome = outcome,
+                meanLuma = meanLuma,
+                isFaceUpFlat = context.isFaceUpFlat
+            )
             if (context.attempt >= maxRetries) return null
             val nextAttempt = context.attempt + 1
             val delayMs = if (nextAttempt == 1) settings.settleRetryDelayMs else settings.settleSecondRetryDelayMs
@@ -2145,33 +2363,25 @@ class RotationStateMachine(
 
         if (context.attempt == 0 &&
             context.allowConfirmation &&
-            profile.allowConfirmRecheck &&
-            (outcome is ProbeOutcome.FaceMatched || outcome is ProbeOutcome.DisallowedOrientation)
+            MotionTriggerPolicy.shouldScheduleConfirmation(
+                profile = profile,
+                outcome = outcome,
+                appliedOrientation = appliedOrientation,
+                proposedGravity = context.proposedGravity,
+                delta3DDeg = context.delta3DDeg,
+                pitchDeltaDeg = context.pitchDeltaDeg,
+                isBedPosture = context.isBedPosture,
+                isFaceUpFlat = context.isFaceUpFlat
+            )
         ) {
-            val rollBorderline = outcome is ProbeOutcome.FaceMatched && abs(outcome.residualRollDeg) >= 15f
-            val gravityDisagrees = context.proposedGravity != null && context.proposedGravity != appliedOrientation
-            // On a flat desk, once a crisp tabletop face match succeeds (|roll| < 15°), there is no
-            // pillow-settling delay to wait for — skip redundant 2s confirmation probe.
-            val majorTransition = if (context.isFaceUpFlat) {
-                rollBorderline
-            } else {
-                context.delta3DDeg >= 45f ||
-                    context.pitchDeltaDeg >= 20f ||
-                    context.isBedPosture ||
-                    gravityDisagrees ||
-                    rollBorderline
-            }
-
-            if (majorTransition) {
-                return FollowUpPlan(
-                    totalDelayMs = settings.settleConfirmDelayMs,
-                    reason = TriggerReason.POST_SETTLE_CONFIRM,
-                    nextContext = context.copy(
-                        attempt = 1,
-                        isConfirmation = true
-                    )
+            return FollowUpPlan(
+                totalDelayMs = settings.settleConfirmDelayMs,
+                reason = TriggerReason.POST_SETTLE_CONFIRM,
+                nextContext = context.copy(
+                    attempt = 1,
+                    isConfirmation = true
                 )
-            }
+            )
         }
 
         return null
@@ -2182,14 +2392,16 @@ class RotationStateMachine(
         currentOrientation: ScreenOrientation,
         proposedGravity: ScreenOrientation?,
         policy: FallbackPolicy,
-        isFaceUpFlat: Boolean = false
+        isFaceUpFlat: Boolean = false,
+        usedTwoModelFastPath: Boolean = false
     ): DecisionAction {
         return when (outcome) {
             is ProbeOutcome.FaceMatched -> {
+                val engineLabel = if (usedTwoModelFastPath) "双模型快判" else "三模型"
                 val action = if (outcome.orientation == currentOrientation) {
-                    "三模型确认保持 ${outcome.orientation.shortLabel}"
+                    "${engineLabel}确认保持 ${outcome.orientation.shortLabel}"
                 } else {
-                    "三模型匹配切换至 ${outcome.orientation.shortLabel}"
+                    "${engineLabel}匹配切换至 ${outcome.orientation.shortLabel}"
                 }
                 val partialTag = if (outcome.usedPartialFaceExpansion) ", 半脸/局部补全" else ""
                 DecisionAction.Apply(
@@ -2310,6 +2522,7 @@ class RotationStateMachine(
     }
 
     private fun cancelPendingWork() {
+        cancelUnlockDeferral()
         debounceJob?.cancel()
         debounceJob = null
         probeJob?.cancel()
@@ -2326,6 +2539,7 @@ class RotationStateMachine(
 
     companion object {
         private const val FOLD_TRANSITION_RECHECK_DELAY_MS = 550L
+        private const val UNLOCK_DEFER_FALLBACK_MS = 550L
         private const val CAMERA_RELEASE_RECHECK_DELAY_MS = 450L
         private const val REAPPLY_VERIFY_DELAY_MS = 350L
         private const val REAPPLY_INTERVAL_MS = 900L

@@ -998,14 +998,15 @@ class AppContainer(private val appContext: Context) {
         packageName: String,
         windowCategory: WindowCategory,
         confirmed: Boolean = true,
-        manifestLandscapeOnly: Boolean = false
+        manifestOrientation: dev.rotateyes.core.display.ManifestOrientationClass =
+            dev.rotateyes.core.display.ManifestOrientationClass.FLEXIBLE
     ) {
         if (windowCategory == WindowCategory.IGNORE) return
         val previous = foreground
         val samePackage = packageName == previous.pkg
         val needsTrace = !samePackage || foreground.confirmed != confirmed
         if (!samePackage) endDiagnosticSession()
-        foreground = ForegroundWindow(packageName, windowCategory, confirmed, manifestLandscapeOnly)
+        foreground = ForegroundWindow(packageName, windowCategory, confirmed, manifestOrientation)
         if (!samePackage) {
             previousCheck = null
             lastStandaloneOrientation = null
@@ -1030,7 +1031,7 @@ class AppContainer(private val appContext: Context) {
         } else {
             if (panelChanged) onFoldProfileChanged(geometry, resumeStandalone = false)
             else ruleSession.enter(packageName, windowCategory, settings.value) { geometry ?: currentDisplayGeometry() }
-            stateMachine.onForegroundAppChanged(packageName, windowCategory, manifestLandscapeOnly)
+            stateMachine.onForegroundAppChanged(packageName, windowCategory, manifestOrientation)
         }
         if (needsTrace) recordCurrentRule()
         if (isServiceActive()) {
@@ -1041,12 +1042,15 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
-    fun onForegroundActivityOrientationChanged(packageName: String, manifestLandscapeOnly: Boolean) {
+    fun onForegroundActivityOrientationChanged(
+        packageName: String,
+        manifestOrientation: dev.rotateyes.core.display.ManifestOrientationClass
+    ) {
         val current = foreground
         if (current.pkg != packageName || current.category != WindowCategory.NORMAL_APP) return
-        if (current.manifestLandscapeOnly == manifestLandscapeOnly) return
-        foreground = current.copy(manifestLandscapeOnly = manifestLandscapeOnly)
-        stateMachine.onForegroundActivityOrientationChanged(packageName, manifestLandscapeOnly)
+        if (current.manifestOrientation == manifestOrientation) return
+        foreground = current.copy(manifestOrientation = manifestOrientation)
+        stateMachine.onForegroundActivityOrientationChanged(packageName, manifestOrientation)
     }
 
     private fun recordCurrentRule() {
@@ -1300,9 +1304,7 @@ class AppContainer(private val appContext: Context) {
     fun releaseIdleVisionEnginesAsync() {
         if (isServiceActive() || probePipeline.isProbing()) return
         appScope.launch(Dispatchers.IO) {
-            if (isServiceActive() || probePipeline.isProbing()) return@launch
-            runCatching { faceDetector.close() }
-            runCatching { anatomyVerifier.close() }
+            probePipeline.releaseIdleEnginesIfInactive(shouldSkip = ::isServiceActive)
         }
     }
 

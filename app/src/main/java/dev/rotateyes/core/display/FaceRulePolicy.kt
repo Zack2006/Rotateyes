@@ -25,7 +25,7 @@ internal data class ForegroundWindow(
     val pkg: String = "",
     val category: WindowCategory = WindowCategory.NORMAL_APP,
     val confirmed: Boolean = true,
-    val manifestLandscapeOnly: Boolean = false
+    val manifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
 ) {
     fun allowsAutomaticCapture(settings: AppSettings, profile: DisplayFoldProfile): Boolean {
         if (pkg.isEmpty() || category != WindowCategory.NORMAL_APP) return settings.serviceDesiredEnabled

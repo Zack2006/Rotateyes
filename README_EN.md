@@ -16,8 +16,9 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.9-beta/Rotateyes-v0.8.9-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.10-beta/Rotateyes-v0.8.10-beta-release.apk">Direct APK</a> ·
     <a href="#download">Download</a> ·
+    <a href="#sensitivity-tiers">Sensitivity Tiers</a> ·
     <a href="#features">Features</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
     <a href="#build-from-source">Build from source</a>
@@ -34,35 +35,51 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Force any app to rotate on your terms (Dynamic & Fixed)**: Unconfigured apps stay on the zero-overlay native channel to respect their own UI; whenever you want to **force a portrait-locked or landscape-locked app (such as WeChat, video players, or games)** to strictly obey your chosen rule, configure it under **App Rules** using either **Dynamic** (`Follow Rotateyes` / `Follow Control Center` / `Follow Gravity Sensor`) or **Fixed 4-way** directions — Rotateyes overrides the app's orientation lock via a 1×1 transparent overlay (withdrawn instantly on Home/Recents) and works even with global Smart Rotation off.
 
 > [!NOTE]
-> **[Public beta v0.8.9-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.9-beta)** · [Changelog](CHANGELOG.md)
+> **[Public beta v0.8.10-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.10-beta)** · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
 With global Smart Rotation off, select **Dynamic → Follow Rotateyes** to enforce face-driven rotation for a specific app via overlay. **Fixed**, **Follow Control Center**, and **Follow Gravity Sensor** rules also enforce independently without keeping the camera service active.
 
-Entering a configured app, a new settled posture, horizontal rotation, folding, unlocking or manual calibration can trigger a check. Rotateyes closes the camera after each frame, runs inference offline on the device and clears the image buffers.
+Entering a configured app, a new settled posture, horizontal rotation, folding, unlocking or manual calibration can trigger a check. Rotateyes combines posture cues and foreground window context to decide whether a check is needed, overlaps cold model initialization with Camera2 startup, copies a single low-res frame for offline inference while closing the camera asynchronously, and zeroes every image buffer immediately after inference.
 
 ```mermaid
 flowchart LR
-    A["Sensor / Fold / Yaw Trigger"] --> B["One-Shot Low-Res Frame"]
-    B --> C["3-Model 4-Way Arbitration"]
-    C --> D["Coherent Rotation / Per-App Force"]
+    A["Sensors / Fold / Flat Yaw"] --> B["Scene & Tier Trigger Policy"]
+    B --> C["Fast Single Frame + Model Init"]
+    C --> D["Opposite-Pair Shortcut / 4-Way 3-Model"]
+    D --> E["Coherent Rotation / Per-App Force"]
 ```
+
+## Sensitivity Tiers
+
+Choose from **5 sensitivity tiers** on the main screen (default: **Tier 3 · Smart**). All 5 tiers share the fast capture/inference pipeline, automatic outer-screen landscape-only game coarse mode, and the toggleable "Pitch-Nudge" instant recalibration gesture:
+
+| Tier | Name | Settle Window | Sensor Rate | Motion & Scene Filtering | Confirmation & Dark Backoff | Best For |
+| :---: | :--- | :---: | :---: | :--- | :--- | :--- |
+| **1** | **Power Saver** | `240 ms` | `12.5 Hz` | Upright same-gravity skip · Bounce filter · Portrait-app same-bucket filter · Flat yaw `50°` | Borderline only (`\|roll\| ≥ 18°`) · `30s` dark backoff | Maximum battery life & minimal camera wakes |
+| **2** | **Balanced** | `210 ms` | `20 Hz` | Upright same-gravity skip · Bounce filter · Portrait-app same-bucket filter · Flat yaw `38°` | High-risk only (bed/side-lying/tilted) · `20s` dark backoff | Crisp daily turns with virtually zero false triggers |
+| **3** | **Smart (Default)** | `190 ms` | `20 Hz` | Pure upright pitch filter · Bounce filter · Portrait-app same-bucket filter · Flat yaw `30°` | High-risk only (0 redundant 2nd frame upright) · `15s` dark backoff | Recommended all-around default |
+| **4** | **Full Speed** | `160 ms` | `20 Hz` | Free-rotate bounce/pitch filters off · Keeps portrait same-bucket filter · Flat yaw `24°` | High-risk only · `10s` dark backoff | Snappier response while keeping portrait & dark guards |
+| **5** | **Extreme** | `140 ms` | `20 Hz` | All motion & portrait filters off · Immediate unlock capture · Flat yaw `18°` | Full confirmation · Dark backoff off | Maximum trigger sensitivity regardless of battery |
+
+> [!TIP]
+> **Safety boundaries for manifest scene filtering**: Portrait same-bucket filtering and landscape-only coarse mode apply only on bar/cover displays under the native coherent engine when the foreground activity explicitly declares portrait (`0°` live) or landscape (`90°/270°` live). Unfolded inner screens, tablets, free-rotating pages (photo viewers, fullscreen video), and explicit `Follow Rotateyes` app rules bypass manifest filtering automatically.
 
 ## Features
 
 | Area | Highlights |
 | :--- | :--- |
 | **Auditable Offline Privacy** | Explicitly removes `INTERNET` and `ACCESS_NETWORK_STATE`, with zero storage permissions and zero `QUERY_ALL_PACKAGES`. Frames stay strictly in memory and are zeroed right after inference; the diagnostics screen enables `FLAG_SECURE` automatically while showing a live annotated frame. |
-| **3-Model Anti-Inversion Vision** | Runs **ncnn ARMv8.2 FP16 YuNet (5-pt)** + **LiteRT BlazeFace (6-pt)** + **FaceMesh (478-pt)** across all 4 orientations (`0°/90°/180°/270°`) to prevent upside-down misdetections, with **Pass 2 adaptive low-light enhancement** and **Pass 3 half-face / partial-feature mirror recovery**. |
-| **All-Posture & Wake-Resilient Sensing** | Fuses `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR` quaternions, and hardware `TYPE_GYROSCOPE` (`4.5°/s` deadband) with **4 sensitivity tiers** (snappy Tier 3 default + a non-sluggish Tier 1 Power Saver with 12.5 Hz sensor cadence & zero-camera same-orientation upright skipping), **automatic landscape-only coarse mode** (ignores 20°–60° grip jitters in manifest landscape-locked games on outer/slab phones while keeping 180° flips & pitch-nudge instant), **all-posture "Pitch-Nudge" instant recalibration (on by default, toggleable)**, **flat-desk & supine horizontal rotation**, 5-path wake recovery, a screen-on-only 5 s sensor watchdog, and strict clock-domain isolation. |
+| **3-Model Anti-Inversion & Fast Pipeline** | Runs **ncnn ARMv8.2 FP16 YuNet (5-pt)** + **LiteRT BlazeFace (6-pt)** + **FaceMesh (478-pt)** with parallel cold model init, cached camera metadata & 30 fps AE, 2nd-frame healthy-luma early stop (`[42, 220]`, full AE preserved in dark/overexposed scenes), async serialized camera close off the inference critical path, strict opposite-pair dual-model shortcut with seamless 4-way + FaceMesh fallback, adaptive 2–4 CPU threads, **Pass 2 low-light enhancement**, and **Pass 3 half-face mirror recovery**. |
+| **5-Tier Scene-Aware Sensing** | Fuses `TYPE_GRAVITY`, 20 Hz-aligned `TYPE_GAME_ROTATION_VECTOR` quaternions, and hardware `TYPE_GYROSCOPE` (`4.5°/s` deadband) across **5 sensitivity tiers**, with outer-screen landscape-only & portrait-declared scene filtering, pocket-pull unlock deferral (`550 ms` fallback), closed-loop dark-room backoff with instant structural break-out, **all-posture "Pitch-Nudge" instant recalibration (on by default, toggleable)**, **flat-desk & supine horizontal rotation**, 5-path wake recovery, a screen-on-only 5 s sensor watchdog, and strict clock-domain isolation. |
 | **Coherent System & Video Fullscreen** | Defaults to the zero-overlay native `USER_ROTATION` channel so cover-screen launchers never overlap and recents animations stay seamless. Automatically enables native auto-rotate when face and gravity agree (smooth fullscreen in Bilibili/YouTube & landscape photos in WeChat/QQ), while pre-locking early at `≥ 26°` tilt or flat placement to prevent side-lying flicker. |
 | **Native Foldable Adaptation** | Zero-permission form-factor detection (phone / foldable / tablet — foldable controls stay hidden on bar phones); dynamic multi-front-camera discovery, 3-layer fold recalibration (`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`), and aspect-ratio-aware `NavigationRail` / `NavigationBar`. |
 | **Force-Enforced Per-App Rules** | Choose **Unconfigured**, **Dynamic**, or **Fixed**. Only unconfigured apps follow the global coherent channel; every configured **Dynamic** (`Follow Control Center`, `Follow Rotateyes`, `Follow Gravity Sensor`) and **Fixed** rule uses a 1×1 transparent overlay to strictly override app orientation locks (instantly withdrawn on Home, Recents, or screen off; non-Rotateyes rules also fully suspend posture sensors & face probes while foregrounded). Foldables support independent cover and inner screen rules. |
-| **System Integration & Auto-Recovery** | Passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, off-by-default persistent status notification (strictly hidden when disabled), hide-from-recents toggle, OEM auto-start shortcuts, and a live sensor + 4-way model diagnostics console. |
+| **System Integration & Auto-Recovery** | Passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, off-by-default persistent status notification (strictly hidden when disabled), hide-from-recents toggle, OEM auto-start shortcuts, and a live sensor, scene-status & 4-way model diagnostics console. |
 
 > [!TIP]
-> **Pitch-nudge recalibration.** In Smart Rotation, briefly flick the top of the screen toward your face to recalibrate. The gesture works on all four sensitivity tiers and has its own switch. It cannot override an active fixed, Control Center, or gravity-sensor rule.
+> **Pitch-nudge recalibration.** In Smart Rotation, briefly flick the top of the screen toward your face to recalibrate. The gesture works on all five sensitivity tiers and has its own switch. It cannot override an active fixed, Control Center, or gravity-sensor rule.
 >
 > **Camera access and low light.** Face mode yields to Android by default when the image is too dark or the front camera is busy. The main screen offers alternative fallback policies.
 
@@ -120,8 +137,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.8.9-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.9-beta/Rotateyes-v0.8.9-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.8.9-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.9-beta/Rotateyes-v0.8.9-beta-release.apk.sha256) | Verify APK integrity |
+| **Direct APK Download** | [Rotateyes-v0.8.10-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.10-beta/Rotateyes-v0.8.10-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.10-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.10-beta/Rotateyes-v0.8.10-beta-release.apk.sha256) | Verify APK integrity |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
 > **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.

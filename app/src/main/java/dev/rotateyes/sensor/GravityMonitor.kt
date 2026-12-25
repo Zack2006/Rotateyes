@@ -389,14 +389,14 @@ class GravityMonitor(
     companion object {
         private const val GRAVITY_SAMPLE_PERIOD_US = 50_000 // 20 Hz for instant tilt pre-lock
         private const val GYRO_SAMPLE_PERIOD_US = 50_000 // 20 Hz for crisp flat-desk yaw integration
-        private const val ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz for 3D quaternion stillness
-        private const val LOW_POWER_GRAVITY_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver cadence (crisp pitch-nudge + ~38% fewer wakeups)
+        private const val ROTATION_SAMPLE_PERIOD_US = 50_000 // 20 Hz aligned with gravity/gyro to eliminate settle tail lag
+        private const val LOW_POWER_GRAVITY_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver cadence
         private const val LOW_POWER_GYRO_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver gyro cadence
-        private const val LOW_POWER_ROTATION_SAMPLE_PERIOD_US = 150_000 // ~6.7 Hz power-saver quaternion cadence
+        private const val LOW_POWER_ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz power-saver quaternion cadence
         private const val MIN_FEED_INTERVAL_MS = 45L
         private const val LOW_POWER_MIN_FEED_INTERVAL_MS = 70L
-        private const val QUAT_MIN_INTERVAL_MS = 85L
-        private const val LOW_POWER_QUAT_MIN_INTERVAL_MS = 130L
+        private const val QUAT_MIN_INTERVAL_MS = 42L
+        private const val LOW_POWER_QUAT_MIN_INTERVAL_MS = 85L
         private const val RAW_ACCEL_LPF_TAU_MS = 180f
         private const val GYRO_MAX_AGE_MS = 180L
         private const val QUAT_MAX_AGE_MS = 1_200L

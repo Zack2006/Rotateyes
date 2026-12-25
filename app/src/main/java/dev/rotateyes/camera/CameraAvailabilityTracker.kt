@@ -172,12 +172,15 @@ class CameraAvailabilityTracker(context: Context) {
 
     fun markSelfCaptureEnded() {
         selfCaptureEndedAtMs.set(SystemClock.elapsedRealtime())
-        if (selfCaptureCount.decrementAndGet() != 0 || !registered) return
-        if (paused) {
-            pendingRefresh = true
-            return
+        if (selfCaptureCount.decrementAndGet() != 0) return
+        mainHandler.post {
+            if (!registered || selfCaptureCount.get() != 0) return@post
+            if (paused) {
+                pendingRefresh = true
+                return@post
+            }
+            updateReleaseCheck(SELF_CAPTURE_GRACE_MS)
         }
-        updateReleaseCheck(SELF_CAPTURE_GRACE_MS)
     }
 
     private fun updateReleaseCheck(remainingMs: Long) {

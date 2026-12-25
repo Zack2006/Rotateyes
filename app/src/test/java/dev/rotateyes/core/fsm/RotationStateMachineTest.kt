@@ -5,6 +5,7 @@ package dev.rotateyes.core.fsm
 
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.ForegroundWindow
+import dev.rotateyes.core.display.ManifestOrientationClass
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppScreenRules
@@ -18,6 +19,7 @@ import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
+import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.motion.MotionEvent
@@ -1466,6 +1468,14 @@ class RotationStateMachineTest {
     @Test
     fun uncertainFirstProbe_underKeepCurrent_retriesAtMostTwiceThenStopsCleanly() = runTest {
         val reasons = mutableListOf<TriggerReason>()
+        var outcomeToReturn: ProbeOutcome = ProbeOutcome.InRollDeadzone(
+            candidateOrientation = ScreenOrientation.LANDSCAPE,
+            detection = sampleFace(),
+            residualRollDeg = 32f,
+            rotatedWidth = 240,
+            rotatedHeight = 180,
+            cwRotateDeg = 0
+        )
         val fsm = RotationStateMachine(
             scope = this,
             probeExecutor = { req ->
@@ -1477,7 +1487,7 @@ class RotationStateMachineTest {
                     totalPasses = 4,
                     meanLuma = 10f,
                     usedLowLightBoost = true,
-                    outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                    outcome = outcomeToReturn
                 )
             },
             rotationApplier = applier(),
@@ -1486,6 +1496,7 @@ class RotationStateMachineTest {
         )
         fsm.updateSettings(
             AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
                 fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
                 cooldownMs = 1000L,
                 postSettleRecheckEnabled = true,
@@ -1495,21 +1506,61 @@ class RotationStateMachineTest {
         )
         fsm.start(ScreenOrientation.PORTRAIT)
 
-        fsm.onMotionEvent(
-            MotionEvent.Settled(
-                proposedGravity = ScreenOrientation.LANDSCAPE,
-                delta3DDeg = 50f,
-                peakExcursionDeg = 50f,
-                pitchDeltaDeg = 10f,
-                gravityBucketChanged = true,
-                isFaceUpFlat = false,
-                isFaceDownFlat = false,
-                isBedPosture = false
-            )
+        val move = MotionEvent.Settled(
+            proposedGravity = ScreenOrientation.LANDSCAPE,
+            delta3DDeg = 50f,
+            peakExcursionDeg = 50f,
+            pitchDeltaDeg = 10f,
+            gravityBucketChanged = true,
+            isFaceUpFlat = false,
+            isFaceDownFlat = false,
+            isBedPosture = false
         )
+
+        // Under Tier 3 RESPONSIVE, InRollDeadzone (ambiguous face) retries at most twice.
+        fsm.onMotionEvent(move)
         advanceTimeBy(30000L)
         runCurrent()
 
+        assertEquals(
+            listOf(
+                TriggerReason.POSTURE_SETTLED,
+                TriggerReason.POST_SETTLE_RETRY,
+                TriggerReason.POST_SETTLE_RETRY
+            ),
+            reasons
+        )
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+
+        // Under Tier 3 RESPONSIVE, NoFaceFound caps retries at 1 (maxNoFaceRetries = 1).
+        reasons.clear()
+        outcomeToReturn = ProbeOutcome.NoFaceFound(isDark = true)
+        fsm.onMotionEvent(move)
+        advanceTimeBy(30000L)
+        runCurrent()
+        assertEquals(
+            listOf(
+                TriggerReason.POSTURE_SETTLED,
+                TriggerReason.POST_SETTLE_RETRY
+            ),
+            reasons
+        )
+
+        // Under Tier 5 EXTREME, NoFaceFound under KEEP_CURRENT retries up to twice (maxNoFaceRetries = 2).
+        reasons.clear()
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.EXTREME,
+                fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+                cooldownMs = 1000L,
+                postSettleRecheckEnabled = true,
+                settleRetryDelayMs = 1600L,
+                settleSecondRetryDelayMs = 2400L
+            )
+        )
+        fsm.onMotionEvent(move)
+        advanceTimeBy(30000L)
+        runCurrent()
         assertEquals(
             listOf(
                 TriggerReason.POSTURE_SETTLED,
@@ -1600,7 +1651,8 @@ class RotationStateMachineTest {
         assertTrue(fsm.isYieldedToSystem.value)
         assertTrue(applied.isEmpty())
 
-        // Lights turn on -> even though face matches PORTRAIT (same as stored currentOrientation),
+        // Lights turn on & user sits up out of bed (wasBedPosture -> !isBedPosture breaks dark backoff) ->
+        // even though face matches PORTRAIT (same as stored currentOrientation),
         // FSM MUST re-engage applyOrientation(PORTRAIT) because it was previously yielded!
         roomIsDark = false
         fsm.onMotionEvent(
@@ -1612,7 +1664,8 @@ class RotationStateMachineTest {
                 gravityBucketChanged = false,
                 isFaceUpFlat = false,
                 isFaceDownFlat = false,
-                isBedPosture = false
+                isBedPosture = false,
+                wasBedPosture = true
             )
         )
         runCurrent()
@@ -2013,6 +2066,7 @@ class RotationStateMachineTest {
     @Test
     fun sensitivityTier1UltraSaver_disablesFollowUpConfirmAndRetries() = runTest {
         val reasons = mutableListOf<TriggerReason>()
+        var rollDeg = 5f
         val fsm = RotationStateMachine(
             scope = this,
             probeExecutor = { req ->
@@ -2027,7 +2081,7 @@ class RotationStateMachineTest {
                     outcome = ProbeOutcome.FaceMatched(
                         orientation = ScreenOrientation.LANDSCAPE,
                         detection = sampleFace(),
-                        residualRollDeg = 18f,
+                        residualRollDeg = rollDeg,
                         probePassIndex = 0,
                         rotatedWidth = 240,
                         rotatedHeight = 180,
@@ -2041,29 +2095,37 @@ class RotationStateMachineTest {
         )
         fsm.updateSettings(
             AppSettings(
-                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER,
+                sensitivityProfile = SensitivityProfile.POWER_SAVER,
                 postSettleRecheckEnabled = true
             )
         )
         fsm.start(ScreenOrientation.PORTRAIT)
 
-        fsm.onMotionEvent(
-            MotionEvent.Settled(
-                proposedGravity = ScreenOrientation.LANDSCAPE,
-                delta3DDeg = 85f,
-                peakExcursionDeg = 85f,
-                pitchDeltaDeg = 35f,
-                gravityBucketChanged = true,
-                isFaceUpFlat = false,
-                isFaceDownFlat = false,
-                isBedPosture = true
-            )
+        val bedTurn = MotionEvent.Settled(
+            proposedGravity = ScreenOrientation.LANDSCAPE,
+            delta3DDeg = 85f,
+            peakExcursionDeg = 85f,
+            pitchDeltaDeg = 35f,
+            gravityBucketChanged = true,
+            isFaceUpFlat = false,
+            isFaceDownFlat = false,
+            isBedPosture = true
         )
+
+        // Crisp bed frame (|roll| = 5°) under Tier 1 POWER_SAVER opens camera strictly ONCE
+        fsm.onMotionEvent(bedTurn)
         advanceTimeBy(15000L)
         runCurrent()
-
-        // Tier 1 POWER_SAVER must open camera strictly ONCE (no confirm recheck, no retries)
         assertEquals(listOf(TriggerReason.POSTURE_SETTLED), reasons)
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+
+        // Extreme borderline tilt (|roll| = 18°) triggers 1 lifesaver confirmation under BORDERLINE_ONLY
+        reasons.clear()
+        rollDeg = 18f
+        fsm.onMotionEvent(bedTurn)
+        advanceTimeBy(15000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM), reasons)
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
     }
 
@@ -4326,5 +4388,616 @@ class RotationStateMachineTest {
         )
         runCurrent()
         assertEquals("Normal sensitivity must restore immediately after leaving the game", probesBeforeLeave + 1, probeCount)
+    }
+
+    @Test
+    fun v0810_sideLyingWeChatPortraitApp_suppressesSameBucketFidget_butTriggersSitUpAndPhotoViewer() = runTest {
+        var probes = 0
+        var passThroughEnabled = 0
+        var liveDisplay = ScreenOrientation.PORTRAIT
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probes++
+                matched(ScreenOrientation.PORTRAIT)
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { liveDisplay = orientation }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughEnabled++
+                    liveDisplay = alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(AppSettings(sensitivityProfile = SensitivityProfile.RESPONSIVE, cooldownMs = 600L))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("com.tencent.mm", WindowCategory.NORMAL_APP, ManifestOrientationClass.PORTRAIT_ONLY)
+        assertEquals("竖屏降噪", fsm.currentSceneDiagnosticTag())
+
+        // 1. User lies down on side (gravity crosses to LANDSCAPE) -> MUST probe & lock PORTRAIT!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(3000L)
+        runCurrent()
+        val probesAfterLieDown = probes
+        assertTrue("Initial lie-down cross-bucket must probe", probesAfterLieDown >= 1)
+
+        // 2. While side-lying in WeChat chat (live 0° PORTRAIT, Face != Gravity), 35° same-bucket fidget -> 0 camera wakes!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 35f,
+                peakExcursionDeg = 40f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Side-lying same-bucket micro-sway in portrait-declared WeChat must skip camera", probesAfterLieDown, probes)
+
+        // 3. User opens a landscape photo viewer (FLEXIBLE Activity in WeChat) -> immediate full sensitivity!
+        fsm.onForegroundActivityOrientationChanged("com.tencent.mm", ManifestOrientationClass.FLEXIBLE)
+        assertNull(fsm.currentSceneDiagnosticTag())
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 35f,
+                peakExcursionDeg = 40f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(3000L)
+        runCurrent()
+        assertTrue("Switching to FLEXIBLE photo viewer must immediately restore full sensitivity", probes > probesAfterLieDown)
+
+        // 4. Back in portrait chat, user sits up (gravity crosses back to PORTRAIT) -> triggers and restores AUTO=1!
+        fsm.onForegroundActivityOrientationChanged("com.tencent.mm", ManifestOrientationClass.PORTRAIT_ONLY)
+        val probesBeforeSitUp = probes
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals("Sitting up cross-bucket must probe and restore pass-through", probesBeforeSitUp + 1, probes)
+        assertTrue("Sitting up into Face==Gravity should enable native pass-through", passThroughEnabled >= 1)
+    }
+
+    @Test
+    fun v0810_tier3PureUprightPitchAndBounceBack_skipCameraAndResumePassThrough_whileSidewaysRollTriggers() = runTest {
+        var probes = 0
+        var anchorAcks = 0
+        var passThroughCalls = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probes++
+                matched(ScreenOrientation.PORTRAIT)
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {}
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughCalls++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.onAnchorAcknowledged = { anchorAcks++ }
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                gravityAlignedPassThroughEnabled = true,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Establish verified upright PORTRAIT with native pass-through active
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 2f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals(1, probes)
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        val initialPassThroughCalls = passThroughCalls
+        val initialAnchors = anchorAcks
+
+        // 1. Brief bounce-back (pre-locks at 28° then returns upright with net 6° delta) -> 0 camera wakes & auto-resumes AUTO=1!
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 6f,
+                peakExcursionDeg = 38f,
+                pitchDeltaDeg = 4f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Bounce-back must not wake camera under Tier 3", 1, probes)
+        assertTrue("Pass-through must smoothly resume with 0 camera wakes after bounce-back", fsm.isGravityPassThroughActive.value)
+        assertEquals(initialPassThroughCalls + 1, passThroughCalls)
+
+        // 2. Pure upright viewing elevation adjustment (35° 3D, 34° pitch) -> 0 camera wakes + re-anchors!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 35f,
+                peakExcursionDeg = 35f,
+                pitchDeltaDeg = 34f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Pure upright pitch adjustment must not wake camera under Tier 3", 1, probes)
+        assertEquals("Pure pitch skip must re-anchor smoothly", initialAnchors + 1, anchorAcks)
+
+        // 3. Sideways roll (25° 3D, 2° pitch -> nonPitch ≈ 24.9°) -> triggers immediately!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 25f,
+                peakExcursionDeg = 25f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Sideways roll of 25° must trigger under Tier 3", 2, probes)
+    }
+
+    @Test
+    fun v0810_crispUprightAlignedTurn_skipsRedundantConfirmOnTiers2To4_butKeepsOnTier5Extreme() = runTest {
+        for (tier in listOf(
+            SensitivityProfile.BALANCED,
+            SensitivityProfile.RESPONSIVE,
+            SensitivityProfile.ULTRA_RESPONSIVE,
+            SensitivityProfile.EXTREME
+        )) {
+            val reasons = mutableListOf<TriggerReason>()
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { req ->
+                    reasons += req.reason
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270,
+                        captureMs = 120L,
+                        inferMs = 20L,
+                        totalPasses = 2,
+                        meanLuma = 120f,
+                        usedLowLightBoost = false,
+                        outcome = ProbeOutcome.FaceMatched(
+                            orientation = ScreenOrientation.LANDSCAPE,
+                            detection = sampleFace(),
+                            residualRollDeg = 4f,
+                            probePassIndex = 0,
+                            rotatedWidth = 240,
+                            rotatedHeight = 180,
+                            cwRotateDeg = 0
+                        )
+                    )
+                },
+                rotationApplier = applier(),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = tier,
+                    postSettleRecheckEnabled = true,
+                    cooldownMs = 500L,
+                    settleConfirmDelayMs = 1700L
+                )
+            )
+            fsm.start(ScreenOrientation.PORTRAIT)
+
+            fsm.onMotionEvent(
+                MotionEvent.Settled(
+                    proposedGravity = ScreenOrientation.LANDSCAPE,
+                    delta3DDeg = 90f,
+                    peakExcursionDeg = 90f,
+                    pitchDeltaDeg = 5f,
+                    gravityBucketChanged = true,
+                    isFaceUpFlat = false,
+                    isFaceDownFlat = false,
+                    isBedPosture = false
+                )
+            )
+            advanceTimeBy(5000L)
+            runCurrent()
+
+            if (tier == SensitivityProfile.EXTREME) {
+                assertEquals(
+                    "Tier 5 EXTREME should keep full confirmation on 90° upright turn",
+                    listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM),
+                    reasons
+                )
+            } else {
+                assertEquals(
+                    "Tier $tier should skip redundant 2nd confirmation on crisp upright aligned turn",
+                    listOf(TriggerReason.POSTURE_SETTLED),
+                    reasons
+                )
+            }
+        }
+    }
+
+    @Test
+    fun v0810_darkBackoff_suppressesFidgetInsideWindow_andBreaksOutImmediatelyOnStructuralTriggerOrAppSwitchOrNudge() = runTest {
+        var probes = 0
+        var dark = true
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probes++
+                if (dark) {
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270,
+                        captureMs = 220L,
+                        inferMs = 25L,
+                        totalPasses = 8,
+                        meanLuma = 4f,
+                        usedLowLightBoost = true,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                    )
+                } else {
+                    matched(ScreenOrientation.PORTRAIT)
+                }
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE, // darkBackoffMs = 15_000L
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                cooldownMs = 600L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Initial dark probe arms 15s dark backoff
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 80f,
+                peakExcursionDeg = 80f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(2000L)
+        runCurrent()
+        assertEquals(1, probes)
+        assertEquals("暗光退避", fsm.currentSceneDiagnosticTag())
+
+        // Non-structural fidget at t = 5s (< 15s) is suppressed!
+        advanceTimeBy(3000L)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 32f,
+                peakExcursionDeg = 32f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Fidget inside dark backoff window must not wake camera", 1, probes)
+
+        // Switching to a new app immediately clears dark backoff!
+        fsm.onForegroundAppChanged("com.example.bright", WindowCategory.NORMAL_APP, ManifestOrientationClass.FLEXIBLE)
+        assertNull(fsm.currentSceneDiagnosticTag())
+        dark = false
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 32f,
+                peakExcursionDeg = 32f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals("App switch must clear dark backoff immediately", 2, probes)
+
+        // Re-arm dark backoff, then verify PitchNudge breaks out instantaneously
+        dark = true
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 80f,
+                peakExcursionDeg = 80f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals(3, probes)
+        assertEquals("暗光退避", fsm.currentSceneDiagnosticTag())
+
+        dark = false
+        fsm.onMotionEvent(
+            MotionEvent.PitchNudge(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                detection = PitchNudgeDetection(
+                    axis = PitchNudgeAxis.X_POS,
+                    pitchAngleDeg = 14f,
+                    peakSpeedDegPerSec = 95f,
+                    offAxisDeg = 2f,
+                    axisPurity = 0.85f
+                ),
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("PitchNudge must break dark backoff immediately", 4, probes)
+        assertNull(fsm.currentSceneDiagnosticTag())
+    }
+
+    @Test
+    fun v0810_pocketPullUnlockDeferral_waitsForSettleOrFallbackCap_whileExtremeFiresImmediately() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                matched(ScreenOrientation.PORTRAIT)
+            },
+            rotationApplier = applier(),
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(sensitivityProfile = SensitivityProfile.RESPONSIVE, recheckOnUnlock = true))
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. Pocket-pull moving unlock: Moving arrives at 60ms, Settled arrives at 320ms -> single UNLOCK_RECHECK at 320ms!
+        fsm.onScreenOff()
+        fsm.onScreenUnlocked(deferIfMovingDelayMs = 160L)
+        advanceTimeBy(60L)
+        runCurrent()
+        assertTrue("Must not fire mid-air before defer window", reasons.isEmpty())
+
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.PORTRAIT, 15f, 90f))
+        advanceTimeBy(200L) // t = 260ms (> 160ms, < 550ms cap) -> still moving, so still deferred!
+        runCurrent()
+        assertTrue("Must stay deferred while phone is still moving up from pocket", reasons.isEmpty())
+
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 55f,
+                peakExcursionDeg = 60f,
+                pitchDeltaDeg = 40f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals(listOf(TriggerReason.UNLOCK_RECHECK), reasons)
+
+        // 2. Continuous moving past 550ms hard fallback cap -> fires UNLOCK_RECHECK at 550ms (never starved!)
+        reasons.clear()
+        fsm.onScreenOff()
+        fsm.onScreenUnlocked(deferIfMovingDelayMs = 160L)
+        advanceTimeBy(50L)
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.PORTRAIT, 20f, 80f))
+        advanceTimeBy(499L) // total 549ms
+        runCurrent()
+        assertTrue(reasons.isEmpty())
+        advanceTimeBy(2L) // total 551ms -> fallback fires!
+        runCurrent()
+        assertEquals(listOf(TriggerReason.UNLOCK_RECHECK), reasons)
+
+        // 3. Stationary unlock -> fires cleanly at 160ms
+        reasons.clear()
+        fsm.onScreenOff()
+        fsm.onScreenUnlocked(deferIfMovingDelayMs = 160L)
+        advanceTimeBy(159L)
+        runCurrent()
+        assertTrue(reasons.isEmpty())
+        advanceTimeBy(2L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.UNLOCK_RECHECK), reasons)
+
+        // 4. Tier 5 EXTREME disables unlock deferral -> fires at 0ms immediately
+        reasons.clear()
+        fsm.updateSettings(AppSettings(sensitivityProfile = SensitivityProfile.EXTREME, recheckOnUnlock = true))
+        fsm.onScreenOff()
+        fsm.onScreenUnlocked(deferIfMovingDelayMs = 160L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.UNLOCK_RECHECK), reasons)
+    }
+
+    @Test
+    fun v0810_externalCameraRelease_skipsRedundantStationaryProbeAndRestoresPassThrough_butProbesIfMovedOrExtreme() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        var passThroughCalls = 0
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                matched(ScreenOrientation.PORTRAIT)
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {}
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughCalls++
+                }
+            },
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION,
+                gravityAlignedPassThroughEnabled = true
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Calibrate first so hasAppliedControl == true and pass-through is active
+        fsm.onLiveGravitySample(2f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED), reasons)
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        val ptBeforeBusy = passThroughCalls
+
+        // 1. Stationary QR scan under KEEP_LAST_ORIENTATION -> skips redundant probe and restores AUTO=1!
+        reasons.clear()
+        pre.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(busy = true, proposedGravity = ScreenOrientation.PORTRAIT)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        pre.cameraAvailable = true
+        fsm.onExternalCameraBusyChanged(busy = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertTrue("Stationary camera release under KEEP_LAST_ORIENTATION should skip redundant probe", reasons.isEmpty())
+        assertTrue("Pass-through should smoothly restore without opening camera", fsm.isGravityPassThroughActive.value)
+        assertEquals(ptBeforeBusy + 1, passThroughCalls)
+
+        // 2. Phone moved while external camera was busy -> MUST schedule CAMERA_RELEASED_RECHECK!
+        pre.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(busy = true, proposedGravity = ScreenOrientation.PORTRAIT)
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.LANDSCAPE, 45f, 80f))
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        pre.cameraAvailable = true
+        fsm.onExternalCameraBusyChanged(busy = false, proposedGravity = ScreenOrientation.LANDSCAPE)
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+
+        // 3. Tier 5 EXTREME always runs CAMERA_RELEASED_RECHECK even when stationary
+        reasons.clear()
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.EXTREME,
+                cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION
+            )
+        )
+        pre.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(busy = true, proposedGravity = ScreenOrientation.PORTRAIT)
+        pre.cameraAvailable = true
+        fsm.onExternalCameraBusyChanged(busy = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+    }
+
+    @Test
+    fun v0810_appRuleCameraBusyInGlobalMode_stillRecoversWhenStationaryUnderKeepLastOrientation() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                matched(ScreenOrientation.PORTRAIT)
+            },
+            rotationApplier = applier(),
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION,
+                perAppRules = mapOf("com.example.reader" to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES))
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Prior app already calibrated -> hasAppliedControl == true
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(1000L)
+        runCurrent()
+        reasons.clear()
+
+        // Switch into FOLLOW_ROTATEYES app while Camera2 is transiently busy (without onExternalCameraBusyChanged(true))
+        pre.cameraAvailable = false
+        fsm.onForegroundAppChanged("com.example.reader", WindowCategory.NORMAL_APP)
+        runCurrent()
+        assertTrue(reasons.isEmpty())
+
+        // Camera becomes available while phone stays stationary -> MUST still run CAMERA_RELEASED_RECHECK!
+        pre.cameraAvailable = true
+        assertTrue(fsm.onCameraAvailableHint())
+        advanceTimeBy(1000L)
+        runCurrent()
+        assertEquals(listOf(TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
     }
 }

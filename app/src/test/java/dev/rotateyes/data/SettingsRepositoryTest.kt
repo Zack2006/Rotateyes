@@ -81,9 +81,11 @@ class SettingsRepositoryTest {
 
     @Test
     fun legacyPowerSaverTiersMigrateToPowerSaverAndDefaultIsTier3Responsive() = runTest {
-        assertEquals(4, SensitivityProfile.entries.size)
+        assertEquals(5, SensitivityProfile.entries.size)
         assertEquals(SensitivityProfile.RESPONSIVE, AppSettings().sensitivityProfile)
         assertEquals(3, SensitivityProfile.RESPONSIVE.level)
+        assertEquals(5, SensitivityProfile.EXTREME.level)
+        assertEquals(SensitivityProfile.EXTREME, SensitivityProfile.fromLevel(5))
         assertEquals(SensitivityProfile.RESPONSIVE, SensitivityProfile.fromLevel(99))
 
         for (legacy in listOf("ULTRA_SAVER", "CONSERVATIVE")) {

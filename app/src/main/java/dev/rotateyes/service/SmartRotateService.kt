@@ -295,7 +295,8 @@ class SmartRotateService : Service() {
                 "应用规则/待命接管 · 姿态传感器已暂停"
             } else {
                 val base = gravityMonitor?.diagnosticSummary() ?: "服务未启动"
-                if (container.stateMachine.isLandscapeCoarseMotionActive) "$base · 横屏降敏" else base
+                val sceneTag = container.stateMachine.currentSceneDiagnosticTag()
+                if (sceneTag != null) "$base · $sceneTag" else base
             }
         }
         // Stop the three high-rate streams together. The hinge and display listeners stay
@@ -462,7 +463,12 @@ class SmartRotateService : Service() {
             // Unlock and a panel swap can arrive in the same frame. Resolve the new
             // screen scope before letting the old cover-screen lock write anything.
             checkForFoldTransition(forcedByHinge = false)
-            fsm.onScreenUnlocked()
+            val deferMs = if (container.settings.value.sensitivityProfile.lowPowerSensorCadence) {
+                UNLOCK_SETTLE_CHECK_LOW_POWER_MS
+            } else {
+                UNLOCK_SETTLE_CHECK_MS
+            }
+            fsm.onScreenUnlocked(deferIfMovingDelayMs = deferMs)
         } else {
             fsm.checkHealthSelfHeal()
         }
@@ -739,6 +745,8 @@ class SmartRotateService : Service() {
         private const val NOTIF_ID_STATUS = 1003
         private const val NOTIF_ID_SILENT = 1004
         private const val STARTUP_CALIBRATION_DELAY_MS = 180L
+        private const val UNLOCK_SETTLE_CHECK_MS = 220L
+        private const val UNLOCK_SETTLE_CHECK_LOW_POWER_MS = 280L
         private const val PANEL_SWAP_DELTA_PX = 150
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 5_000L
@@ -770,6 +778,7 @@ class SmartRotateService : Service() {
                 } else {
                     profile.peakExcursionTriggerDeg
                 },
+                flatYawTriggerDeg = profile.flatYawTriggerDeg,
                 pitchNudge = dev.rotateyes.core.motion.PitchNudgeConfig(
                     enabled = pitchNudgeEnabled,
                     minPeakSpeedDegPerSec = profile.nudgeMinPeakSpeedDegPerSec,
