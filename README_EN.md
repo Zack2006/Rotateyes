@@ -34,7 +34,7 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Keep a game in right landscape.** Select the game under App Rules, choose **Entire session → Fixed → Right landscape** and save. Fixed rules also work with Smart Rotation off. Check Diagnostics for the actual display orientation if Android or a game blocks a request.
 
 > [!NOTE]
-> **[Public beta v0.8.5-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.5-beta)** · [Changelog](CHANGELOG.md) · [Audit and device test plan (Chinese)](docs/audit-0.8.5-beta.md)
+> **[Public beta v0.8.5-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.5-beta)** · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
