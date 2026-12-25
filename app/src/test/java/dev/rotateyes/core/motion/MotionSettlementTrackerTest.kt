@@ -537,4 +537,95 @@ class MotionSettlementTrackerTest {
         assertTrue("Expected fused yaw delta >= 75°, got ${settled!!.delta3DDeg}", settled.delta3DDeg >= 75f)
         assertTrue(settled.isFaceUpFlat)
     }
+
+    @Test
+    fun landscapeCoarseConfig_ignores30DegGameJitter_whileAllowing180FlipAndPitchNudge() {
+        val coarseConfig = SettlementConfig(
+            stillnessWindowMs = 280L,
+            motionEpisodeStartDeg = 35f,
+            settleTrigger3DDeg = 95f,
+            peakExcursionTriggerDeg = 110f,
+            pitchNudge = PitchNudgeConfig(enabled = true)
+        )
+        val tracker = MotionSettlementTracker { coarseConfig }
+        var t = 0L
+
+        // Start in LANDSCAPE (roll = 90°)
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 90f, pitchDeg = 0f), ScreenOrientation.LANDSCAPE, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // 1. Small 28° grip shift while gaming -> 0 Moving and 0 Settled events!
+        for (step in 1..4) {
+            t += 50L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f, pitchDeg = 7f * step),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+            assertNull("Gaming grip jitter below 35° must not start motion episode: $ev", ev)
+        }
+        for (step in 1..8) {
+            t += 50L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = 90f, pitchDeg = 28f),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+            assertNull("Settling after 28° gaming jitter must emit no Settled event: $ev", ev)
+        }
+
+        // 2. Deliberate pitch-axis "把手机顶一下" nod in LANDSCAPE (+X up -> nodding top toward +Z is -gyroY)
+        val nudgeWaveRadPerSec = listOf(-1.6f, -2.4f, -2.0f, -0.2f, 0f)
+        var nudge: MotionEvent.PitchNudge? = null
+        for (wy in nudgeWaveRadPerSec) {
+            t += 50L
+            val ev = tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 9.81f,
+                    gy = 0f,
+                    gz = 0f,
+                    hasQuaternion = false,
+                    gyroXRadPerSec = 0f,
+                    gyroYRadPerSec = wy,
+                    gyroZRadPerSec = 0f,
+                    hasGyroscope = true
+                ),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.PitchNudge) nudge = ev
+        }
+        assertNotNull("Pitch-Nudge must remain 100% active during landscape coarse mode", nudge)
+        tracker.acknowledgeAnchor()
+
+        // 3. Full 180° flip (LANDSCAPE 90° -> REVERSE_LANDSCAPE -90°) -> fires Settled!
+        for (step in 1..8) {
+            t += 50L
+            val roll = 90f - 22.5f * step
+            tracker.onSample(
+                sampleForTiltZ(t, rollDeg = roll, pitchDeg = 0f),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+        }
+        var flipSettled: MotionEvent.Settled? = null
+        for (step in 1..10) {
+            t += 50L
+            val ev = tracker.onSample(
+                sampleForTiltZ(t, rollDeg = -90f, pitchDeg = 0f),
+                ScreenOrientation.LANDSCAPE,
+                false,
+                55f
+            )
+            if (ev is MotionEvent.Settled) flipSettled = ev
+        }
+        assertNotNull("180° flip must emit Settled under coarse landscape config", flipSettled)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, flipSettled!!.proposedGravity)
+        assertTrue("Expected delta3DDeg >= 140°, got ${flipSettled.delta3DDeg}", flipSettled.delta3DDeg >= 140f)
+    }
 }

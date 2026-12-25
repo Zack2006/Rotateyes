@@ -3,6 +3,7 @@
 
 package dev.rotateyes.core.fsm
 
+import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.ForegroundWindow
 import dev.rotateyes.core.display.LauncherGuardPolicy
@@ -12,6 +13,7 @@ import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ScreenOrientation
@@ -225,16 +227,52 @@ class RotationStateMachine(
     private var hasAppliedControl: Boolean = false
     private var externalCameraBusy: Boolean = false
     private var probeStartedAtMs: Long? = null
-    private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
-    private var currentIsNaturalLandscape: Boolean = false
-    private var currentForegroundPackage: String = ""
-    private var currentWindowCategory: WindowCategory = WindowCategory.NORMAL_APP
+    @Volatile private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+    @Volatile private var currentIsNaturalLandscape: Boolean = false
+    @Volatile private var currentIsLargeScreen: Boolean = false
+    @Volatile private var currentForegroundPackage: String = ""
+    @Volatile private var currentWindowCategory: WindowCategory = WindowCategory.NORMAL_APP
+    @Volatile private var currentManifestLandscapeOnly: Boolean = false
     private var pendingFoldRecheck: Boolean = false
     private var pendingFoldGravity: ScreenOrientation? = null
     private var lastKnownGravity: ScreenOrientation? = null
     private var lastKnownIsFlat: Boolean = false
     private var preLockedFromPassThrough: Boolean = false
     private var withheldPassThroughBecauseFlat: Boolean = false
+
+    /**
+     * True while all 4 safety guards hold for a manifest landscape-only foreground app on an
+     * outer/slab phone (`SYSTEM_COHERENT`, `DEFAULT` rule, non-large portrait-natural display,
+     * live display currently in `90°`/`270°` landscape).
+     *
+     * Short-circuits on [currentManifestLandscapeOnly] first (1 volatile read on normal apps).
+     */
+    val isLandscapeCoarseMotionActive: Boolean
+        get() {
+            if (!currentManifestLandscapeOnly) return false
+            val category = currentWindowCategory
+            if (category != WindowCategory.NORMAL_APP) return false
+            val activeSettings = settings
+            val profile = currentFoldProfile
+            val rule = activeSettings.perAppRules[currentForegroundPackage]?.ruleFor(profile)
+                ?: AppRotationRule.DEFAULT
+            if (rule != AppRotationRule.DEFAULT) return false
+            if (activeSettings.outerRotationEngine != OuterRotationEngine.SYSTEM_COHERENT) return false
+            val largeScreen = currentIsLargeScreen
+            val naturalLandscape = currentIsNaturalLandscape
+            if (profile != DisplayFoldProfile.OUTER_OR_SLAB || largeScreen || naturalLandscape) return false
+            val liveOrient = displayOrientationProvider?.invoke() ?: _currentOrientation.value
+            return ActivityOrientationPolicy.shouldUseLandscapeCoarseMotion(
+                manifestLandscapeOnly = true,
+                foregroundRule = rule,
+                windowCategory = category,
+                outerRotationEngine = activeSettings.outerRotationEngine,
+                foldProfile = profile,
+                isLargeScreen = largeScreen,
+                liveDisplayOrientation = liveOrient,
+                isNaturalLandscape = naturalLandscape
+            )
+        }
 
     fun updateSettings(
         newSettings: AppSettings,
@@ -346,7 +384,8 @@ class RotationStateMachine(
     fun start(
         initialOrientation: ScreenOrientation,
         initialFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
-        initialIsNaturalLandscape: Boolean = false
+        initialIsNaturalLandscape: Boolean = false,
+        initialIsLargeScreen: Boolean = initialFoldProfile == DisplayFoldProfile.INNER_UNFOLDED
     ) {
         leaveFixedRule()
         cancelPendingWork()
@@ -354,6 +393,7 @@ class RotationStateMachine(
         _currentOrientation.value = initialOrientation
         currentFoldProfile = initialFoldProfile
         currentIsNaturalLandscape = initialIsNaturalLandscape
+        currentIsLargeScreen = initialIsLargeScreen
         _isYieldedToSystem.value = false
         _isLauncherGuarded.value = false
         _isGravityPassThroughActive.value = false
@@ -482,6 +522,7 @@ class RotationStateMachine(
         liveOrientation: ScreenOrientation,
         proposedGravity: ScreenOrientation? = null,
         isNaturalLandscape: Boolean = false,
+        isLargeScreen: Boolean = newProfile == DisplayFoldProfile.INNER_UNFOLDED,
         incoming: ForegroundWindow? = null
     ) {
         // A window event can be the first evidence of a panel swap. Resolve the two
@@ -489,9 +530,11 @@ class RotationStateMachine(
         if (incoming != null) {
             currentForegroundPackage = incoming.pkg
             currentWindowCategory = incoming.category
+            currentManifestLandscapeOnly = incoming.manifestLandscapeOnly
         }
         currentFoldProfile = newProfile
         currentIsNaturalLandscape = isNaturalLandscape
+        currentIsLargeScreen = isLargeScreen
         val st = _state.value
         if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED) {
             _currentOrientation.value = liveOrientation
@@ -563,9 +606,14 @@ class RotationStateMachine(
      * Instant foreground app / Desktop / Recents notification from the optional lightweight
      * [dev.rotateyes.service.LauncherGuardAccessibilityService] (package/class name only).
      */
-    fun onForegroundAppChanged(packageName: String, windowCategory: WindowCategory) {
+    fun onForegroundAppChanged(
+        packageName: String,
+        windowCategory: WindowCategory,
+        manifestLandscapeOnly: Boolean = false
+    ) {
         if (windowCategory == WindowCategory.IGNORE) return
         if (currentForegroundPackage == packageName && currentWindowCategory == windowCategory) {
+            currentManifestLandscapeOnly = manifestLandscapeOnly
             if (currentRule() == AppRotationRule.FOLLOW_ROTATEYES) syncForegroundOverrideState()
             if (_activeForegroundOverride.value is EffectiveForegroundOverride.ForceFixed) {
                 fixedGuard.onNewWindow()
@@ -577,9 +625,19 @@ class RotationStateMachine(
         val pkgChanged = currentForegroundPackage != packageName
         currentForegroundPackage = packageName
         currentWindowCategory = windowCategory
+        currentManifestLandscapeOnly = manifestLandscapeOnly
         syncForegroundOverrideState(forceReapplyCurrentOverride = pkgChanged)
         // Reuse a still-valid face decision immediately on the next rotatable window.
         if (pendingDesiredOrientation != null) onDisplayChangeHint()
+    }
+
+    fun onForegroundActivityOrientationChanged(
+        packageName: String,
+        manifestLandscapeOnly: Boolean
+    ) {
+        if (currentForegroundPackage == packageName && currentWindowCategory == WindowCategory.NORMAL_APP) {
+            currentManifestLandscapeOnly = manifestLandscapeOnly
+        }
     }
 
     /** Convenience overload kept for backward compatibility with unit tests. */
@@ -1367,16 +1425,47 @@ class RotationStateMachine(
 
                 val activeSettings = settings
                 val curOrient = _currentOrientation.value
-                val bucketActionable = event.gravityBucketChanged &&
-                    event.proposedGravity != null &&
-                    event.proposedGravity != curOrient
-                val peakThreshold = activeSettings.sensitivityProfile.peakExcursionTriggerDeg
+                val liveDisplayOrient = displayOrientationProvider?.invoke() ?: curOrient
+                val landscapeCoarseActive = currentManifestLandscapeOnly &&
+                    ActivityOrientationPolicy.shouldUseLandscapeCoarseMotion(
+                        manifestLandscapeOnly = true,
+                        foregroundRule = currentRule(),
+                        windowCategory = currentWindowCategory,
+                        outerRotationEngine = activeSettings.outerRotationEngine,
+                        foldProfile = currentFoldProfile,
+                        isLargeScreen = currentIsLargeScreen,
+                        liveDisplayOrientation = liveDisplayOrient,
+                        isNaturalLandscape = currentIsNaturalLandscape
+                    )
+                val bucketActionable = if (landscapeCoarseActive) {
+                    // Manifest landscape-only apps can only flip 180° (90° <-> 270°); tilting
+                    // briefly toward portrait never rotates them and must not wake the camera.
+                    event.gravityBucketChanged &&
+                        event.proposedGravity != null &&
+                        event.proposedGravity == liveDisplayOrient.opposite()
+                } else {
+                    event.gravityBucketChanged &&
+                        event.proposedGravity != null &&
+                        event.proposedGravity != curOrient
+                }
+                val normalPeakThreshold = activeSettings.sensitivityProfile.peakExcursionTriggerDeg
                     .coerceAtLeast(activeSettings.postureShiftTriggerDeg + 6f)
+                val shiftThreshold = if (landscapeCoarseActive) {
+                    maxOf(activeSettings.postureShiftTriggerDeg, ActivityOrientationPolicy.LANDSCAPE_COARSE_SHIFT_DEG)
+                } else {
+                    activeSettings.postureShiftTriggerDeg
+                }
+                val peakThreshold = if (landscapeCoarseActive) {
+                    maxOf(normalPeakThreshold, ActivityOrientationPolicy.LANDSCAPE_COARSE_PEAK_DEG)
+                } else {
+                    normalPeakThreshold
+                }
                 // Tier 1 (POWER_SAVER) saves 50%+ daytime camera bursts with ZERO added latency on real
                 // rotations: upright pitch shifts where gravity already agrees with the verified screen
                 // orientation (and never crossed a bucket, flat desk, or bed/overhead posture) cannot
                 // require a rotation change — skip opening the camera and gently follow the anchor.
-                val redundantUprightSameBucket = activeSettings.sensitivityProfile.skipSameGravityUprightProbes &&
+                val redundantUprightSameBucket = !landscapeCoarseActive &&
+                    activeSettings.sensitivityProfile.skipSameGravityUprightProbes &&
                     !event.gravityBucketChanged &&
                     !event.isFaceUpFlat &&
                     !event.isFaceDownFlat &&
@@ -1385,7 +1474,7 @@ class RotationStateMachine(
                     event.proposedGravity != null &&
                     event.proposedGravity == curOrient
                 val shouldTrigger = !redundantUprightSameBucket && (
-                    event.delta3DDeg >= activeSettings.postureShiftTriggerDeg ||
+                    event.delta3DDeg >= shiftThreshold ||
                         event.peakExcursionDeg >= peakThreshold ||
                         bucketActionable
                     )
@@ -1455,6 +1544,7 @@ class RotationStateMachine(
         debounceJob = null
         pendingGravityCandidate = null
         onAnchorAcknowledged?.invoke()
+        val allowConfirm = !isLandscapeCoarseMotionActive
         launchProbe(
             reason = TriggerReason.POSTURE_SETTLED,
             proposedGravity = event.proposedGravity,
@@ -1464,7 +1554,7 @@ class RotationStateMachine(
                 delta3DDeg = event.delta3DDeg,
                 pitchDeltaDeg = event.pitchDeltaDeg,
                 isBedPosture = event.isBedPosture,
-                allowConfirmation = true,
+                allowConfirmation = allowConfirm,
                 attempt = 0,
                 isConfirmation = false,
                 isFaceUpFlat = event.isFaceUpFlat

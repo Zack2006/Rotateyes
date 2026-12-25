@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.8-beta/Rotateyes-v0.8.8-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.9-beta/Rotateyes-v0.8.9-beta-release.apk">Direct APK</a> ·
     <a href="#download">Download</a> ·
     <a href="#features">Features</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
@@ -34,7 +34,7 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Force any app to rotate on your terms (Dynamic & Fixed)**: Unconfigured apps stay on the zero-overlay native channel to respect their own UI; whenever you want to **force a portrait-locked or landscape-locked app (such as WeChat, video players, or games)** to strictly obey your chosen rule, configure it under **App Rules** using either **Dynamic** (`Follow Rotateyes` / `Follow Control Center` / `Follow Gravity Sensor`) or **Fixed 4-way** directions — Rotateyes overrides the app's orientation lock via a 1×1 transparent overlay (withdrawn instantly on Home/Recents) and works even with global Smart Rotation off.
 
 > [!NOTE]
-> **[Public beta v0.8.8-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.8-beta)** · [Changelog](CHANGELOG.md)
+> **[Public beta v0.8.9-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.9-beta)** · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
@@ -55,10 +55,10 @@ flowchart LR
 | :--- | :--- |
 | **Auditable Offline Privacy** | Explicitly removes `INTERNET` and `ACCESS_NETWORK_STATE`, with zero storage permissions and zero `QUERY_ALL_PACKAGES`. Frames stay strictly in memory and are zeroed right after inference; the diagnostics screen enables `FLAG_SECURE` automatically while showing a live annotated frame. |
 | **3-Model Anti-Inversion Vision** | Runs **ncnn ARMv8.2 FP16 YuNet (5-pt)** + **LiteRT BlazeFace (6-pt)** + **FaceMesh (478-pt)** across all 4 orientations (`0°/90°/180°/270°`) to prevent upside-down misdetections, with **Pass 2 adaptive low-light enhancement** and **Pass 3 half-face / partial-feature mirror recovery**. |
-| **All-Posture & Wake-Resilient Sensing** | Fuses `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR` quaternions, and hardware `TYPE_GYROSCOPE` (`4.5°/s` deadband) with **4 sensitivity tiers** (snappy Tier 3 default + a non-sluggish Tier 1 Power Saver with 12.5 Hz sensor cadence & zero-camera same-orientation upright skipping), **all-posture "Pitch-Nudge" instant recalibration (on by default, toggleable)**, **flat-desk & supine horizontal rotation**, 5-path wake recovery, a screen-on-only 5 s sensor watchdog, and strict clock-domain isolation. |
+| **All-Posture & Wake-Resilient Sensing** | Fuses `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR` quaternions, and hardware `TYPE_GYROSCOPE` (`4.5°/s` deadband) with **4 sensitivity tiers** (snappy Tier 3 default + a non-sluggish Tier 1 Power Saver with 12.5 Hz sensor cadence & zero-camera same-orientation upright skipping), **automatic landscape-only coarse mode** (ignores 20°–60° grip jitters in manifest landscape-locked games on outer/slab phones while keeping 180° flips & pitch-nudge instant), **all-posture "Pitch-Nudge" instant recalibration (on by default, toggleable)**, **flat-desk & supine horizontal rotation**, 5-path wake recovery, a screen-on-only 5 s sensor watchdog, and strict clock-domain isolation. |
 | **Coherent System & Video Fullscreen** | Defaults to the zero-overlay native `USER_ROTATION` channel so cover-screen launchers never overlap and recents animations stay seamless. Automatically enables native auto-rotate when face and gravity agree (smooth fullscreen in Bilibili/YouTube & landscape photos in WeChat/QQ), while pre-locking early at `≥ 26°` tilt or flat placement to prevent side-lying flicker. |
 | **Native Foldable Adaptation** | Zero-permission form-factor detection (phone / foldable / tablet — foldable controls stay hidden on bar phones); dynamic multi-front-camera discovery, 3-layer fold recalibration (`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`), and aspect-ratio-aware `NavigationRail` / `NavigationBar`. |
-| **Force-Enforced Per-App Rules** | Choose **Unconfigured**, **Dynamic**, or **Fixed**. Only unconfigured apps follow the global coherent channel; every configured **Dynamic** (`Follow Control Center`, `Follow Rotateyes`, `Follow Gravity Sensor`) and **Fixed** rule uses a 1×1 transparent overlay to strictly override app orientation locks (instantly withdrawn on Home, Recents, or screen off). Foldables support independent cover and inner screen rules. |
+| **Force-Enforced Per-App Rules** | Choose **Unconfigured**, **Dynamic**, or **Fixed**. Only unconfigured apps follow the global coherent channel; every configured **Dynamic** (`Follow Control Center`, `Follow Rotateyes`, `Follow Gravity Sensor`) and **Fixed** rule uses a 1×1 transparent overlay to strictly override app orientation locks (instantly withdrawn on Home, Recents, or screen off; non-Rotateyes rules also fully suspend posture sensors & face probes while foregrounded). Foldables support independent cover and inner screen rules. |
 | **System Integration & Auto-Recovery** | Passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, off-by-default persistent status notification (strictly hidden when disabled), hide-from-recents toggle, OEM auto-start shortcuts, and a live sensor + 4-way model diagnostics console. |
 
 > [!TIP]
@@ -120,8 +120,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.8.8-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.8-beta/Rotateyes-v0.8.8-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.8.8-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.8-beta/Rotateyes-v0.8.8-beta-release.apk.sha256) | Verify APK integrity |
+| **Direct APK Download** | [Rotateyes-v0.8.9-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.9-beta/Rotateyes-v0.8.9-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.9-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.9-beta/Rotateyes-v0.8.9-beta-release.apk.sha256) | Verify APK integrity |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
 > **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.

@@ -9,9 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.provider.Settings
+import android.util.LruCache
 import android.view.accessibility.AccessibilityEvent
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.ForegroundWindowTracker
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.WindowSignal
@@ -33,6 +36,10 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     @Volatile
     private var homePackages: Set<String> = emptySet()
 
+    private val activityOrientationCache = LruCache<String, Int>(ACTIVITY_ORIENTATION_CACHE_SIZE)
+    private var activeNormalAppPkg: String = ""
+    private var activeActivityManifestLandscapeOnly: Boolean = false
+
     private var tracker: ForegroundWindowTracker? = null
     private var connectionJob: Job? = null
     private var delayedContent: Job? = null
@@ -45,6 +52,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         liveServiceRef = java.lang.ref.WeakReference(this)
         ensureServiceInfoConfigured()
         refreshHomePackages()
+        activityOrientationCache.evictAll()
+        activeNormalAppPkg = ""
+        activeActivityManifestLandscapeOnly = false
         tracker = ForegroundWindowTracker(
             ownPackage = packageName,
             mainActivityClass = MainActivity::class.java.name,
@@ -156,25 +166,89 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
                 event?.contentDescription?.let { append(it).append(' ') }
                 event?.text?.forEach { append(it).append(' ') }
             }
-        } ?: return
+        }
+        if (category == null) {
+            // Same-package Activity transition in an unconfigured app (e.g. portrait SplashActivity ->
+            // landscape MainGameActivity): refresh manifest landscape-only status without re-triggering rules.
+            if (signal == WindowSignal.STATE && pkg == activeNormalAppPkg &&
+                activeNormalAppPkg.isNotEmpty() && pkg != packageName
+            ) {
+                val rawOrient = resolveActivityScreenOrientation(pkg, cls)
+                if (rawOrient != ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS) {
+                    val nextLandscapeOnly = ActivityOrientationPolicy.isManifestLandscapeOnly(rawOrient)
+                    if (nextLandscapeOnly != activeActivityManifestLandscapeOnly) {
+                        activeActivityManifestLandscapeOnly = nextLandscapeOnly
+                        val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
+                        val landSuffix = if (nextLandscapeOnly) "（纯横屏）" else ""
+                        _lastWindowDiagnostic.value = "$pkg/$shortCls → 普通应用$landSuffix"
+                        app.container.onForegroundActivityOrientationChanged(pkg, nextLandscapeOnly)
+                    }
+                }
+            }
+            return
+        }
+
+        if (category != WindowCategory.NORMAL_APP) {
+            activeNormalAppPkg = ""
+            activeActivityManifestLandscapeOnly = false
+        } else {
+            if (pkg != activeNormalAppPkg) {
+                activeNormalAppPkg = pkg
+                activeActivityManifestLandscapeOnly = false
+            }
+            if (signal == WindowSignal.STATE && pkg != packageName) {
+                val rawOrient = resolveActivityScreenOrientation(pkg, cls)
+                if (rawOrient != ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS) {
+                    activeActivityManifestLandscapeOnly = ActivityOrientationPolicy.isManifestLandscapeOnly(rawOrient)
+                }
+            }
+        }
 
         hasAcceptedTransition = true
         val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
         val catLabel = when (category) {
             WindowCategory.HOME_DESKTOP -> "系统桌面"
             WindowCategory.RECENTS_OVERVIEW -> "系统多任务"
-            WindowCategory.NORMAL_APP -> "普通应用"
+            WindowCategory.NORMAL_APP -> if (activeActivityManifestLandscapeOnly) "普通应用（纯横屏）" else "普通应用"
             WindowCategory.IGNORE -> "忽略"
         }
         _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
 
         // Publish the target package before recovery can start any face probes.
         app.container.onForegroundAppChanged(
-            packageName = pkg, windowCategory = category, confirmed = signal != WindowSignal.CONTENT
+            packageName = pkg,
+            windowCategory = category,
+            confirmed = signal != WindowSignal.CONTENT,
+            manifestLandscapeOnly = activeActivityManifestLandscapeOnly
         )
         if (app.container.needsAutoRecoveryFastCheck()) {
             app.container.attemptAutoRecovery(reason = "accessibility_window")
         }
+    }
+
+    private fun resolveActivityScreenOrientation(pkg: String, cls: CharSequence?): Int {
+        val clsName = cls?.toString()?.trim().orEmpty()
+        if (clsName.isEmpty() ||
+            clsName.startsWith("android.") ||
+            clsName.startsWith("androidx.") ||
+            clsName.startsWith("com.android.internal.")
+        ) {
+            return ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS
+        }
+        val cacheKey = "$pkg/$clsName"
+        activityOrientationCache.get(cacheKey)?.let { return it }
+        val resolved = runCatching {
+            val component = ComponentName.createRelative(pkg, clsName)
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getActivityInfo(component, 0)
+            }
+            info.screenOrientation
+        }.getOrDefault(ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS)
+        activityOrientationCache.put(cacheKey, resolved)
+        return resolved
     }
 
     override fun onInterrupt() = Unit
@@ -195,13 +269,20 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         delayedContent?.cancel()
         delayedContent = null
         tracker = null
+        activeNormalAppPkg = ""
+        activeActivityManifestLandscapeOnly = false
+        activityOrientationCache.evictAll()
         // onDestroy may follow onUnbind, or arrive after a replacement has connected.
         if (liveServiceRef?.get() !== this) return
         liveServiceRef = null
         _isRunning.value = false
         _lastWindowDiagnostic.value = "未运行"
         val app = application as? RotateyesApplication ?: return
-        app.container.onForegroundAppChanged(packageName = "", windowCategory = WindowCategory.NORMAL_APP)
+        app.container.onForegroundAppChanged(
+            packageName = "",
+            windowCategory = WindowCategory.NORMAL_APP,
+            manifestLandscapeOnly = false
+        )
         if (!app.container.settings.value.serviceDesiredEnabled && app.container.settings.value.hasFaceRules) {
             app.container.stopUnusedFaceService()
         }
@@ -230,6 +311,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val ACTIVITY_ORIENTATION_CACHE_SIZE = 64
+
         @Volatile
         private var liveServiceRef: java.lang.ref.WeakReference<LauncherGuardAccessibilityService>? = null
 

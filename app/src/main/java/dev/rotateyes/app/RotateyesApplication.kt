@@ -994,13 +994,18 @@ class AppContainer(private val appContext: Context) {
      * Routes to [stateMachine] when AI face-rotation is active, or to the zero-camera standalone
      * custom-rule controller when the AI service is OFF.
      */
-    fun onForegroundAppChanged(packageName: String, windowCategory: WindowCategory, confirmed: Boolean = true) {
+    fun onForegroundAppChanged(
+        packageName: String,
+        windowCategory: WindowCategory,
+        confirmed: Boolean = true,
+        manifestLandscapeOnly: Boolean = false
+    ) {
         if (windowCategory == WindowCategory.IGNORE) return
         val previous = foreground
         val samePackage = packageName == previous.pkg
         val needsTrace = !samePackage || foreground.confirmed != confirmed
         if (!samePackage) endDiagnosticSession()
-        foreground = ForegroundWindow(packageName, windowCategory, confirmed)
+        foreground = ForegroundWindow(packageName, windowCategory, confirmed, manifestLandscapeOnly)
         if (!samePackage) {
             previousCheck = null
             lastStandaloneOrientation = null
@@ -1025,7 +1030,7 @@ class AppContainer(private val appContext: Context) {
         } else {
             if (panelChanged) onFoldProfileChanged(geometry, resumeStandalone = false)
             else ruleSession.enter(packageName, windowCategory, settings.value) { geometry ?: currentDisplayGeometry() }
-            stateMachine.onForegroundAppChanged(packageName, windowCategory)
+            stateMachine.onForegroundAppChanged(packageName, windowCategory, manifestLandscapeOnly)
         }
         if (needsTrace) recordCurrentRule()
         if (isServiceActive()) {
@@ -1034,6 +1039,14 @@ class AppContainer(private val appContext: Context) {
         } else {
             applyStandaloneRuleForCurrentApp(packageName, windowCategory, geometry, newWindowReassert = samePackage)
         }
+    }
+
+    fun onForegroundActivityOrientationChanged(packageName: String, manifestLandscapeOnly: Boolean) {
+        val current = foreground
+        if (current.pkg != packageName || current.category != WindowCategory.NORMAL_APP) return
+        if (current.manifestLandscapeOnly == manifestLandscapeOnly) return
+        foreground = current.copy(manifestLandscapeOnly = manifestLandscapeOnly)
+        stateMachine.onForegroundActivityOrientationChanged(packageName, manifestLandscapeOnly)
     }
 
     private fun recordCurrentRule() {

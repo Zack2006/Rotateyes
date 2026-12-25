@@ -24,7 +24,8 @@ internal enum class FaceServiceMode {
 internal data class ForegroundWindow(
     val pkg: String = "",
     val category: WindowCategory = WindowCategory.NORMAL_APP,
-    val confirmed: Boolean = true
+    val confirmed: Boolean = true,
+    val manifestLandscapeOnly: Boolean = false
 ) {
     fun allowsAutomaticCapture(settings: AppSettings, profile: DisplayFoldProfile): Boolean {
         if (pkg.isEmpty() || category != WindowCategory.NORMAL_APP) return settings.serviceDesiredEnabled

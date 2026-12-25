@@ -4064,4 +4064,267 @@ class RotationStateMachineTest {
         fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
         assertTrue("Leaving gravity rule to Home must withdraw overlay: $actions", "yield" in actions || "launcher" in actions)
     }
+
+    @Test
+    fun landscapeOnlyGameCoarseMode_ignoresGripJitterAndPortraitTilt_stillTriggers180FlipAndPitchNudge() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        var liveDisplay = ScreenOrientation.LANDSCAPE
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.REVERSE_LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 180
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    liveDisplay = orientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                outerRotationEngine = dev.rotateyes.core.model.OuterRotationEngine.SYSTEM_COHERENT,
+                postSettleRecheckEnabled = true,
+                cooldownMs = 500L,
+                settleConfirmDelayMs = 1500L
+            )
+        )
+        fsm.start(
+            initialOrientation = ScreenOrientation.PORTRAIT,
+            initialFoldProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            initialIsNaturalLandscape = false,
+            initialIsLargeScreen = false
+        )
+
+        // Enter manifest landscape-only game (e.g. Genshin Impact) with live display already LANDSCAPE
+        fsm.onForegroundAppChanged(
+            packageName = "com.miHoYo.Yuanshen",
+            windowCategory = WindowCategory.NORMAL_APP,
+            manifestLandscapeOnly = true
+        )
+        assertTrue("Expected landscape coarse mode active", fsm.isLandscapeCoarseMotionActive)
+
+        // 1. Small 45° grip jitter while gaming -> 0 probes!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 45f,
+                peakExcursionDeg = 55f,
+                pitchDeltaDeg = 15f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertTrue("Small gaming jitter must trigger 0 probes, got $reasons", reasons.isEmpty())
+
+        // 2. Tilting 60° toward PORTRAIT crosses gravity bucket -> game cannot go portrait, so 0 probes!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 60f,
+                peakExcursionDeg = 68f,
+                pitchDeltaDeg = 25f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertTrue("Tilting toward portrait in a landscape-only game must trigger 0 probes, got $reasons", reasons.isEmpty())
+
+        // 3. Full 180° flip (LANDSCAPE -> REVERSE_LANDSCAPE) triggers immediately with NO redundant confirm recheck!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                delta3DDeg = 165f,
+                peakExcursionDeg = 170f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(5000L)
+        runCurrent()
+        assertEquals(
+            "180° flip must trigger exactly 1 POSTURE_SETTLED probe with no redundant confirmation probe",
+            listOf(TriggerReason.POSTURE_SETTLED),
+            reasons
+        )
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, liveDisplay)
+
+        // 4. "把手机顶一下" Pitch-Nudge still triggers immediately anytime during gameplay!
+        fsm.onMotionEvent(
+            MotionEvent.PitchNudge(
+                proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                detection = dev.rotateyes.core.motion.PitchNudgeDetection(
+                    axis = dev.rotateyes.core.motion.PitchNudgeAxis.Y_POS,
+                    pitchAngleDeg = 16f,
+                    peakSpeedDegPerSec = 140f,
+                    offAxisDeg = 2f,
+                    axisPurity = 0.92f
+                ),
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.PITCH_NUDGE), reasons)
+    }
+
+    @Test
+    fun landscapeOnlyCoarseMode_exitsImmediatelyOnSafetyGuardChangesAndSamePkgActivitySwitch() = runTest {
+        var probeCount = 0
+        var liveDisplay = ScreenOrientation.LANDSCAPE
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probeCount++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 100L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 90f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = ScreenOrientation.LANDSCAPE,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = Unit
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                outerRotationEngine = dev.rotateyes.core.model.OuterRotationEngine.SYSTEM_COHERENT,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(
+            initialOrientation = ScreenOrientation.LANDSCAPE,
+            initialFoldProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            initialIsNaturalLandscape = false,
+            initialIsLargeScreen = false
+        )
+
+        // Portrait SplashActivity enters first -> coarse mode OFF
+        fsm.onForegroundAppChanged("com.miHoYo.Yuanshen", WindowCategory.NORMAL_APP, manifestLandscapeOnly = false)
+        assertFalse(fsm.isLandscapeCoarseMotionActive)
+
+        // Same-package transition to landscape MainGameActivity -> coarse mode ON!
+        fsm.onForegroundActivityOrientationChanged("com.miHoYo.Yuanshen", manifestLandscapeOnly = true)
+        assertTrue(fsm.isLandscapeCoarseMotionActive)
+
+        // Guard 4: live display dynamically switches to PORTRAIT -> coarse mode OFF immediately!
+        liveDisplay = ScreenOrientation.PORTRAIT
+        assertFalse(fsm.isLandscapeCoarseMotionActive)
+        liveDisplay = ScreenOrientation.LANDSCAPE
+        assertTrue(fsm.isLandscapeCoarseMotionActive)
+
+        // Guard 1: OVERLAY_APP_ONLY disables coarse mode
+        fsm.updateSettings(
+            AppSettings(
+                outerRotationEngine = dev.rotateyes.core.model.OuterRotationEngine.OVERLAY_APP_ONLY,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        assertFalse(fsm.isLandscapeCoarseMotionActive)
+
+        // Guard 1: explicit per-app FOLLOW_ROTATEYES disables coarse mode
+        fsm.updateSettings(
+            AppSettings(
+                outerRotationEngine = dev.rotateyes.core.model.OuterRotationEngine.SYSTEM_COHERENT,
+                perAppRules = mapOf("com.miHoYo.Yuanshen" to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES)),
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        assertFalse(fsm.isLandscapeCoarseMotionActive)
+
+        // Restore DEFAULT rule + SYSTEM_COHERENT -> coarse mode ON again
+        fsm.updateSettings(
+            AppSettings(
+                outerRotationEngine = dev.rotateyes.core.model.OuterRotationEngine.SYSTEM_COHERENT,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        assertTrue(fsm.isLandscapeCoarseMotionActive)
+
+        // Guard 2: unfolding to INNER_UNFOLDED disables coarse mode
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.LANDSCAPE,
+            isNaturalLandscape = false,
+            isLargeScreen = true
+        )
+        assertFalse(fsm.isLandscapeCoarseMotionActive)
+
+        // Fold back to OUTER_OR_SLAB -> coarse mode ON, then leave game to WeChat -> normal 35° shift triggers!
+        fsm.onFoldProfileChanged(
+            newProfile = dev.rotateyes.core.model.DisplayFoldProfile.OUTER_OR_SLAB,
+            liveOrientation = ScreenOrientation.LANDSCAPE,
+            isNaturalLandscape = false,
+            isLargeScreen = false
+        )
+        advanceTimeBy(1500L)
+        runCurrent()
+        assertTrue(fsm.isLandscapeCoarseMotionActive)
+
+        val probesBeforeLeave = probeCount
+        fsm.onForegroundAppChanged("com.tencent.mm", WindowCategory.NORMAL_APP, manifestLandscapeOnly = false)
+        assertFalse(fsm.isLandscapeCoarseMotionActive)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 35f,
+                peakExcursionDeg = 35f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Normal sensitivity must restore immediately after leaving the game", probesBeforeLeave + 1, probeCount)
+    }
 }
