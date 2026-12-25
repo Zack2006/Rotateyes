@@ -612,8 +612,8 @@ private fun MainControlScreen(
                                     container.saveSetting { setSensitivityProfile(target) }
                                 }
                             },
-                            valueRange = 1f..5f,
-                            steps = 3,
+                            valueRange = 1f..4f,
+                            steps = 2,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Row(
@@ -639,6 +639,35 @@ private fun MainControlScreen(
                                         Text("${tier.level}档", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
+                            }
+                        }
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "快捷重识手势 · 顶一下校准",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "认错方向时，任意握姿将屏幕上方快速向人脸轻顶一下（俯仰轴点动），全档位含省电档均会立刻触发一次校准。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "当前 ${profile.level}档 判定：幅度 ≥${profile.nudgeMinAngleDeg.toInt()}° · 速度 ≥${profile.nudgeMinPeakSpeedDegPerSec.toInt()}°/s · 偏轴 ≤${profile.nudgeMaxOffAxisDeg.toInt()}°",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                             }
                         }
                     }

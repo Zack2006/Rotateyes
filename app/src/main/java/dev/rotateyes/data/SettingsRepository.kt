@@ -90,7 +90,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 outerRotationEngine = prefs.readEnum(Keys.OUTER_ROTATION_ENGINE_V5, defaults.outerRotationEngine),
                 outerLauncherPolicy = prefs.readEnum(Keys.OUTER_LAUNCHER_POLICY_V5, defaults.outerLauncherPolicy),
                 innerLauncherPolicy = prefs.readEnum(Keys.INNER_LAUNCHER_POLICY_V5, defaults.innerLauncherPolicy),
-                sensitivityProfile = prefs.readEnum(Keys.SENSITIVITY_PROFILE, defaults.sensitivityProfile),
+                sensitivityProfile = readSensitivityProfile(prefs),
                 cameraBusyPolicy = prefs.readEnum(Keys.CAMERA_BUSY_POLICY, defaults.cameraBusyPolicy),
                 fallbackPolicy = prefs.readEnum(Keys.FALLBACK_POLICY_V4, defaults.fallbackPolicy),
                 launcherRotationPolicy = prefs.readEnum(Keys.LAUNCHER_ROTATION_POLICY, defaults.launcherRotationPolicy),
@@ -112,6 +112,13 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
             )
             readFailure.value = false
             settings
+        }
+
+    private fun readSensitivityProfile(prefs: Preferences): SensitivityProfile =
+        when (val raw = prefs.read(Keys.SENSITIVITY_PROFILE)) {
+            null -> defaults.sensitivityProfile
+            "ULTRA_SAVER", "CONSERVATIVE" -> SensitivityProfile.POWER_SAVER
+            else -> SensitivityProfile.entries.firstOrNull { it.name == raw } ?: defaults.sensitivityProfile
         }
 
     suspend fun setOuterRotationEngine(engine: OuterRotationEngine) {

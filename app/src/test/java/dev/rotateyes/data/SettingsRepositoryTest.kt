@@ -70,6 +70,21 @@ class SettingsRepositoryTest {
     }
 
     @Test
+    fun legacyPowerSaverTiersMigrateToPowerSaverAndDefaultIsTier3Responsive() = runTest {
+        assertEquals(4, SensitivityProfile.entries.size)
+        assertEquals(SensitivityProfile.RESPONSIVE, AppSettings().sensitivityProfile)
+        assertEquals(3, SensitivityProfile.RESPONSIVE.level)
+        assertEquals(SensitivityProfile.RESPONSIVE, SensitivityProfile.fromLevel(99))
+
+        for (legacy in listOf("ULTRA_SAVER", "CONSERVATIVE")) {
+            val repo = SettingsRepository(
+                Store(preferencesOf(stringPreferencesKey("sensitivity_profile_v4") to legacy))
+            )
+            assertEquals(SensitivityProfile.POWER_SAVER, repo.settingsFlow.first().sensitivityProfile)
+        }
+    }
+
+    @Test
     fun scopeAndRuleChangeTogetherAndClearingPreservesOtherSettings() = runTest {
         val store = Store()
         val repository = SettingsRepository(store)

@@ -887,9 +887,9 @@ class RotationStateMachine(
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) {
             return
         }
-        // Moving events can arrive at 20 Hz. Check Camera2 on settlement and the service
-        // heartbeat, never continuously while another app is using the front camera.
-        if (event is MotionEvent.Settled || _state.value == ServiceState.PAUSED_SCREEN_OFF) {
+        // Moving events can arrive at 20 Hz. Check Camera2 on settlement, pitch-nudge, and the
+        // service heartbeat, never continuously while another app is using the front camera.
+        if (event is MotionEvent.Settled || event is MotionEvent.PitchNudge || _state.value == ServiceState.PAUSED_SCREEN_OFF) {
             checkHealthSelfHeal()
         }
         val currentState = _state.value
@@ -903,13 +903,51 @@ class RotationStateMachine(
             if (event is MotionEvent.Moving) {
                 motionGeneration++
                 isDeviceMoving = true
-            } else if (event is MotionEvent.Settled) {
+            } else {
                 isDeviceMoving = false
             }
             return
         }
 
         when (event) {
+            is MotionEvent.PitchNudge -> {
+                isDeviceMoving = false
+                val nudgeIsFlat = event.isFaceUpFlat || event.isFaceDownFlat
+                lastKnownIsFlat = nudgeIsFlat
+                if (nudgeIsFlat) {
+                    lastKnownGravity = null
+                } else if (event.proposedGravity != null) {
+                    lastKnownGravity = event.proposedGravity
+                }
+                if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
+                    return
+                }
+                followUpJob?.cancel()
+                followUpJob = null
+                debounceJob?.cancel()
+                debounceJob = null
+                pendingGravityCandidate = null
+                deferredSettledEvent = null
+                pendingFoldRecheck = false
+                pendingFoldGravity = null
+                onAnchorAcknowledged?.invoke()
+                launchProbe(
+                    reason = TriggerReason.PITCH_NUDGE,
+                    proposedGravity = event.proposedGravity,
+                    includeDebugImage = false,
+                    settleContext = SettleContext(
+                        proposedGravity = event.proposedGravity,
+                        delta3DDeg = event.detection.pitchAngleDeg,
+                        pitchDeltaDeg = event.detection.pitchAngleDeg,
+                        isBedPosture = event.isBedPosture,
+                        allowConfirmation = false,
+                        attempt = 0,
+                        isConfirmation = false,
+                        isFaceUpFlat = event.isFaceUpFlat
+                    )
+                )
+            }
+
             is MotionEvent.Moving -> {
                 motionGeneration++
                 isDeviceMoving = true
@@ -977,11 +1015,28 @@ class RotationStateMachine(
                     event.proposedGravity != curOrient
                 val peakThreshold = activeSettings.sensitivityProfile.peakExcursionTriggerDeg
                     .coerceAtLeast(activeSettings.postureShiftTriggerDeg + 6f)
-                val shouldTrigger = event.delta3DDeg >= activeSettings.postureShiftTriggerDeg ||
-                    event.peakExcursionDeg >= peakThreshold ||
-                    bucketActionable
+                // Tier 1 (POWER_SAVER) saves 50%+ daytime camera bursts with ZERO added latency on real
+                // rotations: upright pitch shifts where gravity already agrees with the verified screen
+                // orientation (and never crossed a bucket, flat desk, or bed/overhead posture) cannot
+                // require a rotation change — skip opening the camera and gently follow the anchor.
+                val redundantUprightSameBucket = activeSettings.sensitivityProfile.skipSameGravityUprightProbes &&
+                    !event.gravityBucketChanged &&
+                    !event.isFaceUpFlat &&
+                    !event.isFaceDownFlat &&
+                    !event.isBedPosture &&
+                    !_isYieldedToSystem.value &&
+                    event.proposedGravity != null &&
+                    event.proposedGravity == curOrient
+                val shouldTrigger = !redundantUprightSameBucket && (
+                    event.delta3DDeg >= activeSettings.postureShiftTriggerDeg ||
+                        event.peakExcursionDeg >= peakThreshold ||
+                        bucketActionable
+                    )
 
                 if (!shouldTrigger) {
+                    if (redundantUprightSameBucket) {
+                        onAnchorAcknowledged?.invoke()
+                    }
                     // Two zero-camera pass-through resume paths when the phone settles upright/tilted
                     // with gravity strictly matching the already face-verified orientation:
                     // 1) Brief tilt pre-locked AUTO=0 and returned to the same Face==Gravity posture;
@@ -1402,7 +1457,8 @@ class RotationStateMachine(
                             } else if (!hasAppliedControl && isFaceMatch) {
                                 val gravityDisagrees = effectiveGravity != null && effectiveGravity != decision.targetOrientation
                                 val forceAssertReason = reason == TriggerReason.SERVICE_STARTED ||
-                                    reason == TriggerReason.FOLD_STATE_CHANGED
+                                    reason == TriggerReason.FOLD_STATE_CHANGED ||
+                                    reason == TriggerReason.PITCH_NUDGE
                                 if (forceAssertReason ||
                                     effectiveIsFlat ||
                                     (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE)

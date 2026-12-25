@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
+package dev.rotateyes.core.motion
+
+import dev.rotateyes.core.model.ScreenOrientation
+import dev.rotateyes.core.model.SensitivityProfile
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+
+class PitchNudgeDetectorTest {
+
+    private fun configFor(profile: SensitivityProfile) = PitchNudgeConfig(
+        minPeakSpeedDegPerSec = profile.nudgeMinPeakSpeedDegPerSec,
+        minAngleDeg = profile.nudgeMinAngleDeg,
+        maxAngleDeg = profile.nudgeMaxAngleDeg,
+        minAxisPurity = profile.nudgeMinAxisPurity,
+        maxOffAxisDeg = profile.nudgeMaxOffAxisDeg,
+        maxRollZDeg = profile.nudgeMaxRollZDeg,
+        maxImpulseMs = profile.nudgeMaxImpulseMs,
+        cooldownMs = profile.nudgeCooldownMs
+    )
+
+    private fun feedImpulse(
+        detector: PitchNudgeDetector,
+        cfg: PitchNudgeConfig,
+        ugx: Float,
+        ugy: Float,
+        steps: List<Triple<Float, Float, Float>>,
+        stepMs: Long = 50L,
+        startMs: Long = 1_000L
+    ): PitchNudgeDetection? {
+        var t = startMs
+        for ((wx, wy, wz) in steps) {
+            val hit = detector.onSample(
+                timestampMs = t,
+                dtSec = stepMs / 1000f,
+                wxDegPerSec = wx,
+                wyDegPerSec = wy,
+                wzDegPerSec = wz,
+                ugx = ugx,
+                ugy = ugy,
+                cfg = cfg
+            )
+            if (hit != null) return hit
+            t += stepMs
+        }
+        return null
+    }
+
+    @Test
+    fun uprightPortrait_topTowardFacePlusX_flickAndReturnTriggersImmediately() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.RESPONSIVE)
+
+        // Upright Portrait: ugy = +1.0, nodding top (+Y) toward face (+Z) => +wx (CCW from right edge)
+        val hit = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = 0f,
+            ugy = 1f,
+            steps = listOf(
+                Triple(60f, 2f, 1f),    // t=1000: 3.0°
+                Triple(120f, 3f, 2f),   // t=1050: +6.0° = 9.0°
+                Triple(110f, 2f, 1f),   // t=1100: +5.5° = 14.5°
+                Triple(-90f, -2f, 0f),  // t=1150: wrist snaps back (enters WAITING_SETTLE)
+                Triple(-55f, -1f, 0f),  // t=1200: slowing down
+                Triple(5f, 0f, 0f)      // t=1250: calm -> FIRES crisp detection!
+            )
+        )
+        assertNotNull("Portrait +X nod must trigger PitchNudge", hit)
+        assertEquals(PitchNudgeAxis.X_POS, hit!!.axis)
+        assertTrue(hit.pitchAngleDeg >= 14f)
+        assertTrue(hit.axisPurity >= cfg.minAxisPurity)
+    }
+
+    @Test
+    fun uprightPortrait_loweringPhoneAwayMinusX_isRejected() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.ULTRA_RESPONSIVE)
+
+        // Upright Portrait (ugy = +1): tilting top AWAY from face is -wx -> MUST NOT trigger!
+        val hit = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = 0f,
+            ugy = 1f,
+            steps = listOf(
+                Triple(-80f, 0f, 0f),
+                Triple(-120f, 0f, 0f),
+                Triple(-100f, 0f, 0f),
+                Triple(0f, 0f, 0f),
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNull("Lowering upright portrait phone away from face must not trigger", hit)
+    }
+
+    @Test
+    fun leftLandscape90_topTowardFaceMinusY_triggersOnPowerSaverTier() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.POWER_SAVER)
+
+        // Left Landscape 90°: +X points up (ugx = +1), nodding +X toward +Z => -wy!
+        // Also test at 12.5 Hz (80ms) step interval matching Tier 1 low-power cadence.
+        val hit = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = 1f,
+            ugy = 0f,
+            stepMs = 80L,
+            steps = listOf(
+                Triple(2f, -75f, 1f),   // 6.0°
+                Triple(3f, -125f, 2f),  // +10.0° = 16.0°
+                Triple(0f, -10f, 0f),   // calm stop at apex -> fires immediately!
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNotNull("Left landscape -Y nod must trigger even on Tier 1 POWER_SAVER at 12.5Hz", hit)
+        assertEquals(PitchNudgeAxis.Y_NEG, hit!!.axis)
+    }
+
+    @Test
+    fun rightLandscape270_topTowardFacePlusY_triggersAndAwayMinusYRejected() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.BALANCED)
+
+        // Right Landscape 270°: -X points up (ugx = -1), nodding -X toward +Z => +wy
+        val away = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = -1f,
+            ugy = 0f,
+            steps = listOf(
+                Triple(0f, -110f, 0f),
+                Triple(0f, -130f, 0f),
+                Triple(0f, -100f, 0f),
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNull("Tilting 270° right-landscape phone away (-wy) must be rejected", away)
+
+        val toward = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = -1f,
+            ugy = 0f,
+            startMs = 3_000L,
+            steps = listOf(
+                Triple(2f, 95f, 1f),
+                Triple(2f, 120f, 1f),
+                Triple(1f, 80f, 1f),
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNotNull("270° right-landscape +Y nod must trigger", toward)
+        assertEquals(PitchNudgeAxis.Y_POS, toward!!.axis)
+    }
+
+    @Test
+    fun sideLyingInBed_bothSignsOnHorizontalAxisWorkEvenWhenScreenWrong() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.RESPONSIVE)
+
+        // Lying on side holding phone in Portrait: gravity along +X (ugx = 1, ugy = 0).
+        // Head could be toward +Y (+wx) or -Y (-wx) -> BOTH X signs allowed!
+        val hitNegX = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = 1f,
+            ugy = 0f,
+            steps = listOf(
+                Triple(-85f, 2f, 1f),
+                Triple(-115f, 2f, 1f),
+                Triple(-70f, 1f, 1f),
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNotNull("Side-lying -X nod must work when Y axis is horizontal", hitNegX)
+        assertEquals(PitchNudgeAxis.X_NEG, hitNegX!!.axis)
+    }
+
+    @Test
+    fun normal90DegScreenSpinAroundZ_andOffAxisShake_areRejected() {
+        val detector = PitchNudgeDetector()
+        val cfg = configFor(SensitivityProfile.ULTRA_RESPONSIVE)
+
+        // 90° portrait <-> landscape spin is dominated by Z-axis angular velocity (wz)
+        val zSpin = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = 0f,
+            ugy = 1f,
+            steps = listOf(
+                Triple(35f, 10f, 140f),
+                Triple(45f, 15f, 180f),
+                Triple(30f, 10f, 120f),
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNull("Normal Z-axis screen rotation must never trigger PitchNudge", zSpin)
+
+        // Diagonal/messy off-axis wrist shake (large wy + wz alongside wx)
+        val shake = feedImpulse(
+            detector = detector,
+            cfg = cfg,
+            ugx = 0f,
+            ugy = 1f,
+            startMs = 3_000L,
+            steps = listOf(
+                Triple(100f, 65f, 55f),
+                Triple(110f, 70f, 60f),
+                Triple(80f, 50f, 45f),
+                Triple(0f, 0f, 0f)
+            )
+        )
+        assertNull("Off-axis wobble/shake must be rejected by purity & off-axis caps", shake)
+    }
+
+    @Test
+    fun gentleNod_triggersOnTier3Responsive_butRejectedByStricterTier1PowerSaver() {
+        // Gentle nod: ~11° total, peak 75°/s, small off-axis
+        val gentleSteps = listOf(
+            Triple(55f, 5f, 4f),    // 2.75°
+            Triple(75f, 6f, 5f),    // +3.75° = 6.5°
+            Triple(70f, 5f, 4f),    // +3.5° = 10.0°
+            Triple(30f, 2f, 2f),    // +1.5° = 11.5°
+            Triple(5f, 0f, 0f)      // calm
+        )
+        val hitTier1 = feedImpulse(
+            detector = PitchNudgeDetector(),
+            cfg = configFor(SensitivityProfile.POWER_SAVER),
+            ugx = 0f,
+            ugy = 1f,
+            steps = gentleSteps
+        )
+        val hitTier3 = feedImpulse(
+            detector = PitchNudgeDetector(),
+            cfg = configFor(SensitivityProfile.RESPONSIVE),
+            ugx = 0f,
+            ugy = 1f,
+            steps = gentleSteps
+        )
+        assertNull("Tier 1 POWER_SAVER requires a crisper deliberate nod to avoid false wakes", hitTier1)
+        assertNotNull("Tier 3 RESPONSIVE (default) should trigger smoothly on a gentle nod", hitTier3)
+    }
+
+    @Test
+    fun trackerEmitsPitchNudgeImmediatelyWithoutDuplicateSettledEvent() {
+        val cfg = SettlementConfig(
+            stillnessWindowMs = 320L,
+            pitchNudge = configFor(SensitivityProfile.POWER_SAVER)
+        )
+        val tracker = MotionSettlementTracker { cfg }
+        val degToRad = (PI / 180.0).toFloat()
+
+        // Establish upright portrait anchor
+        tracker.onSample(
+            PoseSample(timestampMs = 0L, gx = 0f, gy = 9.81f, gz = 0f, hasGyroscope = true),
+            ScreenOrientation.PORTRAIT, false, 55f
+        )
+
+        val events = mutableListOf<MotionEvent>()
+        val gyroSeq = listOf(
+            0f, 80f, 130f, 110f, 10f, 0f, 0f, 0f, 0f, 0f, 0f
+        )
+        var t = 80L
+        for (wxDeg in gyroSeq) {
+            tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 0f,
+                    gy = 9.81f,
+                    gz = 0f,
+                    gyroXRadPerSec = wxDeg * degToRad,
+                    gyroYRadPerSec = 0f,
+                    gyroZRadPerSec = 0f,
+                    hasGyroscope = true
+                ),
+                ScreenOrientation.PORTRAIT, false, 55f
+            )?.let { events += it }
+            t += 80L
+        }
+
+        val nudges = events.filterIsInstance<MotionEvent.PitchNudge>()
+        val settled = events.filterIsInstance<MotionEvent.Settled>()
+        assertEquals("Should fire exactly one immediate PitchNudge", 1, nudges.size)
+        assertEquals("Must not emit a duplicate Settled event right after PitchNudge", 0, settled.size)
+    }
+}

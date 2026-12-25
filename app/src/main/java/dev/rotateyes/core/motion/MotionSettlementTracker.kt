@@ -59,6 +59,18 @@ sealed class MotionEvent {
         val isFaceDownFlat: Boolean,
         val isBedPosture: Boolean
     ) : MotionEvent()
+
+    /**
+     * Deliberate "把手机顶一下" pitch-axis wrist nod toward the user's face.
+     * Triggers immediate recalibration across all sensitivity tiers (including Power Saver).
+     */
+    data class PitchNudge(
+        val proposedGravity: ScreenOrientation?,
+        val detection: PitchNudgeDetection,
+        val isFaceUpFlat: Boolean,
+        val isFaceDownFlat: Boolean,
+        val isBedPosture: Boolean
+    ) : MotionEvent()
 }
 
 data class SettlementConfig(
@@ -73,7 +85,8 @@ data class SettlementConfig(
     val peakExcursionTriggerDeg: Float = 34f,
     val faceUpFlatZRatio: Float = 0.88f,
     val faceDownFlatZRatio: Float = -0.88f,
-    val bedPostureZRatio: Float = -0.35f
+    val bedPostureZRatio: Float = -0.35f,
+    val pitchNudge: PitchNudgeConfig = PitchNudgeConfig()
 )
 
 /**
@@ -121,6 +134,8 @@ class MotionSettlementTracker(
     private var peakExcursionDeg: Float = 0f
     private var settledEmittedForCurrentRest: Boolean = false
 
+    private val pitchNudgeDetector = PitchNudgeDetector()
+
     // Remember the latest settled pose so acknowledgeAnchor() locks onto the exact pose that was probed
     private var latestSmoothedPose: SmoothedPose? = null
     private var latestGravityBucket: ScreenOrientation? = null
@@ -154,6 +169,7 @@ class MotionSettlementTracker(
         motionEpisodeStartMs = 0L
         peakExcursionDeg = 0f
         settledEmittedForCurrentRest = false
+        pitchNudgeDetector.reset()
         latestSmoothedPose = null
         latestGravityBucket = null
         lastObservedDelta3DDeg = 0f
@@ -258,14 +274,53 @@ class MotionSettlementTracker(
 
         val dtSec = (dtMs.coerceAtLeast(1L)) / 1000f
 
-        // Direct hardware gyroscope horizontal-plane yaw integration around Earth's vertical axis:
-        // omega · g_hat captures flat-desk & face-down overhead spins immediately with zero fusion
-        // lag and zero stationary drift thanks to the 4.5°/s deadband.
+        // Direct hardware gyroscope:
+        // 1) Deliberate "把手机顶一下" pitch-axis nod detection (fires immediately across ALL tiers)
+        // 2) Horizontal-plane yaw integration around Earth's vertical axis (flat-desk & overhead spins)
         var gyroSpeedDegPerSec = 0f
         if (sample.hasGyroscope && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
             val wx = sample.gyroXRadPerSec
             val wy = sample.gyroYRadPerSec
             val wz = sample.gyroZRadPerSec
+            val wxDeg = (wx * RAD_TO_DEG).toFloat()
+            val wyDeg = (wy * RAD_TO_DEG).toFloat()
+            val wzDeg = (wz * RAD_TO_DEG).toFloat()
+            val nudge = pitchNudgeDetector.onSample(
+                timestampMs = sample.timestampMs,
+                dtSec = dtSec,
+                wxDegPerSec = wxDeg,
+                wyDegPerSec = wyDeg,
+                wzDegPerSec = wzDeg,
+                ugx = next.ugx,
+                ugy = next.ugy,
+                cfg = cfg.pitchNudge
+            )
+            if (nudge != null) {
+                val isFaceUpFlat = next.ugz >= cfg.faceUpFlatZRatio
+                val isFaceDownFlat = next.ugz <= cfg.faceDownFlatZRatio
+                val isBedPosture = next.ugz <= cfg.bedPostureZRatio
+                inMotionEpisode = false
+                motionEpisodeStartMs = 0L
+                settledEmittedForCurrentRest = true
+                anchorPose = next
+                anchorGravityBucket = currentBucket
+                quietStartMs = sample.timestampMs
+                quietStartPose = next
+                quietMaxSpeedDegPerSec = 0f
+                peakExcursionDeg = 0f
+                integratedYawDeg = 0f
+                quietIntegratedYawDeg = 0f
+                lastObservedDelta3DDeg = 0f
+                lastObservedYawDeg = 0f
+                return MotionEvent.PitchNudge(
+                    proposedGravity = currentBucket,
+                    detection = nudge,
+                    isFaceUpFlat = isFaceUpFlat,
+                    isFaceDownFlat = isFaceDownFlat,
+                    isBedPosture = isBedPosture
+                )
+            }
+
             val gyroMagDeg = (sqrt(wx * wx + wy * wy + wz * wz) * RAD_TO_DEG).toFloat()
             if (gyroMagDeg.isFinite() && gyroMagDeg >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
                 gyroSpeedDegPerSec = gyroMagDeg

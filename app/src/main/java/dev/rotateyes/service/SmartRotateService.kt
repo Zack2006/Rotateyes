@@ -219,6 +219,9 @@ class SmartRotateService : Service() {
             settlementConfigProvider = {
                 SETTLEMENT_CONFIGS.getValue(container.settings.value.sensitivityProfile)
             },
+            lowPowerCadenceProvider = {
+                container.settings.value.sensitivityProfile.lowPowerSensorCadence
+            },
             onLiveGravitySample = { tiltDeg, isFlat, proposedGravity ->
                 container.stateMachine.onLiveGravitySample(
                     tiltFromCurrentDeg = tiltDeg,
@@ -334,6 +337,15 @@ class SmartRotateService : Service() {
                     }
                 }
             }
+        }
+
+        serviceScope.launch {
+            container.settings
+                .map { it.sensitivityProfile.lowPowerSensorCadence }
+                .distinctUntilChanged()
+                .collect { lowPower ->
+                    gravityMonitor?.syncSensorCadence(lowPower)
+                }
         }
     }
 
@@ -598,7 +610,17 @@ class SmartRotateService : Service() {
                 quietDriftThresholdDeg = profile.quietDriftThresholdDeg,
                 maxMotionHoldMs = profile.maxMotionHoldMs,
                 settleTrigger3DDeg = profile.postureShiftTriggerDeg,
-                peakExcursionTriggerDeg = profile.peakExcursionTriggerDeg
+                peakExcursionTriggerDeg = profile.peakExcursionTriggerDeg,
+                pitchNudge = dev.rotateyes.core.motion.PitchNudgeConfig(
+                    minPeakSpeedDegPerSec = profile.nudgeMinPeakSpeedDegPerSec,
+                    minAngleDeg = profile.nudgeMinAngleDeg,
+                    maxAngleDeg = profile.nudgeMaxAngleDeg,
+                    minAxisPurity = profile.nudgeMinAxisPurity,
+                    maxOffAxisDeg = profile.nudgeMaxOffAxisDeg,
+                    maxRollZDeg = profile.nudgeMaxRollZDeg,
+                    maxImpulseMs = profile.nudgeMaxImpulseMs,
+                    cooldownMs = profile.nudgeCooldownMs
+                )
             )
         }
 

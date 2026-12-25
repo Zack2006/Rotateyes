@@ -34,6 +34,7 @@ class GravityMonitor(
     private val allowReversePortraitProvider: () -> Boolean,
     private val switchThresholdProvider: () -> Float,
     private val settlementConfigProvider: () -> SettlementConfig = { SettlementConfig() },
+    private val lowPowerCadenceProvider: () -> Boolean = { false },
     private val onLiveGravitySample: (tiltFromCurrentDeg: Float, isFlat: Boolean, proposedGravity: ScreenOrientation?) -> Unit = { _, _, _ -> },
     private val onMotionEvent: (MotionEvent) -> Unit
 ) : SensorEventListener {
@@ -50,6 +51,9 @@ class GravityMonitor(
     @Volatile
     var isRegistered: Boolean = false
         private set
+
+    @Volatile
+    private var activeLowPowerCadence: Boolean = false
 
     @Volatile
     var lastSensorEventAtMs: Long = 0L
@@ -99,6 +103,12 @@ class GravityMonitor(
 
     fun start() {
         if (isRegistered) return
+        val lowPower = lowPowerCadenceProvider()
+        activeLowPowerCadence = lowPower
+        val gravityPeriodUs = if (lowPower) LOW_POWER_GRAVITY_SAMPLE_PERIOD_US else GRAVITY_SAMPLE_PERIOD_US
+        val rotationPeriodUs = if (lowPower) LOW_POWER_ROTATION_SAMPLE_PERIOD_US else ROTATION_SAMPLE_PERIOD_US
+        val gyroPeriodUs = if (lowPower) LOW_POWER_GYRO_SAMPLE_PERIOD_US else GYRO_SAMPLE_PERIOD_US
+
         hasFilterInit = false
         hasQuat = false
         hasGyro = false
@@ -117,12 +127,12 @@ class GravityMonitor(
         tracker.reset()
 
         // Gravity is required. A working gyroscope alone cannot drive the tracker.
-        usingRawAccel = !register(gravitySensor, GRAVITY_SAMPLE_PERIOD_US)
-        if (usingRawAccel && !register(accelSensor, GRAVITY_SAMPLE_PERIOD_US)) return
+        usingRawAccel = !register(gravitySensor, gravityPeriodUs)
+        if (usingRawAccel && !register(accelSensor, gravityPeriodUs)) return
         isRegistered = true
-        hasRotationSensorRegistered = register(gameRotationSensor, ROTATION_SAMPLE_PERIOD_US) ||
-            register(rotationSensor, ROTATION_SAMPLE_PERIOD_US)
-        register(gyroSensor, GYRO_SAMPLE_PERIOD_US)
+        hasRotationSensorRegistered = register(gameRotationSensor, rotationPeriodUs) ||
+            register(rotationSensor, rotationPeriodUs)
+        register(gyroSensor, gyroPeriodUs)
     }
 
     private fun register(sensor: Sensor?, periodUs: Int): Boolean =
@@ -160,6 +170,16 @@ class GravityMonitor(
     }
 
     /**
+     * Re-registers sensors seamlessly when the user switches between Tier 1 POWER_SAVER (10 Hz)
+     * and standard tiers (20 Hz) while monitoring is active.
+     */
+    fun syncSensorCadence(lowPower: Boolean) {
+        if (isRegistered && activeLowPowerCadence != lowPower) {
+            forceRestart()
+        }
+    }
+
+    /**
      * Locks the tracker's reference 3D anchor onto the current posture once a probe begins,
      * preventing repeated probes while resting still (even when gravity disagrees with screen).
      */
@@ -170,10 +190,11 @@ class GravityMonitor(
     fun diagnosticSummary(): String {
         if (!isRegistered) return "传感器已暂停（息屏休眠）"
         val liveTag = if (isSensorStreamStale()) "⚠无回调" else "活跃"
+        val rateTag = if (activeLowPowerCadence) "12Hz省电" else "20Hz"
         val qTag = if (hasQuat) "四元数✓" else "四元数✗"
         val gTag = if (hasGyro) "陀螺仪✓" else "陀螺仪✗"
         val flatTag = if (tracker.lastObservedIsFlat) "平放" else "立持"
-        return "$liveTag · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(tracker.lastObservedYawDeg)}°"
+        return "$liveTag($rateTag) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(tracker.lastObservedYawDeg)}°"
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -288,8 +309,9 @@ class GravityMonitor(
             return
         }
 
-        // Use the 20 Hz gravity stream as the clock, allowing for normal scheduling jitter.
-        if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < MIN_FEED_INTERVAL_MS) {
+        // Use the gravity stream as the clock (20 Hz normal / 10 Hz power-saver), allowing for scheduling jitter.
+        val minFeedIntervalMs = if (activeLowPowerCadence) LOW_POWER_MIN_FEED_INTERVAL_MS else MIN_FEED_INTERVAL_MS
+        if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < minFeedIntervalMs) {
             return
         }
         lastFeedMs = sampleMs
@@ -322,8 +344,12 @@ class GravityMonitor(
         private const val GRAVITY_SAMPLE_PERIOD_US = 50_000 // 20 Hz for instant tilt pre-lock
         private const val GYRO_SAMPLE_PERIOD_US = 50_000 // 20 Hz for crisp flat-desk yaw integration
         private const val ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz for 3D quaternion stillness
+        private const val LOW_POWER_GRAVITY_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver cadence (crisp pitch-nudge + ~38% fewer wakeups)
+        private const val LOW_POWER_GYRO_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver gyro cadence
+        private const val LOW_POWER_ROTATION_SAMPLE_PERIOD_US = 150_000 // ~6.7 Hz power-saver quaternion cadence
         private const val MIN_FEED_INTERVAL_MS = 45L
-        private const val GYRO_MAX_AGE_MS = 400L
+        private const val LOW_POWER_MIN_FEED_INTERVAL_MS = 70L
+        private const val GYRO_MAX_AGE_MS = 500L
         private const val QUAT_MAX_AGE_MS = 1_200L
         private const val QUAT_WARMUP_MS = 300L
         private const val SENSOR_STALE_MS = 4_500L

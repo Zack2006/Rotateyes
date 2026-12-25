@@ -1081,7 +1081,7 @@ class RotationStateMachineTest {
         )
         fsm.updateSettings(
             AppSettings(
-                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.ULTRA_SAVER,
+                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER,
                 postSettleRecheckEnabled = true
             )
         )
@@ -1102,9 +1102,209 @@ class RotationStateMachineTest {
         advanceTimeBy(15000L)
         runCurrent()
 
-        // Tier 1 ULTRA_SAVER must open camera strictly ONCE (no confirm recheck, no retries)
+        // Tier 1 POWER_SAVER must open camera strictly ONCE (no confirm recheck, no retries)
         assertEquals(listOf(TriggerReason.POSTURE_SETTLED), reasons)
         assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+    }
+
+    @Test
+    fun tier1PowerSaver_skipsRedundantUprightPitchShifts_butTriggersRealRotationsAndFlatSpins() = runTest {
+        var probes = 0
+        var anchorAcks = 0
+        var faceOut = ScreenOrientation.PORTRAIT
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probes++
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 60L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 120f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = faceOut,
+                        detection = sampleFace(),
+                        residualRollDeg = 3f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.onAnchorAcknowledged = { anchorAcks++ }
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. Upright vertical pitch shift (still Portrait, gravity already matches Portrait) -> 0 camera wakes!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 42f,
+                peakExcursionDeg = 42f,
+                pitchDeltaDeg = 42f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Upright same-orientation pitch shift must skip camera under POWER_SAVER", 0, probes)
+        assertEquals("Skipped upright shift must cleanly re-anchor", 1, anchorAcks)
+
+        // 2. Real 90° rotation to Landscape -> triggers crisply!
+        faceOut = ScreenOrientation.LANDSCAPE
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 85f,
+                peakExcursionDeg = 85f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(1, probes)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // 3. Flat-desk horizontal spin -> MUST still trigger!
+        faceOut = ScreenOrientation.PORTRAIT
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = null,
+                delta3DDeg = 90f,
+                peakExcursionDeg = 90f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = true,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(2, probes)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+
+        // 4. Lying on side: phone turned into Earth-Portrait bucket (gravityBucketChanged=true) -> MUST trigger!
+        faceOut = ScreenOrientation.LANDSCAPE
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 88f,
+                peakExcursionDeg = 88f,
+                pitchDeltaDeg = 5f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(3, probes)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // 5. Overhead bed posture shift -> MUST trigger!
+        faceOut = ScreenOrientation.PORTRAIT
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 40f,
+                peakExcursionDeg = 40f,
+                pitchDeltaDeg = 18f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+        )
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(4, probes)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+    }
+
+    @Test
+    fun tier1PowerSaver_pitchNudgeTriggersImmediatelyEvenDuringCooldownAndSameOrientation() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        var faceOut = ScreenOrientation.LANDSCAPE
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 50L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 120f,
+                    usedLowLightBoost = false,
+                    outcome = ProbeOutcome.FaceMatched(
+                        orientation = faceOut,
+                        detection = sampleFace(),
+                        residualRollDeg = 2f,
+                        probePassIndex = 0,
+                        rotatedWidth = 240,
+                        rotatedHeight = 180,
+                        cwRotateDeg = 0
+                    )
+                )
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER,
+                cooldownMs = 5_000L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // Suppose an earlier probe just finished and entered a long 5s cooldown with wrong orientation
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // User immediately performs "把手机顶一下" while still inside cooldown & upright same-bucket!
+        faceOut = ScreenOrientation.PORTRAIT
+        fsm.onMotionEvent(
+            MotionEvent.PitchNudge(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                detection = dev.rotateyes.core.motion.PitchNudgeDetection(
+                    axis = dev.rotateyes.core.motion.PitchNudgeAxis.X_POS,
+                    pitchAngleDeg = 16f,
+                    peakSpeedDegPerSec = 120f,
+                    offAxisDeg = 2f,
+                    axisPurity = 0.89f
+                ),
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.PITCH_NUDGE), reasons)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
     }
 
     @Test
@@ -2156,10 +2356,10 @@ class RotationStateMachineTest {
             preconditions = FakePreconditions(),
             clockMs = { testScheduler.currentTime }
         )
-        // Use Tier 2 CONSERVATIVE (postureShiftTriggerDeg = 38°) to verify gentle 30° pickup still resumes pass-through!
+        // Use Tier 1 POWER_SAVER (skipSameGravityUprightProbes = true) to verify gentle 30° pickup resumes pass-through with 0 extra camera wakes!
         fsm.updateSettings(
             AppSettings(
-                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.CONSERVATIVE,
+                sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER,
                 gravityAlignedPassThroughEnabled = true,
                 postSettleRecheckEnabled = true,
                 cooldownMs = 400L
