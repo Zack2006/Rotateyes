@@ -75,7 +75,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     jfloat scoreThreshold,
     jfloat nmsThreshold,
     jboolean enhanceLowLight,
-    jboolean returnPreviewRgba,
+    jboolean returnBgr,
     jboolean expandPartialFaceCanvas
 ) {
     if (handle == 0 || !yPlaneArr || !uPlaneArr || !vPlaneArr) {
@@ -115,7 +115,6 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         static_cast<int>(cwRotateDeg),
         static_cast<int>(maxLongEdge),
         enhanceLowLight == JNI_TRUE,
-        returnPreviewRgba == JNI_TRUE,
         expandPartialFaceCanvas == JNI_TRUE
     );
 
@@ -155,15 +154,15 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         if (env->ExceptionCheck()) return nullptr;
     }
 
-    jbyteArray previewArr = nullptr;
-    if (returnPreviewRgba == JNI_TRUE && !pre.rgba.empty()) {
-        previewArr = env->NewByteArray(static_cast<jsize>(pre.rgba.size()));
-        if (!previewArr) return nullptr;
+    jbyteArray bgrArr = nullptr;
+    if (returnBgr == JNI_TRUE && !pre.bgr.empty()) {
+        bgrArr = env->NewByteArray(static_cast<jsize>(pre.bgr.size()));
+        if (!bgrArr) return nullptr;
         env->SetByteArrayRegion(
-            previewArr,
+            bgrArr,
             0,
-            static_cast<jsize>(pre.rgba.size()),
-            reinterpret_cast<const jbyte*>(pre.rgba.data())
+            static_cast<jsize>(pre.bgr.size()),
+            reinterpret_cast<const jbyte*>(pre.bgr.data())
         );
         if (env->ExceptionCheck()) return nullptr;
     }
@@ -184,7 +183,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         static_cast<jint>(pre.dstWidth),
         static_cast<jint>(pre.dstHeight),
         static_cast<jfloat>(pre.meanLuma),
-        previewArr
+        bgrArr
     );
 }
 

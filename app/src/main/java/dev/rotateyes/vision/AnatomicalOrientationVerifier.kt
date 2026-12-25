@@ -33,20 +33,20 @@ interface AnatomicalOrientationVerifier : Closeable {
     fun clearFrameBuffers() {}
 
     /**
-     * Evaluates the full rotated RGBA frame with BlazeFace Short-Range (square letterboxed to 128x128)
+     * Evaluates the full rotated packed BGR frame with BlazeFace Short-Range (square letterboxed to 128x128)
      * and returns the peak upright face probability in [0, 1] plus its decoded bounding box/keypoints.
      */
-    fun detectBlazeFace(rgba: ByteArray, width: Int, height: Int): BlazeFaceDetection
+    fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection
 
-    fun scoreBlazeFace(rgba: ByteArray, width: Int, height: Int): Float =
-        detectBlazeFace(rgba, width, height).score
+    fun scoreBlazeFace(bgr: ByteArray, width: Int, height: Int): Float =
+        detectBlazeFace(bgr, width, height).score
 
     /**
      * Crops a 1.45x padded square around [faceBox] (capturing forehead, hair, ears, and chin),
      * runs 478-pt FaceMesh, and verifies anatomical top-to-bottom polarity (including partial faces).
      */
     fun verifyFaceMesh(
-        rgba: ByteArray,
+        bgr: ByteArray,
         width: Int,
         height: Int,
         faceBox: FaceDetection

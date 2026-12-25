@@ -8,7 +8,7 @@ import dev.rotateyes.core.model.ScreenOrientation
 
 internal enum class RuleStatus {
     NONE, PENDING, MATCHED, WRONG_DIRECTION, BACKEND_MISMATCH, MISSING_PERMISSION,
-    OUT_OF_SCOPE, GRAVITY, SYSTEM, MASTER, KEEP_CURRENT, ROTATEYES, INACTIVE
+    OUT_OF_SCOPE, GRAVITY, SYSTEM, KEEP_CURRENT, ROTATEYES, INACTIVE
 }
 
 /** Last result only. Never persist foreground packages or derive state from localized text. */

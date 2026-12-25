@@ -55,20 +55,70 @@ class LiteRtAnatomyVerifier(
     private var meshFlagOutputIdx: Int = 1
 
     // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode.
-    private class ImageInput(size: Int) {
+    internal class FrameBuffers(private val size: Int) {
         private val staging = FloatArray(size * size * 3)
-        private var dirty = false
-
-        fun beginWrite(): FloatArray {
-            // Mark before conversion so an exception halfway through still scrubs this frame.
-            dirty = true
-            return staging
-        }
-
-        val columns = IntArray(size)
+        private val columns = IntArray(size)
         private val bytes = ByteBuffer.allocateDirect(staging.size * 4).order(ByteOrder.nativeOrder())
         private val floats: FloatBuffer = bytes.asFloatBuffer()
         private val inputs = arrayOf<Any>(bytes)
+        private var dirty = false
+
+        fun stageBlaze(bgr: ByteArray, width: Int, height: Int, scale: Float, padX: Float, padY: Float) =
+            stagePixels(bgr, width, height, BLAZE_NORM_LUT, -1f,
+                sourceX = { ((it + 0.5f) * scale - padX).toInt() },
+                sourceY = { ((it + 0.5f) * scale - padY).toInt() }
+            )
+
+        fun stageMesh(bgr: ByteArray, width: Int, height: Int, step: Float, cropX: Float, cropY: Float) =
+            stagePixels(bgr, width, height, UNIT_NORM_LUT, 0f,
+                sourceX = { (cropX + (it + 0.5f) * step + 0.5f).toInt() },
+                sourceY = { (cropY + (it + 0.5f) * step + 0.5f).toInt() }
+            )
+
+        private inline fun stagePixels(
+            bgr: ByteArray, width: Int, height: Int, lut: FloatArray, padding: Float,
+            sourceX: (Int) -> Int, sourceY: (Int) -> Int
+        ): FloatArray {
+            // A partial conversion or interpreter failure still requires clearing this model.
+            dirty = true
+            for (dx in columns.indices) {
+                val sx = sourceX(dx)
+                columns[dx] = if (sx in 0 until width) sx * 3 else -1
+            }
+            val rowSize = size * 3
+            var previousY = -1
+            var outIdx = 0
+            val dst = staging
+            for (dy in 0 until size) {
+                val sy = sourceY(dy)
+                if (sy !in 0 until height) {
+                    dst.fill(padding, outIdx, outIdx + rowSize)
+                    outIdx += rowSize
+                } else if (sy == previousY) {
+                    // Upscaling a small face often samples the same source row several times.
+                    System.arraycopy(dst, outIdx - rowSize, dst, outIdx, rowSize)
+                    outIdx += rowSize
+                } else {
+                    val rowBase = sy * width * 3
+                    for (xOff in columns) {
+                        if (xOff >= 0) {
+                            val idx = rowBase + xOff
+                            // The native detector supplies packed BGR. Both LiteRT models consume RGB.
+                            dst[outIdx] = lut[bgr[idx + 2].toInt() and 0xFF]
+                            dst[outIdx + 1] = lut[bgr[idx + 1].toInt() and 0xFF]
+                            dst[outIdx + 2] = lut[bgr[idx].toInt() and 0xFF]
+                        } else {
+                            dst[outIdx] = padding
+                            dst[outIdx + 1] = padding
+                            dst[outIdx + 2] = padding
+                        }
+                        outIdx += 3
+                    }
+                }
+                previousY = sy
+            }
+            return dst
+        }
 
         fun run(interpreter: Interpreter, outputs: Map<Int, Any>) {
             floats.rewind()
@@ -77,19 +127,33 @@ class LiteRtAnatomyVerifier(
             interpreter.runForMultipleInputsOutputs(inputs, outputs)
         }
 
-        fun clear() {
-            // A unanimous fast path skips FaceMesh. Its buffers may exist from an earlier
-            // probe, but have already been zeroed and need no further memory traffic.
-            if (!dirty) return
+        private fun clearInput(): Boolean {
+            // Skip the entire input and output scrub for models unused since the last frame.
+            if (!dirty) return false
+            columns.fill(0)
             staging.fill(0f)
             floats.rewind()
             floats.put(staging)
             dirty = false
+            return true
+        }
+
+        fun clearBlaze(scores: Array<FloatArray>, regressions: Array<FloatArray>) {
+            if (!clearInput()) return
+            for (score in scores) score[0] = 0f
+            for (regression in regressions) regression.fill(0f)
+        }
+
+        fun clearMesh(points: FloatArray, flag: FloatArray, auxiliary: FloatArray) {
+            if (!clearInput()) return
+            points.fill(0f)
+            flag.fill(0f)
+            auxiliary.fill(0f)
         }
     }
 
-    private val blazeInput = lazy { ImageInput(BLAZE_SIZE) }
-    private val meshInput = lazy { ImageInput(MESH_SIZE) }
+    private val blazeInput = lazy { FrameBuffers(BLAZE_SIZE) }
+    private val meshInput = lazy { FrameBuffers(MESH_SIZE) }
     private lateinit var blazeScoresOut: Array<Array<FloatArray>>
     private lateinit var blazeRegOut: Array<Array<FloatArray>>
     private val blazeOutputsMap = HashMap<Int, Any>(2)
@@ -162,52 +226,18 @@ class LiteRtAnatomyVerifier(
 
     override fun isInitialized(): Boolean = blazeInterpreter != null && meshInterpreter != null
 
-    override fun detectBlazeFace(rgba: ByteArray, width: Int, height: Int): BlazeFaceDetection {
-        if (width <= 0 || height <= 0 || width.toLong() * height > rgba.size / 4) return BlazeFaceDetection(0f, null)
+    override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection {
+        if (width <= 0 || height <= 0 || width.toLong() * height > bgr.size / 3) return BlazeFaceDetection(0f, null)
 
         synchronized(runLock) {
             val interp = blazeInterpreter ?: return BlazeFaceDetection(0f, null)
             val input = blazeInput.value
-            val blazeSxLut = input.columns
             val side = max(width, height)
             val padX = (side - width) * 0.5f
             val padY = (side - height) * 0.5f
             val scale = side.toFloat() / BLAZE_SIZE.toFloat()
 
-            // Precompute column source indices once outside inner loop
-            for (dx in 0 until BLAZE_SIZE) {
-                val sx = ((dx + 0.5f) * scale - padX).toInt()
-                blazeSxLut[dx] = if (sx in 0 until width) sx * 4 else -1
-            }
-
-            val dst = input.beginWrite()
-            val lut = BLAZE_NORM_LUT
-            var outIdx = 0
-            for (dy in 0 until BLAZE_SIZE) {
-                val sy = ((dy + 0.5f) * scale - padY).toInt()
-                if (sy in 0 until height) {
-                    val rowBase = sy * width * 4
-                    for (dx in 0 until BLAZE_SIZE) {
-                        val xOff = blazeSxLut[dx]
-                        if (xOff >= 0) {
-                            val idx = rowBase + xOff
-                            dst[outIdx] = lut[rgba[idx].toInt() and 0xFF]
-                            dst[outIdx + 1] = lut[rgba[idx + 1].toInt() and 0xFF]
-                            dst[outIdx + 2] = lut[rgba[idx + 2].toInt() and 0xFF]
-                        } else {
-                            dst[outIdx] = -1.0f
-                            dst[outIdx + 1] = -1.0f
-                            dst[outIdx + 2] = -1.0f
-                        }
-                        outIdx += 3
-                    }
-                } else {
-                    val rowEnd = outIdx + BLAZE_SIZE * 3
-                    dst.fill(-1.0f, outIdx, rowEnd)
-                    outIdx = rowEnd
-                }
-            }
-
+            input.stageBlaze(bgr, width, height, scale, padX, padY)
             input.run(interp, blazeOutputsMap)
 
             var maxLogit = -80f
@@ -273,19 +303,18 @@ class LiteRtAnatomyVerifier(
     }
 
     override fun verifyFaceMesh(
-        rgba: ByteArray,
+        bgr: ByteArray,
         width: Int,
         height: Int,
         faceBox: FaceDetection
     ): MeshVerificationResult {
-        if (width <= 0 || height <= 0 || width.toLong() * height > rgba.size / 4) {
+        if (width <= 0 || height <= 0 || width.toLong() * height > bgr.size / 3) {
             return MeshVerificationResult(-50f, 0f, false, null, null)
         }
 
         synchronized(runLock) {
             val interp = meshInterpreter ?: return MeshVerificationResult(-50f, 0f, false, null, null)
             val input = meshInput.value
-            val meshSxLut = input.columns
             val cx = faceBox.centerX
             val cy = faceBox.centerY
             val cropSide = max(faceBox.width, faceBox.height).coerceAtLeast(16f) * 1.45f
@@ -293,39 +322,7 @@ class LiteRtAnatomyVerifier(
             val cropY1 = cy - cropSide * 0.5f
             val step = cropSide / MESH_SIZE.toFloat()
 
-            for (dx in 0 until MESH_SIZE) {
-                val sx = (cropX1 + (dx + 0.5f) * step + 0.5f).toInt()
-                meshSxLut[dx] = if (sx in 0 until width) sx * 4 else -1
-            }
-
-            val dst = input.beginWrite()
-            val lut = UNIT_NORM_LUT
-            var outIdx = 0
-            for (dy in 0 until MESH_SIZE) {
-                val sy = (cropY1 + (dy + 0.5f) * step + 0.5f).toInt()
-                if (sy in 0 until height) {
-                    val rowBase = sy * width * 4
-                    for (dx in 0 until MESH_SIZE) {
-                        val xOff = meshSxLut[dx]
-                        if (xOff >= 0) {
-                            val idx = rowBase + xOff
-                            dst[outIdx] = lut[rgba[idx].toInt() and 0xFF]
-                            dst[outIdx + 1] = lut[rgba[idx + 1].toInt() and 0xFF]
-                            dst[outIdx + 2] = lut[rgba[idx + 2].toInt() and 0xFF]
-                        } else {
-                            dst[outIdx] = 0f
-                            dst[outIdx + 1] = 0f
-                            dst[outIdx + 2] = 0f
-                        }
-                        outIdx += 3
-                    }
-                } else {
-                    val rowEnd = outIdx + MESH_SIZE * 3
-                    dst.fill(0f, outIdx, rowEnd)
-                    outIdx = rowEnd
-                }
-            }
-
+            input.stageMesh(bgr, width, height, step, cropX1, cropY1)
             input.run(interp, meshOutputsMap)
 
             val logit = meshFlagOut[0][0][0][0]
@@ -398,8 +395,12 @@ class LiteRtAnatomyVerifier(
 
     override fun clearFrameBuffers() {
         synchronized(runLock) {
-            if (blazeInput.isInitialized()) blazeInput.value.clear()
-            if (meshInput.isInitialized()) meshInput.value.clear()
+            if (blazeInput.isInitialized()) {
+                blazeInput.value.clearBlaze(blazeScoresOut[0], blazeRegOut[0])
+            }
+            if (meshInput.isInitialized()) {
+                meshInput.value.clearMesh(meshPtsOut[0][0][0], meshFlagOut[0][0][0], meshAuxOut[0])
+            }
         }
     }
 

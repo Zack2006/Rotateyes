@@ -11,7 +11,6 @@ namespace rotateyes {
 
 struct PreprocessedFrame {
     std::vector<uint8_t> bgr;   // Packed BGR uint8 [dstW * dstH * 3]
-    std::vector<uint8_t> rgba;  // Optional packed RGBA uint8 [dstW * dstH * 4] for debug overlay
     int dstWidth = 0;
     int dstHeight = 0;
     float meanLuma = 0.0f;
@@ -38,7 +37,6 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int cwRotateDeg,
     int maxLongEdge,
     bool enhanceLowLight,
-    bool emitRgba,
     bool expandPartialFaceCanvas = false
 );
 

@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.6-beta/Rotateyes-v0.8.6-beta-release.apk">Direct APK</a> ·
     <a href="#download">Download</a> ·
     <a href="#features">Features</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
@@ -31,14 +31,16 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Lie on your side without unwanted flips**: Standard gravity rotation immediately turns your screen sideways when you lie down; locking portrait fixes that, but breaks landscape videos. Rotateyes follows your **face orientation**, keeping the screen aligned whether you read vertically on your side or watch horizontally in bed.
 - **Rotate flat on a desk without lifting the phone**: When your phone rests flat on a table, gravity alone cannot tell you spun it 90° — you have to pick it up and tilt it just to rotate. Rotateyes detects flat-surface horizontal spins directly, so twisting the phone on your desk rotates smoothly.
 - **Fewer false turns and missed triggers**: Stock gyroscope auto-rotate often flips on slight tilts, hesitates when you actually turn, or scrambles launcher/recents transitions. Rotateyes pairs motion settlement, face verification, and native system-coherent control so everyday tilts stay rock-solid while fullscreen video and landscape photos rotate naturally — and if a read ever misses, a quick "pitch-nudge" recalibrates instantly.
-- **Keep a game in right landscape.** Select the game under App Rules, choose **Entire session → Fixed → Right landscape** and save. Fixed rules also work with Smart Rotation off. Check Diagnostics for the actual display orientation if Android or a game blocks a request.
+- **Keep a game in right landscape.** Select the game under App Rules, choose **Fixed → Right landscape** and save. Fixed rules also work with Smart Rotation off. Check Diagnostics for the actual display orientation if Android or a game blocks a request.
 
 > [!NOTE]
-> **[Public beta v0.8.5-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.5-beta)** · [Changelog](CHANGELOG.md)
+> **[Public beta v0.8.6-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.6-beta)** · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
-Rotateyes **never** keeps your camera open continuously. It idles silently on the low-power hardware Sensor Hub and only captures a single low-resolution frame on posture settle, flat-desk/supine yaw rotation, foldable state transitions, screen-unlock rechecks, or manual calibration — running offline on-device inference entirely in RAM before immediately closing the camera and wiping frame buffers.
+With global Smart Rotation off, select **Dynamic → Rotateyes** to enable face rotation for a specific app. The foreground service stays ready and automatically checks face orientation only in matching apps on the selected screen. Fixed rotation works independently.
+
+Entering a configured app, a new settled posture, horizontal rotation, folding, unlocking or manual calibration can trigger a check. Rotateyes closes the camera after each frame, runs inference offline on the device and clears the image buffers.
 
 ```mermaid
 flowchart LR
@@ -56,7 +58,7 @@ flowchart LR
 | **All-Posture & Wake-Resilient Sensing** | Fuses `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR` quaternions, and hardware `TYPE_GYROSCOPE` (`4.5°/s` deadband) with **4 sensitivity tiers** (snappy Tier 3 default + a non-sluggish Tier 1 Power Saver with 12.5 Hz sensor cadence & zero-camera same-orientation upright skipping), **all-posture "Pitch-Nudge" instant recalibration (on by default, toggleable)**, **flat-desk & supine horizontal rotation**, 5-path wake recovery, a screen-on-only 3.5 s sensor watchdog, and strict clock-domain isolation. |
 | **Coherent System & Video Fullscreen** | Defaults to the zero-overlay native `USER_ROTATION` channel so cover-screen launchers never overlap and recents animations stay seamless. Automatically enables native auto-rotate when face and gravity agree (smooth fullscreen in Bilibili/YouTube & landscape photos in WeChat/QQ), while pre-locking early at `≥ 26°` tilt or flat placement to prevent side-lying flicker. |
 | **Native Foldable Adaptation** | Zero-permission form-factor detection (phone / foldable / tablet — foldable controls stay hidden on bar phones); dynamic multi-front-camera discovery, 3-layer fold recalibration (`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`), and aspect-ratio-aware `NavigationRail` / `NavigationBar`. |
-| **Per-app rules** | Choose **Unconfigured**, **On entry** or **Entire session**. Dynamic mode follows the system rotation setting, Rotateyes or device motion. Fixed mode shows four orientation diagrams. Foldables support panel-specific rules. Configured filters the full list. Save Unconfigured to remove a rule. |
+| **Per-app rules** | Choose **Unconfigured**, **Dynamic** or **Fixed**. Only unconfigured apps follow the global switch. Dynamic mode follows system settings, Rotateyes or device motion. Foldables have separate cover and inner screen settings. Clear both to remove an app from the Configured filter. |
 | **System Integration & Auto-Recovery** | Passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, optional live status notification, hide-from-recents toggle, OEM auto-start shortcuts, and a live sensor + 4-way model diagnostics console. |
 
 > [!TIP]
@@ -118,8 +120,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.8.5-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.8.5-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk.sha256) | Verify APK integrity |
+| **Direct APK Download** | [Rotateyes-v0.8.6-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.6-beta/Rotateyes-v0.8.6-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
+| **SHA-256 Checksum** | [Rotateyes-v0.8.6-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.6-beta/Rotateyes-v0.8.6-beta-release.apk.sha256) | Verify APK integrity |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
 > **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.

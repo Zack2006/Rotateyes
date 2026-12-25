@@ -326,10 +326,7 @@ enum class AppRuleCategory(val titleZh: String) {
     FIXED_DIRECTION("固定方向")
 }
 
-/**
- * Per-app orientation rule supporting both AI-service whitelist overrides and standalone
- * custom orientation locking even when the camera face-rotation service is OFF.
- */
+/** DEFAULT inherits the global switch. FOLLOW_ROTATEYES opts this app and screen into face rotation. */
 enum class AppRotationRule(
     val category: AppRuleCategory,
     val labelZh: String,
@@ -340,13 +337,13 @@ enum class AppRotationRule(
         category = AppRuleCategory.FOLLOW,
         labelZh = "跟随总开关",
         shortLabel = "默认",
-        descZh = "移除此应用的专属规则"
+        descZh = "此屏幕沿用总开关设置"
     ),
     FOLLOW_ROTATEYES(
         category = AppRuleCategory.FOLLOW,
         labelZh = "听 Rotateyes",
         shortLabel = "听 Rotateyes",
-        descZh = "总开关开启时按人脸方向旋转"
+        descZh = "即使总开关关闭，在此屏幕使用该应用时也会调用前摄识别人脸方向"
     ),
     SYSTEM_NATIVE(
         category = AppRuleCategory.FOLLOW,
@@ -365,31 +362,31 @@ enum class AppRotationRule(
         category = AppRuleCategory.SYSTEM_OR_LOCK,
         labelZh = "关闭自动旋转",
         shortLabel = "关闭自动旋转",
-        descZh = "锁定进入应用时的屏幕方向"
+        descZh = "使用此应用时锁定当前方向"
     ),
     FORCE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定竖屏",
         shortLabel = "固定竖屏",
-        descZh = "以竖屏方向打开应用"
+        descZh = "使用此应用时保持竖屏"
     ),
     FORCE_LANDSCAPE_LEFT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定左横屏",
         shortLabel = "固定左横屏",
-        descZh = "以左横屏方向打开应用"
+        descZh = "使用此应用时保持左横屏"
     ),
     FORCE_REVERSE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定倒置竖屏",
         shortLabel = "固定倒置竖屏",
-        descZh = "以倒置竖屏方向打开应用"
+        descZh = "使用此应用时保持倒置竖屏"
     ),
     FORCE_LANDSCAPE_RIGHT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定右横屏",
         shortLabel = "固定右横屏",
-        descZh = "以右横屏方向打开应用"
+        descZh = "使用此应用时保持右横屏"
     );
 
     fun isFixedDirection(): Boolean = category == AppRuleCategory.FIXED_DIRECTION
@@ -397,6 +394,20 @@ enum class AppRotationRule(
     companion object {
         fun fromNameOrDefault(raw: String?): AppRotationRule =
             entries.firstOrNull { it.name == raw } ?: DEFAULT
+    }
+}
+
+/** A single rule applies to both displays unless the inner display is configured separately. */
+data class AppScreenRules(
+    val outer: AppRotationRule = AppRotationRule.DEFAULT,
+    val inner: AppRotationRule = outer
+) {
+    val configured: Boolean
+        get() = outer != AppRotationRule.DEFAULT || inner != AppRotationRule.DEFAULT
+
+    fun ruleFor(profile: DisplayFoldProfile): AppRotationRule = when (profile) {
+        DisplayFoldProfile.OUTER_OR_SLAB -> outer
+        DisplayFoldProfile.INNER_UNFOLDED -> inner
     }
 }
 
@@ -412,11 +423,7 @@ enum class DeviceFormFactor(val labelZh: String) {
     TABLET("平板")
 }
 
-/**
- * Scheme A per-app foldable screen scope: lets foldable users keep a single clean rule per app
- * while optionally restricting it to outer cover screen only or unfolded inner screen only.
- * Completely hidden on non-foldable slab phones and tablets (defaults to [BOTH]).
- */
+/** Legacy v41 storage scope. Runtime screen selection uses [AppScreenRules.ruleFor]. */
 enum class RuleScreenScope(
     val labelZh: String,
     val shortPrefixZh: String,
@@ -463,10 +470,7 @@ data class AppSettings(
     val cameraBusyPolicy: CameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
     val fallbackPolicy: FallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
     val launcherRotationPolicy: LauncherRotationPolicy = LauncherRotationPolicy.RESPECT_SYSTEM_AUTO,
-    val perAppRules: Map<String, AppRotationRule> = emptyMap(),
-    val perAppRuleScopes: Map<String, RuleScreenScope> = emptyMap(),
-    // Only configured packages can opt in. Missing entries keep the rule active throughout use.
-    val perAppLaunchOnly: Set<String> = emptySet(),
+    val perAppRules: Map<String, AppScreenRules> = emptyMap(),
     val gravityAlignedPassThroughEnabled: Boolean = true,
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
@@ -487,7 +491,12 @@ data class AppSettings(
     val gravitySwitchThresholdDeg: Float = 55f,
     val rollConfirmMaxDeg: Float = 35f,
     val rollDeadzoneMaxDeg: Float = 55f
-)
+) {
+    // Compute once per settings snapshot. Camera use still requires a matching foreground rule.
+    val hasFaceRules: Boolean = perAppRules.values.any {
+        it.outer == AppRotationRule.FOLLOW_ROTATEYES || it.inner == AppRotationRule.FOLLOW_ROTATEYES
+    }
+}
 
 data class Point2D(
     val x: Float,
@@ -561,7 +570,7 @@ enum class TriggerReason(val labelZh: String) {
     MANUAL_TILE("快捷磁贴触发"),
     MANUAL_NOTIFICATION("通知栏校准"),
     MANUAL_DEBUG("调试页抓取"),
-    APP_ENTRY("进入应用校准")
+    APP_RULE("应用规则校准")
 }
 
 enum class ServiceState(val labelZh: String) {

@@ -20,6 +20,7 @@ import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.TriggerReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -39,16 +40,31 @@ class OrientationProbePipeline(
     private val cameraCapture: OneShotCameraCapture,
     private val cameraTracker: CameraAvailabilityTracker,
     private val detector: FaceOrientationDetector,
-    private val anatomyVerifier: AnatomicalOrientationVerifier? = null
+    private val anatomyVerifier: AnatomicalOrientationVerifier? = null,
+    private val canProbeDisplay: (DisplayFoldProfile) -> Boolean = { true }
 ) : ProbeExecutor {
 
+    private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null) =
+        requireProbeDisplay(reason, target, cameraTracker::currentDisplayProfile, canProbeDisplay)
+
     override suspend fun execute(request: ProbeRequest): ProbeExecutionResult = ProbeImages().use { images ->
-        val result = runProbe(request, images)
+        val target = authorizedDisplay(request.reason)
+        val result = runProbe(request, images, target)
+        // A panel swap or rule change during inference invalidates even a successful match.
+        authorizedDisplay(request.reason, target)
+        if (result.outcome.sawDefiniteFace()) cameraTracker.recordCameraSuccess(target, result.cameraId)
         images.transfer(result.debugRgbaBytes)
         result
     }
 
-    private suspend fun runProbe(request: ProbeRequest, images: ProbeImages): ProbeExecutionResult {
+    private fun ProbeOutcome.sawDefiniteFace(): Boolean = this is ProbeOutcome.FaceMatched ||
+        this is ProbeOutcome.InRollDeadzone || this is ProbeOutcome.DisallowedOrientation
+
+    private suspend fun runProbe(
+        request: ProbeRequest,
+        images: ProbeImages,
+        displayProfile: DisplayFoldProfile
+    ): ProbeExecutionResult {
         if (!detector.isInitialized()) {
             val ok = detector.initialize()
             if (!ok) {
@@ -67,7 +83,6 @@ class OrientationProbePipeline(
             if (!v.isInitialized()) v.initialize() else true
         } ?: false
 
-        val displayProfile = cameraTracker.currentDisplayProfile()
         val rankedCameras = withContext(Dispatchers.IO) {
             cameraTracker.getRankedFrontCameras(request.settings, displayProfile)
         }
@@ -97,10 +112,13 @@ class OrientationProbePipeline(
             val cam = rankedCameras[camIdx]
             val wasLearnedBefore = cameraTracker.isLearnedWinner(displayProfile, cam.id)
 
+            // Ranking and the first camera can both suspend. Recheck before *each*
+            // attempt, outside the camera error handler so denial never triggers a retry.
+            authorizedDisplay(request.reason, displayProfile)
             val frame = try {
                 cameraTracker.markSelfCaptureStarted()
                 cameraCapture.captureSingleFrame(targetCameraId = cam.id)
-            } catch (ce: kotlinx.coroutines.CancellationException) {
+            } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 lastError = t
@@ -122,14 +140,7 @@ class OrientationProbePipeline(
                 frame.clear()
             }
 
-            val sawDefiniteFace = result.outcome is ProbeOutcome.FaceMatched ||
-                result.outcome is ProbeOutcome.InRollDeadzone ||
-                result.outcome is ProbeOutcome.DisallowedOrientation
-
-            if (sawDefiniteFace) {
-                cameraTracker.recordCameraSuccess(displayProfile, cam.id)
-                return result
-            }
+            if (result.outcome.sawDefiniteFace()) return result
 
             if (firstResult == null) {
                 firstResult = result
@@ -165,9 +176,9 @@ class OrientationProbePipeline(
         images: ProbeImages
     ): ProbeExecutionResult {
         val context = currentCoroutineContext()
-        val allow180 = cameraTracker.currentDisplayGeometry().shouldAllowRotation180(
-            request.settings.allowReversePortrait
-        )
+        val display = cameraTracker.currentDisplayGeometry()
+        if (display.foldProfile != displayProfile) throw CancellationException("Display changed during capture")
+        val allow180 = display.shouldAllowRotation180(request.settings.allowReversePortrait)
         val inferStartMs = SystemClock.elapsedRealtime()
         val orientations = CoordinateMapper.buildAllFourOrientations(
             proposedGravity = request.proposedGravityOrientation,
@@ -190,7 +201,6 @@ class OrientationProbePipeline(
                     sensorOrientationDeg = frame.sensorOrientationDeg,
                     candidateDisplayOrientation = orientation
                 )
-                val needRgba = verifierReady || request.includeDebugImage
                 val yunetRes = detector.detectFromYuv(
                     frame = frame,
                     cwRotateDeg = cwRotate,
@@ -202,10 +212,10 @@ class OrientationProbePipeline(
                     },
                     nmsThreshold = 0.30f,
                     enhanceLowLight = enhanceLowLight,
-                    returnPreviewRgba = needRgba,
+                    returnBgr = verifierReady || request.includeDebugImage,
                     expandPartialFaceCanvas = partialFaceExpand
                 )
-                images.track(yunetRes.previewRgba)
+                images.track(yunetRes.bgr)
                 totalPasses++
                 meanLuma = yunetRes.meanLuma
 
@@ -240,7 +250,7 @@ class OrientationProbePipeline(
                     cwRotateDeg = cwRotate,
                     width = yunetRes.rotatedWidth,
                     height = yunetRes.rotatedHeight,
-                    rgba = yunetRes.previewRgba,
+                    bgr = yunetRes.bgr,
                     primaryFace = primaryFace,
                     rollEval = primaryEval,
                     blazeScore = 0f,
@@ -264,8 +274,8 @@ class OrientationProbePipeline(
                 for (ori in blazeTargets) {
                     context.ensureActive()
                     val probe = perOrientation[ori] ?: continue
-                    val rgba = probe.rgba ?: continue
-                    val blazeRes = anatomyVerifier!!.detectBlazeFace(rgba, probe.width, probe.height)
+                    val bgr = probe.bgr ?: continue
+                    val blazeRes = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
                     perOrientation[ori] = probe.copy(
                         blazeScore = blazeRes.score,
                         blazeBox = blazeRes.detection
@@ -312,9 +322,9 @@ class OrientationProbePipeline(
                 context.ensureActive()
                 val probe = perOrientation.getValue(ori)
                 val meshBox = meshBoxes[ori]
-                val meshRes = if (verifierReady && meshBox != null && probe.rgba != null) {
+                val meshRes = if (verifierReady && meshBox != null && probe.bgr != null) {
                     anatomyVerifier!!.verifyFaceMesh(
-                        rgba = probe.rgba,
+                        bgr = probe.bgr,
                         width = probe.width,
                         height = probe.height,
                         faceBox = meshBox
@@ -390,14 +400,14 @@ class OrientationProbePipeline(
             }
 
             for (probe in perOrientation.values) {
-                if (probe !== displayProbe) images.discard(probe.rgba)
+                if (probe !== displayProbe) images.discard(probe.bgr)
             }
             return PassEvaluation(
                 meanLuma = meanLuma,
                 isDark = isDark,
                 outcome = outcome,
                 scoreCards = candidates.map { it.scoreCard }.sortedBy { it.orientation.degrees },
-                debugRgba = displayProbe?.rgba,
+                debugBgr = displayProbe?.bgr,
                 debugWidth = displayProbe?.width ?: 0,
                 debugHeight = displayProbe?.height ?: 0
             )
@@ -420,7 +430,10 @@ class OrientationProbePipeline(
                 boosted.outcome is ProbeOutcome.DisallowedOrientation ||
                 eval.outcome is ProbeOutcome.NoFaceFound
             ) {
+                images.discard(eval.debugBgr)
                 eval = boosted
+            } else {
+                images.discard(boosted.debugBgr)
             }
         }
 
@@ -437,12 +450,17 @@ class OrientationProbePipeline(
                 partialEval.outcome is ProbeOutcome.InRollDeadzone ||
                 partialEval.outcome is ProbeOutcome.DisallowedOrientation
             ) {
+                images.discard(eval.debugBgr)
                 eval = partialEval
                 usedPartial = true
                 if (needPartialBoost) usedBoost = true
+            } else {
+                images.discard(partialEval.debugBgr)
             }
         }
 
+        context.ensureActive()
+        val preview = eval.debugBgr?.let { images.renderPreview(it, eval.debugWidth, eval.debugHeight) }
         val inferMs = SystemClock.elapsedRealtime() - inferStartMs
         return ProbeExecutionResult(
             sensorOrientationDeg = frame.sensorOrientationDeg,
@@ -456,7 +474,7 @@ class OrientationProbePipeline(
             cameraId = frame.cameraId,
             displayProfile = displayProfile,
             orientationScores = eval.scoreCards,
-            debugRgbaBytes = eval.debugRgba,
+            debugRgbaBytes = preview,
             debugWidth = eval.debugWidth,
             debugHeight = eval.debugHeight
         )
@@ -467,7 +485,7 @@ class OrientationProbePipeline(
         val cwRotateDeg: Int,
         val width: Int,
         val height: Int,
-        val rgba: ByteArray?,
+        val bgr: ByteArray?,
         val primaryFace: FaceDetection?,
         val rollEval: FaceRollEvaluation?,
         val blazeScore: Float,
@@ -479,7 +497,7 @@ class OrientationProbePipeline(
         val isDark: Boolean,
         val outcome: ProbeOutcome,
         val scoreCards: List<OrientationScoreCard>,
-        val debugRgba: ByteArray?,
+        val debugBgr: ByteArray?,
         val debugWidth: Int,
         val debugHeight: Int
     )
@@ -490,7 +508,22 @@ class OrientationProbePipeline(
     }
 }
 
-/** Own all RGBA copies until the selected debug preview is handed over to the state machine. */
+/** Pin a probe to its original panel. Revocation cancels the probe without a fallback decision. */
+internal suspend inline fun requireProbeDisplay(
+    reason: TriggerReason,
+    target: DisplayFoldProfile?,
+    readDisplay: () -> DisplayFoldProfile,
+    canProbeDisplay: (DisplayFoldProfile) -> Boolean
+): DisplayFoldProfile {
+    currentCoroutineContext().ensureActive()
+    val live = readDisplay()
+    if ((target != null && live != target) ||
+        (reason != TriggerReason.MANUAL_DEBUG && !canProbeDisplay(live))
+    ) throw CancellationException("Probe display or foreground rule changed")
+    return live
+}
+
+/** Own all BGR frames and RGBA previews until the selected debug preview is handed over to the state machine. */
 internal class ProbeImages : AutoCloseable {
     private val owned = mutableSetOf<ByteArray>()
 
@@ -500,6 +533,25 @@ internal class ProbeImages : AutoCloseable {
 
     fun discard(bytes: ByteArray?) {
         if (bytes != null && owned.remove(bytes)) bytes.fill(0)
+    }
+
+    /** Only a requested diagnostic preview needs the Android bitmap channel order and alpha. */
+    fun renderPreview(bgr: ByteArray, width: Int, height: Int): ByteArray {
+        val pixels = width.toLong() * height
+        require(width > 0 && height > 0 && pixels <= Int.MAX_VALUE / 4 && pixels * 3 == bgr.size.toLong())
+        val rgba = ByteArray(pixels.toInt() * 4)
+        track(rgba)
+        var src = 0
+        var dst = 0
+        while (src < bgr.size) {
+            rgba[dst++] = bgr[src + 2]
+            rgba[dst++] = bgr[src + 1]
+            rgba[dst++] = bgr[src]
+            rgba[dst++] = 0xff.toByte()
+            src += 3
+        }
+        discard(bgr)
+        return rgba
     }
 
     fun transfer(preview: ByteArray?) {

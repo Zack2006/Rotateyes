@@ -62,6 +62,46 @@ internal suspend fun <T : Any> withCameraWatchdog(timeoutMs: Long, block: suspen
     withTimeoutOrNull(timeoutMs) { block() } ?: throw TimeoutException("前摄抓拍超时")
 
 /**
+ * Reuse only the frame callback worker across a burst. The capture mutex serializes
+ * borrowers, but a dequeued expiry can race with the next borrow on another thread.
+ * No camera, reader, capture callback or frame is retained by the idle timer.
+ */
+internal class FrameCallbackWorker<T : Any>(
+    private val create: () -> T,
+    private val scheduleExpiry: (T, Runnable) -> Boolean,
+    private val removeExpiry: (T, Runnable) -> Unit,
+    private val quit: (T) -> Unit
+) {
+    private var worker: T? = null
+    private var expiry: Runnable? = null
+
+    @Synchronized
+    fun acquire(): T {
+        val current = worker ?: return create().also { worker = it }
+        val pending = checkNotNull(expiry)
+        expiry = null
+        removeExpiry(current, pending)
+        return current
+    }
+
+    @Synchronized
+    fun release(current: T) {
+        check(worker === current && expiry == null)
+        val task = object : Runnable {
+            override fun run() = synchronized(this@FrameCallbackWorker) {
+                // removeCallbacks cannot retract a runnable that already left the queue.
+                if (expiry !== this) return@synchronized
+                expiry = null
+                worker = null
+                quit(current)
+            }
+        }
+        expiry = task
+        if (!scheduleExpiry(current, task)) task.run()
+    }
+}
+
+/**
  * One-shot, preview-less front camera grabber using Camera2 with:
  * - Off-main-thread execution ([Dispatchers.IO]) so Camera2 IPC & close() never block the UI thread
  * - Explicit target camera ID support (for foldable inner vs outer front cameras)
@@ -73,12 +113,18 @@ class OneShotCameraCapture(context: Context) {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
-    // Serialize Camera2 callbacks and teardown, even after a timeout. Unlike a per-shot
-    // HandlerThread, this executor still receives a late onOpened and can close that device.
+    // Serialize Camera2 callbacks and teardown, even after a timeout. The executor still
+    // receives a late onOpened and closes that device independently of the frame worker.
     private val cameraDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val cameraExecutor = cameraDispatcher.asExecutor()
     // The dispatcher serializes individual callbacks, not a capture suspended between callbacks.
     private val captureMutex = Mutex()
+    private val frameWorker = FrameCallbackWorker(
+        create = { Handler(HandlerThread("rotateyes-cam2").apply { start() }.looper) },
+        scheduleExpiry = { handler, task -> handler.postDelayed(task, FRAME_WORKER_IDLE_MS) },
+        removeExpiry = { handler, task -> handler.removeCallbacks(task) },
+        quit = { handler -> handler.looper.quitSafely() }
+    )
 
     suspend fun captureSingleFrame(
         targetCameraId: String? = null,
@@ -129,7 +175,7 @@ class OneShotCameraCapture(context: Context) {
         var imageReader: ImageReader? = null
         var closed = false
         val readerLock = Any()
-        val thread = HandlerThread("rotateyes-cam2").apply { start() }
+        val handler = frameWorker.acquire()
 
         fun fail(reason: String) {
             val error = IllegalStateException(reason)
@@ -139,7 +185,6 @@ class OneShotCameraCapture(context: Context) {
         }
 
         try {
-            val handler = Handler(thread.looper)
             val reader = ImageReader.newInstance(
                 captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 2
             ).also { imageReader = it }
@@ -250,7 +295,7 @@ class OneShotCameraCapture(context: Context) {
             runCatching { captureSession?.close() }
             runCatching { cameraDevice?.close() }
             synchronized(readerLock) { runCatching { imageReader?.close() } }
-            thread.quitSafely()
+            frameWorker.release(handler)
         }
     }
 
@@ -284,6 +329,10 @@ class OneShotCameraCapture(context: Context) {
     }
 
     companion object {
+        // Covers the 2.4 s follow-up and immediate camera fallback. Handler delays use
+        // uptime and never wake a sleeping device. Camera resources still close per shot.
+        private const val FRAME_WORKER_IDLE_MS = 3_000L
+
         /**
          * Chooses the smallest YUV_420_888 size with short edge >= 180 and closest to 320x240.
          */

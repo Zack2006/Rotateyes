@@ -4,6 +4,7 @@
 package dev.rotateyes.core.display
 
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.AppScreenRules
 
 internal enum class WindowSignal { STATE, FOCUS, CONTENT, ANNOUNCEMENT }
 
@@ -21,15 +22,16 @@ internal class ForegroundWindowTracker(
     private var lastWindowId = -1
     private var lastActivityClass: String? = null
     private var lastEventTime = 0L
+    private var needsConfirmation = false
 
-    fun accept(
+    inline fun accept(
         signal: WindowSignal,
         eventTime: Long,
         windowId: Int,
         pkg: String,
         className: CharSequence?,
         homePackages: Set<String>,
-        rules: Map<String, AppRotationRule>,
+        rules: Map<String, AppScreenRules>,
         announcement: () -> String
     ): WindowCategory? {
         // Accessibility can batch events of different types independently. A delayed
@@ -37,8 +39,18 @@ internal class ForegroundWindowTracker(
         if (pkg.isBlank() || (eventTime > 0L && eventTime < lastEventTime)) return null
         val systemWindow = pkg == "com.android.systemui" || pkg in homePackages
         val sameApp = pkg == lastPackage
+        val confirming = sameApp && needsConfirmation &&
+            (signal == WindowSignal.STATE || signal == WindowSignal.FOCUS)
         if (!systemWindow && signal != WindowSignal.STATE) {
-            if (sameApp || signal == WindowSignal.ANNOUNCEMENT) return null
+            if ((sameApp && !confirming) || signal == WindowSignal.ANNOUNCEMENT) return null
+            // A background pane can refresh without becoming the active app. Never use
+            // a content-only hint to open a camera, including after a later panel swap.
+            if (signal == WindowSignal.CONTENT) {
+                val entry = rules[pkg]
+                if (entry?.outer == AppRotationRule.FOLLOW_ROTATEYES &&
+                    entry.inner == AppRotationRule.FOLLOW_ROTATEYES
+                ) return null
+            }
             // On a cold connection settings may still be loading. Keep the first
             // window so the settings collector can resolve its rule when ready.
             // Home/Recents may resume a task with just a content event. Between
@@ -78,16 +90,20 @@ internal class ForegroundWindowTracker(
         val newWindow = windowId >= 0 && lastWindowId != windowId
         val newActivity = activityClass != null && activityClass != lastActivityClass
         val reassert = state && category == WindowCategory.NORMAL_APP &&
-            // Either the opening or the in-use rule can own the lock.
             (newWindow || newActivity) && pkg in rules
-        if (transition || state) {
+        if (transition || state || confirming) {
             if (transition || windowId >= 0) lastWindowId = windowId
             if (transition || newWindow || activityClass != null) {
                 lastActivityClass = if (state) activityClass else null
             }
             lastEventTime = maxOf(lastEventTime, eventTime)
         }
-        if (!transition && !reassert) return null
+        if (!transition && !reassert && !confirming) return null
+        // A mixed pair may use the content hint for its fixed panel, but must wait
+        // for a foreground confirmation before the other panel can use face control.
+        needsConfirmation = signal == WindowSignal.CONTENT && !systemWindow &&
+            rules[pkg]?.let { it.outer == AppRotationRule.FOLLOW_ROTATEYES ||
+                it.inner == AppRotationRule.FOLLOW_ROTATEYES } == true
         lastPackage = pkg
         lastCategory = category
         return category

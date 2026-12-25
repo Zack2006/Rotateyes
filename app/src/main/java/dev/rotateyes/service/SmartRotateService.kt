@@ -27,6 +27,7 @@ import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.display.EffectiveForegroundOverride
+import dev.rotateyes.core.display.ForegroundWindow
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ProbeReport
@@ -102,7 +103,7 @@ class SmartRotateService : Service() {
             ACTION_STOP -> {
                 container.setServiceDesiredEnabled(false)
                 container.cancelPendingAutoRecovery()
-                shutdownService()
+                if (!startedForeground || !container.wantsFaceService()) shutdownService()
                 return START_NOT_STICKY
             }
             ACTION_PROBE_NOW -> {
@@ -121,6 +122,11 @@ class SmartRotateService : Service() {
             }
         }
 
+        // A queued recovery request is never permission to enable the global switch.
+        if (intent?.action != ACTION_START || !container.wantsFaceService()) {
+            if (!startedForeground) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (!startedForeground) {
             val fgsError = promoteToCameraForeground()
             if (fgsError != null) {
@@ -205,6 +211,9 @@ class SmartRotateService : Service() {
                 proposedGravity = gravityMonitor?.latestProposedOrientation
             )
         }
+        container.cameraAvailabilityTracker.onCameraAvailableHint = {
+            container.stateMachine.onCameraAvailableHint()
+        }
         container.cameraAvailabilityTracker.start()
         container.attachRotationController(initialGeometry)
         container.stateMachine.start(
@@ -235,11 +244,18 @@ class SmartRotateService : Service() {
                     proposedGravity = proposedGravity
                 )
             },
+            onRestart = container.stateMachine::onMotionStreamRestarted,
             onMotionEvent = { motionEvent -> container.stateMachine.onMotionEvent(motionEvent) }
         )
         gravityMonitor = gMon
         container.stateMachine.onAnchorAcknowledged = { gMon.acknowledgeAnchor() }
-        container.onInteractiveResumeRequest = { ensureActiveAndHealthy() }
+        container.monitoringSession = AppContainer.MonitoringSession(
+            onResume = ::ensureActiveAndHealthy,
+            onPanelChange = { geometry, window ->
+                checkForFoldTransition(forcedByHinge = false, sample = geometry, incoming = window)
+            },
+            shutdown = ::shutdownService
+        )
         container.liveSensorDiagnosticProvider = {
             if (container.stateMachine.activeForegroundOverride.value.suspendsFaceProbes())
                 "应用规则接管 · 姿态传感器已暂停"
@@ -266,26 +282,29 @@ class SmartRotateService : Service() {
         hingeAngleMonitor = hMon
         hMon.start()
 
-        container.resumeLaunchRule()
-
-        // Run ONE quick startup calibration probe so lying sideways immediately locks the verified
-        // orientation (preventing first App launch from flashing to Landscape via ACCELEROMETER_ROTATION=1).
+        // Reuse the same warm-up on cold startup and when enabling global recognition
+        // from standby. A quick OFF cancels the delay. The FSM deduplicates explicit rules.
         serviceScope.launch {
-            kotlinx.coroutines.delay(STARTUP_CALIBRATION_DELAY_MS)
-            if (!startedForeground || container.stateMachine.state.value != ServiceState.IDLE_MONITORING) return@launch
-            if (container.stateMachine.activeForegroundOverride.value.suspendsFaceProbes()) return@launch
-            container.stateMachine.triggerManualProbe(
-                reason = TriggerReason.SERVICE_STARTED,
-                proposedGravity = gravityMonitor?.latestProposedOrientation,
-                bypassCooldown = true
-            )
+            container.settings.map { it.serviceDesiredEnabled }.distinctUntilChanged().collectLatest { global ->
+                if (!global) return@collectLatest
+                kotlinx.coroutines.delay(STARTUP_CALIBRATION_DELAY_MS)
+                val fsm = container.stateMachine
+                if (!startedForeground || fsm.state.value != ServiceState.IDLE_MONITORING ||
+                    fsm.activeForegroundOverride.value.suspendsFaceProbes()
+                ) return@collectLatest
+                fsm.triggerManualProbe(
+                    reason = TriggerReason.SERVICE_STARTED,
+                    proposedGravity = gravityMonitor?.latestProposedOrientation,
+                    bypassCooldown = true
+                )
+            }
         }
 
         val sMon = ScreenStateMonitor(
             context = this,
             onScreenOff = {
-                container.interruptLaunchStability()
                 stopInteractiveWatchdog()
+                container.cameraAvailabilityTracker.setPaused(true)
                 gravityMonitor?.stop()
                 container.stateMachine.onScreenOff()
             },
@@ -325,9 +344,13 @@ class SmartRotateService : Service() {
         val fsm = container.stateMachine
         serviceScope.launch {
             var detailed = container.settings.value.statusNotificationEnabled
-            container.settings.map { it.statusNotificationEnabled }.distinctUntilChanged().collectLatest { enabled ->
+            var global = container.settings.value.serviceDesiredEnabled
+            val notificationMode = container.settings.map { it.statusNotificationEnabled to it.serviceDesiredEnabled }
+            notificationMode.distinctUntilChanged().collectLatest { (enabled, desired) ->
+                val modeChanged = desired != global
+                global = desired
                 if (!enabled) {
-                    if (detailed && startedForeground) {
+                    if ((detailed || modeChanged) && startedForeground) {
                         rebindForegroundNotification(buildMinimalNotification())
                     }
                     detailed = false
@@ -382,7 +405,6 @@ class SmartRotateService : Service() {
             // screen scope before letting the old cover-screen lock write anything.
             checkForFoldTransition(forcedByHinge = false)
             fsm.onScreenUnlocked()
-            container.resumeLaunchRule()
         } else {
             fsm.checkHealthSelfHeal()
         }
@@ -396,10 +418,12 @@ class SmartRotateService : Service() {
             fsm.activeForegroundOverride.value.suspendsFaceProbes() ||
             !powerManager.isInteractive || keyguardManager.isKeyguardLocked
         ) {
+            container.cameraAvailabilityTracker.setPaused(true)
             monitor.stop()
             stopInteractiveWatchdog()
             return
         }
+        container.cameraAvailabilityTracker.setPaused(false)
         if (!monitor.isRegistered) monitor.start()
         else if (monitor.isSensorStreamStale()) monitor.forceRestart()
         startInteractiveWatchdog()
@@ -431,13 +455,14 @@ class SmartRotateService : Service() {
         interactiveWatchdogJob = null
     }
 
-    private fun checkForFoldTransition(forcedByHinge: Boolean): Boolean {
+    private fun checkForFoldTransition(
+        forcedByHinge: Boolean,
+        sample: DisplayGeometry? = null,
+        incoming: ForegroundWindow? = null
+    ): Boolean {
         if (!startedForeground) return false
-        val liveGeo = container.currentDisplayGeometry()
-        if (liveGeo.currentOrientation != displayGeometry.currentOrientation) {
-            container.onLiveDisplaySample(liveGeo.currentOrientation)
-        }
-        val profileChanged = liveGeo.foldProfile != lastFoldProfile ||
+        val liveGeo = sample ?: container.currentDisplayGeometry()
+        val profileChanged = incoming != null || liveGeo.foldProfile != lastFoldProfile ||
             liveGeo.isNaturalLandscape != displayGeometry.isNaturalLandscape
         displayGeometry = liveGeo
         val naturalPanelSwapped = lastNaturalWidthPx > 0 && lastNaturalHeightPx > 0 && (
@@ -470,9 +495,9 @@ class SmartRotateService : Service() {
             newProfile = liveGeo.foldProfile,
             liveOrientation = liveGeo.currentOrientation,
             proposedGravity = gravityMonitor?.latestProposedOrientation,
-            isNaturalLandscape = liveGeo.isNaturalLandscape
+            isNaturalLandscape = liveGeo.isNaturalLandscape,
+            incoming = incoming
         )
-        container.resumeLaunchRule()
         return true
     }
 
@@ -488,10 +513,11 @@ class SmartRotateService : Service() {
         startedForeground = false
         serviceScope.coroutineContext.cancelChildren()
         stopInteractiveWatchdog()
-        container.onInteractiveResumeRequest = null
+        container.monitoringSession = null
         container.liveSensorDiagnosticProvider = null
         container.stateMachine.onAnchorAcknowledged = null
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = null
+        container.cameraAvailabilityTracker.onCameraAvailableHint = null
         displayListener?.let { listener ->
             val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
             runCatching { dm.unregisterDisplayListener(listener) }
@@ -560,8 +586,8 @@ class SmartRotateService : Service() {
     private fun buildMinimalNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_MINIMAL)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle("Rotateyes 运行中")
-            .setContentText("静默保活占位 · 可在应用内一键关闭此通道以彻底隐藏")
+            .setContentTitle(if (container.settings.value.serviceDesiredEnabled) "Rotateyes 运行中" else "Rotateyes · 按应用运行")
+            .setContentText(if (container.settings.value.serviceDesiredEnabled) "智能旋转已开启" else "仅在设为「听 Rotateyes」的应用和屏幕上识别人脸")
             .setOngoing(false)
             .setSilent(true)
             .setShowWhen(false)
@@ -630,7 +656,10 @@ class SmartRotateService : Service() {
                 if (activeOverride is EffectiveForegroundOverride.ForceFixed) addAction(0, "复核固定方向", probeIntent)
                 else if (!activeOverride.suspendsFaceProbes()) addAction(0, "立即校准", probeIntent)
             }
-            .addAction(0, "停止", stopIntent)
+            .apply {
+                if (container.settings.value.serviceDesiredEnabled) addAction(0, "关闭全局旋转", stopIntent)
+                else addAction(0, "管理应用规则", openAppIntent)
+            }
             .build()
     }
 
@@ -738,7 +767,7 @@ class SmartRotateService : Service() {
             val resumeIntent = PendingIntent.getActivity(
                 context,
                 3,
-                ForegroundTrampolineActivity.createStartIntent(context),
+                ForegroundTrampolineActivity.createAutoRecoveryIntent(context),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val notif = NotificationCompat.Builder(context, CHANNEL_ALERT)
@@ -766,7 +795,11 @@ class SmartRotateService : Service() {
             }
         }
 
-        fun startFromForeground(context: Context, showToastOnFailure: Boolean = true): Boolean {
+        fun startFromForeground(
+            context: Context,
+            showToastOnFailure: Boolean = true,
+            restoreOnly: Boolean = false
+        ): Boolean {
             val container = (context.applicationContext as RotateyesApplication).container
             if (!container.hasLoadedSettings) {
                 if (showToastOnFailure) {
@@ -780,9 +813,16 @@ class SmartRotateService : Service() {
                 }
                 return false
             }
+            if (restoreOnly && !container.wantsFaceService()) return false
+            if (!restoreOnly && context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true) {
+                return false
+            }
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)
             return try {
-                context.startForegroundService(intent)
+                // Both user entry points and service commands run on main. Publish intent
+                // once after acceptance. A delayed command only reads the latest setting.
+                if (!container.isServiceActive()) context.startForegroundService(intent)
+                if (!restoreOnly) container.setServiceDesiredEnabled(true)
                 true
             } catch (_: RuntimeException) {
                 if (showToastOnFailure) {
@@ -795,8 +835,7 @@ class SmartRotateService : Service() {
         fun stopByUser(context: Context) {
             val container = (context.applicationContext as RotateyesApplication).container
             container.setServiceDesiredEnabled(false)
-            container.cancelPendingAutoRecovery()
-            context.stopService(Intent(context, SmartRotateService::class.java))
+            container.stopUnusedFaceService()
             requestTileRefresh(context)
         }
 

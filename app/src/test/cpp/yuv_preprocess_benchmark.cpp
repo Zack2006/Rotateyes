@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
 
-// Build from the project root. For an older revision replace the last .cpp with that revision's copy.
+// Build from the project root. For older revisions use the benchmark and preprocessor from the same revision.
 // g++ -std=c++17 -O3 -include cstddef app/src/test/cpp/yuv_preprocess_benchmark.cpp app/src/main/cpp/yuv_preprocess.cpp -o yuv_bench
 // Compare median process CPU time over multiple alternating runs on the same host.
 // This measures only preprocessing. Android camera latency and model inference are excluded.
@@ -24,10 +24,12 @@ int main() {
         for (int rotation : {0, 90, 180, 270}) {
             const auto frame = rotateyes::preprocessYuvToRotatedBgr(
                 y.data(), y.size(), u.data(), u.size(), v.data(), v.size(),
-                320, height, stride, stride, 2, rotation, 256, false, true, false
+                320, height, stride, stride, 2, rotation, 256, false, false
             );
-            if (frame.rgba.empty()) return 1;
-            checksum += frame.rgba[(i * 628 + rotation * 88) % frame.rgba.size()] + frame.meanLuma;
+            if (frame.bgr.empty()) return 1;
+            // Keep the same sampled red pixels as the earlier RGBA benchmark.
+            const auto pixel = (i * 157 + rotation * 22) % (frame.bgr.size() / 3);
+            checksum += frame.bgr[pixel * 3 + 2] + frame.meanLuma;
         }
     }
     const double totalMs = (std::clock() - start) * 1e3 / CLOCKS_PER_SEC;

@@ -139,6 +139,7 @@ fun RotateyesAppScaffold(
             )
             2 -> AppRulesScreen(
                 modifier = contentModifier,
+                onRequestCamera = onRequestCamera,
                 onOpenDiagnostics = { onSelectTab(1) },
                 container = container,
                 permissions = permissions,
@@ -325,7 +326,8 @@ private fun MainControlScreen(
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
     val isTablet = formFactor == DeviceFormFactor.TABLET
 
-    val isRunning = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
+    val serviceReady = serviceState != ServiceState.STOPPED && serviceState != ServiceState.DEGRADED
+    val isRunning = serviceReady && settings.serviceDesiredEnabled
     val rotationPermReady = settings.outerRotationEngine.hasRotationPermission(
         displayGeometry.isLargeScreen, permissions.writeSettingsGranted, permissions.overlayGranted
     )
@@ -369,7 +371,11 @@ private fun MainControlScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isRunning) "智能旋转已开启" else "智能旋转已关闭",
+                                text = when {
+                                    isRunning -> "全局智能旋转已开启"
+                                    settings.serviceDesiredEnabled -> "全局智能旋转待恢复"
+                                    else -> "全局智能旋转已关闭"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -380,13 +386,20 @@ private fun MainControlScreen(
                             )
                             val screenPrefix = if (isFoldable) "${displayProfile.labelZh} · " else ""
                             Text(
-                                text = "${screenPrefix}${serviceState.labelZh} · $controlStatus",
+                                text = when {
+                                    isRunning -> "${screenPrefix}${serviceState.labelZh} · $controlStatus"
+                                    settings.serviceDesiredEnabled -> "服务未运行，可关闭自动恢复或检查权限"
+                                    settings.hasFaceRules && serviceReady && accessibilityLive -> "仅在指定应用和屏幕上识别人脸"
+                                    settings.hasFaceRules -> "按应用识别未就绪，请检查权限"
+                                    settings.perAppRules.isNotEmpty() && accessibilityLive -> "已配置的应用仍按各自规则旋转"
+                                    else -> "${screenPrefix}$controlStatus"
+                                },
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
                         Switch(
-                            checked = isRunning,
-                            enabled = isRunning || canStart,
+                            checked = settings.serviceDesiredEnabled,
+                            enabled = settings.serviceDesiredEnabled || canStart,
                             onCheckedChange = { checked -> onToggleService(checked) }
                         )
                     }

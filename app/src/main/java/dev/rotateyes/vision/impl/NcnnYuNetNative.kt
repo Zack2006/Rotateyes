@@ -15,7 +15,7 @@ class NativeProbeOutput(
     val rotatedWidth: Int,
     val rotatedHeight: Int,
     val meanLuma: Float,
-    val previewRgba: ByteArray?
+    val bgr: ByteArray?
 )
 
 internal object NcnnYuNetNative {
@@ -45,7 +45,7 @@ internal object NcnnYuNetNative {
         scoreThreshold: Float,
         nmsThreshold: Float,
         enhanceLowLight: Boolean,
-        returnPreviewRgba: Boolean,
+        returnBgr: Boolean,
         expandPartialFaceCanvas: Boolean = false
     ): NativeProbeOutput?
 

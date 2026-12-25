@@ -4,71 +4,105 @@
 package dev.rotateyes.ui
 
 import dev.rotateyes.core.model.AppRotationRule
-import dev.rotateyes.core.model.RuleScreenScope
+import dev.rotateyes.core.model.AppScreenRules
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.rotation.RuleStatus
 import dev.rotateyes.rotation.RuleTrace
 
-internal enum class RuleTiming(val label: String) {
-    NONE("无配置"), LAUNCH("启动时"), FULL("使用全程")
+internal enum class RuleMode(val label: String) {
+    NONE("无配置"), DYNAMIC("动态"), FIXED("固定")
 }
 
-/** Selecting NONE hides the draft. Only confirmation can turn it into a deletion. */
+/** Keep both choices while editing. A null mode represents an untouched legacy lock. */
 internal data class RuleSelection(
-    val rule: AppRotationRule = AppRotationRule.DEFAULT,
-    val timing: RuleTiming = if (rule == AppRotationRule.DEFAULT) RuleTiming.NONE else RuleTiming.FULL,
-    val dynamic: Boolean = rule in dynamicChoices
+    val mode: RuleMode? = RuleMode.NONE,
+    val fixed: AppRotationRule? = null,
+    val dynamic: AppRotationRule? = null
 ) {
-    val launchOnly get() = timing == RuleTiming.LAUNCH
-    val configured get() = timing != RuleTiming.NONE && rule != AppRotationRule.DEFAULT
-    val canSave get() = configured && (if (dynamic) rule in dynamicChoices else rule.isFixedDirection())
-
-    fun confirmed(existingRule: Boolean): RuleSelection? = when {
-        timing == RuleTiming.NONE && existingRule -> RuleSelection()
-        canSave -> this
-        else -> null
-    }
-
-    // A hidden choice from the other segment must never get saved.
-    fun showDynamic(value: Boolean): RuleSelection =
-        if (dynamic == value) this else RuleSelection(timing = timing, dynamic = value)
-
-    fun summary(scope: RuleScreenScope): String {
-        if (!configured) return ""
-        if (rule == AppRotationRule.LOCK_CURRENT) return scope.shortPrefixZh + "旧版 · 锁定当前方向"
-        return "${scope.shortPrefixZh}${timing.label} · ${rule.shortLabel}"
-    }
-
-    fun preview(): String {
-        if (timing == RuleTiming.NONE) return ""
-        if (!canSave) return if (dynamic) "请选择旋转方式。" else "请选择方向。"
-        val action = when (rule) {
-            AppRotationRule.FOLLOW_ROTATEYES -> return if (launchOnly) {
-                "启动时校准一次，需要开启智能旋转。"
-            } else {
-                "开启智能旋转后，按人脸方向旋转，直到离开应用。"
-            }
-            AppRotationRule.SYSTEM_NATIVE -> "沿用系统的自动旋转或方向锁定设置"
-            AppRotationRule.SYSTEM_AUTO_ROTATE -> "根据设备姿态自动旋转"
-            else -> rule.shortLabel
+    val rule: AppRotationRule?
+        get() = when (mode) {
+            RuleMode.NONE -> AppRotationRule.DEFAULT
+            RuleMode.DYNAMIC -> dynamic?.takeIf { it in dynamicChoices }
+            RuleMode.FIXED -> fixed?.takeIf { it.isFixedDirection() }
+            null -> AppRotationRule.LOCK_CURRENT
         }
-        val duration = if (launchOnly) "方向稳定后结束。" else "持续到离开应用。"
-        val note = if (rule.isFixedDirection()) "固定期间不跟随人脸。" else ""
-        return "$action，$duration$note"
+
+    val needsCamera get() = rule == AppRotationRule.FOLLOW_ROTATEYES
+
+    fun preview(screen: DisplayFoldProfile? = null): String = when (val choice = rule) {
+        null -> if (mode == RuleMode.FIXED) "请选择方向。" else "请选择旋转方式。"
+        AppRotationRule.DEFAULT -> ""
+        AppRotationRule.LOCK_CURRENT -> "旧版规则仍有效，可改选或选择「无配置」删除。"
+        AppRotationRule.FOLLOW_ROTATEYES -> {
+            val where = when (screen) {
+                DisplayFoldProfile.OUTER_OR_SLAB -> "外屏"
+                DisplayFoldProfile.INNER_UNFOLDED -> "内屏"
+                null -> ""
+            }
+            "需相机权限。总开关关闭时，前台服务保持待命，仅在${where}使用此应用时通过前摄识别人脸方向。其他应用不会因此启动识别。"
+        }
+        AppRotationRule.SYSTEM_NATIVE -> "使用全程沿用系统的自动旋转或方向锁定设置。"
+        AppRotationRule.SYSTEM_AUTO_ROTATE -> "使用全程由系统随设备姿态旋转。"
+        else -> "使用全程${choice.shortLabel}，不跟随人脸。部分应用或系统可能限制旋转。"
     }
 
     companion object {
-        fun fromStored(rule: AppRotationRule, launchOnly: Boolean): RuleSelection = when {
-            rule == AppRotationRule.DEFAULT -> RuleSelection()
-            launchOnly -> RuleSelection(rule, RuleTiming.LAUNCH)
-            else -> RuleSelection(rule)
-        }
-
         val dynamicChoices = listOf(
             AppRotationRule.SYSTEM_NATIVE,
             AppRotationRule.FOLLOW_ROTATEYES,
             AppRotationRule.SYSTEM_AUTO_ROTATE
         )
+
+        fun fromStored(rule: AppRotationRule) = when {
+            rule == AppRotationRule.DEFAULT -> RuleSelection()
+            rule == AppRotationRule.LOCK_CURRENT -> RuleSelection(mode = null)
+            rule.isFixedDirection() -> RuleSelection(RuleMode.FIXED, fixed = rule)
+            else -> RuleSelection(RuleMode.DYNAMIC, dynamic = rule)
+        }
     }
+}
+
+/** A tab change never writes through to the other screen, even if both started identically. */
+internal data class ScreenRuleDraft(
+    val editing: DisplayFoldProfile,
+    val outer: RuleSelection,
+    val inner: RuleSelection
+) {
+    val editingInner get() = editing == DisplayFoldProfile.INNER_UNFOLDED
+    val selected get() = if (editingInner) inner else outer
+    val other get() = if (editingInner) outer else inner
+    fun update(choice: RuleSelection) = if (editingInner) copy(inner = choice) else copy(outer = choice)
+
+    fun confirmed(original: AppScreenRules, foldable: Boolean): AppScreenRules? {
+        val current = selected.rule ?: return null
+        val result = when {
+            foldable -> AppScreenRules(outer.rule ?: return null, inner.rule ?: return null)
+            current == AppRotationRule.LOCK_CURRENT -> return null
+            current == AppRotationRule.DEFAULT || original.outer == original.inner -> AppScreenRules(current)
+            // A restored split rule must not silently opt the other display into face recognition.
+            editingInner -> original.copy(inner = current)
+            else -> original.copy(outer = current)
+        }
+        return result.takeUnless { it == original }
+    }
+
+    companion object {
+        fun fromStored(rules: AppScreenRules, active: DisplayFoldProfile) =
+            ScreenRuleDraft(active, RuleSelection.fromStored(rules.outer), RuleSelection.fromStored(rules.inner))
+    }
+}
+
+internal fun AppScreenRules.needsCamera(foldable: Boolean, profile: DisplayFoldProfile): Boolean =
+    if (foldable) outer == AppRotationRule.FOLLOW_ROTATEYES || inner == AppRotationRule.FOLLOW_ROTATEYES
+    else ruleFor(profile) == AppRotationRule.FOLLOW_ROTATEYES
+
+internal fun AppScreenRules.summary(foldable: Boolean, profile: DisplayFoldProfile): String {
+    fun label(rule: AppRotationRule) = when (rule) {
+        AppRotationRule.DEFAULT -> "无配置"
+        AppRotationRule.LOCK_CURRENT -> "旧版 · 锁定当前方向"
+        else -> rule.shortLabel
+    }
+    return if (foldable) "外屏 ${label(outer)} · 内屏 ${label(inner)}" else label(ruleFor(profile))
 }
 
 internal data class RuleApp(
@@ -85,7 +119,7 @@ internal data class RuleApp(
 /** Only the diagnostics screen renders trace details. */
 internal data class RecentRuleResult(val app: String, val outcome: String, val status: RuleStatus) {
     val showDiagnostics = status == RuleStatus.WRONG_DIRECTION ||
-        status == RuleStatus.BACKEND_MISMATCH || status == RuleStatus.MISSING_PERMISSION
+        status == RuleStatus.BACKEND_MISMATCH || status == RuleStatus.MISSING_PERMISSION || status == RuleStatus.INACTIVE
 
     companion object {
         fun from(trace: RuleTrace, apps: List<RuleApp>): RecentRuleResult? {
@@ -100,8 +134,7 @@ internal data class RecentRuleResult(val app: String, val outcome: String, val s
                 RuleStatus.GRAVITY -> "听陀螺仪"
                 RuleStatus.SYSTEM -> "听系统控制中心设置"
                 RuleStatus.ROTATEYES -> "听 Rotateyes"
-                RuleStatus.INACTIVE -> "智能旋转未开启"
-                RuleStatus.MASTER -> "启动规则已完成"
+                RuleStatus.INACTIVE -> "按应用识别未就绪"
                 RuleStatus.KEEP_CURRENT -> "保持当前方向"
             }
             val label = apps.firstOrNull { it.packageName == trace.packageName }

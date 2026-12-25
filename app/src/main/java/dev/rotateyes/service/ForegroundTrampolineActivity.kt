@@ -42,10 +42,11 @@ class ForegroundTrampolineActivity : ComponentActivity() {
             lifecycleScope.launch {
                 val settings = container.awaitSettings()
                 if (container.isServiceActive()) {
+                    if (!silentAutoRecovery) SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)
                     finishSilently()
                     return@launch
                 }
-                if (silentAutoRecovery && settings?.serviceDesiredEnabled != true) {
+                if (silentAutoRecovery && (settings == null || !container.wantsFaceService())) {
                     finishSilently()
                     return@launch
                 }
@@ -56,7 +57,8 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 val dispatched = settings != null &&
                     SmartRotateService.startFromForeground(
                         context = this@ForegroundTrampolineActivity,
-                        showToastOnFailure = !silentAutoRecovery
+                        showToastOnFailure = !silentAutoRecovery,
+                        restoreOnly = silentAutoRecovery
                     )
                 val promoted = if (dispatched) {
                     container.awaitForegroundStartResult(startWaiter, FOREGROUND_PROMOTE_TIMEOUT_MS)
@@ -69,6 +71,10 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                         container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
                     }
                 } else if (silentAutoRecovery) {
+                    if (!container.wantsFaceService()) {
+                        finishSilently()
+                        return@launch
+                    }
                     container.recordRecoveryTrace(
                         "跳板启动超时或被系统拒绝（${container.lastFgsError ?: "未知原因"}），已转为恢复通知"
                     )

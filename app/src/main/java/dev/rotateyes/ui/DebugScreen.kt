@@ -113,7 +113,7 @@ fun DebugDiagnosticScreen(
     // Automatically scrub and free any RAM-only diagnostic preview image when leaving this tab
     DisposableEffect(Unit) {
         onDispose {
-            container.stateMachine.clearDebugPreview()
+            container.stateMachine.cancelDebugCapture()
         }
     }
 

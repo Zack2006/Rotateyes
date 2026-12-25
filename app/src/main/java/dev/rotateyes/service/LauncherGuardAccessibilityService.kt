@@ -16,6 +16,7 @@ import dev.rotateyes.core.display.ForegroundWindowTracker
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.WindowSignal
 import dev.rotateyes.ui.MainActivity
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +34,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private var homePackages: Set<String> = emptySet()
 
     private var tracker: ForegroundWindowTracker? = null
+    private var connectionJob: Job? = null
+    private var delayedContent: Job? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -41,8 +44,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         tracker = ForegroundWindowTracker(packageName, MainActivity::class.java.name)
         _isRunning.value = true
         val app = application as? RotateyesApplication ?: return
-        app.container.appScope.launch {
-            app.container.awaitSettings()
+        connectionJob?.cancel()
+        connectionJob = app.container.appScope.launch {
+            app.container.awaitInitialSettings()
             if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
                 app.container.attemptAutoRecovery(reason = "accessibility_connected")
             }
@@ -67,22 +71,43 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
         val app = application as? RotateyesApplication ?: return
         val pkg = event.packageName?.toString()?.trim() ?: return
+        if (signal == WindowSignal.CONTENT && !app.container.hasLoadedSettings) {
+            // Copy metadata only, never retain a recycled AccessibilityEvent. The tracker
+            // discards delayed hints if a newer window arrived during settings load.
+            val time = event.eventTime
+            val id = event.windowId
+            val cls = event.className?.toString()
+            delayedContent?.cancel()
+            delayedContent = app.container.appScope.launch {
+                app.container.awaitInitialSettings()
+                if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return@launch
+                dispatchWindow(app, signal, time, id, pkg, cls, null)
+            }
+            return
+        }
+        dispatchWindow(app, signal, event.eventTime, event.windowId, pkg, event.className, event)
+    }
+
+    private fun dispatchWindow(
+        app: RotateyesApplication, signal: WindowSignal, time: Long, id: Int, pkg: String,
+        cls: CharSequence?, event: AccessibilityEvent?
+    ) {
         val category = tracker?.accept(
             signal = signal,
-            eventTime = event.eventTime,
-            windowId = event.windowId,
+            eventTime = time,
+            windowId = id,
             pkg = pkg,
-            className = event.className,
+            className = cls,
             homePackages = homePackages,
             rules = app.container.settings.value.perAppRules
         ) {
             buildString {
-                event.contentDescription?.let { append(it).append(' ') }
-                event.text.forEach { append(it).append(' ') }
+                event?.contentDescription?.let { append(it).append(' ') }
+                event?.text?.forEach { append(it).append(' ') }
             }
         } ?: return
 
-        val shortCls = event.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
+        val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
         val catLabel = when (category) {
             WindowCategory.HOME_DESKTOP -> "系统桌面"
             WindowCategory.RECENTS_OVERVIEW -> "系统多任务"
@@ -92,7 +117,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         _lastWindowDiagnostic.value = "$pkg/$shortCls → $catLabel"
 
         // Publish the target package before recovery can start any face probes.
-        app.container.onForegroundAppChanged(packageName = pkg, windowCategory = category)
+        app.container.onForegroundAppChanged(
+            packageName = pkg, windowCategory = category, confirmed = signal != WindowSignal.CONTENT
+        )
         if (app.container.needsAutoRecoveryFastCheck()) {
             app.container.attemptAutoRecovery(reason = "accessibility_window")
         }
@@ -111,6 +138,10 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun clearState() {
+        connectionJob?.cancel()
+        connectionJob = null
+        delayedContent?.cancel()
+        delayedContent = null
         tracker = null
         // onDestroy may follow onUnbind, or arrive after a replacement has connected.
         if (liveServiceRef?.get() !== this) return
@@ -119,6 +150,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         _lastWindowDiagnostic.value = "未运行"
         val app = application as? RotateyesApplication ?: return
         app.container.onForegroundAppChanged(packageName = "", windowCategory = WindowCategory.NORMAL_APP)
+        if (!app.container.settings.value.serviceDesiredEnabled && app.container.settings.value.hasFaceRules) {
+            app.container.stopUnusedFaceService()
+        }
     }
 
     private fun refreshHomePackages() {

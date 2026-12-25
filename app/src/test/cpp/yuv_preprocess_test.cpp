@@ -18,7 +18,7 @@ int main() {
     auto fromGray = [&](int width, int height, int yStride, int uvStride, int step) {
         return preprocessYuvToRotatedBgr(
             gray.data(), gray.size(), gray.data(), gray.size(), gray.data(), gray.size(),
-            width, height, yStride, uvStride, step, 90, 256, false, false, true
+            width, height, yStride, uvStride, step, 90, 256, false, true
         );
     };
     assert(fromGray(4, 4, 3, 4, 2).bgr.empty());
@@ -30,7 +30,7 @@ int main() {
     assert(fromGray(0, 4, 4, 4, 2).bgr.empty());
     const auto tiny = fromGray(1, 1, 1, 1, 1);
     assert(tiny.bgr == std::vector<uint8_t>(3, 128));
-    assert(tiny.rgba.empty() && tiny.meanLuma == 128);
+    assert(tiny.meanLuma == 128);
 
     // Odd sizes, padded rows, no trailing padding, both planar and interleaved chroma.
     constexpr int width = 89, height = 53, yStride = 96;
@@ -47,7 +47,7 @@ int main() {
         auto convert = [&](int rotation, int edge, bool enhance, bool partial) {
             return preprocessYuvToRotatedBgr(
                 y.data(), y.size(), u.data(), u.size(), v.data(), v.size(),
-                width, height, yStride, uvStride, stride, rotation, edge, enhance, true, partial
+                width, height, yStride, uvStride, stride, rotation, edge, enhance, partial
             );
         };
         for (int rotation : {0, 90, 180, 270}) {
@@ -58,6 +58,7 @@ int main() {
                 const int outH = edge == 64 ? 38 : height;
                 assert(frame.dstWidth == (swapped ? outH : outW));
                 assert(frame.dstHeight == (swapped ? outW : outH));
+                assert(frame.bgr.size() == size_t(frame.dstWidth) * frame.dstHeight * 3);
                 const float sx = float(swapped ? height : width) / frame.dstWidth;
                 const float sy = float(swapped ? width : height) / frame.dstHeight;
                 unsigned luma = 0;
@@ -76,13 +77,12 @@ int main() {
                         assert(frame.bgr[i*3] == std::clamp(Y + ((454 * U) >> 8), 0, 255));
                         assert(frame.bgr[i*3+1] == std::clamp(Y - ((88 * U + 183 * V) >> 8), 0, 255));
                         assert(frame.bgr[i*3+2] == std::clamp(Y + ((359 * V) >> 8), 0, 255));
-                        for (int k = 0; k < 3; ++k) assert(frame.rgba[i*4+k] == frame.bgr[i*3+2-k]);
-                        assert(frame.rgba[i*4+3] == 255);
                     }
                 }
                 assert(frame.meanLuma == float(luma) / (frame.dstWidth * frame.dstHeight));
                 const auto partial = convert(rotation, edge, true, true);
                 assert(partial.dstWidth > frame.dstWidth && partial.dstHeight > frame.dstHeight);
+                assert(partial.bgr.size() == size_t(partial.dstWidth) * partial.dstHeight * 3);
                 assert(partial.meanLuma == frame.meanLuma);
                 assert(partial.bgr[0] == 0 && partial.bgr.back() == 0);
             }

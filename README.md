@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.6-beta/Rotateyes-v0.8.6-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#核心特性">核心特性</a> ·
     <a href="CHANGELOG.md">更新日志</a> ·
@@ -31,14 +31,16 @@
 - **侧躺玩手机不再乱转**：侧躺刷手机时，系统重力旋转会立刻把画面横过来；索性锁死竖屏，看视频又得手动点全屏。Rotateyes 以你的**人脸朝向**为准，侧躺竖刷、仰躺横看都能稳稳贴合你的视线。
 - **平放桌面直接转，不用举起来晃**：手机平放在桌子上想横过来或竖回去时，传统重力传感器毫无反应，总得拿起来立着晃一下才肯转。Rotateyes 支持水平面旋转感知，在桌面上直接拧转手机即可自动切换方向。
 - **告别原厂陀螺仪的误判与漏判**：稍微歪一下就误转、想转时迟迟不触发，或是切回桌面/多任务时界面闪乱。Rotateyes 结合姿态停稳判断、人脸校验与系统原生连贯控制，平时不乱跳、横屏看视频/看图依然顺滑自动全屏；万一认错方向，轻「顶一下」手机就能立刻重新校准。
-- **游戏固定横屏**。在「应用规则」选中游戏，依次选择「使用全程 → 固定 → 右横」并保存。关闭智能旋转也能使用固定方向。系统或游戏可能限制强制旋转，可在「诊断」核对实际屏幕方向。
+- **游戏固定横屏**。在「应用规则」选中游戏，依次选择「固定 → 右横」并保存。关闭智能旋转也能使用固定方向。系统或游戏可能限制强制旋转，可在「诊断」核对实际屏幕方向。
 
 > [!NOTE]
-> **[当前公开测试版 v0.8.5-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.5-beta)** · [更新日志](CHANGELOG.md)
+> **[当前公开测试版 v0.8.6-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.6-beta)** · [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
-Rotateyes **不会**持续开启摄像头，日常完全静默运行在低功耗硬件 Sensor Hub 上；仅在姿态停稳、平放/仰躺水平旋转、折展切屏、解锁复核或手动校准时瞬时抓拍单帧，在端侧内存中完成三模型离线推理并立即释放相机与清零图像缓冲区。
+关闭全局智能旋转后，仍可为指定应用选择「动态 → 听 Rotateyes」。前台服务会保持待命，仅在匹配的应用和屏幕上自动识别人脸方向。未配置人脸规则且全局关闭时，固定方向等规则可独立运行。
+
+识别可由进入指定应用、姿态停稳、水平旋转、折展切屏、解锁复核或手动校准触发。Rotateyes 按需抓取单帧，随即关闭相机，在本机完成离线推理并清理图像缓冲区。
 
 ```mermaid
 flowchart LR
@@ -56,7 +58,7 @@ flowchart LR
 | **全场景感知 · 息屏不假死** | 融合 `TYPE_GRAVITY`、`TYPE_GAME_ROTATION_VECTOR` 四元数与硬件 `TYPE_GYROSCOPE`（`4.5°/s` 死区），提供 **1~4 档灵敏度**（默认 3 档敏捷跟手，1 档高效省电支持 12.5 Hz 降频与立持同向零相机跳过）、**「顶一下」全姿态瞬时重识手势（默认开启，可独立开关）**、**桌面平放与仰躺原地旋转**，以及 5 路唤醒恢复 + 亮屏期 3.5 秒活性自愈看门狗与时钟域隔离。 |
 | **系统连贯 · 视频自动全屏** | 默认走「系统原生连贯通道（`USER_ROTATION`，零悬浮窗）」，外屏桌面绝不横屏重叠，多任务动画自然连贯；同向自动放行原生旋转（B站/YouTube 自动全屏、微信/QQ 看图自动横屏），倾斜 `≥ 26°` 或放平时提前预锁防侧躺闪屏。 |
 | **折叠屏原生自适应** | 零权限自动识别直板机 / 折叠屏 / 平板（直板机自动隐藏冗余选项）；支持多前摄动态枚举与记忆、三层折展重校准（`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`）及宽屏侧边栏（`NavigationRail`）/ 底部栏动态切换。 |
-| **按应用自定义规则** | 先选「无配置 / 启动时 / 使用全程」。选「动态」可听系统控制中心设置、听 Rotateyes 或听陀螺仪，选「固定」直接点四张方向图之一。折叠屏可限定内外屏。「已配置」是「全部」的筛选，保存「无配置」即可删除单条规则。 |
+| **按应用自定义规则** | 选择「无配置 / 动态 / 固定」。只有「无配置」跟随全局开关。动态模式可听系统控制中心设置、听 Rotateyes 或听陀螺仪。折叠屏可分别设置外屏和内屏，两屏都改为「无配置」后即可删除规则。 |
 | **系统集成 · 自启恢复与诊断** | Android 13+ 被动实时控制中心磁贴（不假亮，**长按直达应用主界面**）、重启/深度省电三层自启恢复与进 App 自动续开、可选实时状态通知、后台任务卡片隐藏、直达国产系统自启动设置，以及实时四向打分诊断页。 |
 
 > [!TIP]
@@ -105,6 +107,7 @@ flowchart LR
 
 ## 版本演进
 
+- **0.8.6-beta** 应用规则独立于全局开关，折叠屏可分别设置外屏和内屏。减少方向重试与相机处理开销。
 - **0.8.5-beta** 优先执行指定方向，按实际屏幕结果复核。重做应用规则和主页层级，减少无效采样与重复控制。
 - **V0.8.4-beta** 为「顶一下」增加独立开关，调整通知通道和固定方向控制，补充诊断记录。
 - **V0.8.3-beta**：新增全姿态俯仰轴 **「把手机顶一下」瞬时重识手势**（1~4 档全档位生效，按幅度/速度/非俯仰轴偏差分档过滤误触）；灵敏度精简为实用 **4 档**（默认升为敏捷跟手的 3 档），全新重设计 **1 档高效省电**（保持 `320ms` 干脆响应不迟钝，12.5 Hz 动态降频 + 跳过立持同向无效抓拍 + 关闭二次复核与零无效重试）。
@@ -141,8 +144,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.8.5-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.8.5-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.5-beta/Rotateyes-v0.8.5-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.8.6-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.6-beta/Rotateyes-v0.8.6-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.8.6-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.6-beta/Rotateyes-v0.8.6-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

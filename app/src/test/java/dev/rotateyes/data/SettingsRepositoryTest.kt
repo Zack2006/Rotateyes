@@ -12,10 +12,11 @@ import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.RotationMode
-import dev.rotateyes.core.model.RuleScreenScope
 import dev.rotateyes.core.model.SensitivityProfile
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -23,7 +24,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -98,28 +103,6 @@ class SettingsRepositoryTest {
     }
 
     @Test
-    fun scopeAndRuleChangeTogetherAndClearingPreservesOtherSettings() = runTest {
-        val store = Store()
-        val repository = SettingsRepository(store)
-        repository.setAllowReversePortrait(true)
-        repository.setPerAppRule("one", AppRotationRule.FORCE_PORTRAIT, RuleScreenScope.INNER_ONLY)
-        repository.setPerAppRule("two", AppRotationRule.LOCK_CURRENT, RuleScreenScope.OUTER_ONLY)
-        repository.setPerAppRule("one", AppRotationRule.FORCE_LANDSCAPE_LEFT)
-        val persisted = SettingsRepository(store).settingsFlow.first()
-        assertEquals(
-            mapOf("one" to AppRotationRule.FORCE_LANDSCAPE_LEFT, "two" to AppRotationRule.LOCK_CURRENT),
-            persisted.perAppRules
-        )
-        assertEquals(mapOf("two" to RuleScreenScope.OUTER_ONLY), persisted.perAppRuleScopes)
-
-        repository.setPerAppRule("two", AppRotationRule.DEFAULT)
-        assertTrue(repository.settingsFlow.first().perAppRuleScopes.isEmpty())
-        assertEquals(setOf("one"), repository.settingsFlow.first().perAppRules.keys)
-        repository.clearAllPerAppRules()
-        assertEquals(AppSettings(allowReversePortrait = true), repository.settingsFlow.first())
-    }
-
-    @Test
     fun readFailureRetainsLastSnapshotAndRecoversWithoutResubscribing() = runTest {
         var attempts = 0
         val store = object : DataStore<Preferences> by Store() {
@@ -157,90 +140,150 @@ class SettingsRepositoryTest {
         assertFalse(SettingsRepository(store).settingsFlow.first().serviceDesiredEnabled)
     }
 
-    @Test
-    fun legacyRulesRemainActiveThroughoutUseAndKeepTheV41Format() = runTest {
-        val original = "one=FORCE_LANDSCAPE_RIGHT@OUTER_ONLY"
-        val ruleKey = stringPreferencesKey("per_app_rules_v41")
-        val launchKey = stringSetPreferencesKey("per_app_launch_only_v1")
-        val store = Store(preferencesOf(ruleKey to original))
-        val repository = SettingsRepository(store)
-        assertTrue(repository.settingsFlow.first().perAppLaunchOnly.isEmpty())
-        repository.setPerAppRule(
-            "one", AppRotationRule.FORCE_LANDSCAPE_RIGHT, RuleScreenScope.OUTER_ONLY, launchOnly = true
-        )
-        assertEquals(1, store.writes)
-        assertEquals(original, store.data.value[ruleKey])
-        assertEquals(setOf("one"), store.data.value[launchKey])
-        val restarted = SettingsRepository(store).settingsFlow.first()
-        assertEquals(setOf("one"), restarted.perAppLaunchOnly)
-        assertEquals(RuleScreenScope.OUTER_ONLY, restarted.perAppRuleScopes["one"])
-
-        repository.setPerAppRule("one", AppRotationRule.SYSTEM_NATIVE)
-        assertTrue(repository.settingsFlow.first().perAppLaunchOnly.isEmpty())
-        assertFalse(store.data.value.contains(launchKey))
-        assertEquals("one=SYSTEM_NATIVE", store.data.value[ruleKey])
-    }
+    private val baseKey = stringPreferencesKey("per_app_rules_v41")
+    private val innerKey = stringPreferencesKey("per_app_inner_rules_v1")
+    private val legacyKey = stringSetPreferencesKey("per_app_launch_only_v1")
 
     @Test
-    fun launchOnlyIsIndependentOfRuleAndDefaultAlwaysDeletesIt() = runTest {
-        val store = Store()
-        val repository = SettingsRepository(store)
-        val rules = AppRotationRule.entries.filterNot { it == AppRotationRule.DEFAULT }
-        for (rule in rules) {
-            repository.setPerAppRule(rule.name, rule, RuleScreenScope.INNER_ONLY, launchOnly = true)
-        }
-        val keys = rules.map { it.name }.toSet()
-        val saved = SettingsRepository(store).settingsFlow.first()
-        assertEquals(keys, saved.perAppLaunchOnly)
-        assertEquals(keys, saved.perAppRuleScopes.keys)
-        assertEquals(rules.associateBy { it.name }, saved.perAppRules)
-        assertEquals(rules.size, store.writes)
-
-        val deleted = AppRotationRule.LOCK_CURRENT.name
-        repository.setPerAppRule(deleted, AppRotationRule.DEFAULT, launchOnly = true)
-        val remaining = repository.settingsFlow.first()
-        assertEquals(keys - deleted, remaining.perAppRules.keys)
-        assertEquals(keys - deleted, remaining.perAppRuleScopes.keys)
-        assertEquals(keys - deleted, remaining.perAppLaunchOnly)
-        assertEquals(rules.size + 1, store.writes)
-
-        repository.clearAllPerAppRules()
-        assertEquals(rules.size + 2, store.writes)
-        assertFalse(store.data.value.contains(stringSetPreferencesKey("per_app_launch_only_v1")))
-        assertEquals(AppSettings(), SettingsRepository(store).settingsFlow.first())
-    }
-
-    @Test
-    fun orphanAndMalformedLaunchFlagsAreDroppedOnReadAndNextWrite() = runTest {
-        val launchKey = stringSetPreferencesKey("per_app_launch_only_v1")
+    fun upgradingV85PreservesRuleAndScreenButDropsLaunchTiming() = runTest {
+        val original = "both=SYSTEM_NATIVE\ninner=FOLLOW_ROTATEYES@INNER_ONLY\nouter=LOCK_CURRENT@OUTER_ONLY"
         val store = Store(preferencesOf(
-            stringPreferencesKey("per_app_rules_v41") to
-                "one=LOCK_CURRENT\ntwo=SYSTEM_NATIVE\n@bad=LOCK_CURRENT\nthree=DEFAULT\nfour=FORCE_PORTRAIT@BAD",
-            launchKey to setOf("one", "@bad", "three", "four", "orphan", "two\none", " two ")
+            baseKey to original,
+            legacyKey to setOf("both", "inner", "outer", "orphan")
         ))
-        val repository = SettingsRepository(store)
-        val settings = repository.settingsFlow.first()
-        assertEquals(setOf("one", "two"), settings.perAppRules.keys)
-        assertEquals(setOf("one"), settings.perAppLaunchOnly)
-        val invalid = runCatching { repository.setPerAppRule("a=b", AppRotationRule.SYSTEM_NATIVE, launchOnly = true) }
+        val expected = mapOf(
+            "both" to AppScreenRules(AppRotationRule.SYSTEM_NATIVE),
+            "inner" to AppScreenRules(inner = AppRotationRule.FOLLOW_ROTATEYES),
+            "outer" to AppScreenRules(AppRotationRule.LOCK_CURRENT, AppRotationRule.DEFAULT)
+        )
+        val repo = SettingsRepository(store)
+        assertEquals(expected, repo.settingsFlow.first().perAppRules)
+        assertEquals(0, store.writes)
+        repo.setPerAppRule("both", expected.getValue("both"))
+        assertEquals(1, store.writes)
+        assertEquals(original, store.data.value[baseKey])
+        assertFalse(store.data.value.contains(innerKey))
+        assertFalse(store.data.value.contains(legacyKey))
+        assertEquals(expected, SettingsRepository(store).settingsFlow.first().perAppRules)
+    }
+
+    @Test
+    fun everyPairRoundTripsAndSelectsOnlyItsOwnScreen() = runTest {
+        val store = Store()
+        val repo = SettingsRepository(store)
+        for (outer in AppRotationRule.entries) {
+            for (inner in AppRotationRule.entries) {
+                val pair = AppScreenRules(outer, inner)
+                val configured = outer != AppRotationRule.DEFAULT || inner != AppRotationRule.DEFAULT
+                assertEquals(configured, pair.configured)
+                assertEquals(outer, pair.ruleFor(DisplayFoldProfile.OUTER_OR_SLAB))
+                assertEquals(inner, pair.ruleFor(DisplayFoldProfile.INNER_UNFOLDED))
+                repo.setPerAppRule("game", pair)
+                val saved = SettingsRepository(store).settingsFlow.first().perAppRules
+                assertEquals(if (configured) mapOf("game" to pair) else emptyMap(), saved)
+                val distinct = outer != inner && outer != AppRotationRule.DEFAULT && inner != AppRotationRule.DEFAULT
+                assertEquals(distinct, store.data.value.contains(innerKey))
+            }
+        }
+    }
+
+    @Test
+    fun separateDirectionsAreAtomicAndCompatibleWithOlderReaders() = runTest {
+        val store = Store()
+        val repo = SettingsRepository(store)
+        val pair = AppScreenRules(AppRotationRule.FORCE_PORTRAIT, AppRotationRule.FORCE_LANDSCAPE_RIGHT)
+        repo.setPerAppRule("game", pair)
+        assertEquals(1, store.writes)
+        assertEquals("game=FORCE_PORTRAIT@OUTER_ONLY", store.data.value[baseKey])
+        assertEquals("game=FORCE_LANDSCAPE_RIGHT", store.data.value[innerKey])
+        repo.setPerAppRule("game", AppScreenRules(inner = pair.inner))
+        assertEquals("game=FORCE_LANDSCAPE_RIGHT@INNER_ONLY", store.data.value[baseKey])
+        assertFalse(store.data.value.contains(innerKey))
+        repo.setPerAppRule("game", pair)
+        repo.setPerAppRule("game", AppScreenRules(pair.outer))
+        assertEquals("game=FORCE_PORTRAIT", store.data.value[baseKey])
+        assertFalse(store.data.value.contains(innerKey))
+        assertEquals(4, store.writes)
+    }
+
+    @Test
+    fun bothDefaultsDeleteOnlyThisPackageAndClearAllPreservesUnrelatedSettings() = runTest {
+        val store = Store(preferencesOf(booleanPreferencesKey("allow_reverse_portrait") to true))
+        val repo = SettingsRepository(store)
+        val pair = AppScreenRules(AppRotationRule.SYSTEM_AUTO_ROTATE, AppRotationRule.FORCE_LANDSCAPE_LEFT)
+        repo.setPerAppRule("one", pair)
+        repo.setPerAppRule("two", pair)
+        repo.setPerAppRule("one", AppScreenRules())
+        assertEquals(mapOf("two" to pair), repo.settingsFlow.first().perAppRules)
+        assertEquals("two=FORCE_LANDSCAPE_LEFT", store.data.value[innerKey])
+        repo.clearAllPerAppRules()
+        assertEquals(4, store.writes)
+        assertFalse(store.data.value.contains(baseKey))
+        assertFalse(store.data.value.contains(innerKey))
+        assertEquals(AppSettings(allowReversePortrait = true), SettingsRepository(store).settingsFlow.first())
+    }
+
+    @Test
+    fun corruptOrOrphanedSupplementNeverCreatesOrWidensARule() = runTest {
+        val store = Store(preferencesOf(
+            baseKey to "same=SYSTEM_NATIVE\ninside=LOCK_CURRENT@INNER_ONLY\nouter=FORCE_PORTRAIT@OUTER_ONLY" +
+                "\nbad=SYSTEM_NATIVE@UNKNOWN\nscoped=LOCK_CURRENT@OUTER_ONLY\nequal=LOCK_CURRENT@OUTER_ONLY",
+            innerKey to "same=LOCK_CURRENT\ninside=SYSTEM_NATIVE\nouter=NOT_A_RULE\nbad=LOCK_CURRENT" +
+                "\nscoped=SYSTEM_NATIVE@OUTER_ONLY\nequal=LOCK_CURRENT\norphan=LOCK_CURRENT"
+        ))
+        val repo = SettingsRepository(store)
+        val outerLock = AppScreenRules(AppRotationRule.LOCK_CURRENT, AppRotationRule.DEFAULT)
+        assertEquals(
+            mapOf(
+                "same" to AppScreenRules(AppRotationRule.SYSTEM_NATIVE),
+                "inside" to AppScreenRules(inner = AppRotationRule.LOCK_CURRENT),
+                "outer" to AppScreenRules(AppRotationRule.FORCE_PORTRAIT, AppRotationRule.DEFAULT),
+                "scoped" to outerLock,
+                "equal" to outerLock
+            ),
+            repo.settingsFlow.first().perAppRules
+        )
+        val invalid = runCatching { repo.setPerAppRule("a=b", outerLock) }
         assertTrue(invalid.exceptionOrNull() is IllegalArgumentException)
         assertEquals(0, store.writes)
-
-        repository.setPerAppRule("orphan", AppRotationRule.SYSTEM_AUTO_ROTATE)
-        assertEquals(setOf("one"), store.data.value[launchKey])
+        repo.setPerAppRule("orphan", outerLock)
+        assertFalse(store.data.value.contains(innerKey))
     }
 
     @Test
-    fun wrongDurationTypeFallsBackToFullUseAndCanBeRepaired() = runTest {
+    fun incorrectPreferenceTypesDoNotEraseTheOuterDirection() = runTest {
         val store = Store(preferencesOf(
-            stringPreferencesKey("per_app_rules_v41") to "one=SYSTEM_NATIVE",
+            baseKey to "one=SYSTEM_NATIVE@OUTER_ONLY",
+            booleanPreferencesKey("per_app_inner_rules_v1") to true,
             stringPreferencesKey("per_app_launch_only_v1") to "one"
         ))
-        val repository = SettingsRepository(store)
-        val settings = repository.settingsFlow.first()
-        assertEquals(AppRotationRule.SYSTEM_NATIVE, settings.perAppRules["one"])
-        assertTrue(settings.perAppLaunchOnly.isEmpty())
-        repository.setPerAppRule("one", AppRotationRule.SYSTEM_NATIVE, launchOnly = true)
-        assertEquals(setOf("one"), SettingsRepository(store).settingsFlow.first().perAppLaunchOnly)
+        val repo = SettingsRepository(store)
+        val outer = AppScreenRules(AppRotationRule.SYSTEM_NATIVE, AppRotationRule.DEFAULT)
+        assertEquals(outer, repo.settingsFlow.first().perAppRules["one"])
+        repo.setPerAppRule("one", outer)
+        assertFalse(store.data.value.contains(innerKey))
+        assertFalse(store.data.value.contains(legacyKey))
+    }
+
+    @Test
+    fun concurrentSavesMergeAgainstTheLatestCommittedPairs() = runTest {
+        val backing = Store()
+        val lock = Mutex()
+        val store = object : DataStore<Preferences> by backing {
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                lock.withLock {
+                    // Let all callers enqueue before DataStore applies their serialized transforms.
+                    yield()
+                    backing.updateData(transform)
+                }
+        }
+        val rules = mapOf(
+            "one" to AppScreenRules(AppRotationRule.SYSTEM_NATIVE, AppRotationRule.FORCE_LANDSCAPE_LEFT),
+            "two" to AppScreenRules(AppRotationRule.FORCE_PORTRAIT, AppRotationRule.FOLLOW_ROTATEYES),
+            "three" to AppScreenRules(inner = AppRotationRule.SYSTEM_AUTO_ROTATE)
+        )
+        rules.map { (pkg, pair) -> launch { SettingsRepository(store).setPerAppRule(pkg, pair) } }.joinAll()
+        assertEquals(rules.size, backing.writes)
+        assertEquals(rules, SettingsRepository(store).settingsFlow.first().perAppRules)
     }
 }

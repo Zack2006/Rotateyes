@@ -147,7 +147,6 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int cwRotateDeg,
     int maxLongEdge,
     bool enhanceLowLight,
-    bool emitRgba,
     bool expandPartialFaceCanvas
 ) {
     PreprocessedFrame out;
@@ -233,17 +232,6 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
 
     if (expandPartialFaceCanvas) {
         expandCanvasForPartialFaces(out);
-    }
-
-    if (emitRgba) {
-        const size_t pixelCount = static_cast<size_t>(out.dstWidth) * out.dstHeight;
-        out.rgba.resize(pixelCount * 4);
-        for (size_t i = 0; i < pixelCount; ++i) {
-            out.rgba[i * 4 + 0] = out.bgr[i * 3 + 2]; // R
-            out.rgba[i * 4 + 1] = out.bgr[i * 3 + 1]; // G
-            out.rgba[i * 4 + 2] = out.bgr[i * 3 + 0]; // B
-            out.rgba[i * 4 + 3] = 255;                // A
-        }
     }
 
     return out;

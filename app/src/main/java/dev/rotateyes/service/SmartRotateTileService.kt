@@ -73,17 +73,22 @@ class SmartRotateTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val container = (application as RotateyesApplication).container
-        if (container.isServiceActive()) {
+        if (container.isServiceActive() && container.settings.value.serviceDesiredEnabled) {
             SmartRotateService.stopByUser(this)
             qsTile?.let { tile ->
                 tile.state = Tile.STATE_INACTIVE
-                tile.subtitle = "已关闭"
+                tile.subtitle = if (container.wantsFaceService()) "仅应用规则" else "已关闭"
                 tile.updateTile()
             }
             return
         }
 
         val launchStart = Runnable {
+            if (container.isServiceActive()) {
+                SmartRotateService.startFromForeground(this)
+                refreshTile()
+                return@Runnable
+            }
             val trampoline = ForegroundTrampolineActivity.createStartIntent(this)
             TileServiceCompat.startActivityAndCollapse(
                 this,
@@ -101,7 +106,7 @@ class SmartRotateTileService : TileService() {
     private fun refreshTile() {
         val tile = qsTile ?: return
         val container = (application as RotateyesApplication).container
-        val active = container.isServiceActive()
+        val active = container.isServiceActive() && container.settings.value.serviceDesiredEnabled
         val mode = AutoRecoveryPolicy.resolveTileMode(
             isServiceActive = active,
             settingsLoaded = container.hasLoadedSettings,
@@ -118,7 +123,7 @@ class SmartRotateTileService : TileService() {
                 fsm.isGravityPassThroughActive.value
             )
             TileDisplayMode.PAUSED_TAP_TO_RESUME -> "已暂停 · 点此恢复"
-            TileDisplayMode.STOPPED -> "已关闭"
+            TileDisplayMode.STOPPED -> if (container.isServiceActive()) "仅应用规则" else "已关闭"
         }
         if (tile.state == state && tile.label == label && tile.subtitle == subtitle) return
         tile.label = label

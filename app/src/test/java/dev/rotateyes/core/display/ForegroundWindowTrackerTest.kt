@@ -4,6 +4,8 @@
 package dev.rotateyes.core.display
 
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.AppScreenRules
+import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
@@ -20,7 +22,7 @@ class ForegroundWindowTrackerTest {
     private val own = "dev.rotateyes.debug"
     private val main = "dev.rotateyes.ui.MainActivity"
     private val tracker = ForegroundWindowTracker(own, main)
-    private val rules = mapOf(game to AppRotationRule.FORCE_LANDSCAPE_RIGHT)
+    private val rules = mapOf(game to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))
     private var clock = 100L
 
     private fun report(
@@ -49,7 +51,7 @@ class ForegroundWindowTrackerTest {
         val category = report(game, "android.view.SurfaceView", 2, WindowSignal.CONTENT)
         assertEquals(WindowCategory.NORMAL_APP, category)
         val override = LauncherGuardPolicy.resolveForegroundOverride(
-            rule = rules.getValue(game),
+            rule = rules.getValue(game).outer,
             windowCategory = requireNotNull(category),
             outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
             innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
@@ -79,7 +81,7 @@ class ForegroundWindowTrackerTest {
 
     @Test
     fun anyConfiguredPackageCanSignalANewActivityEvenWithDefaultEntry() {
-        val entries = mapOf(game to AppRotationRule.DEFAULT)
+        val entries = mapOf(game to AppScreenRules(inner = AppRotationRule.FORCE_PORTRAIT))
         fun state(cls: String) = tracker.accept(
             WindowSignal.STATE, ++clock, 2, game, cls, setOf(home), entries
         ) { error("Unexpected access to application text") }
@@ -159,5 +161,35 @@ class ForegroundWindowTrackerTest {
         assertEquals(WindowCategory.NORMAL_APP, report("org.reader", "TextView", signal = WindowSignal.FOCUS))
         assertEquals(WindowCategory.NORMAL_APP, report("games.imechanic", "games.imechanic.OverviewActivity"))
         assertEquals(WindowCategory.NORMAL_APP, report("org.volume.reader", "org.volume.reader.VolumeActivity"))
+    }
+
+    @Test fun backgroundContentIsNotPermissionToOpenEitherCamera() {
+        val face = AppRotationRule.FOLLOW_ROTATEYES
+        for (entry in listOf(AppScreenRules(face), AppScreenRules(inner = face),
+            AppScreenRules(face, AppRotationRule.FORCE_LANDSCAPE_RIGHT))) {
+            report(home, "Launcher")
+            fun emit(signal: WindowSignal) = tracker.accept(
+                signal, ++clock, 2, game, "GameActivity", setOf(home), mapOf(game to entry)
+            ) { error("No application text needed") }
+            val content = emit(WindowSignal.CONTENT)
+            if (entry.outer == entry.inner) assertNull(content)
+            else assertEquals(WindowCategory.NORMAL_APP, content)
+            val hint = ForegroundWindow(game, confirmed = false)
+            val settings = AppSettings(perAppRules = mapOf(game to entry))
+            for (panel in DisplayFoldProfile.entries) assertTrue(!hint.allowsAutomaticCapture(settings, panel))
+            assertEquals(WindowCategory.NORMAL_APP, emit(WindowSignal.FOCUS))
+            assertNull(emit(WindowSignal.FOCUS))
+            assertTrue(ForegroundWindow(game).allowsAutomaticCapture(settings, DisplayFoldProfile.INNER_UNFOLDED) ||
+                ForegroundWindow(game).allowsAutomaticCapture(settings, DisplayFoldProfile.OUTER_OR_SLAB))
+        }
+    }
+
+    @Test fun contentAndFocusBurstsDoNotRepublishAnActiveGame() {
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "GameActivity"))
+        repeat(10_000) {
+            assertNull(report(game, "View", signal = WindowSignal.CONTENT))
+            assertNull(report(game, "View", signal = WindowSignal.FOCUS))
+        }
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "NewActivity", 2))
     }
 }

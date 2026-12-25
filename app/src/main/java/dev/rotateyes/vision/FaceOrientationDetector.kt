@@ -12,7 +12,7 @@ data class DetectorFrameResult(
     val rotatedWidth: Int,
     val rotatedHeight: Int,
     val meanLuma: Float,
-    val previewRgba: ByteArray? = null
+    val bgr: ByteArray? = null
 )
 
 /**
@@ -30,7 +30,7 @@ interface FaceOrientationDetector : Closeable {
         scoreThreshold: Float = 0.62f,
         nmsThreshold: Float = 0.30f,
         enhanceLowLight: Boolean = false,
-        returnPreviewRgba: Boolean = false,
+        returnBgr: Boolean = false,
         expandPartialFaceCanvas: Boolean = false
     ): DetectorFrameResult
 }

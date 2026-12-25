@@ -36,6 +36,7 @@ class GravityMonitor(
     private val settlementConfigProvider: () -> SettlementConfig = { SettlementConfig() },
     private val lowPowerCadenceProvider: () -> Boolean = { false },
     private val onLiveGravitySample: (tiltFromCurrentDeg: Float, isFlat: Boolean, proposedGravity: ScreenOrientation?) -> Unit = { _, _, _ -> },
+    private val onRestart: () -> Unit = {},
     private val onMotionEvent: (MotionEvent) -> Unit
 ) : SensorEventListener {
 
@@ -169,6 +170,7 @@ class GravityMonitor(
     }
 
     fun forceRestart() {
+        onRestart()
         stop()
         start()
     }

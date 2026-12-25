@@ -45,6 +45,7 @@ import dev.rotateyes.service.LauncherGuardAccessibilityService
 import dev.rotateyes.service.SmartRotateService
 import dev.rotateyes.service.SmartRotateTileService
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -121,7 +122,7 @@ class MainActivity : ComponentActivity() {
                     selectedTab = selectedTab,
                     onSelectTab = { newTab ->
                         if (selectedTab == 1 && newTab != 1) {
-                            container.stateMachine.clearDebugPreview()
+                            container.stateMachine.cancelDebugCapture()
                             container.endDiagnosticSession()
                         }
                         selectedTab = newTab
@@ -129,9 +130,7 @@ class MainActivity : ComponentActivity() {
                     onToggleService = { enabled ->
                         if (enabled) {
                             autoResumeAttemptedInSession = false
-                            if (SmartRotateService.startFromForeground(this)) {
-                                container.setServiceDesiredEnabled(true)
-                            }
+                            SmartRotateService.startFromForeground(this)
                         } else {
                             SmartRotateService.stopByUser(this)
                         }
@@ -168,14 +167,23 @@ class MainActivity : ComponentActivity() {
         container.ensureInteractiveResumeIfNeeded()
         // The settings collector updates this task and the passive tile refreshes on bind.
         resumeJob = lifecycleScope.launch {
-            val loaded = container.awaitSettings() ?: return@launch
+            val loaded = container.awaitInitialSettings()
             if (loaded.serviceDesiredEnabled &&
                 !container.isServiceActive() &&
                 !autoResumeAttemptedInSession &&
                 container.hasPermissionsToStartService()
             ) {
                 autoResumeAttemptedInSession = true
-                SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false)
+                SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false, restoreOnly = true)
+            }
+            // Saving a face rule from the visible editor lets Android grant the camera FGS
+            // once. Entering games then needs no activity launch, no focus change and no polling.
+            combine(container.settings, LauncherGuardAccessibilityService.isRunning) { settings, connected ->
+                settings.hasFaceRules && !settings.serviceDesiredEnabled && connected
+            }.distinctUntilChanged().collect { ready ->
+                if (ready && !container.isServiceActive() && container.hasPermissionsToStartService()) {
+                    SmartRotateService.startFromForeground(this@MainActivity, showToastOnFailure = false, restoreOnly = true)
+                }
             }
         }
     }
@@ -194,7 +202,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         // Immediately scrub and drop any RAM-only diagnostic preview image when app goes to background
-        container.stateMachine.clearDebugPreview()
+        container.stateMachine.cancelDebugCapture()
         // Applying a diagnostic orientation can itself recreate this Activity.
         if (selectedTab == 1 && !isChangingConfigurations) container.endDiagnosticSession()
         super.onStop()

@@ -5,7 +5,8 @@ package dev.rotateyes.ui
 
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.OuterRotationEngine
-import dev.rotateyes.core.model.RuleScreenScope
+import dev.rotateyes.core.model.AppScreenRules
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.rotation.RuleStatus
 import dev.rotateyes.rotation.RuleTrace
 import org.junit.Assert.assertEquals
@@ -56,136 +57,177 @@ class RuleAppIndexTest {
         assertEquals(apps, RuleAppIndex(apps, emptySet()).filter("", false))
     }
 
+    private val outer = DisplayFoldProfile.OUTER_OR_SLAB
+    private val inner = DisplayFoldProfile.INNER_UNFOLDED
+    private val right = AppRotationRule.FORCE_LANDSCAPE_RIGHT
+    private val left = AppRotationRule.FORCE_LANDSCAPE_LEFT
+    private val system = AppRotationRule.SYSTEM_NATIVE
+    private val none = AppRotationRule.DEFAULT
+
     @Test
-    fun newAppsStartUnconfiguredAndTimingAloneCannotSaveOrDelete() {
-        assertEquals(listOf("无配置", "启动时", "使用全程"), RuleTiming.entries.map { it.label })
-        val initial = RuleSelection.fromStored(AppRotationRule.DEFAULT, launchOnly = true)
-        assertEquals(RuleTiming.NONE, initial.timing)
-        assertFalse(initial.configured)
-        assertFalse(initial.dynamic)
-        assertEquals("", initial.summary(RuleScreenScope.BOTH))
-        for (timing in RuleTiming.entries) {
-            val draft = initial.copy(timing = timing)
-            assertFalse(draft.canSave)
-            assertNull(draft.confirmed(existingRule = false))
-            if (timing != RuleTiming.NONE) assertNull(draft.confirmed(existingRule = true))
+    fun newAppsStartUnconfiguredAndIncompleteChoicesCannotSave() {
+        assertEquals(listOf("无配置", "动态", "固定"), RuleMode.entries.map { it.label })
+        val original = AppScreenRules()
+        val draft = ScreenRuleDraft.fromStored(original, outer)
+        assertEquals(RuleMode.NONE, draft.selected.mode)
+        assertEquals("", draft.selected.preview())
+        assertNull(draft.confirmed(original, true))
+        for (mode in listOf(RuleMode.DYNAMIC, RuleMode.FIXED)) {
+            val incomplete = draft.update(RuleSelection(mode))
+            assertNull(incomplete.selected.rule)
+            assertNull(incomplete.confirmed(original, true))
+            assertNull(incomplete.confirmed(original, false))
+            val hidden = incomplete.copy(editing = inner).update(RuleSelection.fromStored(left))
+            assertNull(hidden.confirmed(original, true))
         }
     }
 
     @Test
-    fun unconfiguredHidesTheDraftAndOnlyConfirmationRemovesAnExistingRule() {
-        for (rule in listOf(AppRotationRule.FORCE_LANDSCAPE_RIGHT, AppRotationRule.SYSTEM_NATIVE)) {
-            val draft = RuleSelection.fromStored(rule, launchOnly = true)
-            val hidden = draft.copy(timing = RuleTiming.NONE)
-            assertFalse(hidden.configured)
-            assertEquals("", hidden.preview())
-            assertNull(hidden.confirmed(existingRule = false))
-            val deletion = requireNotNull(hidden.confirmed(existingRule = true))
-            assertEquals(AppRotationRule.DEFAULT, deletion.rule)
-            assertFalse(deletion.launchOnly)
-            assertEquals(draft, hidden.copy(timing = RuleTiming.LAUNCH))
-            val full = hidden.copy(timing = RuleTiming.FULL)
-            assertEquals(rule, full.confirmed(existingRule = false)?.rule)
-            assertFalse(full.launchOnly)
-            assertEquals(draft.dynamic, full.dynamic)
+    fun oneConfiguredScreenCanBeSavedEvenAfterSwitchingToTheEmptyTab() {
+        val original = AppScreenRules()
+        for (active in listOf(outer, inner)) {
+            val draft = ScreenRuleDraft.fromStored(original, active)
+            assertEquals(active, draft.editing)
+            val changed = draft.update(RuleSelection.fromStored(right))
+            val expected = if (active == inner) AppScreenRules(none, right) else AppScreenRules(right, none)
+            assertEquals(expected, changed.confirmed(original, true))
+            val switched = changed.copy(editing = if (active == inner) outer else inner)
+            assertEquals(none, switched.selected.rule)
+            assertEquals(right, switched.other.rule)
+            assertEquals(expected, switched.confirmed(original, true))
+            assertEquals(none, draft.selected.rule)
         }
     }
 
     @Test
-    fun savingAndRemovingRulesNeverReordersAllApps() {
-        for (timing in listOf(RuleTiming.LAUNCH, RuleTiming.FULL)) {
-            val draft = RuleSelection(AppRotationRule.FORCE_PORTRAIT, timing)
-            val summary = requireNotNull(draft.confirmed(false)).summary(RuleScreenScope.BOTH)
-            val index = RuleAppIndex(apps, setOf("org.video"), mapOf("org.video" to summary))
-            assertEquals(apps, index.filter("", false))
-            assertEquals(listOf(apps[2]), index.filter("", true))
-            assertEquals(listOf(apps[2]), index.filter(timing.label, false))
+    fun identicalSavedScreensRemainIndependentAndChangesSurviveTabSwitches() {
+        val original = AppScreenRules(right)
+        val draft = ScreenRuleDraft.fromStored(original, inner)
+        assertNull(draft.confirmed(original, true))
+        val innerUpdated = draft.update(RuleSelection.fromStored(system))
+        assertEquals(AppScreenRules(right, system), innerUpdated.confirmed(original, true))
+        val outerUpdated = innerUpdated.copy(editing = outer).update(RuleSelection.fromStored(left))
+        assertEquals(AppScreenRules(left, system), outerUpdated.confirmed(original, true))
+        assertEquals(system, outerUpdated.copy(editing = inner).selected.rule)
+        assertEquals(AppScreenRules(right, right), original)
+    }
+
+    @Test
+    fun removingOneScreenKeepsTheOtherAndRemovingBothClearsTheApp() {
+        val original = AppScreenRules(right, system)
+        val draft = ScreenRuleDraft.fromStored(original, outer)
+        val outerRemoved = draft.update(draft.selected.copy(mode = RuleMode.NONE))
+        assertEquals(AppScreenRules(none, system), outerRemoved.confirmed(original, true))
+        val restored = outerRemoved.update(outerRemoved.selected.copy(mode = RuleMode.FIXED))
+        assertEquals(draft, restored)
+        val bothRemoved = outerRemoved.copy(editing = inner).update(RuleSelection())
+        val deletion = requireNotNull(bothRemoved.confirmed(original, true))
+        assertFalse(deletion.configured)
+        assertEquals(AppScreenRules(), deletion)
+    }
+
+    @Test
+    fun phoneAndTabletEachHaveOneEffectiveSetting() {
+        for (profile in listOf(outer, inner)) {
+            val original = AppScreenRules(right)
+            val draft = ScreenRuleDraft.fromStored(original, profile)
+            assertEquals(AppScreenRules(left), draft.update(RuleSelection.fromStored(left)).confirmed(original, false))
+            assertEquals(AppScreenRules(), draft.update(RuleSelection()).confirmed(original, false))
+            assertEquals("固定右横屏", original.summary(false, profile))
         }
-        val afterDelete = RuleAppIndex(apps, emptySet())
-        assertEquals(apps, afterDelete.filter("", false))
-        assertTrue(afterDelete.filter("", true).isEmpty())
     }
 
     @Test
-    fun eachExistingDirectionDefaultsToFullDurationAndCanBeLimitedToLaunch() {
-        for (rule in AppRotationRule.entries.filter { it.isFixedDirection() }) {
-            val initial = RuleSelection(rule)
-            assertTrue(initial.configured)
-            assertFalse(initial.launchOnly)
-            assertTrue(initial.preview().contains("不跟随人脸"))
-            assertTrue(initial.preview().contains("离开应用"))
-            assertFalse(initial.dynamic)
-            assertTrue(initial.canSave)
-            val launch = initial.copy(timing = RuleTiming.LAUNCH)
-            assertEquals(rule, launch.rule)
-            assertTrue(launch.preview().contains("方向稳定"))
-            assertEquals(initial, launch.copy(timing = RuleTiming.FULL))
-        }
-        val right = RuleSelection(AppRotationRule.FORCE_LANDSCAPE_RIGHT)
-        assertEquals("外屏·使用全程 · 固定右横屏", right.summary(RuleScreenScope.OUTER_ONLY))
+    fun restoredSplitRulesNeverExtendFacePermissionToTheOtherScreenOnEdit() {
+        val face = AppRotationRule.FOLLOW_ROTATEYES
+        val original = AppScreenRules(right, system)
+        val phone = ScreenRuleDraft.fromStored(original, outer)
+        val tablet = ScreenRuleDraft.fromStored(original, inner)
+        val choice = RuleSelection.fromStored(face)
+        assertEquals(AppScreenRules(face, system), phone.update(choice).confirmed(original, false))
+        assertEquals(AppScreenRules(right, face), tablet.update(choice).confirmed(original, false))
+        assertEquals(AppScreenRules(), phone.update(RuleSelection()).confirmed(original, false))
     }
 
     @Test
-    fun followRotateyesIsAnExplicitChoiceAndNeedsSmartRotation() {
-        val follow = RuleSelection(AppRotationRule.FOLLOW_ROTATEYES)
-        assertTrue(follow.configured)
-        assertTrue(follow.dynamic)
-        assertTrue(follow.preview().contains("开启智能旋转"))
-        assertTrue(follow.copy(timing = RuleTiming.LAUNCH).preview().contains("校准一次"))
-        val summary = follow.copy(timing = RuleTiming.LAUNCH).summary(RuleScreenScope.BOTH)
-        assertEquals("启动时 · 听 Rotateyes", summary)
-        val index = RuleAppIndex(apps, setOf("org.video"), mapOf("org.video" to summary))
-        assertEquals(listOf(apps[2]), index.filter("rotateyes", false))
+    fun switchingBetweenDynamicAndFixedPreservesDraftsWithoutSavingHiddenValues() {
+        val fixed = RuleSelection.fromStored(right)
+        val dynamic = fixed.copy(mode = RuleMode.DYNAMIC)
+        assertNull(dynamic.rule)
+        val selected = dynamic.copy(dynamic = system)
+        assertEquals(system, selected.rule)
+        assertEquals(right, selected.copy(mode = RuleMode.FIXED).rule)
+        assertEquals(none, selected.copy(mode = RuleMode.NONE).rule)
+        assertTrue(fixed.preview().contains("不跟随人脸"))
+        assertTrue(fixed.preview().contains("使用全程"))
+        assertTrue(fixed.preview().contains("部分应用或系统可能限制旋转。"))
     }
 
     @Test
-    fun onlyThreeDynamicChoicesCanBeSaved() {
+    fun dynamicChoicesUseTheRequestedLabelsAndExplainRequirements() {
         assertEquals(
             listOf("听系统控制中心设置", "听 Rotateyes", "听陀螺仪"),
             RuleSelection.dynamicChoices.map { it.shortLabel }
         )
         for (rule in RuleSelection.dynamicChoices) {
-            val draft = RuleSelection(rule, timing = RuleTiming.LAUNCH)
-            assertTrue(draft.dynamic)
-            assertTrue(draft.canSave)
-            assertEquals(rule, draft.copy(timing = RuleTiming.FULL).rule)
-            assertEquals("启动时 · ${rule.shortLabel}", draft.summary(RuleScreenScope.BOTH))
+            val draft = RuleSelection.fromStored(rule)
+            assertEquals(RuleMode.DYNAMIC, draft.mode)
+            assertEquals(rule, draft.rule)
         }
+        val face = RuleSelection.fromStored(AppRotationRule.FOLLOW_ROTATEYES)
+        val preview = face.preview()
+        for (phrase in listOf("需相机权限", "总开关关闭", "前台服务保持待命", "仅在使用此应用时", "其他应用不会因此启动识别")) {
+            assertTrue(preview.contains(phrase))
+        }
+        assertTrue(face.preview(outer).contains("仅在外屏使用此应用时"))
+        assertTrue(face.preview(inner).contains("仅在内屏使用此应用时"))
+        assertTrue(RuleSelection.fromStored(AppRotationRule.SYSTEM_AUTO_ROTATE).preview().contains("系统随设备姿态"))
     }
 
     @Test
-    fun switchingModeClearsTheHiddenChoiceButKeepsDuration() {
-        val fixed = RuleSelection(AppRotationRule.FORCE_LANDSCAPE_RIGHT, timing = RuleTiming.LAUNCH)
-        assertEquals(fixed, fixed.showDynamic(false))
-        val dynamic = fixed.showDynamic(true)
-        assertTrue(dynamic.launchOnly)
-        assertTrue(dynamic.dynamic)
-        assertFalse(dynamic.canSave)
-        assertFalse(RuleSelection(AppRotationRule.SYSTEM_NATIVE).showDynamic(false).canSave)
+    fun cameraPermissionOnlyAppliesToAnActiveFaceRuleOnASupportedScreen() {
+        val face = AppRotationRule.FOLLOW_ROTATEYES
+        for (rule in AppRotationRule.entries) {
+            assertEquals(rule == face, RuleSelection.fromStored(rule).needsCamera)
+        }
+        val draft = RuleSelection.fromStored(face)
+        assertFalse(draft.copy(mode = RuleMode.NONE).needsCamera)
+        assertFalse(draft.copy(mode = RuleMode.FIXED, fixed = right).needsCamera)
+        val innerOnly = AppScreenRules(right, face)
+        assertTrue(innerOnly.needsCamera(true, outer))
+        assertTrue(innerOnly.needsCamera(true, inner))
+        assertFalse(innerOnly.needsCamera(false, outer))
+        assertTrue(innerOnly.needsCamera(false, inner))
+        assertFalse(AppScreenRules(system, right).needsCamera(true, inner))
     }
 
     @Test
-    fun legacyLocksStayVisibleForDeletionButAreNotAnEditorOption() {
-        val legacy = RuleSelection(AppRotationRule.LOCK_CURRENT)
-        assertTrue(legacy.configured)
-        assertFalse(legacy.canSave)
-        assertEquals("旧版 · 锁定当前方向", legacy.summary(RuleScreenScope.BOTH))
-        assertFalse(legacy.copy(timing = RuleTiming.LAUNCH).canSave)
-        assertFalse(legacy.showDynamic(true).canSave)
-        assertEquals(RuleSelection(), legacy.copy(timing = RuleTiming.NONE).confirmed(existingRule = true))
+    fun legacyLockCanBePreservedOnOneScreenWhileEditingTheOtherOrDeleted() {
+        val lock = AppRotationRule.LOCK_CURRENT
+        val original = AppScreenRules(lock, right)
+        val draft = ScreenRuleDraft.fromStored(original, outer)
+        assertNull(draft.selected.mode)
+        assertNull(draft.confirmed(original, true))
+        assertEquals("旧版 · 锁定当前方向", original.summary(false, outer))
+        assertEquals(AppScreenRules(none, right), draft.update(RuleSelection()).confirmed(original, true))
+        val changeInner = draft.copy(editing = inner).update(RuleSelection.fromStored(left))
+        assertEquals(AppScreenRules(lock, left), changeInner.confirmed(original, true))
     }
 
     @Test
-    fun searchIncludesDirectionDurationAndScreen() {
-        val summaries = mapOf(
-            "org.video" to RuleSelection(AppRotationRule.FORCE_LANDSCAPE_RIGHT, timing = RuleTiming.LAUNCH)
-                .summary(RuleScreenScope.INNER_ONLY)
-        )
-        val index = RuleAppIndex(apps, summaries.keys, summaries)
-        for (query in listOf("右横", "启动时", "内屏")) {
+    fun listAndSearchShowBothScreensEvenWhenEqualOrOnlyOneIsConfigured() {
+        val summary = AppScreenRules(right, AppRotationRule.FOLLOW_ROTATEYES).summary(true, inner)
+        assertEquals("外屏 固定右横屏 · 内屏 听 Rotateyes", summary)
+        assertEquals("外屏 固定右横屏 · 内屏 无配置", AppScreenRules(right, none).summary(true, inner))
+        assertEquals("外屏 固定右横屏 · 内屏 固定右横屏", AppScreenRules(right).summary(true, outer))
+        val index = RuleAppIndex(apps, setOf("org.video"), mapOf("org.video" to summary))
+        assertEquals(apps, index.filter("", false))
+        for (query in listOf("右横", "rotateyes", "内屏", "外屏")) {
             assertEquals(listOf(apps[2]), index.filter(query, true))
         }
-        assertTrue(index.filter("外屏", false).isEmpty())
+        val afterDelete = RuleAppIndex(apps, emptySet())
+        assertEquals(apps, afterDelete.filter("", false))
+        assertTrue(afterDelete.filter("", true).isEmpty())
     }
 
     @Test
@@ -206,7 +248,9 @@ class RuleAppIndexTest {
     fun recentResultOffersDiagnosticsOnlyForFailuresAndHidesEmptyState() {
         val trace = RuleTrace("org.chess", RuleStatus.NONE, "方向已匹配")
         assertNull(RecentRuleResult.from(trace, apps))
-        val failures = setOf(RuleStatus.WRONG_DIRECTION, RuleStatus.BACKEND_MISMATCH, RuleStatus.MISSING_PERMISSION)
+        val failures = setOf(
+            RuleStatus.WRONG_DIRECTION, RuleStatus.BACKEND_MISMATCH, RuleStatus.MISSING_PERMISSION, RuleStatus.INACTIVE
+        )
         for (status in RuleStatus.entries - RuleStatus.NONE) {
             val result = requireNotNull(RecentRuleResult.from(trace.copy(status = status), apps))
             assertEquals("Chess", result.app)
@@ -216,11 +260,10 @@ class RuleAppIndexTest {
     }
 
     @Test
-    fun recentResultDistinguishesFaceRotationFromInactiveOrCompletedLaunch() {
+    fun recentResultDistinguishesFaceRotationFromInactive() {
         fun outcome(status: RuleStatus) = RecentRuleResult.from(RuleTrace("org.chess", status, ""), apps)?.outcome
         assertEquals("听 Rotateyes", outcome(RuleStatus.ROTATEYES))
-        assertEquals("智能旋转未开启", outcome(RuleStatus.INACTIVE))
-        assertEquals("启动规则已完成", outcome(RuleStatus.MASTER))
+        assertEquals("按应用识别未就绪", outcome(RuleStatus.INACTIVE))
     }
 
     @Test

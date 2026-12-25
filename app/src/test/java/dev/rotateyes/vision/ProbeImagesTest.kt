@@ -27,6 +27,34 @@ class ProbeImagesTest {
     }
 
     @Test
+    fun diagnosticPreviewMatchesOriginalRgbaAndWipesBgr() {
+        val bgr = kotlin.random.Random(86).nextBytes(89 * 53 * 3)
+        val expected = ByteArray(89 * 53 * 4) { i ->
+            if (i % 4 == 3) 0xff.toByte() else bgr[i / 4 * 3 + 2 - i % 4]
+        }
+        val preview = ProbeImages().use {
+            it.track(bgr)
+            it.renderPreview(bgr, 89, 53).also { pixels -> it.transfer(pixels) }
+        }
+        assertArrayEquals(ByteArray(bgr.size), bgr)
+        assertArrayEquals(expected, preview)
+    }
+
+    @Test
+    fun unclaimedPreviewIsWipedAndBadDimensionsAreRejected() {
+        val bgr = byteArrayOf(5, 6, 7)
+        val preview = ProbeImages().use {
+            it.track(bgr)
+            for (size in listOf(-1, 0, 2, Int.MAX_VALUE)) {
+                val failure = runCatching { it.renderPreview(bgr, size, size) }.exceptionOrNull()
+                assertTrue(failure is IllegalArgumentException)
+            }
+            it.renderPreview(bgr, 1, 1)
+        }
+        assertArrayEquals(ByteArray(4), preview)
+    }
+
+    @Test
     fun cancellationWipesPartialPassAndPropagates() {
         val image = byteArrayOf(1, 2, 3)
         val failure = runCatching {

@@ -60,7 +60,7 @@ class NcnnYuNetDetector(
         scoreThreshold: Float,
         nmsThreshold: Float,
         enhanceLowLight: Boolean,
-        returnPreviewRgba: Boolean,
+        returnBgr: Boolean,
         expandPartialFaceCanvas: Boolean
     ): DetectorFrameResult {
         val handle = nativeHandle
@@ -70,7 +70,7 @@ class NcnnYuNetDetector(
                 rotatedWidth = 0,
                 rotatedHeight = 0,
                 meanLuma = 0f,
-                previewRgba = null
+                bgr = null
             )
         }
 
@@ -89,7 +89,7 @@ class NcnnYuNetDetector(
             scoreThreshold = scoreThreshold,
             nmsThreshold = nmsThreshold,
             enhanceLowLight = enhanceLowLight,
-            returnPreviewRgba = returnPreviewRgba,
+            returnBgr = returnBgr,
             expandPartialFaceCanvas = expandPartialFaceCanvas
         ) ?: throw IllegalStateException("前摄图像无效或预处理失败")
 
@@ -119,7 +119,7 @@ class NcnnYuNetDetector(
             rotatedWidth = raw.rotatedWidth,
             rotatedHeight = raw.rotatedHeight,
             meanLuma = raw.meanLuma,
-            previewRgba = raw.previewRgba
+            bgr = raw.bgr
         )
     }
 

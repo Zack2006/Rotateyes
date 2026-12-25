@@ -45,8 +45,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -97,8 +95,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.DeviceFormFactor
-import dev.rotateyes.core.model.RuleScreenScope
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.rotation.RuleStatus
 import dev.rotateyes.service.LauncherGuardAccessibilityService
@@ -107,17 +106,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-/**
- * Dedicated per-app custom orientation & whitelist management tab.
- *
- * Works BOTH:
- * - Alongside AI face rotation (whitelist apps to follow system / force gyroscope / lock / fix direction)
- * - As a standalone 0-camera orientation utility even when the AI face-rotation master switch is OFF.
- *
- * On foldable devices, Scheme A lets each configured rule optionally target Both / Outer Only / Inner Only,
- * with automatic semantic orientation mapping on wide landscape-natural inner screens. On standard slab
- * phones and tablets, all foldable scope controls are completely hidden.
- */
+/** Independent per-app overrides. Foldables maintain a separate choice for each display. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AppRulesScreen(
@@ -125,6 +114,7 @@ fun AppRulesScreen(
     onOpenDiagnostics: () -> Unit,
     container: AppContainer,
     permissions: PermissionSnapshot,
+    onRequestCamera: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onRequestWriteSettings: () -> Unit,
     onRequestOverlay: () -> Unit,
@@ -159,23 +149,20 @@ fun AppRulesScreen(
     }
 
     val rules = settings.perAppRules
-    val launchOnlyApps = settings.perAppLaunchOnly
-    val ruleScopes = settings.perAppRuleScopes
     val configuredCount = rules.size
-    val needsGravityPermission = remember(rules, ruleScopes, geometry, permissions.writeSettingsGranted) {
-        geometry.isLargeScreen && !permissions.writeSettingsGranted && rules.any { (pkg, entry) ->
-            ruleScopes[pkg]?.matches(geometry.foldProfile) != false && entry == AppRotationRule.SYSTEM_AUTO_ROTATE
-        }
+    val needsGravityPermission = remember(rules, geometry, permissions.writeSettingsGranted) {
+        geometry.isLargeScreen && !permissions.writeSettingsGranted &&
+            rules.values.any { it.ruleFor(geometry.foldProfile) == AppRotationRule.SYSTEM_AUTO_ROTATE }
     }
-    val showPermissions = !accessibilityLive || !hasRotationPerm || needsGravityPermission
+    val needsCameraPermission = remember(rules, isFoldable, geometry.foldProfile, permissions.cameraGranted) {
+        !permissions.cameraGranted && rules.values.any { it.needsCamera(isFoldable, geometry.foldProfile) }
+    }
+    val showPermissions = !accessibilityLive || !hasRotationPerm || needsGravityPermission || needsCameraPermission
     val latest = remember(ruleTrace.packageName, ruleTrace.status, installedApps) {
         RecentRuleResult.from(ruleTrace, installedApps)
     }
-    val summaries = remember(rules, launchOnlyApps, ruleScopes, isFoldable) {
-        rules.mapValues { (pkg, entry) ->
-            val scope = if (isFoldable) ruleScopes[pkg] else null
-            RuleSelection.fromStored(entry, pkg in launchOnlyApps).summary(scope ?: RuleScreenScope.BOTH)
-        }
+    val summaries = remember(rules, geometry.foldProfile, isFoldable) {
+        rules.mapValues { (_, entry) -> entry.summary(isFoldable, geometry.foldProfile) }
     }
     val index = remember(installedApps, summaries) { RuleAppIndex(installedApps, summaries.keys, summaries) }
     val filteredApps = remember(index, searchQuery, onlyConfigured) {
@@ -211,7 +198,8 @@ fun AppRulesScreen(
                                         "无障碍服务已断开，请在系统设置中重新开关"
                                     !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
                                     needsGravityPermission -> "大屏听陀螺仪需允许修改系统设置"
-                                    else -> "控制方向需允许修改系统设置或显示悬浮窗"
+                                    !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
+                                    else -> "「听 Rotateyes」需要相机权限"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error
@@ -224,11 +212,14 @@ fun AppRulesScreen(
                                     if (!permissions.accessibilityGuardEnabled) {
                                         OutlinedButton(onClick = onOpenAppDetails) { Text("受限设置") }
                                     }
-                                } else {
+                                } else if (!hasRotationPerm || needsGravityPermission) {
                                     FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
                                     if (!hasRotationPerm && !needsGravityPermission) {
                                         OutlinedButton(onClick = onRequestOverlay) { Text("悬浮窗权限") }
                                     }
+                                }
+                                if (needsCameraPermission) {
+                                    FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
                                 }
                             }
                         }
@@ -354,29 +345,25 @@ fun AppRulesScreen(
 
     editingPackage?.let { packageName ->
         val targetApp = RuleApp(packageName, editingLabel)
-        val currentRule = rules[targetApp.packageName] ?: AppRotationRule.DEFAULT
-        val currentScope = ruleScopes[targetApp.packageName] ?: RuleScreenScope.BOTH
         AppRulePickerDialog(
             app = targetApp,
-            initialSelection = RuleSelection.fromStored(currentRule, packageName in launchOnlyApps),
-            initialScope = currentScope,
+            initialRules = rules[packageName] ?: AppScreenRules(),
             isFoldable = isFoldable,
             geometry = geometry,
             suggestOverlay = !permissions.overlayGranted,
             writeSettingsGranted = permissions.writeSettingsGranted,
+            cameraGranted = permissions.cameraGranted,
+            onRequestCamera = onRequestCamera,
             onRequestWriteSettings = onRequestWriteSettings,
             onRequestOverlay = onRequestOverlay,
-            onSaveRule = { selected, newScope ->
+            onSaveRule = { selected ->
                 editingPackage = null
-                val effectiveScope = if (isFoldable && selected.configured) newScope else RuleScreenScope.BOTH
                 container.savePerAppRuleAndApply(
                     packageName = packageName,
-                    rule = selected.rule,
-                    launchOnly = selected.launchOnly,
-                    scope = effectiveScope,
+                    rules = selected,
                     onCommitted = {
                         val message = if (selected.configured) {
-                            "已保存 · ${selected.summary(effectiveScope)}"
+                            "已保存 · ${selected.summary(isFoldable, geometry.foldProfile)}"
                         } else {
                             "已删除规则"
                         }
@@ -517,11 +504,26 @@ private fun AppRuleRow(
     }
 }
 
-private val ruleSelectionSaver = listSaver<RuleSelection, String>(
-    save = { listOf(it.rule.name, it.timing.name, it.dynamic.toString()) },
+private val screenDraftSaver = listSaver<ScreenRuleDraft, String>(
+    save = { draft ->
+        buildList {
+            add(draft.editing.name)
+            for (selection in listOf(draft.outer, draft.inner)) {
+                add(selection.mode?.name.orEmpty())
+                add(selection.fixed?.name.orEmpty())
+                add(selection.dynamic?.name.orEmpty())
+            }
+        }
+    },
     restore = { values ->
-        val timing = RuleTiming.entries.firstOrNull { it.name == values[1] }
-        timing?.let { RuleSelection(AppRotationRule.fromNameOrDefault(values[0]), it, values[2].toBoolean()) }
+        fun selection(offset: Int) = RuleSelection(
+            mode = RuleMode.entries.firstOrNull { it.name == values[offset] },
+            fixed = AppRotationRule.entries.firstOrNull { it.name == values[offset + 1] },
+            dynamic = AppRotationRule.entries.firstOrNull { it.name == values[offset + 2] }
+        )
+        if (values.size != 7) null else DisplayFoldProfile.entries.firstOrNull { it.name == values[0] }?.let {
+            ScreenRuleDraft(it, selection(1), selection(4))
+        }
     }
 )
 
@@ -535,28 +537,29 @@ private val fixedChoices = listOf(
 @Composable
 private fun AppRulePickerDialog(
     app: RuleApp,
-    initialSelection: RuleSelection,
-    initialScope: RuleScreenScope,
+    initialRules: AppScreenRules,
     isFoldable: Boolean,
     geometry: DisplayGeometry,
     suggestOverlay: Boolean,
     writeSettingsGranted: Boolean,
+    cameraGranted: Boolean,
+    onRequestCamera: () -> Unit,
     onRequestWriteSettings: () -> Unit,
     onRequestOverlay: () -> Unit,
-    onSaveRule: (RuleSelection, RuleScreenScope) -> Unit,
+    onSaveRule: (AppScreenRules) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var selection by rememberSaveable(app.packageName, initialSelection, stateSaver = ruleSelectionSaver) {
-        mutableStateOf(initialSelection)
+    var draft by rememberSaveable(app.packageName, initialRules, stateSaver = screenDraftSaver) {
+        mutableStateOf(ScreenRuleDraft.fromStored(initialRules, geometry.foldProfile))
     }
-    var scope by rememberSaveable(app.packageName, initialScope) { mutableStateOf(initialScope) }
-    var screenExpanded by rememberSaveable(app.packageName) { mutableStateOf(false) }
-
-    val confirmed = selection.confirmed(initialSelection.configured)
-
-    fun choose(rule: AppRotationRule) {
-        selection = RuleSelection(rule, selection.timing)
-        screenExpanded = false
+    val selection = draft.selected
+    val confirmed = draft.confirmed(initialRules, isFoldable)
+    val deleting = confirmed != null && !confirmed.configured
+    val removedScreen = when {
+        confirmed == null || deleting || !isFoldable -> null
+        initialRules.outer != AppRotationRule.DEFAULT && confirmed.outer == AppRotationRule.DEFAULT -> "外屏"
+        initialRules.inner != AppRotationRule.DEFAULT && confirmed.inner == AppRotationRule.DEFAULT -> "内屏"
+        else -> null
     }
 
     AlertDialog(
@@ -576,98 +579,81 @@ private fun AppRulePickerDialog(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    "生效时机",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold
-                )
+                if (isFoldable) {
+                    RuleSegments(
+                        options = listOf(DisplayFoldProfile.OUTER_OR_SLAB, DisplayFoldProfile.INNER_UNFOLDED),
+                        current = draft.editing,
+                        label = { if (it == DisplayFoldProfile.OUTER_OR_SLAB) "外屏设置" else "内屏设置" },
+                        prominent = false
+                    ) { draft = draft.copy(editing = it) }
+                }
                 RuleSegments(
-                    options = RuleTiming.entries,
-                    current = selection.timing,
+                    options = RuleMode.entries,
+                    current = selection.mode,
                     label = { it.label },
                     prominent = true
-                ) {
-                    selection = selection.copy(timing = it)
-                    screenExpanded = false
+                ) { draft = draft.update(selection.copy(mode = it)) }
+
+                when (selection.mode) {
+                    RuleMode.DYNAMIC -> Column(modifier = Modifier.selectableGroup()) {
+                        RuleSelection.dynamicChoices.forEach { rule ->
+                            RuleRadioOption(rule.shortLabel, selection.dynamic == rule) {
+                                draft = draft.update(selection.copy(dynamic = rule))
+                            }
+                        }
+                    }
+                    RuleMode.FIXED -> FixedDirectionChoices(selection.fixed) {
+                        draft = draft.update(selection.copy(fixed = it))
+                    }
+                    RuleMode.NONE, null -> Unit
                 }
-                if (selection.timing != RuleTiming.NONE) {
-                    Text(
-                        "旋转方式",
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(top = 6.dp)
-                    )
-                    RuleSegments(
-                        options = listOf(true, false),
-                        current = selection.dynamic,
-                        label = { if (it) "动态" else "固定" },
-                        prominent = false
-                    ) {
-                        selection = selection.showDynamic(it)
-                        screenExpanded = false
-                    }
-                    if (selection.dynamic) {
-                        Column(modifier = Modifier.selectableGroup()) {
-                            RuleSelection.dynamicChoices.forEach { rule ->
-                                RuleRadioOption(rule.shortLabel, selection.rule == rule) { choose(rule) }
-                            }
-                        }
-                    } else {
-                        FixedDirectionChoices(selection.rule, ::choose)
-                    }
 
-                    if (isFoldable && selection.canSave) {
-                        RuleDetailsRow(
-                            title = "生效屏幕",
-                            value = scope.labelZh,
-                            expanded = screenExpanded,
-                            onToggle = { screenExpanded = !screenExpanded }
-                        )
-                        if (screenExpanded) {
-                            RuleScreenScope.entries.forEach { choice ->
-                                RuleRadioOption(choice.labelZh, scope == choice) {
-                                    scope = choice
-                                    screenExpanded = false
-                                }
-                            }
-                        }
-                    }
-
+                val message = if (deleting) {
+                    if (isFoldable || initialRules.outer != initialRules.inner) {
+                        "确认后将删除此应用的全部规则。"
+                    } else "确认后将删除这条规则。"
+                } else selection.preview(if (isFoldable) draft.editing else null)
+                if (message.isNotBlank()) {
                     Text(
-                        text = if (initialSelection.rule == AppRotationRule.LOCK_CURRENT && !selection.canSave) {
-                            "旧版规则仍有效，可改选或删除。"
-                        } else selection.preview(),
+                        text = message,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (isFoldable && selection.canSave && !scope.matches(geometry.foldProfile)) {
-                        Text("当前屏幕不应用这条规则。", style = MaterialTheme.typography.labelSmall)
+                }
+                if (isFoldable && draft.other.rule == null) {
+                    Text(
+                        if (draft.editingInner) "请补全外屏设置或选无配置。" else "请补全内屏设置或选无配置。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                if (removedScreen != null) {
+                    Text("保存后将删除${removedScreen}规则。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (selection.needsCamera && !cameraGranted) {
+                    FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
+                } else if (selection.rule == AppRotationRule.SYSTEM_AUTO_ROTATE && geometry.isLargeScreen &&
+                    !writeSettingsGranted && draft.editing == geometry.foldProfile
+                ) {
+                    TextButton(onClick = onRequestWriteSettings, contentPadding = PaddingValues(0.dp)) {
+                        Text("大屏听陀螺仪需允许修改系统设置", style = MaterialTheme.typography.labelSmall)
                     }
-                    if (selection.rule == AppRotationRule.SYSTEM_AUTO_ROTATE && geometry.isLargeScreen &&
-                        !writeSettingsGranted && (!isFoldable || scope.matches(geometry.foldProfile))
-                    ) {
-                        TextButton(onClick = onRequestWriteSettings, contentPadding = PaddingValues(0.dp)) {
-                            Text("大屏听陀螺仪需允许修改系统设置", style = MaterialTheme.typography.labelSmall)
-                        }
-                    } else if (selection.rule.isFixedDirection() && suggestOverlay) {
-                        TextButton(onClick = onRequestOverlay, contentPadding = PaddingValues(0.dp)) {
-                            Text("应用限制方向时，可尝试授权悬浮窗", style = MaterialTheme.typography.labelSmall)
-                        }
+                } else if (selection.rule?.isFixedDirection() == true && suggestOverlay) {
+                    TextButton(onClick = onRequestOverlay, contentPadding = PaddingValues(0.dp)) {
+                        Text("应用限制方向时，可尝试授权悬浮窗", style = MaterialTheme.typography.labelSmall)
                     }
-                } else if (initialSelection.configured) {
-                    Text("确认后将删除这条应用规则。", style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         confirmButton = {
-            if (confirmed != null && !confirmed.configured) {
-                TextButton(onClick = { onSaveRule(confirmed, RuleScreenScope.BOTH) }) {
+            if (confirmed != null && deleting) {
+                TextButton(onClick = { onSaveRule(confirmed) }) {
                     Text("删除规则", color = MaterialTheme.colorScheme.error)
                 }
             } else {
                 Button(
-                    onClick = { confirmed?.let { onSaveRule(it, scope) } },
+                    onClick = { confirmed?.let(onSaveRule) },
                     enabled = confirmed != null
                 ) { Text("保存") }
             }
@@ -678,7 +664,7 @@ private fun AppRulePickerDialog(
 @Composable
 private fun <T> RuleSegments(
     options: List<T>,
-    current: T,
+    current: T?,
     label: (T) -> String,
     prominent: Boolean,
     onChange: (T) -> Unit
@@ -722,7 +708,7 @@ private fun <T> RuleSegments(
 }
 
 @Composable
-private fun FixedDirectionChoices(rule: AppRotationRule, onSelect: (AppRotationRule) -> Unit) {
+private fun FixedDirectionChoices(rule: AppRotationRule?, onSelect: (AppRotationRule) -> Unit) {
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         val minCardWidth = maxOf(48.dp, (30 * LocalConfiguration.current.fontScale).dp)
         val columns = if (maxWidth >= minCardWidth * 4 + 18.dp) 4 else 2
@@ -741,24 +727,6 @@ private fun FixedDirectionChoices(rule: AppRotationRule, onSelect: (AppRotationR
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun RuleDetailsRow(title: String, value: String, expanded: Boolean, onToggle: () -> Unit) {
-    HorizontalDivider()
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle).heightIn(min = 48.dp).padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Text(title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Text(value, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-        Icon(
-            imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-            contentDescription = if (expanded) "收起" else "展开",
-            modifier = Modifier.size(20.dp)
-        )
     }
 }
 
