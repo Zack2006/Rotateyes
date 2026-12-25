@@ -36,8 +36,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.8.3-beta"
+        versionCode = 17
+        versionName = "0.8.4-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

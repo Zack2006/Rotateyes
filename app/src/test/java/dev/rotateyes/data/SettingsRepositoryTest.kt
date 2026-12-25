@@ -82,6 +82,13 @@ class SettingsRepositoryTest {
             )
             assertEquals(SensitivityProfile.POWER_SAVER, repo.settingsFlow.first().sensitivityProfile)
         }
+
+        val repo = SettingsRepository(Store())
+        assertTrue(repo.settingsFlow.first().pitchNudgeEnabled)
+        repo.setPitchNudgeEnabled(false)
+        assertFalse(repo.settingsFlow.first().pitchNudgeEnabled)
+        repo.setPitchNudgeEnabled(true)
+        assertTrue(repo.settingsFlow.first().pitchNudgeEnabled)
     }
 
     @Test

@@ -217,7 +217,9 @@ class SmartRotateService : Service() {
             },
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
             settlementConfigProvider = {
-                SETTLEMENT_CONFIGS.getValue(container.settings.value.sensitivityProfile)
+                val s = container.settings.value
+                (if (s.pitchNudgeEnabled) SETTLEMENT_CONFIGS_NUDGE_ON else SETTLEMENT_CONFIGS_NUDGE_OFF)
+                    .getValue(s.sensitivityProfile)
             },
             lowPowerCadenceProvider = {
                 container.settings.value.sensitivityProfile.lowPowerSensorCadence
@@ -322,18 +324,28 @@ class SmartRotateService : Service() {
             var detailed = container.settings.value.statusNotificationEnabled
             container.settings.map { it.statusNotificationEnabled }.distinctUntilChanged().collectLatest { enabled ->
                 if (!enabled) {
-                    if (detailed) nm.notify(NOTIF_ID_SERVICE, buildMinimalNotification())
+                    if (detailed && startedForeground) {
+                        rebindForegroundNotification(buildMinimalNotification())
+                    }
                     detailed = false
                     return@collectLatest
                 }
+                val switchedFromMinimal = !detailed
                 detailed = true
+                var firstStatusFrame = switchedFromMinimal
                 // Coalesce simultaneous FSM changes. Only observe reports while opted in.
                 combine(
                     fsm.state, fsm.lastReport, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
                     fsm.activeForegroundOverride, fsm.currentOrientation
                 ) { Unit }.collect {
                     if (startedForeground) {
-                        nm.notify(NOTIF_ID_SERVICE, buildStatusNotification(fsm.state.value, fsm.lastReport.value))
+                        val notif = buildStatusNotification(fsm.state.value, fsm.lastReport.value)
+                        if (firstStatusFrame) {
+                            firstStatusFrame = false
+                            rebindForegroundNotification(notif)
+                        } else {
+                            nm.notify(NOTIF_ID_SERVICE, notif)
+                        }
                     }
                 }
             }
@@ -479,6 +491,22 @@ class SmartRotateService : Service() {
         container.releaseRotationController()
     }
 
+    private fun rebindForegroundNotification(notif: Notification) {
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        } else {
+            0
+        }
+        val rebound = runCatching {
+            ServiceCompat.startForeground(this, NOTIF_ID_SERVICE, notif, fgsType)
+            true
+        }.getOrDefault(false)
+        if (!rebound) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID_SERVICE, notif)
+        }
+    }
+
     private fun buildCurrentNotification(state: ServiceState, report: ProbeReport?): Notification {
         return if (container.settings.value.statusNotificationEnabled) {
             buildStatusNotification(state, report)
@@ -497,11 +525,14 @@ class SmartRotateService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_MINIMAL)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
             .setContentTitle("Rotateyes 运行中")
-            .setContentText("静默监听中 · 可在应用内按需开启实时状态通知")
-            .setOngoing(true)
+            .setContentText("静默保活占位 · 可在应用内一键关闭此通道以彻底隐藏")
+            .setOngoing(false)
             .setSilent(true)
+            .setShowWhen(false)
+            .setLocalOnly(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
             .setContentIntent(openAppIntent)
             .build()
     }
@@ -593,7 +624,7 @@ class SmartRotateService : Service() {
         const val ACTION_STOP = "dev.rotateyes.action.STOP"
         const val ACTION_PROBE_NOW = "dev.rotateyes.action.PROBE_NOW"
 
-        private const val CHANNEL_MINIMAL = "rotateyes_service_minimal"
+        internal const val CHANNEL_MINIMAL = "rotateyes_service_minimal"
         private const val CHANNEL_STATUS = "rotateyes_service_status"
         private const val CHANNEL_ALERT = "rotateyes_alert"
         private const val NOTIF_ID_SERVICE = 1001
@@ -603,26 +634,31 @@ class SmartRotateService : Service() {
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 3_500L
 
-        private val SETTLEMENT_CONFIGS = SensitivityProfile.entries.associateWith { profile ->
-            SettlementConfig(
-                stillnessWindowMs = profile.stillnessWindowMs,
-                movingSpeedThresholdDegPerSec = profile.movingSpeedThresholdDegPerSec,
-                quietDriftThresholdDeg = profile.quietDriftThresholdDeg,
-                maxMotionHoldMs = profile.maxMotionHoldMs,
-                settleTrigger3DDeg = profile.postureShiftTriggerDeg,
-                peakExcursionTriggerDeg = profile.peakExcursionTriggerDeg,
-                pitchNudge = dev.rotateyes.core.motion.PitchNudgeConfig(
-                    minPeakSpeedDegPerSec = profile.nudgeMinPeakSpeedDegPerSec,
-                    minAngleDeg = profile.nudgeMinAngleDeg,
-                    maxAngleDeg = profile.nudgeMaxAngleDeg,
-                    minAxisPurity = profile.nudgeMinAxisPurity,
-                    maxOffAxisDeg = profile.nudgeMaxOffAxisDeg,
-                    maxRollZDeg = profile.nudgeMaxRollZDeg,
-                    maxImpulseMs = profile.nudgeMaxImpulseMs,
-                    cooldownMs = profile.nudgeCooldownMs
+        private fun buildSettlementConfigs(pitchNudgeEnabled: Boolean) =
+            SensitivityProfile.entries.associateWith { profile ->
+                SettlementConfig(
+                    stillnessWindowMs = profile.stillnessWindowMs,
+                    movingSpeedThresholdDegPerSec = profile.movingSpeedThresholdDegPerSec,
+                    quietDriftThresholdDeg = profile.quietDriftThresholdDeg,
+                    maxMotionHoldMs = profile.maxMotionHoldMs,
+                    settleTrigger3DDeg = profile.postureShiftTriggerDeg,
+                    peakExcursionTriggerDeg = profile.peakExcursionTriggerDeg,
+                    pitchNudge = dev.rotateyes.core.motion.PitchNudgeConfig(
+                        enabled = pitchNudgeEnabled,
+                        minPeakSpeedDegPerSec = profile.nudgeMinPeakSpeedDegPerSec,
+                        minAngleDeg = profile.nudgeMinAngleDeg,
+                        maxAngleDeg = profile.nudgeMaxAngleDeg,
+                        minAxisPurity = profile.nudgeMinAxisPurity,
+                        maxOffAxisDeg = profile.nudgeMaxOffAxisDeg,
+                        maxRollZDeg = profile.nudgeMaxRollZDeg,
+                        maxImpulseMs = profile.nudgeMaxImpulseMs,
+                        cooldownMs = profile.nudgeCooldownMs
+                    )
                 )
-            )
-        }
+            }
+
+        private val SETTLEMENT_CONFIGS_NUDGE_ON = buildSettlementConfigs(pitchNudgeEnabled = true)
+        private val SETTLEMENT_CONFIGS_NUDGE_OFF = buildSettlementConfigs(pitchNudgeEnabled = false)
 
         fun ensureNotificationChannels(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -654,6 +690,19 @@ class SmartRotateService : Service() {
             nm.createNotificationChannel(minimalChannel)
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(alertChannel)
+        }
+
+        fun isMinimalNotificationChannelHidden(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return true
+            }
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (!nm.areNotificationsEnabled()) return true
+            ensureNotificationChannels(context)
+            val ch = nm.getNotificationChannel(CHANNEL_MINIMAL)
+            return ch != null && ch.importance == NotificationManager.IMPORTANCE_NONE
         }
 
         fun postRecoveryNotification(context: Context) {

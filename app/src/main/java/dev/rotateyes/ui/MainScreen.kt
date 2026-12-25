@@ -101,6 +101,7 @@ fun RotateyesAppScaffold(
     onRequestBatteryExemption: () -> Unit,
     onRequestAutoStart: () -> Unit,
     onRequestBackgroundPopup: () -> Unit,
+    onHideMinimalNotification: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
@@ -125,6 +126,7 @@ fun RotateyesAppScaffold(
                 onRequestBatteryExemption = onRequestBatteryExemption,
                 onRequestAutoStart = onRequestAutoStart,
                 onRequestBackgroundPopup = onRequestBackgroundPopup,
+                onHideMinimalNotification = onHideMinimalNotification,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onOpenAppDetails = onOpenAppDetails
             )
@@ -134,6 +136,7 @@ fun RotateyesAppScaffold(
                 permissions = permissions,
                 onRequestAccessibilityGuard = onRequestAccessibilityGuard,
                 onRequestWriteSettings = onRequestWriteSettings,
+                onRequestOverlay = onRequestOverlay,
                 onOpenAppDetails = onOpenAppDetails
             )
             else -> DebugDiagnosticScreen(
@@ -292,6 +295,7 @@ private fun MainControlScreen(
     onRequestBatteryExemption: () -> Unit,
     onRequestAutoStart: () -> Unit,
     onRequestBackgroundPopup: () -> Unit,
+    onHideMinimalNotification: () -> Unit,
     onRequestAccessibilityGuard: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
@@ -645,29 +649,59 @@ private fun MainControlScreen(
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                containerColor = if (settings.pitchNudgeEnabled) {
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f)
+                                }
                             )
                         ) {
                             Column(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = settings.pitchNudgeEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            container.saveSetting { setPitchNudgeEnabled(enabled) }
+                                        }
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "快捷重识手势 · 顶一下校准",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Switch(
+                                        checked = settings.pitchNudgeEnabled,
+                                        onCheckedChange = null
+                                    )
+                                }
                                 Text(
-                                    text = "快捷重识手势 · 顶一下校准",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                                Text(
-                                    text = "认错方向时，任意握姿将屏幕上方快速向人脸轻顶一下（俯仰轴点动），全档位含省电档均会立刻触发一次校准。",
+                                    text = if (settings.pitchNudgeEnabled) {
+                                        "认错方向时，任意握姿将屏幕上方快速向人脸轻顶一下（俯仰轴点动），全档位含省电档均会立刻触发一次校准。"
+                                    } else {
+                                        "已关闭「顶一下」特别动作加强，保留原有的常规 3D 姿态与俯仰动态识别。"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Text(
-                                    text = "当前 ${profile.level}档 判定：幅度 ≥${profile.nudgeMinAngleDeg.toInt()}° · 速度 ≥${profile.nudgeMinPeakSpeedDegPerSec.toInt()}°/s · 偏轴 ≤${profile.nudgeMaxOffAxisDeg.toInt()}°",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                if (settings.pitchNudgeEnabled) {
+                                    Text(
+                                        text = "当前 ${profile.level}档 判定：幅度 ≥${profile.nudgeMinAngleDeg.toInt()}° · 速度 ≥${profile.nudgeMinPeakSpeedDegPerSec.toInt()}°/s · 偏轴 ≤${profile.nudgeMaxOffAxisDeg.toInt()}°",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     }
@@ -754,21 +788,41 @@ private fun MainControlScreen(
 
                     HorizontalDivider()
 
-                    SettingToggleRow(
-                        title = "实时状态通知",
-                        subtitle = if (settings.statusNotificationEnabled && !permissions.notificationsGranted) {
-                            "通知权限尚未授予，请在权限清单中开启"
-                        } else {
-                            "在通知栏显示实时判定与快捷校准按钮"
-                        },
-                        checked = settings.statusNotificationEnabled,
-                        onCheckedChange = { enabled ->
-                            container.saveSetting { setStatusNotificationEnabled(enabled) }
-                            if (enabled && !permissions.notificationsGranted) {
-                                onRequestNotifications()
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SettingToggleRow(
+                            title = "实时状态通知",
+                            subtitle = when {
+                                settings.statusNotificationEnabled && !permissions.notificationsGranted ->
+                                    "通知权限尚未授予，请在权限清单中开启"
+                                settings.statusNotificationEnabled ->
+                                    "在通知栏显示实时判定与快捷校准按钮"
+                                permissions.minimalNotifChannelHidden ->
+                                    "已彻底隐藏（静默运行中，无常驻通知）"
+                                else ->
+                                    "已关闭详细通知；Android 要求前台服务保留占位通知，点下方关闭单通道即可彻底隐藏"
+                            },
+                            checked = settings.statusNotificationEnabled,
+                            onCheckedChange = { enabled ->
+                                container.saveSetting { setStatusNotificationEnabled(enabled) }
+                                if (enabled && !permissions.notificationsGranted) {
+                                    onRequestNotifications()
+                                }
+                            }
+                        )
+                        if (!settings.statusNotificationEnabled && !permissions.minimalNotifChannelHidden) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                OutlinedButton(
+                                    onClick = onHideMinimalNotification,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("隐藏常驻占位通知", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
-                    )
+                    }
 
                     SettingToggleRow(
                         title = "隐藏后台任务卡片",
@@ -935,7 +989,7 @@ private fun PermissionsCard(
 
             PermissionRow(
                 title = "通知权限（可选）",
-                subtitle = "用于实时状态通知与异常恢复提醒",
+                subtitle = "不需要常驻通知可不授予；仅用于实时状态与重启恢复提醒",
                 granted = permissions.notificationsGranted,
                 onGrant = onRequestNotifications
             )

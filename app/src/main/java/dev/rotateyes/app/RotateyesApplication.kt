@@ -218,14 +218,16 @@ class AppContainer(private val appContext: Context) {
             }
 
             override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
-                // Explicit user-configured per-app fixed direction (e.g. Genshin Impact Left/Right
-                // Landscape) must override Android games declaring `sensorLandscape` / `portrait`.
-                // Escalate to overlayController ONLY inside that explicit app on outer/slab screens
-                // (<600dp) when overlay permission is granted; immediately withdrawn upon exit!
-                if (overlayController.hasPermission() && !currentDisplayGeometry().isLargeScreen) {
+                // Explicit user-configured per-app fixed direction (e.g. Left/Right Landscape on
+                // games declaring sensorLandscape or portrait-locked apps) MUST pair the 1x1 invisible
+                // overlay with USER_ROTATION whenever overlay permission is granted — on BOTH cover
+                // and unfolded screens — and is immediately withdrawn upon exit!
+                if (overlayController.hasPermission()) {
                     overlayController.applyForceFixedOrientation(orientation)
+                    recordRuleTrace("$lastForegroundPackage → 固定${orientation.degrees}°（悬浮窗+系统设置）")
                 } else {
-                    activeController?.applyOrientation(orientation)
+                    activeController?.applyForceFixedOrientation(orientation)
+                    recordRuleTrace("$lastForegroundPackage → 固定${orientation.degrees}°（无悬浮窗权限，仅写系统设置，部分锁定应用可能忽略）")
                 }
             }
 
@@ -286,6 +288,15 @@ class AppContainer(private val appContext: Context) {
             .ifBlank { "尚无自启恢复记录" }
     )
     val recoveryTrace: StateFlow<String> = _recoveryTrace.asStateFlow()
+
+    private val _ruleTrace = MutableStateFlow("尚无规则触发")
+    val ruleTrace: StateFlow<String> = _ruleTrace.asStateFlow()
+    private var standaloneReassertJob: Job? = null
+
+    fun recordRuleTrace(message: String) {
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        _ruleTrace.value = "$stamp $message"
+    }
 
     fun recordRecoveryTrace(message: String) {
         val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
@@ -693,10 +704,10 @@ class AppContainer(private val appContext: Context) {
         }
         endDiagnosticSession()
 
-        // For explicit ForceFixed rules on outer/slab screen (<600dp), prefer overlayController so
-        // games declaring `sensorLandscape` (e.g. Genshin Impact) obey exact Left vs Right direction!
+        // For explicit ForceFixed rules on BOTH outer & inner screens, pair overlayController
+        // with USER_ROTATION whenever overlay permission is granted so manifest-locked games &
+        // portrait apps obey reliably!
         val controller = if (override is EffectiveForegroundOverride.ForceFixed &&
-            !geometry.isLargeScreen &&
             overlayController.hasPermission()
         ) {
             overlayController
@@ -706,6 +717,7 @@ class AppContainer(private val appContext: Context) {
             pickBestPermittedStandaloneController(activeSettings.outerRotationEngine)
         }
         if (controller == null) {
+            recordRuleTrace("$packageName → 独立规则跳过（缺少系统设置/悬浮窗权限）")
             releaseStandaloneController()
             return
         }
@@ -716,11 +728,35 @@ class AppContainer(private val appContext: Context) {
             controller.attach(currentDisplayOrientation())
         }
         _standaloneActiveRule.value = packageName to rule
+        standaloneReassertJob?.cancel()
+        standaloneReassertJob = null
 
         when (override) {
-            EffectiveForegroundOverride.ForceSystemAutoRotate -> controller.forceSystemAutoRotate()
-            EffectiveForegroundOverride.LockCurrent -> controller.applyOrientation(currentDisplayOrientation())
-            is EffectiveForegroundOverride.ForceFixed -> controller.applyForceFixedOrientation(override.orientation)
+            EffectiveForegroundOverride.ForceSystemAutoRotate -> {
+                controller.forceSystemAutoRotate()
+                recordRuleTrace("$packageName → 独立规则(听陀螺仪)")
+            }
+            EffectiveForegroundOverride.LockCurrent -> {
+                val cur = currentDisplayOrientation()
+                controller.applyOrientation(cur)
+                recordRuleTrace("$packageName → 独立规则(纯锁定 ${cur.degrees}°)")
+            }
+            is EffectiveForegroundOverride.ForceFixed -> {
+                val target = override.orientation
+                controller.applyForceFixedOrientation(target)
+                val via = if (controller === overlayController) "悬浮窗+系统设置" else "仅系统设置(建议授悬浮窗)"
+                recordRuleTrace("$packageName → 独立固定${target.degrees}°（$via）")
+                standaloneReassertJob = appScope.launch {
+                    delay(280L)
+                    if (!isServiceActive() &&
+                        lastForegroundPackage == packageName &&
+                        standaloneController === controller &&
+                        currentDisplayOrientation() != target
+                    ) {
+                        controller.applyForceFixedOrientation(target)
+                    }
+                }
+            }
             else -> releaseStandaloneController()
         }
     }
@@ -736,6 +772,8 @@ class AppContainer(private val appContext: Context) {
     }
 
     private fun releaseStandaloneController() {
+        standaloneReassertJob?.cancel()
+        standaloneReassertJob = null
         val controller = standaloneController ?: return
         controller.release()
         standaloneController = null

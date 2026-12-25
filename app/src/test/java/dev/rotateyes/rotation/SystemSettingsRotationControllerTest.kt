@@ -120,4 +120,15 @@ class SystemSettingsRotationControllerTest {
         }
         assertEquals(listOf("rotation=0", "rotation=1"), store.writes)
     }
+
+    @Test fun forceFixedPulsesWhenStoredRotationMatchesButLiveDisplayDiffers() {
+        var liveDisplay = PORTRAIT
+        val ctrl = SystemSettingsRotationController(store) { liveDisplay }
+        store.auto = 0
+        store.rotation = LANDSCAPE.surfaceRotation
+        store.writes.clear()
+
+        ctrl.applyForceFixedOrientation(LANDSCAPE)
+        assertEquals(listOf("rotation=0", "rotation=1"), store.writes)
+    }
 }

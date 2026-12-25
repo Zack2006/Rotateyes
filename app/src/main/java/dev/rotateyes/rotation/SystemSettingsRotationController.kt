@@ -106,6 +106,17 @@ class SystemSettingsRotationController internal constructor(
         lock(orientation, live)
     }
 
+    override fun applyForceFixedOrientation(orientation: ScreenOrientation) {
+        val live = acquire() ?: return
+        hasPulsedForTarget = false
+        lock(orientation, live)
+        if (live.accelerometerRotation == 0 && live.userRotation == orientation.surfaceRotation) {
+            displayOrientationProvider?.invoke()?.let { actual ->
+                pulseOnce(actual, orientation)
+            }
+        }
+    }
+
     private fun lock(orientation: ScreenOrientation, live: SystemRotationSnapshot) {
         val target = orientation.surfaceRotation
         val changed = desiredOrientation != orientation || passThroughActive

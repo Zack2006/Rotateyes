@@ -26,6 +26,7 @@ enum class PitchNudgeAxis(val label: String) {
 }
 
 data class PitchNudgeConfig(
+    val enabled: Boolean = true,
     val minPeakSpeedDegPerSec: Float = 65f,
     val minAngleDeg: Float = 10f,
     val maxAngleDeg: Float = 50f,

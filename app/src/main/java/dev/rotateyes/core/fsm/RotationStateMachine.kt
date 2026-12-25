@@ -616,7 +616,19 @@ class RotationStateMachine(
             }
 
             is EffectiveForegroundOverride.ForceFixed -> {
-                rotationApplier.applyForceFixedOrientation(desiredOverride.orientation)
+                val target = desiredOverride.orientation
+                rotationApplier.applyForceFixedOrientation(target)
+                if (displayOrientationProvider != null) {
+                    followUpJob?.cancel()
+                    followUpJob = scope.launch {
+                        delay(FORCE_FIXED_REASSERT_DELAY_MS)
+                        if (_activeForegroundOverride.value == desiredOverride &&
+                            displayOrientationProvider.invoke() != target
+                        ) {
+                            rotationApplier.applyForceFixedOrientation(target)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1845,6 +1857,7 @@ class RotationStateMachine(
     companion object {
         private const val FOLD_TRANSITION_RECHECK_DELAY_MS = 550L
         private const val CAMERA_RELEASE_RECHECK_DELAY_MS = 450L
+        private const val FORCE_FIXED_REASSERT_DELAY_MS = 280L
         private const val REAPPLY_VERIFY_DELAY_MS = 350L
         private const val REAPPLY_INTERVAL_MS = 900L
         private const val REAPPLY_MAX_ATTEMPTS = 25

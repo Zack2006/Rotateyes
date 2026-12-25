@@ -116,6 +116,7 @@ fun AppRulesScreen(
     permissions: PermissionSnapshot,
     onRequestAccessibilityGuard: () -> Unit,
     onRequestWriteSettings: () -> Unit,
+    onRequestOverlay: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
     val context = LocalContext.current
@@ -125,8 +126,10 @@ fun AppRulesScreen(
 
     val accessibilityEnabled = permissions.accessibilityGuardEnabled || accessibilityLive
     val geometry = remember(LocalConfiguration.current) { container.currentDisplayGeometry() }
-    val hasRotationPerm = permissions.writeSettingsGranted || (!geometry.isLargeScreen && permissions.overlayGranted)
-    val ready = accessibilityLive && hasRotationPerm
+    val hasRotationPerm = permissions.writeSettingsGranted || permissions.overlayGranted
+    val hasFixedRule = settings.perAppRules.values.any { it.isFixedDirection() }
+    val needsOverlayForFixed = hasFixedRule && !permissions.overlayGranted
+    val ready = accessibilityLive && hasRotationPerm && !needsOverlayForFixed
     val formFactor = remember(geometry) { container.currentDeviceFormFactor(geometry) }
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
 
@@ -197,8 +200,10 @@ fun AppRulesScreen(
                             Text(
                                 text = when {
                                     ready -> "已配置 $configuredCount 个 · 总开关关闭时，固定方向、纯锁定和陀螺仪规则仍生效"
-                                    !accessibilityEnabled || !hasRotationPerm -> "需开启下方权限以启用应用规则"
-                                    else -> "无障碍服务尚未连接，请在系统设置中检查"
+                                    !accessibilityLive -> if (accessibilityEnabled) "无障碍服务尚未连接，请在系统设置中重新开关" else "需开启「窗口感知无障碍」才能监听应用切换"
+                                    !hasRotationPerm -> "需授予「修改系统设置」或「悬浮窗权限」"
+                                    needsOverlayForFixed -> "已配置固定方向规则，需授予「悬浮窗权限」才能强行覆盖应用/游戏自带的方向锁定"
+                                    else -> "请补齐下方所需权限"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
@@ -238,12 +243,20 @@ fun AppRulesScreen(
                                         Text("受限设置", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
-                                if (!hasRotationPerm) {
+                                if (!permissions.writeSettingsGranted) {
                                     FilledTonalButton(
                                         onClick = onRequestWriteSettings,
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                                     ) {
                                         Text("修改系统设置", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                if (needsOverlayForFixed || !hasRotationPerm) {
+                                    FilledTonalButton(
+                                        onClick = onRequestOverlay,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("授予悬浮窗权限", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }
@@ -382,7 +395,8 @@ fun AppRulesScreen(
             initialScope = currentScope,
             isFoldable = isFoldable,
             geometry = geometry,
-            suggestOverlay = formFactor != DeviceFormFactor.TABLET && !permissions.overlayGranted,
+            suggestOverlay = !permissions.overlayGranted,
+            onRequestOverlay = onRequestOverlay,
             onSaveRule = { newRule, newScope ->
                 editingPackage = null
                 val effectiveScope = if (isFoldable) newScope else RuleScreenScope.BOTH
@@ -535,6 +549,7 @@ private fun AppRulePickerDialog(
     isFoldable: Boolean,
     geometry: DisplayGeometry,
     suggestOverlay: Boolean,
+    onRequestOverlay: () -> Unit,
     onSaveRule: (AppRotationRule, RuleScreenScope) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -670,12 +685,20 @@ private fun AppRulePickerDialog(
                             onClick = { selectedRule = AppRotationRule.FORCE_LANDSCAPE_RIGHT }
                         )
                     }
-                    if (isFixedSelected && suggestOverlay && selectedScope != RuleScreenScope.INNER_ONLY) {
-                        Text(
-                            text = "提示：强锁游戏左右横屏建议在首页授予悬浮窗权限。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
+                    if (isFixedSelected && suggestOverlay) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "提示：覆盖应用自带竖屏/横屏锁定（如游戏左右横屏）需要授予「悬浮窗权限」。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            OutlinedButton(
+                                onClick = onRequestOverlay,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("去授悬浮窗权限", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     }
                 }
 

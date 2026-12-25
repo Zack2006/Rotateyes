@@ -81,6 +81,7 @@ fun DebugDiagnosticScreen(
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
     val lastWindowDiag by LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle()
     val recoveryTrace by container.recoveryTrace.collectAsStateWithLifecycle()
+    val ruleTrace by container.ruleTrace.collectAsStateWithLifecycle()
     val capturingDebug by container.stateMachine.isDebugCaptureRunning.collectAsStateWithLifecycle()
     val busy = capturingDebug || state == ServiceState.CAPTURING || state == ServiceState.INFERRING
     val scope = rememberCoroutineScope()
@@ -206,6 +207,7 @@ fun DebugDiagnosticScreen(
                     MetricLine("接管通道", backendLabel)
                     MetricLine("同向放行", if (passThroughActive) "放行中" else "未放行")
                     MetricLine("窗口无障碍", if (accessibilityLive) "运行中 · $lastWindowDiag" else "未开启")
+                    MetricLine("应用规则", "${ruleTrace} · ${container.overlayController.lastOverlayStatus}")
                     if (hyperOsPopup != null) {
                         MetricLine("后台弹出界面", if (hyperOsPopup) "已允许（澎湃 OS）" else "未允许（重启无法无感拉起）")
                     }

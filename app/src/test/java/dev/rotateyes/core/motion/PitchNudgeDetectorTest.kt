@@ -291,4 +291,62 @@ class PitchNudgeDetectorTest {
         assertEquals("Should fire exactly one immediate PitchNudge", 1, nudges.size)
         assertEquals("Must not emit a duplicate Settled event right after PitchNudge", 0, settled.size)
     }
+
+    @Test
+    fun trackerWithPitchNudgeDisabled_skipsSpecialGesture_butPreservesNormalPitchSettlement() {
+        val cfg = SettlementConfig(
+            stillnessWindowMs = 320L,
+            settleTrigger3DDeg = 26f,
+            pitchNudge = configFor(SensitivityProfile.RESPONSIVE).copy(enabled = false)
+        )
+        val tracker = MotionSettlementTracker { cfg }
+        val degToRad = (PI / 180.0).toFloat()
+
+        // Establish upright portrait anchor (pitch = 0°)
+        tracker.onSample(
+            PoseSample(timestampMs = 0L, gx = 0f, gy = 9.81f, gz = 0f, hasGyroscope = true),
+            ScreenOrientation.PORTRAIT, false, 55f
+        )
+
+        val events = mutableListOf<MotionEvent>()
+        // 1. Brisk "顶一下" flick & return (net gravity angle returns to upright) -> must NOT fire PitchNudge
+        val flickSeq = listOf(80f, 130f, 110f, -90f, -60f, 0f, 0f, 0f)
+        var t = 50L
+        for (wxDeg in flickSeq) {
+            tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 0f,
+                    gy = 9.81f,
+                    gz = 0f,
+                    gyroXRadPerSec = wxDeg * degToRad,
+                    hasGyroscope = true
+                ),
+                ScreenOrientation.PORTRAIT, false, 55f
+            )?.let { events += it }
+            t += 50L
+        }
+        assertEquals("Disabled switch must emit 0 PitchNudge events", 0, events.filterIsInstance<MotionEvent.PitchNudge>().size)
+
+        // 2. Normal 40° pitch posture change & settle -> MUST still emit normal MotionEvent.Settled untouched!
+        val gxTilt = 0f
+        val gyTilt = 9.81f * kotlin.math.cos(40.0 * PI / 180.0).toFloat()
+        val gzTilt = 9.81f * kotlin.math.sin(40.0 * PI / 180.0).toFloat()
+        repeat(15) {
+            tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = gxTilt,
+                    gy = gyTilt,
+                    gz = gzTilt,
+                    hasGyroscope = true
+                ),
+                ScreenOrientation.PORTRAIT, false, 55f
+            )?.let { events += it }
+            t += 50L
+        }
+        val settled = events.filterIsInstance<MotionEvent.Settled>()
+        assertTrue("Normal 3D pitch dynamics must remain 100% intact when PitchNudge is off", settled.isNotEmpty())
+        assertTrue(settled.last().delta3DDeg >= 35f)
+    }
 }

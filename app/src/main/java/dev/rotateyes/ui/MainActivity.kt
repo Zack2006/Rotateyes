@@ -55,7 +55,8 @@ data class PermissionSnapshot(
     val overlayGranted: Boolean,
     val ignoringBatteryOptimizations: Boolean,
     val accessibilityGuardEnabled: Boolean,
-    val hyperOsBackgroundPopupAllowed: Boolean? = null
+    val hyperOsBackgroundPopupAllowed: Boolean? = null,
+    val minimalNotifChannelHidden: Boolean = false
 )
 
 class MainActivity : ComponentActivity() {
@@ -69,7 +70,8 @@ class MainActivity : ComponentActivity() {
             overlayGranted = false,
             ignoringBatteryOptimizations = false,
             accessibilityGuardEnabled = false,
-            hyperOsBackgroundPopupAllowed = null
+            hyperOsBackgroundPopupAllowed = null,
+            minimalNotifChannelHidden = false
         )
     )
     private var selectedTab by mutableIntStateOf(0)
@@ -151,6 +153,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestAutoStart = { openOemAutoStartSettings() },
                     onRequestBackgroundPopup = { openHyperOsBackgroundPopupSettings() },
+                    onHideMinimalNotification = { openMinimalNotificationChannelSettings() },
                     onRequestAccessibilityGuard = { openAccessibilitySettings() },
                     onOpenAppDetails = { openAppDetailsSettings() }
                 )
@@ -364,6 +367,27 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    private fun openMinimalNotificationChannelSettings() {
+        SmartRotateService.ensureNotificationChannels(this)
+        val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, SmartRotateService.CHANNEL_MINIMAL)
+        }
+        val appNotifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        val launched = runCatching { startActivity(channelIntent); true }.getOrDefault(false) ||
+            runCatching { startActivity(appNotifIntent); true }.getOrDefault(false)
+        if (!launched) {
+            openAppDetailsSettings()
+        }
+        Toast.makeText(
+            this,
+            "关闭「后台静默保活」通知开关即可彻底隐藏常驻通知，不影响后台运行",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun refreshPermissions() {
         val cameraGranted = ContextCompat.checkSelfPermission(
             this,
@@ -383,6 +407,7 @@ class MainActivity : ComponentActivity() {
         val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
         val accessibilityGuard = LauncherGuardAccessibilityService.isEnabledInSettings(this)
         val hyperOsPopup = dev.rotateyes.service.OemBackgroundStartHelper.isHyperOsBackgroundPopupAllowed(this)
+        val minimalNotifHidden = SmartRotateService.isMinimalNotificationChannelHidden(this)
 
         permissionSnapshot = PermissionSnapshot(
             cameraGranted = cameraGranted,
@@ -391,7 +416,8 @@ class MainActivity : ComponentActivity() {
             overlayGranted = overlayGranted,
             ignoringBatteryOptimizations = ignoringBattery,
             accessibilityGuardEnabled = accessibilityGuard,
-            hyperOsBackgroundPopupAllowed = hyperOsPopup
+            hyperOsBackgroundPopupAllowed = hyperOsPopup,
+            minimalNotifChannelHidden = minimalNotifHidden
         )
     }
 }

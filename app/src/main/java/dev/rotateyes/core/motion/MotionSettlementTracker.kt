@@ -282,43 +282,47 @@ class MotionSettlementTracker(
             val wx = sample.gyroXRadPerSec
             val wy = sample.gyroYRadPerSec
             val wz = sample.gyroZRadPerSec
-            val wxDeg = (wx * RAD_TO_DEG).toFloat()
-            val wyDeg = (wy * RAD_TO_DEG).toFloat()
-            val wzDeg = (wz * RAD_TO_DEG).toFloat()
-            val nudge = pitchNudgeDetector.onSample(
-                timestampMs = sample.timestampMs,
-                dtSec = dtSec,
-                wxDegPerSec = wxDeg,
-                wyDegPerSec = wyDeg,
-                wzDegPerSec = wzDeg,
-                ugx = next.ugx,
-                ugy = next.ugy,
-                cfg = cfg.pitchNudge
-            )
-            if (nudge != null) {
-                val isFaceUpFlat = next.ugz >= cfg.faceUpFlatZRatio
-                val isFaceDownFlat = next.ugz <= cfg.faceDownFlatZRatio
-                val isBedPosture = next.ugz <= cfg.bedPostureZRatio
-                inMotionEpisode = false
-                motionEpisodeStartMs = 0L
-                settledEmittedForCurrentRest = true
-                anchorPose = next
-                anchorGravityBucket = currentBucket
-                quietStartMs = sample.timestampMs
-                quietStartPose = next
-                quietMaxSpeedDegPerSec = 0f
-                peakExcursionDeg = 0f
-                integratedYawDeg = 0f
-                quietIntegratedYawDeg = 0f
-                lastObservedDelta3DDeg = 0f
-                lastObservedYawDeg = 0f
-                return MotionEvent.PitchNudge(
-                    proposedGravity = currentBucket,
-                    detection = nudge,
-                    isFaceUpFlat = isFaceUpFlat,
-                    isFaceDownFlat = isFaceDownFlat,
-                    isBedPosture = isBedPosture
+            if (cfg.pitchNudge.enabled) {
+                val wxDeg = (wx * RAD_TO_DEG).toFloat()
+                val wyDeg = (wy * RAD_TO_DEG).toFloat()
+                val wzDeg = (wz * RAD_TO_DEG).toFloat()
+                val nudge = pitchNudgeDetector.onSample(
+                    timestampMs = sample.timestampMs,
+                    dtSec = dtSec,
+                    wxDegPerSec = wxDeg,
+                    wyDegPerSec = wyDeg,
+                    wzDegPerSec = wzDeg,
+                    ugx = next.ugx,
+                    ugy = next.ugy,
+                    cfg = cfg.pitchNudge
                 )
+                if (nudge != null) {
+                    val isFaceUpFlat = next.ugz >= cfg.faceUpFlatZRatio
+                    val isFaceDownFlat = next.ugz <= cfg.faceDownFlatZRatio
+                    val isBedPosture = next.ugz <= cfg.bedPostureZRatio
+                    inMotionEpisode = false
+                    motionEpisodeStartMs = 0L
+                    settledEmittedForCurrentRest = true
+                    anchorPose = next
+                    anchorGravityBucket = currentBucket
+                    quietStartMs = sample.timestampMs
+                    quietStartPose = next
+                    quietMaxSpeedDegPerSec = 0f
+                    peakExcursionDeg = 0f
+                    integratedYawDeg = 0f
+                    quietIntegratedYawDeg = 0f
+                    lastObservedDelta3DDeg = 0f
+                    lastObservedYawDeg = 0f
+                    return MotionEvent.PitchNudge(
+                        proposedGravity = currentBucket,
+                        detection = nudge,
+                        isFaceUpFlat = isFaceUpFlat,
+                        isFaceDownFlat = isFaceDownFlat,
+                        isBedPosture = isBedPosture
+                    )
+                }
+            } else {
+                pitchNudgeDetector.reset()
             }
 
             val gyroMagDeg = (sqrt(wx * wx + wy * wy + wz * wz) * RAD_TO_DEG).toFloat()

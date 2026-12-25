@@ -62,6 +62,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val RECHECK_ON_UNLOCK = booleanPreferencesKey("recheck_on_unlock")
         val LOW_LIGHT_BOOST = booleanPreferencesKey("low_light_boost")
         val POST_SETTLE_RECHECK = booleanPreferencesKey("post_settle_recheck")
+        val PITCH_NUDGE_ENABLED = booleanPreferencesKey("pitch_nudge_enabled_v84")
         val STATUS_NOTIFICATION_ENABLED = booleanPreferencesKey("status_notification_enabled")
         val EXCLUDE_FROM_RECENTS = booleanPreferencesKey("exclude_from_recents")
         val SERVICE_DESIRED_ENABLED = booleanPreferencesKey("service_desired_enabled")
@@ -102,6 +103,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 recheckOnUnlock = prefs.read(Keys.RECHECK_ON_UNLOCK) ?: defaults.recheckOnUnlock,
                 lowLightBoostEnabled = prefs.read(Keys.LOW_LIGHT_BOOST) ?: defaults.lowLightBoostEnabled,
                 postSettleRecheckEnabled = prefs.read(Keys.POST_SETTLE_RECHECK) ?: defaults.postSettleRecheckEnabled,
+                pitchNudgeEnabled = prefs.read(Keys.PITCH_NUDGE_ENABLED) ?: defaults.pitchNudgeEnabled,
                 statusNotificationEnabled = prefs.read(Keys.STATUS_NOTIFICATION_ENABLED) ?: defaults.statusNotificationEnabled,
                 excludeFromRecentsEnabled = prefs.read(Keys.EXCLUDE_FROM_RECENTS) ?: defaults.excludeFromRecentsEnabled,
                 serviceDesiredEnabled = prefs.read(Keys.SERVICE_DESIRED_ENABLED) ?: defaults.serviceDesiredEnabled,
@@ -206,6 +208,10 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setPostSettleRecheckEnabled(enabled: Boolean) {
         store.edit { it[Keys.POST_SETTLE_RECHECK] = enabled }
+    }
+
+    suspend fun setPitchNudgeEnabled(enabled: Boolean) {
+        store.edit { it[Keys.PITCH_NUDGE_ENABLED] = enabled }
     }
 
     suspend fun setStatusNotificationEnabled(enabled: Boolean) {

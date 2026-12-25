@@ -60,32 +60,46 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         if (pkg.isEmpty()) return
         if (homePackages.isEmpty()) refreshHomePackages()
         val systemWindow = pkg == "com.android.systemui" || pkg in homePackages
-        // Content/focus changes are high-volume. Filter them before reading any event
-        // text, allocating a class string or invoking the service health checks.
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !systemWindow) return
+        val app = application as? RotateyesApplication
+        val isPackageSwitch = pkg != lastReportedPkg
+        val isRuledOrPostLauncherSwitch = isPackageSwitch && !systemWindow && (
+            lastReportedCategory?.isHomeOrRecents() == true ||
+                app?.container?.settings?.value?.perAppRules?.containsKey(pkg) == true
+            )
+        // Content/focus changes are high-volume inside an active app. Keep O(1) instant drop for
+        // same-app UI updates, while still catching resumed games/apps on HyperOS that omit
+        // TYPE_WINDOW_STATE_CHANGED when returning from Home/Recents or switching to a ruled app.
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            !systemWindow &&
+            !isRuledOrPostLauncherSwitch
+        ) return
         val cls = event.className?.toString()
         // Fast-path filter: for non-window-state events, ONLY inspect explicit Home/Recents
-        // transitions so normal in-app UI interactions incur near-zero CPU overhead and 0 false triggers.
+        // transitions OR verified cross-package switches into a ruled/post-launcher app.
         when (type) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Unit
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                val clsLower = cls.orEmpty().lowercase()
-                val looksLikeRecentsOrHome = pkg in homePackages ||
-                    clsLower.contains("recents") ||
-                    clsLower.contains("overview") ||
-                    clsLower.contains("taskview") ||
-                    clsLower.contains("taskstack")
-                if (!looksLikeRecentsOrHome) return
+                if (!isRuledOrPostLauncherSwitch) {
+                    val clsLower = cls.orEmpty().lowercase()
+                    val looksLikeRecentsOrHome = pkg in homePackages ||
+                        clsLower.contains("recents") ||
+                        clsLower.contains("overview") ||
+                        clsLower.contains("taskview") ||
+                        clsLower.contains("taskstack")
+                    if (!looksLikeRecentsOrHome) return
+                }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                // Only catch QuickStep Recents overlays (e.g. HyperOS RecentsView / TaskStackView)
-                // that don't emit TYPE_WINDOW_STATE_CHANGED; ignore background home clock/widgets.
-                val clsLower = cls.orEmpty().lowercase()
-                val isRecentsView = clsLower.contains("recents") ||
-                    clsLower.contains("taskstack") ||
-                    clsLower.contains("taskview") ||
-                    clsLower.contains("overview")
-                if (!isRecentsView) return
+                if (!isRuledOrPostLauncherSwitch) {
+                    // Only catch QuickStep Recents overlays (e.g. HyperOS RecentsView / TaskStackView)
+                    // that don't emit TYPE_WINDOW_STATE_CHANGED; ignore background home clock/widgets.
+                    val clsLower = cls.orEmpty().lowercase()
+                    val isRecentsView = clsLower.contains("recents") ||
+                        clsLower.contains("taskstack") ||
+                        clsLower.contains("taskview") ||
+                        clsLower.contains("overview")
+                    if (!isRecentsView) return
+                }
             }
             AccessibilityEvent.TYPE_ANNOUNCEMENT -> Unit
             else -> return
@@ -110,7 +124,6 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         )
         if (category == WindowCategory.IGNORE) return
 
-        val app = application as? RotateyesApplication
         if (app != null && app.container.needsAutoRecoveryFastCheck()) {
             app.container.attemptAutoRecovery(reason = "accessibility_window")
         }

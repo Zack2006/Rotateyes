@@ -469,6 +469,7 @@ data class AppSettings(
     val recheckOnUnlock: Boolean = true,
     val lowLightBoostEnabled: Boolean = true,
     val postSettleRecheckEnabled: Boolean = true,
+    val pitchNudgeEnabled: Boolean = true,
     val statusNotificationEnabled: Boolean = false,
     val excludeFromRecentsEnabled: Boolean = false,
     val serviceDesiredEnabled: Boolean = false,
