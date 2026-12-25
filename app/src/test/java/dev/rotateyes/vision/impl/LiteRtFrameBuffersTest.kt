@@ -3,9 +3,11 @@
 
 package dev.rotateyes.vision.impl
 
+import dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.BlazeView
 import dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.FrameBuffers
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -14,6 +16,43 @@ import kotlin.math.floor
 import kotlin.random.Random
 
 class LiteRtFrameBuffersTest {
+    @Test
+    fun quarterTurnsMatchPhysicalRotationWithOddPaddingAndReuseTheSameTensor() {
+        val input = FrameBuffers(128)
+        val reference = FrameBuffers(128)
+        val random = Random(810)
+        var previous: FloatArray? = null
+        for ((width, height) in listOf(
+            256 to 192, 192 to 256, 321 to 238, 81 to 59, 47 to 68,
+            256 to 256, 1 to 9, 8 to 1, 1 to 1
+        )) {
+            val source = random.nextBytes(width * height * 3)
+            val original = source.copyOf()
+            val side = maxOf(width, height)
+            val scale = side / 128f
+            val padX = (side - height) * 0.5f
+            val padY = (side - width) * 0.5f
+            for (view in listOf(BlazeView.CLOCKWISE, BlazeView.COUNTERCLOCKWISE)) {
+                // Forward-map every source pixel into a real rotated frame as the reference.
+                val rotated = ByteArray(source.size)
+                for (y in 0 until height) for (x in 0 until width) {
+                    val dx = if (view == BlazeView.CLOCKWISE) height - 1 - y else y
+                    val dy = if (view == BlazeView.CLOCKWISE) x else width - 1 - x
+                    val start = (y * width + x) * 3
+                    source.copyInto(rotated, (dy * height + dx) * 3, start, start + 3)
+                }
+                val expected = reference.stageBlaze(rotated, height, width, scale, padX, padY)
+                val actual = input.stageBlaze(source, width, height, scale, padX, padY, view)
+                assertArrayEquals("$view ${width}x$height", expected, actual, 0f)
+                previous?.let { assertSame(it, actual) }
+                previous = actual
+                input.clearBlaze(null, null)
+                assertTrue(actual.all { it == 0f })
+            }
+            assertArrayEquals(original, source)
+        }
+    }
+
     @Test
     fun blazeClearsEveryAnchorOncePerDirtyFrame() {
         val buffers = FrameBuffers(2)

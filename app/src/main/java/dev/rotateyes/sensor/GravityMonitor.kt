@@ -260,8 +260,9 @@ class GravityMonitor(
             Sensor.TYPE_ROTATION_VECTOR -> {
                 // Co-subscriber guard: throttle 100-400 Hz game/AR streams before quaternion math.
                 val minQuatMs = if (activeLowPowerCadence) LOW_POWER_QUAT_MIN_INTERVAL_MS else QUAT_MIN_INTERVAL_MS
-                if (hasQuat && (wallNowMs - lastQuatWallMs) < minQuatMs) return
-                if (!quatClock.advance(event.timestamp, wallNowMs)) return
+                // Callbacks queued by a busy main thread can arrive together. Use
+                // sample spacing for rate limiting, delivery time for freshness.
+                if (!quatClock.advance(event.timestamp, wallNowMs, if (hasQuat) minQuatMs else 0L)) return
                 SensorManager.getQuaternionFromVector(quatBuf, event.values)
                 val qx = quatBuf[1]
                 val qy = quatBuf[2]
@@ -425,7 +426,7 @@ internal class SensorSampleClock {
         previousRawMs = -1L
     }
 
-    fun advance(timestampNs: Long, wallMs: Long): Boolean {
+    fun advance(timestampNs: Long, wallMs: Long, minIntervalMs: Long = 0L): Boolean {
         val hardware = timestampNs > 0L
         val raw = GravityMonitor.resolveSampleTimestampMs(timestampNs, wallMs)
         if (previousRawMs < 0L) {
@@ -433,8 +434,9 @@ internal class SensorSampleClock {
         } else if (hardware != usingHardware) {
             timeMs += (wallMs - previousWallMs).coerceAtLeast(1L)
         } else {
-            if (raw <= previousRawMs) return false
-            timeMs += raw - previousRawMs
+            val delta = raw - previousRawMs
+            if (delta <= 0L || delta < minIntervalMs) return false
+            timeMs += delta
         }
         usingHardware = hardware
         previousRawMs = raw

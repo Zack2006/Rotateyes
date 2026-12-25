@@ -133,8 +133,7 @@ class MainActivity : ComponentActivity() {
                     selectedTab = selectedTab,
                     onSelectTab = { newTab ->
                         if (selectedTab == 1 && newTab != 1) {
-                            container.stateMachine.cancelDebugCapture()
-                            container.endDiagnosticSession()
+                            container.leaveDiagnostics(switchingTabs = true)
                         }
                         selectedTab = newTab
                     },
@@ -220,8 +219,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         // Immediately scrub RAM-only diagnostic preview when truly backgrounding (not during rotation).
         if (!isChangingConfigurations) {
-            container.stateMachine.cancelDebugCapture()
-            if (selectedTab == 1) container.endDiagnosticSession()
+            if (selectedTab == 1) container.leaveDiagnostics()
+            else container.stateMachine.cancelDebugCapture()
         }
         super.onStop()
     }

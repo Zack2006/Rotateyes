@@ -25,16 +25,14 @@ import androidx.core.app.ServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
-import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.ForegroundWindow
 import dev.rotateyes.core.model.DisplayFoldProfile
-import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ProbeReport
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
-import dev.rotateyes.core.motion.SettlementConfig
+import dev.rotateyes.core.motion.MotionConfigs
 import dev.rotateyes.sensor.GravityMonitor
 import dev.rotateyes.sensor.HingeAngleMonitor
 import dev.rotateyes.sensor.ScreenStateMonitor
@@ -259,14 +257,10 @@ class SmartRotateService : Service() {
             switchThresholdProvider = { container.settings.value.gravitySwitchThresholdDeg },
             settlementConfigProvider = {
                 val s = container.settings.value
-                val coarse = container.stateMachine.isLandscapeCoarseMotionActive
-                val table = when {
-                    coarse && s.pitchNudgeEnabled -> SETTLEMENT_CONFIGS_COARSE_NUDGE_ON
-                    coarse -> SETTLEMENT_CONFIGS_COARSE_NUDGE_OFF
-                    s.pitchNudgeEnabled -> SETTLEMENT_CONFIGS_NUDGE_ON
-                    else -> SETTLEMENT_CONFIGS_NUDGE_OFF
-                }
-                table.getValue(s.sensitivityProfile)
+                // Display callbacks maintain this snapshot. The settled decision still
+                // reads the live display once, outside the sensor sampling loop.
+                val coarse = container.stateMachine.useCoarseMotion(displayGeometry.currentOrientation)
+                MotionConfigs.forProfile(s.sensitivityProfile, s.pitchNudgeEnabled, coarse)
             },
             lowPowerCadenceProvider = {
                 container.settings.value.sensitivityProfile.lowPowerSensorCadence
@@ -753,52 +747,6 @@ class SmartRotateService : Service() {
 
         @Volatile
         private var channelsInitialized = false
-
-        private fun buildSettlementConfigs(
-            pitchNudgeEnabled: Boolean,
-            landscapeCoarse: Boolean = false
-        ) = SensitivityProfile.entries.associateWith { profile ->
-            SettlementConfig(
-                stillnessWindowMs = profile.stillnessWindowMs,
-                movingSpeedThresholdDegPerSec = profile.movingSpeedThresholdDegPerSec,
-                quietDriftThresholdDeg = profile.quietDriftThresholdDeg,
-                motionEpisodeStartDeg = if (landscapeCoarse) {
-                    ActivityOrientationPolicy.LANDSCAPE_COARSE_EPISODE_START_DEG
-                } else {
-                    10f
-                },
-                maxMotionHoldMs = profile.maxMotionHoldMs,
-                settleTrigger3DDeg = if (landscapeCoarse) {
-                    maxOf(profile.postureShiftTriggerDeg, ActivityOrientationPolicy.LANDSCAPE_COARSE_SHIFT_DEG)
-                } else {
-                    profile.postureShiftTriggerDeg
-                },
-                peakExcursionTriggerDeg = if (landscapeCoarse) {
-                    maxOf(profile.peakExcursionTriggerDeg, ActivityOrientationPolicy.LANDSCAPE_COARSE_PEAK_DEG)
-                } else {
-                    profile.peakExcursionTriggerDeg
-                },
-                flatYawTriggerDeg = profile.flatYawTriggerDeg,
-                pitchNudge = dev.rotateyes.core.motion.PitchNudgeConfig(
-                    enabled = pitchNudgeEnabled,
-                    minPeakSpeedDegPerSec = profile.nudgeMinPeakSpeedDegPerSec,
-                    minAngleDeg = profile.nudgeMinAngleDeg,
-                    maxAngleDeg = profile.nudgeMaxAngleDeg,
-                    minAxisPurity = profile.nudgeMinAxisPurity,
-                    maxOffAxisDeg = profile.nudgeMaxOffAxisDeg,
-                    maxRollZDeg = profile.nudgeMaxRollZDeg,
-                    maxImpulseMs = profile.nudgeMaxImpulseMs,
-                    cooldownMs = profile.nudgeCooldownMs
-                )
-            )
-        }
-
-        private val SETTLEMENT_CONFIGS_NUDGE_ON = buildSettlementConfigs(pitchNudgeEnabled = true)
-        private val SETTLEMENT_CONFIGS_NUDGE_OFF = buildSettlementConfigs(pitchNudgeEnabled = false)
-        private val SETTLEMENT_CONFIGS_COARSE_NUDGE_ON =
-            buildSettlementConfigs(pitchNudgeEnabled = true, landscapeCoarse = true)
-        private val SETTLEMENT_CONFIGS_COARSE_NUDGE_OFF =
-            buildSettlementConfigs(pitchNudgeEnabled = false, landscapeCoarse = true)
 
         fun ensureNotificationChannels(context: Context, force: Boolean = false) {
             if (channelsInitialized && !force) return

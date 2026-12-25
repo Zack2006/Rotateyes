@@ -86,7 +86,6 @@ data class SettlementConfig(
     val maxHoldSettleSpeedDegPerSec: Float = 75f,
     val settleTrigger3DDeg: Float = 26f,
     val peakExcursionTriggerDeg: Float = 34f,
-    val flatYawTriggerDeg: Float = 30f,
     val faceUpFlatZRatio: Float = 0.88f,
     val faceDownFlatZRatio: Float = -0.88f,
     val bedPostureZRatio: Float = -0.35f,
@@ -530,15 +529,13 @@ class MotionSettlementTracker(
         quietStartPose.copyFrom(currPose)
         quietMaxSpeedDegPerSec = 0f
         quietIntegratedYawDeg = 0f
-        val flatResetThreshold = max(cfg.settleTrigger3DDeg, cfg.flatYawTriggerDeg)
-        if (isFaceUpFlat &&
-            (deltaFromAnchor >= flatResetThreshold || peakExcursionDeg >= flatResetThreshold + 8f)
-        ) {
-            anchorPose.copyFrom(currPose)
-            anchorGravityBucket = currentBucket
-            peakExcursionDeg = 0f
-            integratedYawDeg = 0f
-            lastObservedYawDeg = 0f
+        // Landing on a desk establishes the reference for the next pickup.
+        // While already flat, a filtered or deferred spin must retain its net yaw
+        // until the state machine accepts it. Do not carry over a round-trip peak.
+        if (isFaceUpFlat && !wasFaceUpFlat) {
+            acknowledgeAnchor()
+        } else if (isFaceUpFlat) {
+            peakExcursionDeg = deltaFromAnchor
         } else if (deltaFromAnchor < cfg.settleTrigger3DDeg &&
             peakExcursionDeg < cfg.peakExcursionTriggerDeg &&
             !bucketChanged

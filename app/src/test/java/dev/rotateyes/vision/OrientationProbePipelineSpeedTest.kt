@@ -174,7 +174,9 @@ class OrientationProbePipelineSpeedTest {
         private val initDelayMs: Long = 0L,
         private val initResult: Boolean = true,
         private val blazeScores: Map<ScreenOrientation, Float>,
-        private val uprightOrientation: ScreenOrientation = ScreenOrientation.PORTRAIT
+        private val uprightOrientation: ScreenOrientation = ScreenOrientation.PORTRAIT,
+        private val blazeCenterX: Float? = 128f,
+        private val canScreen: Boolean = true
     ) : AnatomicalOrientationVerifier {
         private var initialized = initiallyInitialized
         val blazeCalls = mutableListOf<ScreenOrientation>()
@@ -194,9 +196,22 @@ class OrientationProbePipelineSpeedTest {
         override fun isInitialized(): Boolean = initialized
 
         override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection {
-            val ori = orientationFromTag(bgr)
+            return score(orientationFromTag(bgr))
+        }
+
+        override fun detectQuarterTurnBlazeFace(
+            bgr: ByteArray, width: Int, height: Int, clockwise: Boolean
+        ): BlazeFaceDetection? {
+            if (!canScreen) return null
+            val angle = cwFor(orientationFromTag(bgr)) + if (clockwise) 90 else 270
+            return score(orientationForCw(angle % 360))
+        }
+
+        private fun score(ori: ScreenOrientation): BlazeFaceDetection {
             blazeCalls.add(ori)
-            return BlazeFaceDetection(score = blazeScores[ori] ?: 0.05f, detection = null)
+            val score = blazeScores[ori] ?: 0.05f
+            val box = if (score >= 0.35f && blazeCenterX != null) makeFace(score, cx = blazeCenterX) else null
+            return BlazeFaceDetection(score = score, detection = box)
         }
 
         override fun verifyFaceMesh(
@@ -263,10 +278,8 @@ class OrientationProbePipelineSpeedTest {
             listOf(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT),
             detector.scannedOrientations
         )
-        assertEquals(
-            listOf(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT),
-            verifier.blazeCalls
-        )
+        assertEquals(4, verifier.blazeCalls.size)
+        assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
         assertTrue("FaceMesh must be skipped on opposite-pair fast-path", verifier.meshCalls.isEmpty())
         assertEquals(
             listOf(
@@ -282,6 +295,68 @@ class OrientationProbePipelineSpeedTest {
         assertEquals(0f, skipped90.fusedScore, 0f)
         assertEquals(0f, skipped270.fusedScore, 0f)
         assertTrue(detector.emittedBgrs.all { bytes -> bytes.all { it == 0.toByte() } })
+    }
+
+    @Test
+    fun strongerPerpendicularFaceUsesTheSameArbitrationWithAndWithoutPreview() = runTest {
+        val portrait = ScreenOrientation.PORTRAIT
+        for (side in listOf(ScreenOrientation.LANDSCAPE, ScreenOrientation.REVERSE_LANDSCAPE)) {
+            for (debug in listOf(false, true)) {
+                val detector = FakeDetector(detectionsByOrientation = mapOf(
+                    portrait to listOf(makeFace(0.92f)), side to listOf(makeFace(0.98f))
+                ))
+                val verifier = FakeVerifier(
+                    blazeScores = mapOf(portrait to 0.88f, side to 0.99f),
+                    uprightOrientation = side
+                )
+                val result = OrientationProbePipeline.createForTest(
+                    captureFrame = { _, closed -> closed(); makeFrame() },
+                    detector = detector, anatomyVerifier = verifier
+                ).execute(makeRequest(includeDebugImage = debug))
+                assertEquals(side, (result.outcome as ProbeOutcome.FaceMatched).orientation)
+                assertEquals(4, result.totalPasses)
+                assertTrue(side in verifier.meshCalls)
+                assertTrue(detector.emittedBgrs.all { bytes -> bytes.all { it == 0.toByte() } })
+            }
+        }
+    }
+
+    @Test
+    fun laterWinnerCannotSkipMeshOnUnmeasuredPerpendicularCompetition() = runTest {
+        val side = ScreenOrientation.LANDSCAPE
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(side to 0.90f, ScreenOrientation.PORTRAIT to 0.31f),
+            uprightOrientation = side
+        )
+        val result = OrientationProbePipeline.createForTest(
+            captureFrame = { _, closed -> closed(); makeFrame() },
+            detector = FakeDetector(detectionsByOrientation = mapOf(side to listOf(makeFace()))),
+            anatomyVerifier = verifier
+        ).execute(makeRequest())
+        assertEquals(4, result.totalPasses)
+        assertEquals(4, verifier.blazeCalls.size)
+        assertTrue(side in verifier.meshCalls)
+    }
+
+    @Test
+    fun multipleFacesDisagreeingBoxesAndUnavailableSideScoresRequireVerification() = runTest {
+        val portrait = ScreenOrientation.PORTRAIT
+        val scores = mapOf(portrait to 0.90f)
+        for ((faces, verifier) in listOf(
+            listOf(makeFace(), makeFace(cx = 32f)) to FakeVerifier(blazeScores = scores),
+            listOf(makeFace()) to FakeVerifier(blazeScores = scores, blazeCenterX = 36f),
+            listOf(makeFace()) to FakeVerifier(blazeScores = scores, blazeCenterX = null),
+            listOf(makeFace()) to FakeVerifier(blazeScores = scores, canScreen = false),
+            listOf(makeFace()) to FakeVerifier(blazeScores = scores + (ScreenOrientation.LANDSCAPE to Float.NaN))
+        )) {
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, closed -> closed(); makeFrame() },
+                detector = FakeDetector(detectionsByOrientation = mapOf(portrait to faces)),
+                anatomyVerifier = verifier
+            ).execute(makeRequest())
+            assertEquals(4, result.totalPasses)
+            assertTrue(portrait in verifier.meshCalls)
+        }
     }
 
     @Test

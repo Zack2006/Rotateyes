@@ -37,6 +37,7 @@ import dev.rotateyes.core.display.ForegroundWindow
 import dev.rotateyes.core.display.ForegroundRuleSession
 import dev.rotateyes.core.display.LauncherGuardPolicy
 import dev.rotateyes.core.display.WindowCategory
+import dev.rotateyes.core.display.needsRulePanelSample
 import dev.rotateyes.core.fsm.FixedOrientationGuard
 import dev.rotateyes.core.fsm.PreconditionChecker
 import dev.rotateyes.core.fsm.RotationStateMachine
@@ -540,6 +541,8 @@ class AppContainer(private val appContext: Context) {
 
     private fun checkFixedRule(target: ScreenOrientation): Boolean {
         val geometry = currentDisplayGeometry()
+        // A pending verification can race the fold callback. Its lock belongs to the old panel.
+        if (changedPanel(geometry)) return false
         val check = FixedRotationCheck(
             lastForegroundPackage, target, geometry, systemSettingsController.readLiveSnapshot(),
             overlayController.hasPermission(),
@@ -1018,10 +1021,7 @@ class AppContainer(private val appContext: Context) {
         // delivery on foldables. Never restore the old panel's snapshot on the new one.
         val active = isServiceActive()
         val rules = settings.value.perAppRules
-        val checkPanel = if (active) {
-            (needsTrace || previous.category != windowCategory) &&
-                (previous.pkg in rules || packageName in rules)
-        } else standaloneController != null || packageName in rules
+        val checkPanel = needsRulePanelSample(previous.pkg, packageName, rules, active, standaloneController != null)
         val geometry = if (checkPanel) currentDisplayGeometry() else null
         val panelChanged = geometry != null && changedPanel(geometry)
         val session = monitoringSession
@@ -1239,6 +1239,12 @@ class AppContainer(private val appContext: Context) {
         diagnosticController = null
     }
 
+    fun leaveDiagnostics(switchingTabs: Boolean = false) {
+        endDiagnosticSession()
+        stateMachine.cancelDebugCapture(resumePendingMotion = switchingTabs)
+        releaseIdleVisionEnginesAsync()
+    }
+
     fun runDebugCapture() {
         stateMachine.triggerManualProbe(
             reason = TriggerReason.MANUAL_DEBUG,
@@ -1301,10 +1307,13 @@ class AppContainer(private val appContext: Context) {
         return entries
     }
 
-    fun releaseIdleVisionEnginesAsync() {
-        if (isServiceActive() || probePipeline.isProbing()) return
-        appScope.launch(Dispatchers.IO) {
-            probePipeline.releaseIdleEnginesIfInactive(shouldSkip = ::isServiceActive)
+    fun releaseIdleVisionEnginesAsync(deferIfBusy: Boolean = true) {
+        if (isServiceActive() || stateMachine.isDebugCaptureRunning.value) return
+        if (!probePipeline.isProbing() && !faceDetector.isInitialized() && !anatomyVerifier.isInitialized()) return
+        appScope.launch {
+            probePipeline.releaseIdleEnginesIfInactive(deferIfBusy) {
+                isServiceActive() || stateMachine.isDebugCaptureRunning.value
+            }
         }
     }
 
@@ -1313,7 +1322,7 @@ class AppContainer(private val appContext: Context) {
             appIconCache.evictAll()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-            releaseIdleVisionEnginesAsync()
+            releaseIdleVisionEnginesAsync(deferIfBusy = false)
         }
     }
 }

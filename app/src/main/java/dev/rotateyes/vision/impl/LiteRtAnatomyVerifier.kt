@@ -55,6 +55,8 @@ class LiteRtAnatomyVerifier(
     private var meshLandmarksOutputIdx: Int = 0
     private var meshFlagOutputIdx: Int = 1
 
+    internal enum class BlazeView { DIRECT, CLOCKWISE, COUNTERCLOCKWISE }
+
     // Keep ~1.9 MiB of pixel buffers out of the camera-free standalone rules mode and release on close().
     internal class FrameBuffers(private val size: Int) {
         private val staging = FloatArray(size * size * 3)
@@ -64,11 +66,27 @@ class LiteRtAnatomyVerifier(
         private val inputs = arrayOf<Any>(bytes)
         private var dirty = false
 
-        fun stageBlaze(bgr: ByteArray, width: Int, height: Int, scale: Float, padX: Float, padY: Float) =
-            stagePixels(bgr, width, height, BLAZE_NORM_LUT, -1f,
-                sourceX = { floor((it + 0.5f) * scale - padX).toInt() },
-                sourceY = { floor((it + 0.5f) * scale - padY).toInt() }
+        fun stageBlaze(
+            bgr: ByteArray, width: Int, height: Int, scale: Float, padX: Float, padY: Float,
+            view: BlazeView = BlazeView.DIRECT
+        ): FloatArray {
+            val turned = view != BlazeView.DIRECT
+            // Letterbox the view first. A quarter turn swaps the two byte strides, then
+            // reverses one sampled axis. All mapping stays outside the inner pixel loop.
+            return stagePixels(
+                bgr, if (turned) height else width, if (turned) width else height, BLAZE_NORM_LUT, -1f,
+                columnStride = if (turned) width * 3 else 3,
+                rowStride = if (turned) 3 else width * 3,
+                sourceX = {
+                    val x = floor((it + 0.5f) * scale - padX).toInt()
+                    if (view == BlazeView.CLOCKWISE) height - 1 - x else x
+                },
+                sourceY = {
+                    val y = floor((it + 0.5f) * scale - padY).toInt()
+                    if (view == BlazeView.COUNTERCLOCKWISE) width - 1 - y else y
+                }
             )
+        }
 
         fun stageMesh(bgr: ByteArray, width: Int, height: Int, step: Float, cropX: Float, cropY: Float) =
             stagePixels(bgr, width, height, UNIT_NORM_LUT, 0f,
@@ -78,13 +96,14 @@ class LiteRtAnatomyVerifier(
 
         private inline fun stagePixels(
             bgr: ByteArray, width: Int, height: Int, lut: FloatArray, padding: Float,
+            columnStride: Int = 3, rowStride: Int = width * 3,
             sourceX: (Int) -> Int, sourceY: (Int) -> Int
         ): FloatArray {
             // A partial conversion or interpreter failure still requires clearing this model.
             dirty = true
             for (dx in columns.indices) {
                 val sx = sourceX(dx)
-                columns[dx] = if (sx in 0 until width) sx * 3 else -1
+                columns[dx] = if (sx in 0 until width) sx * columnStride else -1
             }
             val rowSize = size * 3
             var previousY = -1
@@ -100,7 +119,7 @@ class LiteRtAnatomyVerifier(
                     System.arraycopy(dst, outIdx - rowSize, dst, outIdx, rowSize)
                     outIdx += rowSize
                 } else {
-                    val rowBase = sy * width * 3
+                    val rowBase = sy * rowStride
                     for (xOff in columns) {
                         if (xOff >= 0) {
                             val idx = rowBase + xOff
@@ -252,24 +271,40 @@ class LiteRtAnatomyVerifier(
 
     override fun isInitialized(): Boolean = blazeInterpreter != null && meshInterpreter != null
 
-    override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection {
-        if (width <= 0 || height <= 0 || width.toLong() * height > bgr.size / 3) return BlazeFaceDetection(0f, null)
+    override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection =
+        detectBlazeView(bgr, width, height, BlazeView.DIRECT) ?: BlazeFaceDetection(0f, null)
+
+    override fun detectQuarterTurnBlazeFace(
+        bgr: ByteArray,
+        width: Int,
+        height: Int,
+        clockwise: Boolean
+    ): BlazeFaceDetection? = detectBlazeView(
+        bgr, width, height, if (clockwise) BlazeView.CLOCKWISE else BlazeView.COUNTERCLOCKWISE
+    )
+
+    private fun detectBlazeView(
+        bgr: ByteArray, width: Int, height: Int, view: BlazeView
+    ): BlazeFaceDetection? {
+        if (width <= 0 || height <= 0 || width.toLong() * height > bgr.size / 3) return null
 
         synchronized(runLock) {
-            val interp = blazeInterpreter ?: return BlazeFaceDetection(0f, null)
-            val scoreBytes = blazeScoresBytes ?: return BlazeFaceDetection(0f, null)
-            val scoreFloats = blazeScoresFloats ?: return BlazeFaceDetection(0f, null)
-            val regBytes = blazeRegBytes ?: return BlazeFaceDetection(0f, null)
-            val regFloats = blazeRegFloats ?: return BlazeFaceDetection(0f, null)
+            val interp = blazeInterpreter ?: return null
+            val scoreBytes = blazeScoresBytes ?: return null
+            val scoreFloats = blazeScoresFloats ?: return null
+            val regBytes = blazeRegBytes ?: return null
+            val regFloats = blazeRegFloats ?: return null
             val input = blazeInput ?: FrameBuffers(BLAZE_SIZE).also { blazeInput = it }
             val side = max(width, height)
-            val padX = (side - width) * 0.5f
-            val padY = (side - height) * 0.5f
+            val viewWidth = if (view == BlazeView.DIRECT) width else height
+            val viewHeight = if (view == BlazeView.DIRECT) height else width
+            val padX = (side - viewWidth) * 0.5f
+            val padY = (side - viewHeight) * 0.5f
             val scale = side.toFloat() / BLAZE_SIZE.toFloat()
 
             scoreBytes.rewind()
             regBytes.rewind()
-            input.stageBlaze(bgr, width, height, scale, padX, padY)
+            input.stageBlaze(bgr, width, height, scale, padX, padY, view)
             input.run(interp, blazeOutputsMap)
 
             var maxLogit = -80f

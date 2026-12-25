@@ -39,12 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
-/**
- * Ultra-strict opposite-pair dual-model shortcut predicate:
- * Allows skipping the 2 perpendicular orientations (and 478-pt FaceMesh) ONLY when the first
- * candidate orientation has high-confidence, well-centered, tightly-aligned dual-model consensus
- * in good lighting AND its 180° opposite has zero face / low BlazeFace score.
- */
+// Candidate gate only. The pipeline also checks spatial agreement and both side views.
 internal fun canShortCircuitOppositePair(
     orientation: ScreenOrientation,
     primaryFace: FaceDetection?,
@@ -57,14 +52,24 @@ internal fun canShortCircuitOppositePair(
     allowReversePortrait: Boolean
 ): Boolean {
     if (isDarkFrame) return false
-    if (primaryFace == null || primaryFace.score < 0.85f) return false
+    if (primaryFace == null || primaryFace.score !in 0.85f..1f) return false
     if (rollEval == null || rollEval.verdict != RollVerdict.CONFIRMED_UPRIGHT) return false
-    if (abs(rollEval.residualRollDeg) > 18f) return false
-    if (blazeScore < 0.78f) return false
-    if (oppositeFace != null || oppositeBlazeScore >= 0.30f) return false
-    if (imageWidth <= 0 || primaryFace.width < imageWidth * 0.14f) return false
+    if (rollEval.residualRollDeg !in -18f..18f) return false
+    if (blazeScore !in 0.78f..1f) return false
+    if (oppositeFace != null || !isCleanBlazeScore(oppositeBlazeScore)) return false
+    if (imageWidth <= 0 || !primaryFace.width.isFinite() || primaryFace.width < imageWidth * 0.14f) return false
     if (!allowReversePortrait && orientation == ScreenOrientation.REVERSE_PORTRAIT) return false
     return true
+}
+
+private fun isCleanBlazeScore(score: Float) = score >= 0f && score < 0.30f
+
+// Avoid treating two strong detections of different people as model agreement.
+private fun boxesAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
+    if (a == null || b == null) return false
+    val dx = abs((a.x + a.width * 0.5f) - (b.x + b.width * 0.5f))
+    val dy = abs((a.y + a.height * 0.5f) - (b.y + b.height * 0.5f))
+    return dx < minOf(a.width, b.width) * 0.5f && dy < minOf(a.height, b.height) * 0.5f
 }
 
 /**
@@ -127,19 +132,32 @@ class OrientationProbePipeline private constructor(
 
     private val engineLifecycleMutex = Mutex()
     private val activeProbes = AtomicInteger(0)
+    // Protected by engineLifecycleMutex. Keep one live ownership check, never an Activity or a waiter.
+    private var releaseOnIdle: (() -> Boolean)? = null
 
     fun isProbing(): Boolean = activeProbes.get() > 0
 
     /**
-     * Releases offline vision engines only when no probe is in flight and [shouldSkip] is false.
-     * Serialized via [engineLifecycleMutex] against [execute] acquisition so `close()` can never
-     * tear down a native handle underneath a concurrently starting probe.
+     * Memory hints are best effort. A service or diagnostic session ending can opt into one
+     * deferred release while cancelled native work unwinds. Recheck ownership on the IO dispatcher
+     * under the same lock as [execute] so a restarted service never loses a live model.
      */
-    suspend fun releaseIdleEnginesIfInactive(shouldSkip: () -> Boolean = { false }) {
-        engineLifecycleMutex.withLock {
-            if (activeProbes.get() > 0 || shouldSkip()) return
-            runCatching { detector.close() }
-            runCatching { anatomyVerifier?.close() }
+    suspend fun releaseIdleEnginesIfInactive(
+        deferIfBusy: Boolean = false,
+        shouldSkip: () -> Boolean = { false }
+    ) {
+        if (!deferIfBusy && isProbing()) return
+        withContext(ioDispatcher) {
+            engineLifecycleMutex.withLock {
+                if (shouldSkip()) return@withLock
+                if (isProbing()) {
+                    if (deferIfBusy) releaseOnIdle = shouldSkip
+                    return@withLock
+                }
+                if (!detector.isInitialized() && anatomyVerifier?.isInitialized() != true) return@withLock
+                runCatching { detector.close() }
+                runCatching { anatomyVerifier?.close() }
+            }
         }
     }
 
@@ -162,8 +180,13 @@ class OrientationProbePipeline private constructor(
             }
         } finally {
             withContext(NonCancellable) {
-                engineLifecycleMutex.withLock {
-                    activeProbes.decrementAndGet()
+                val pending = engineLifecycleMutex.withLock {
+                    if (activeProbes.decrementAndGet() == 0) {
+                        releaseOnIdle.also { releaseOnIdle = null }
+                    } else null
+                }
+                if (pending != null) {
+                    releaseIdleEnginesIfInactive(deferIfBusy = true, shouldSkip = pending)
                 }
             }
         }
@@ -346,7 +369,6 @@ class OrientationProbePipeline private constructor(
             partialFaceExpand: Boolean = false
         ): PassEvaluation {
             val perOrientation = LinkedHashMap<ScreenOrientation, RawOrientationProbe>(4)
-            val blazeEvaluated = HashSet<ScreenOrientation>(4)
             var meanLuma = 0f
 
             fun scanOrientation(orientation: ScreenOrientation): RawOrientationProbe {
@@ -407,135 +429,85 @@ class OrientationProbePipeline private constructor(
                     bgr = yunetRes.bgr,
                     primaryFace = primaryFace,
                     rollEval = primaryEval,
-                    blazeScore = 0f,
-                    blazeBox = null
+                    detectionCount = yunetRes.detections.size
                 )
             }
 
             fun runBlazeIfNeeded(ori: ScreenOrientation) {
-                if (!blazeEvaluated.add(ori)) return
-                context.ensureActive()
                 val probe = perOrientation[ori] ?: return
+                if (probe.blaze != null) return
                 val bgr = probe.bgr ?: return
-                val blazeRes = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
+                context.ensureActive()
                 perOrientation[ori] = probe.copy(
-                    blazeScore = blazeRes.score,
-                    blazeBox = blazeRes.detection
+                    blaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
                 )
             }
 
-            // Ultra-strict opposite-pair dual-model fast-path (ori0 + ori0.opposite()):
-            // On a bright, high-confidence, tightly-aligned face at orientations[0] with a clean
-            // 180° opposite, skip the 2 perpendicular YuNet scans and FaceMesh (~50% faster).
-            if (!request.includeDebugImage &&
-                !partialFaceExpand &&
-                !enhanceLowLight &&
-                verifierReady &&
-                orientations.size == 4
-            ) {
-                val ori0 = orientations[0]
-                val opp0 = ori0.opposite()
-                val raw0 = scanOrientation(ori0)
-                perOrientation[ori0] = raw0
-                val ori0PreCheckOk = meanLuma >= LOW_LIGHT_LUMA_THRESHOLD &&
-                    raw0.primaryFace != null &&
-                    raw0.primaryFace.score >= 0.85f &&
-                    raw0.rollEval != null &&
-                    raw0.rollEval.verdict == RollVerdict.CONFIRMED_UPRIGHT &&
-                    abs(raw0.rollEval.residualRollDeg) <= 18f &&
-                    raw0.width > 0 &&
-                    raw0.primaryFace.width >= raw0.width * 0.14f &&
-                    (allow180 || ori0 != ScreenOrientation.REVERSE_PORTRAIT)
+            val allowShortcut = !request.includeDebugImage && !partialFaceExpand &&
+                !enhanceLowLight && verifierReady && orientations.size == 4
 
-                if (ori0PreCheckOk) {
-                    val rawOpp = scanOrientation(opp0)
-                    perOrientation[opp0] = rawOpp
-                    if (rawOpp.primaryFace == null && meanLuma >= LOW_LIGHT_LUMA_THRESHOLD) {
-                        runBlazeIfNeeded(ori0)
-                        runBlazeIfNeeded(opp0)
-                        val p0 = perOrientation.getValue(ori0)
-                        val pOpp = perOrientation.getValue(opp0)
-                        if (canShortCircuitOppositePair(
-                                orientation = ori0,
-                                primaryFace = p0.primaryFace,
-                                rollEval = p0.rollEval,
-                                imageWidth = p0.width,
-                                blazeScore = p0.blazeScore,
-                                oppositeFace = pOpp.primaryFace,
-                                oppositeBlazeScore = pOpp.blazeScore,
-                                isDarkFrame = meanLuma < LOW_LIGHT_LUMA_THRESHOLD,
-                                allowReversePortrait = allow180
-                            )
-                        ) {
-                            val face0 = p0.primaryFace!!
-                            val roll0 = p0.rollEval!!
-                            val fused0 = (0.55f * face0.score + 0.45f * p0.blazeScore).coerceIn(0f, 1f)
-                            val fusedOpp = (0.45f * pOpp.blazeScore).coerceIn(0f, 1f)
-                            val marginVsOpposite = (fused0 - fusedOpp).coerceAtLeast(0f)
-                            val scoreCards = orientations.map { ori ->
-                                when (ori) {
-                                    ori0 -> OrientationScoreCard(
-                                        orientation = ori0,
-                                        cwRotateDeg = p0.cwRotateDeg,
-                                        yunetScore = face0.score,
-                                        blazeScore = p0.blazeScore,
-                                        meshLogit = NO_MESH.faceFlagLogit,
-                                        meshProb = NO_MESH.faceFlagProb,
-                                        fusedScore = fused0,
-                                        rollDeg = roll0.residualRollDeg,
-                                        anatomyOrderValid = false
-                                    )
-                                    opp0 -> OrientationScoreCard(
-                                        orientation = opp0,
-                                        cwRotateDeg = pOpp.cwRotateDeg,
-                                        yunetScore = 0f,
-                                        blazeScore = pOpp.blazeScore,
-                                        meshLogit = NO_MESH.faceFlagLogit,
-                                        meshProb = NO_MESH.faceFlagProb,
-                                        fusedScore = fusedOpp,
-                                        rollDeg = null,
-                                        anatomyOrderValid = false
-                                    )
-                                    else -> OrientationScoreCard(
-                                        orientation = ori,
-                                        cwRotateDeg = CoordinateMapper.frontCameraCwRotationDeg(
-                                            sensorOrientationDeg = frame.sensorOrientationDeg,
-                                            candidateDisplayOrientation = ori
-                                        ),
-                                        yunetScore = 0f,
-                                        blazeScore = 0f,
-                                        meshLogit = NO_MESH.faceFlagLogit,
-                                        meshProb = NO_MESH.faceFlagProb,
-                                        fusedScore = 0f,
-                                        rollDeg = null,
-                                        anatomyOrderValid = false
-                                    )
-                                }
-                            }.sortedBy { it.orientation.degrees }
+            fun pairAgrees(probe: RawOrientationProbe): Boolean {
+                val opposite = perOrientation[probe.orientation.opposite()] ?: return false
+                return probe.detectionCount == 1 && opposite.detectionCount == 0 &&
+                    boxesAgree(probe.primaryFace, probe.blazeBox) &&
+                    canShortCircuitOppositePair(
+                        orientation = probe.orientation,
+                        primaryFace = probe.primaryFace,
+                        rollEval = probe.rollEval,
+                        imageWidth = probe.width,
+                        blazeScore = probe.blazeScore,
+                        oppositeFace = opposite.primaryFace,
+                        oppositeBlazeScore = opposite.blaze?.score ?: return false,
+                        isDarkFrame = meanLuma < LOW_LIGHT_LUMA_THRESHOLD,
+                        allowReversePortrait = allow180
+                    )
+            }
 
-                            images.discard(p0.bgr)
-                            images.discard(pOpp.bgr)
-                            return PassEvaluation(
-                                meanLuma = meanLuma,
-                                isDark = false,
-                                outcome = ProbeOutcome.FaceMatched(
-                                    orientation = ori0,
-                                    detection = face0,
-                                    residualRollDeg = roll0.residualRollDeg,
-                                    probePassIndex = 0,
-                                    rotatedWidth = p0.width,
-                                    rotatedHeight = p0.height,
-                                    cwRotateDeg = p0.cwRotateDeg,
-                                    fusedScore = fused0,
-                                    marginVsOpposite = marginVsOpposite,
-                                    anatomy = null,
-                                    usedPartialFaceExpansion = false
-                                ),
-                                scoreCards = scoreCards,
-                                debugBgr = null,
-                                debugWidth = 0,
-                                debugHeight = 0
-                            )
+            // Screen the remaining directions directly from the first BGR. No extra
+            // YUV conversion, rotated image or YuNet pass on an unambiguous face.
+            fun screenSide(probe: RawOrientationProbe, clockwise: Boolean): RawOrientationProbe? {
+                context.ensureActive()
+                val blaze = anatomyVerifier!!.detectQuarterTurnBlazeFace(
+                    probe.bgr ?: return null, probe.width, probe.height, clockwise
+                ) ?: return null
+                if (!isCleanBlazeScore(blaze.score) || blaze.detection != null) return null
+                val offset = if (clockwise) 90 else 270
+                val ori = orientations.first { it.degrees == (probe.orientation.degrees + offset) % 360 }
+                return RawOrientationProbe(
+                    ori, (probe.cwRotateDeg + offset) % 360, probe.height, probe.width,
+                    bgr = null, primaryFace = null, rollEval = null, detectionCount = null, blaze = blaze
+                )
+            }
+
+            var needsFullVerification = false
+            if (allowShortcut) {
+                val first = orientations.first()
+                val raw = scanOrientation(first)
+                perOrientation[first] = raw
+                if (meanLuma >= LOW_LIGHT_LUMA_THRESHOLD && raw.detectionCount == 1 &&
+                    raw.primaryFace != null && raw.primaryFace.score >= 0.85f &&
+                    raw.rollEval?.verdict == RollVerdict.CONFIRMED_UPRIGHT &&
+                    abs(raw.rollEval.residualRollDeg) <= 18f &&
+                    raw.primaryFace.width >= raw.width * 0.14f &&
+                    (allow180 || first != ScreenOrientation.REVERSE_PORTRAIT)
+                ) {
+                    val opposite = first.opposite()
+                    val other = scanOrientation(opposite)
+                    perOrientation[opposite] = other
+                    if (other.detectionCount == 0) {
+                        runBlazeIfNeeded(first)
+                        runBlazeIfNeeded(opposite)
+                        val probe = perOrientation.getValue(first)
+                        if (pairAgrees(probe)) {
+                            val cw = screenSide(probe, clockwise = true)
+                            val ccw = if (cw != null) screenSide(probe, clockwise = false) else null
+                            if (cw != null && ccw != null) {
+                                perOrientation[cw.orientation] = cw
+                                perOrientation[ccw.orientation] = ccw
+                            } else {
+                                // On conflict, use the full independent sampling grids.
+                                needsFullVerification = true
+                            }
                         }
                     }
                 }
@@ -549,7 +521,7 @@ class OrientationProbePipeline private constructor(
 
             // Step B: Keep the original orientation order, including opposite-pair verification.
             if (verifierReady) {
-                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand) {
+                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand || needsFullVerification) {
                     orientations
                 } else {
                     buildSet<ScreenOrientation> {
@@ -567,40 +539,21 @@ class OrientationProbePipeline private constructor(
             }
 
             val isDark = meanLuma < LOW_LIGHT_LUMA_THRESHOLD
-            val maxBlazeScore = perOrientation.values.maxOfOrNull { it.blazeScore } ?: 0f
-            val blazeActive = maxBlazeScore >= 0.35f
+            // An unmeasured BlazeFace score cannot be treated as zero. Evaluate
+            // both sides before deciding to skip FaceMesh, even on a late winner.
+            val onlyFace = perOrientation.values.singleOrNull { it.primaryFace != null }
+            val checkSides = allowShortcut && !needsFullVerification &&
+                onlyFace != null && pairAgrees(onlyFace) &&
+                perOrientation.values.none { it !== onlyFace && (it.detectionCount ?: 0) > 0 }
+            if (checkSides) {
+                for (ori in orientations) runBlazeIfNeeded(ori)
+            }
+            val unanimousFastPath = checkSides && perOrientation.values.all { probe ->
+                probe === onlyFace || probe.blaze?.let { isCleanBlazeScore(it.score) } == true
+            }
+            val blazeActive = perOrientation.values.any { it.blazeScore >= 0.35f }
 
-            // Step C: Smart-gated 478-pt FaceMesh (256x256):
-            // Feeds YuNet box when available, OR BlazeFace decoded box when YuNet missed a partial face!
-            val topYunetProbe = perOrientation.values
-                .filter { it.primaryFace != null }
-                .maxByOrNull { it.primaryFace!!.score }
-            val singleYunetDetection = topYunetProbe != null &&
-                perOrientation.values.count { it.primaryFace != null } == 1
-            val perpendicularBlazeClean = topYunetProbe != null &&
-                perOrientation.values.all { probe ->
-                    probe.orientation == topYunetProbe.orientation ||
-                        probe.orientation == topYunetProbe.orientation.opposite() ||
-                        probe.blazeScore < 0.30f
-                }
-            val unanimousFastPath = !request.includeDebugImage &&
-                !partialFaceExpand &&
-                !isDark &&
-                verifierReady &&
-                singleYunetDetection &&
-                perpendicularBlazeClean &&
-                canShortCircuitOppositePair(
-                    orientation = topYunetProbe.orientation,
-                    primaryFace = topYunetProbe.primaryFace,
-                    rollEval = topYunetProbe.rollEval,
-                    imageWidth = topYunetProbe.width,
-                    blazeScore = topYunetProbe.blazeScore,
-                    oppositeFace = perOrientation[topYunetProbe.orientation.opposite()]?.primaryFace,
-                    oppositeBlazeScore = perOrientation[topYunetProbe.orientation.opposite()]?.blazeScore ?: 0f,
-                    isDarkFrame = false,
-                    allowReversePortrait = allow180
-                )
-
+            // Step C: verify ambiguous faces and their opposites with FaceMesh.
             val meshBoxes = HashMap<ScreenOrientation, FaceDetection>()
             if (verifierReady && !unanimousFastPath) {
                 for (ori in orientations) {
@@ -635,7 +588,9 @@ class OrientationProbePipeline private constructor(
                 }
 
                 val yunetScore = probe.primaryFace?.score ?: 0f
-                val fused = if (unanimousFastPath) {
+                val fused = if (probe.detectionCount == null) {
+                    0f // Side screening only, no YuNet score to fuse.
+                } else if (unanimousFastPath) {
                     (0.55f * yunetScore + 0.45f * probe.blazeScore).coerceIn(0f, 1f)
                 } else {
                     CoordinateMapper.computeFusedUprightScore(
@@ -795,9 +750,12 @@ class OrientationProbePipeline private constructor(
         val bgr: ByteArray?,
         val primaryFace: FaceDetection?,
         val rollEval: FaceRollEvaluation?,
-        val blazeScore: Float,
-        val blazeBox: FaceDetection?
-    )
+        val detectionCount: Int?, // null for a perpendicular BlazeFace-only view
+        val blaze: BlazeFaceDetection? = null
+    ) {
+        val blazeScore get() = blaze?.score ?: 0f
+        val blazeBox get() = blaze?.detection
+    }
 
     private data class PassEvaluation(
         val meanLuma: Float,

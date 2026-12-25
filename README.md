@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.10-beta/Rotateyes-v0.8.10-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.8.11-beta/Rotateyes-v0.8.11-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#灵敏度档位">灵敏度档位</a> ·
     <a href="#核心特性">核心特性</a> ·
@@ -35,7 +35,7 @@
 - **按应用强行控屏（动态 & 固定全强控）**：未配置的应用默认走原生连贯通道，尊重应用自身布局；如果希望**强行让某个锁死竖屏/横屏的 App（如微信、视频软件、游戏）严格按实际情况旋转**，只需在「应用规则」中为其按需选择**动态强控**（`听 Rotateyes` / `听系统控制中心设置` / `听重力传感器`）或**固定四向**（如游戏固定右横/左横/倒立），即可通过悬浮窗强力覆盖应用自身限制，离开应用或回桌面时自动撤除，且关闭全局智能旋转也能独立生效。
 
 > [!NOTE]
-> **[当前公开测试版 v0.8.10-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.10-beta)** · [更新日志](CHANGELOG.md)
+> **[当前公开测试版 v0.8.11-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.8.11-beta)** · [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
@@ -71,7 +71,7 @@ flowchart LR
 | 能力模块 | 核心特性说明 |
 | :--- | :--- |
 | **零隐私隐患 · 离线可审计** | 显式移除 `INTERNET` 与 `ACCESS_NETWORK_STATE`，零存储权限、零 `QUERY_ALL_PACKAGES`；图像仅在内存处理并用完即清零，诊断页预览人脸时自动启用防截屏。 |
-| **三模型防倒置 · 端到端快拍** | 端侧原生运行 **ncnn ARMv8.2 FP16 YuNet（5 点）** + **LiteRT BlazeFace（6 点）** + **FaceMesh（478 点）**，结合模型/相机并行冷启动、室内健康亮度第 2 帧早停（暗光/过曝自动保留完整 AE 收敛）、YUV 拷完异步关机、对立双方向超严双模型短路与自适应 2–4 核推理，大幅缩短停稳到转屏耗时；完整保留 **Pass 2 暗光增强** 与 **Pass 3 半脸/局部五官镜像补全**。 |
+| **三模型防倒置 · 端到端快拍** | 端侧原生运行 **ncnn ARMv8.2 FP16 YuNet（5 点）** + **LiteRT BlazeFace（6 点）** + **FaceMesh（478 点）**，结合模型/相机并行冷启动、室内健康亮度第 2 帧早停（暗光/过曝自动保留完整 AE 收敛）、YUV 拷完异步关机、候选方向与反向双模型比对、两侧方向快速检查和自适应 2–4 线程推理。有竞争时进行四向复核，另有 **Pass 2 暗光增强** 与 **Pass 3 半脸/局部五官镜像补全**。 |
 | **五档全场景感知 · 息屏不假死** | 融合 `TYPE_GRAVITY`、20 Hz 对齐 `TYPE_GAME_ROTATION_VECTOR` 四元数与硬件 `TYPE_GYROSCOPE`（`4.5°/s` 死区），提供 **1~5 档灵敏度**、**外屏纯横屏/声明竖屏场景降噪**、**掏兜解锁防半空抢拍**、**暗光短时退避与结构化破窗**、**「顶一下」全姿态瞬时重识手势（默认开启，可独立开关）**、**桌面平放与仰躺原地旋转**，以及 5 路唤醒恢复 + 亮屏期 5 秒活性自愈看门狗与时钟域隔离。 |
 | **系统连贯 · 视频自动全屏** | 默认走「系统原生连贯通道（`USER_ROTATION`，零悬浮窗）」，外屏桌面绝不横屏重叠，多任务动画自然连贯；同向自动放行原生旋转（B站/YouTube 自动全屏、微信/QQ 看图自动横屏），倾斜 `≥ 26°` 或放平时提前预锁防侧躺闪屏。 |
 | **折叠屏原生自适应** | 零权限自动识别直板机 / 折叠屏 / 平板（直板机自动隐藏冗余选项）；支持多前摄动态枚举与记忆、三层折展重校准（`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`）及宽屏侧边栏（`NavigationRail`）/ 底部栏动态切换。 |
@@ -124,6 +124,7 @@ flowchart LR
 
 ## 版本演进
 
+- **0.8.11-beta** 修复暗光下分段转动、前摄被占用后漏校准和折展时方向锁串屏的问题。减少横屏游戏中的重复查询，补充人脸方向交叉检查和识别总耗时。
 - **0.8.10-beta**：升级为 **5 档灵敏度体系**（`能效 / 均衡 / 智感(默认) / 满血 / 极速`）与统一多场景触发引擎，新增外屏声明竖屏页/桌面同桶降噪（含侧躺刷屏）、纯上下俯仰与虚晃回正过滤、掏兜解锁防半空抢拍、暗光短时退避闭环、外部相机静止释放免盲拍及三级按需复核；全 5 档共享 6 项端到端提速优化（20 Hz 四元数对齐、模型/相机并行冷加载、前摄特性与 30 fps 缓存、健康亮度第 2 帧早停、YUV 拷完异步串行关机、对立双方向超严双模型短路与自适应 2–4 核推理）。
 - **0.8.9-beta**：新增**纯横屏应用自动降敏**（四重安全门禁 + 零新增权限 Activity 清单方向缓存查询，含同包名启动页切主游戏页实时刷新）：直板机/外屏运行清单锁死横屏的游戏（如原神、王者等）时，屏蔽 20°–60° 握持晃动与朝竖屏倾斜（零无效抓拍与绿点闪动），省去 180° 翻转后的冗余二次确认抓拍，同时 180° 左右翻转与「顶一下」手势 100% 即时响应；视频软件、折叠屏内屏与自定义规则完全不受影响；诊断页新增「纯横屏 / 横屏降敏」状态标示。
 - **0.8.8-beta**：按应用自定义规则的动态三项（「听 Rotateyes」「听系统控制中心设置」「听重力传感器」）全面接入 1×1 透明悬浮窗强控，覆盖微信/视频软件/游戏自身方向锁，且回桌面/多任务/息屏立即撤除；「听系统控制中心设置」支持实时监听控制中心开关现切现生效；精准更正「听重力传感器 / 重力旋转」术语；诊断页最底部新增项目开源署名与 GitHub 仓库链接卡片（支持一键复制与浏览器打开）。
@@ -165,8 +166,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.8.10-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.10-beta/Rotateyes-v0.8.10-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.8.10-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.10-beta/Rotateyes-v0.8.10-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.8.11-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.11-beta/Rotateyes-v0.8.11-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.8.11-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.8.11-beta/Rotateyes-v0.8.11-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

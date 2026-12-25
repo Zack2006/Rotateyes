@@ -8,6 +8,17 @@ import dev.rotateyes.core.model.AppScreenRules
 
 internal enum class WindowSignal { STATE, FOCUS, CONTENT, ANNOUNCEMENT }
 
+/** A configured Activity can be recreated on a different panel before DisplayListener runs. */
+internal fun needsRulePanelSample(
+    previousPackage: String,
+    packageName: String,
+    rules: Map<String, AppScreenRules>,
+    serviceActive: Boolean,
+    standaloneControl: Boolean
+): Boolean = packageName in rules || if (serviceActive) {
+    previousPackage != packageName && previousPackage in rules
+} else standaloneControl
+
 /**
  * Filters launcher transitions and transient windows before they reach either rule engine.
  * Only STATE identifies a new top-level window in an already foreground app. Content/focus
@@ -16,7 +27,8 @@ internal enum class WindowSignal { STATE, FOCUS, CONTENT, ANNOUNCEMENT }
 internal class ForegroundWindowTracker(
     private val ownPackage: String,
     private val mainActivityClass: String,
-    private val overlayViewClass: String = ""
+    private val overlayViewClass: String = "",
+    private val onActivityChanged: (String, String) -> Unit = { _, _ -> }
 ) {
     private var lastPackage: String? = null
     private var lastCategory: WindowCategory? = null
@@ -117,7 +129,14 @@ internal class ForegroundWindowTracker(
             }
             if (eventTime > 0L) lastEventTime = eventTime
         }
-        if (!transition && !reassert && !confirming) return null
+        if (!transition && !reassert && !confirming) {
+            // Refresh only an accepted Activity change. A null result alone could also
+            // mean a stale event or an ignored popup, neither of which owns this scene.
+            if (state && newActivity && category == WindowCategory.NORMAL_APP && pkg != ownPackage) {
+                onActivityChanged(pkg, cls)
+            }
+            return null
+        }
         // A mixed pair may use the content hint for its fixed panel, but must wait
         // for a foreground confirmation before the other panel can use face control.
         needsConfirmation = signal == WindowSignal.CONTENT && !systemWindow &&

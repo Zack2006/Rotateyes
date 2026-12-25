@@ -700,6 +700,7 @@ fun DebugDiagnosticScreen(
                                     if (report.cameraId.isNotBlank()) "前摄 #${report.cameraId}" else "默认前摄"
                             )
                             MetricLine("前摄 SENSOR_ORIENTATION", "${report.sensorOrientationDeg}°")
+                            report.probeElapsedMs?.let { MetricLine("识别请求到决策", "$it ms") }
                             MetricLine("Camera2 抓拍耗时", "${report.captureMs} ms")
                         }
 
@@ -708,7 +709,7 @@ fun DebugDiagnosticScreen(
                         // Group 2: Inference & Image Quality
                         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             SectionSubheader("推理与画面")
-                            MetricLine("三模型四向推理总耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
+                            MetricLine("本帧推理耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
                             MetricLine("画面平均亮度 (Y)", "${"%.1f".format(Locale.US, report.meanLuma)} / 255")
                             MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
                             MetricLine(

@@ -38,6 +38,17 @@ interface AnatomicalOrientationVerifier : Closeable {
      */
     fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection
 
+    /**
+     * Evaluate a 90° view of the original packed BGR frame without allocating a rotated image.
+     * Detection coordinates are in the rotated frame (height × width). Null means not evaluated.
+     */
+    fun detectQuarterTurnBlazeFace(
+        bgr: ByteArray,
+        width: Int,
+        height: Int,
+        clockwise: Boolean
+    ): BlazeFaceDetection? = null
+
     fun scoreBlazeFace(bgr: ByteArray, width: Int, height: Int): Float =
         detectBlazeFace(bgr, width, height).score
 

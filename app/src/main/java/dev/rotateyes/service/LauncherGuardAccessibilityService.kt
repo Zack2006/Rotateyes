@@ -59,7 +59,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         tracker = ForegroundWindowTracker(
             ownPackage = packageName,
             mainActivityClass = MainActivity::class.java.name,
-            overlayViewClass = dev.rotateyes.rotation.OverlayRotationController.OVERLAY_VIEW_CLASS_NAME
+            overlayViewClass = dev.rotateyes.rotation.OverlayRotationController.OVERLAY_VIEW_CLASS_NAME,
+            onActivityChanged = ::refreshActivityOrientation
         )
         rawEventCount = 0L
         lastRawPkg = ""
@@ -173,26 +174,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
                 event?.contentDescription?.let { append(it).append(' ') }
                 event?.text?.forEach { append(it).append(' ') }
             }
-        }
-        if (category == null) {
-            // Same-package Activity transition in an unconfigured app (e.g. SplashActivity -> MainGameActivity,
-            // or LauncherUI -> ImageGalleryUI): refresh manifest orientation class without re-triggering rules.
-            if (signal == WindowSignal.STATE && pkg == activeNormalAppPkg &&
-                activeNormalAppPkg.isNotEmpty() && pkg != packageName
-            ) {
-                val rawOrient = resolveActivityScreenOrientation(pkg, cls)
-                if (rawOrient != ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS) {
-                    val nextClass = ActivityOrientationPolicy.classifyManifestOrientation(rawOrient)
-                    if (nextClass != activeActivityManifestOrientation) {
-                        activeActivityManifestOrientation = nextClass
-                        val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
-                        _lastWindowDiagnostic.value = "$pkg/$shortCls → 普通应用${manifestDiagSuffix(nextClass)}"
-                        app.container.onForegroundActivityOrientationChanged(pkg, nextClass)
-                    }
-                }
-            }
-            return
-        }
+        } ?: return
 
         if (category != WindowCategory.NORMAL_APP) {
             activeNormalAppPkg = ""
@@ -230,6 +212,18 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         if (app.container.needsAutoRecoveryFastCheck()) {
             app.container.attemptAutoRecovery(reason = "accessibility_window")
         }
+    }
+
+    private fun refreshActivityOrientation(pkg: String, cls: String) {
+        if (pkg != activeNormalAppPkg) return
+        val raw = resolveActivityScreenOrientation(pkg, cls)
+        if (raw == ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS) return
+        val next = ActivityOrientationPolicy.classifyManifestOrientation(raw)
+        if (next == activeActivityManifestOrientation) return
+        activeActivityManifestOrientation = next
+        val shortCls = cls.substringAfterLast('.')
+        _lastWindowDiagnostic.value = "$pkg/$shortCls → 普通应用${manifestDiagSuffix(next)}"
+        (application as? RotateyesApplication)?.container?.onForegroundActivityOrientationChanged(pkg, next)
     }
 
     private fun resolveActivityScreenOrientation(pkg: String, cls: CharSequence?): Int {

@@ -138,7 +138,8 @@ class RotationStateMachine(
     private data class FollowUpPlan(
         val totalDelayMs: Long,
         val reason: TriggerReason,
-        val nextContext: SettleContext
+        val nextContext: SettleContext,
+        val noFaceVisit: Long? = null
     )
 
     private sealed class DecisionAction {
@@ -213,6 +214,7 @@ class RotationStateMachine(
     private var debounceJob: Job? = null
     private var probeJob: Job? = null
     private var followUpJob: Job? = null
+    private var scheduledFollowUp: FollowUpPlan? = null
     private var pendingReapplyJob: Job? = null
     private val fixedGuard = FixedOrientationGuard(scope, clockMs)
     private data class PreviousControl(val orientation: ScreenOrientation, val yielded: Boolean)
@@ -223,6 +225,8 @@ class RotationStateMachine(
     private var cooldownUntilMs: Long = 0L
     private var pendingGravityCandidate: ScreenOrientation? = null
     private var deferredSettledEvent: MotionEvent.Settled? = null
+    private var pendingNudge: MotionEvent.PitchNudge? = null
+    private var foregroundVisit = 0L
     private var pendingDesiredOrientation: ScreenOrientation? = null
     private var motionGeneration: Long = 0L
     private var isDeviceMoving: Boolean = false
@@ -237,6 +241,8 @@ class RotationStateMachine(
     @Volatile private var currentManifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
     private var pendingFoldRecheck: Boolean = false
     private var pendingFoldGravity: ScreenOrientation? = null
+    // Keep the request until the camera has actually completed it. An external
+    // camera can interrupt either the settling window or the capture itself.
     private var pendingUnlockRecheck: Boolean = false
     private var unlockDeferJob: Job? = null
     private var unlockDeferDeadlineMs: Long = 0L
@@ -267,12 +273,13 @@ class RotationStateMachine(
         unlockDeferJob = null
     }
 
-    fun currentForegroundScene(): ForegroundScene {
+    fun currentForegroundScene(
+        liveOrient: ScreenOrientation = displayOrientationProvider?.invoke() ?: _currentOrientation.value
+    ): ForegroundScene {
         val activeSettings = settings
         val profile = currentFoldProfile
         val rule = activeSettings.perAppRules[currentForegroundPackage]?.ruleFor(profile)
             ?: AppRotationRule.DEFAULT
-        val liveOrient = displayOrientationProvider?.invoke() ?: _currentOrientation.value
         return MotionTriggerPolicy.resolveScene(
             override = _activeForegroundOverride.value,
             isExplicitFaceRuleActive = isExplicitFaceRuleActive,
@@ -295,10 +302,13 @@ class RotationStateMachine(
      * Short-circuits on [currentManifestOrientation] first (1 volatile read on normal apps).
      */
     val isLandscapeCoarseMotionActive: Boolean
-        get() {
-            if (currentManifestOrientation != ManifestOrientationClass.LANDSCAPE_ONLY) return false
-            return currentForegroundScene() == ForegroundScene.LANDSCAPE_ONLY_GAME
-        }
+        get() = useCoarseMotion()
+
+    fun useCoarseMotion(displaySnapshot: ScreenOrientation? = null): Boolean {
+        if (currentManifestOrientation != ManifestOrientationClass.LANDSCAPE_ONLY) return false
+        val orientation = displaySnapshot ?: displayOrientationProvider?.invoke() ?: _currentOrientation.value
+        return currentForegroundScene(orientation) == ForegroundScene.LANDSCAPE_ONLY_GAME
+    }
 
     fun currentSceneDiagnosticTag(): String? {
         val st = _state.value
@@ -321,6 +331,11 @@ class RotationStateMachine(
         val engineChanged = settings.outerRotationEngine != newSettings.outerRotationEngine
         val previousOverride = _activeForegroundOverride.value
         settings = newSettings
+        if (!newSettings.recheckOnUnlock && pendingUnlockRecheck) {
+            cancelUnlockDeferral()
+            cancelObsoleteFollowUp()
+        }
+        if (!newSettings.pitchNudgeEnabled) pendingNudge = null
         // Clamp or clear any in-flight dark backoff window when switching to a shorter-backoff tier.
         val newDarkBackoffMs = newSettings.sensitivityProfile.darkBackoffMs
         if (newDarkBackoffMs <= 0L) {
@@ -398,10 +413,11 @@ class RotationStateMachine(
     }
 
     /** Leaving diagnostics never cancels a normal posture or app-rule probe. */
-    fun cancelDebugCapture() {
+    fun cancelDebugCapture(resumePendingMotion: Boolean = false) {
         clearDebugPreview()
         if (!_isDebugCaptureRunning.value) return
         val capture = probeJob
+        val pending = deferredSettledEvent
         probeJob = null
         probeStartedAtMs = null
         deferredSettledEvent = null
@@ -412,6 +428,13 @@ class RotationStateMachine(
             _state.value != ServiceState.PAUSED_SCREEN_OFF
         ) {
             _state.value = ServiceState.IDLE_MONITORING
+            // Only an in-app tab change may replay a real motion that arrived during
+            // diagnostics. Re-evaluate the event against current rules and permissions.
+            if (resumePendingMotion && pending != null && !isDeviceMoving &&
+                preconditions.isScreenInteractive() && !preconditions.isKeyguardLocked()
+            ) {
+                onMotionEvent(pending)
+            }
         }
     }
 
@@ -420,6 +443,7 @@ class RotationStateMachine(
         clearSuspendedMotion()
         pendingFoldGravity = null
         deferredSettledEvent = null
+        pendingNudge = null
         if (debounceJob?.isActive != true) {
             pendingGravityCandidate = null
             if (_state.value == ServiceState.DEBOUNCING) _state.value = ServiceState.IDLE_MONITORING
@@ -495,7 +519,7 @@ class RotationStateMachine(
     }
 
     fun onScreenOff() {
-        clearDebugPreview()
+        cancelDebugCapture()
         if (_state.value == ServiceState.STOPPED || _state.value == ServiceState.DEGRADED) return
         val hadForcedFaceRule = faceRuleOwner != null
         val releaseRule = _activeForegroundOverride.value.suspendsFaceProbes() || holdingFixedInRecents
@@ -580,8 +604,7 @@ class RotationStateMachine(
                     ) {
                         return@launch
                     }
-                    followUpJob?.cancel()
-                    followUpJob = null
+                    cancelFollowUp()
                     debounceJob?.cancel()
                     debounceJob = null
                     pendingGravityCandidate = null
@@ -743,6 +766,10 @@ class RotationStateMachine(
         currentWindowCategory = windowCategory
         currentManifestOrientation = manifestOrientation
         if (pkgChanged) {
+            // A -> B -> A is a new visit, even if the previous A frame is still in flight.
+            foregroundVisit++
+            cancelObsoleteFollowUp()
+            pendingNudge = null
             clearDarkBackoff()
         }
         syncForegroundOverrideState(forceReapplyCurrentOverride = pkgChanged)
@@ -1309,7 +1336,7 @@ class RotationStateMachine(
             movedDuringExternalCameraBusy = false
             gravityBeforeExternalCameraBusy = lastKnownGravity
             flatBeforeExternalCameraBusy = lastKnownIsFlat
-            cancelPendingWork()
+            cancelPendingWork(preserveUnlock = true)
             _state.value = ServiceState.IDLE_MONITORING
 
             // Lockscreen Face Unlock briefly grabs the front camera right before entering Home.
@@ -1363,20 +1390,22 @@ class RotationStateMachine(
             // when state may have drifted (yielded, fold pending, uncalibrated, moved/flat/gravity/display changed, or EXTREME).
             if (!preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) return
             if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) return
-            if (isDeviceMoving || pendingUnlockRecheck) return
+            // A live unlock timer already owns this release. After it fires, an
+            // interrupted capture must still be resumed even on a stationary phone.
+            if (isDeviceMoving || unlockDeferJob != null) return
 
             val curOrient = _currentOrientation.value
             val effectiveGravityNow = proposedGravity ?: lastKnownGravity
             val postureChanged = flatBeforeBusy != lastKnownIsFlat || gravityBeforeBusy != effectiveGravityNow
-            val displayAligned = (displayOrientationProvider == null || displayOrientationProvider.invoke() == curOrient) &&
-                !needsActiveFaceReassert(curOrient)
             val canSkipStationaryRecovery = activeSettings.sensitivityProfile != SensitivityProfile.EXTREME &&
                 !pendingFoldRecheck &&
+                !pendingUnlockRecheck &&
                 !_isYieldedToSystem.value &&
                 hasAppliedControl &&
                 !movedWhileBusy &&
                 !postureChanged &&
-                displayAligned
+                (displayOrientationProvider == null || displayOrientationProvider.invoke() == curOrient) &&
+                !needsActiveFaceReassert(curOrient)
             if (canSkipStationaryRecovery) {
                 if (!_isGravityPassThroughActive.value &&
                     canUseGravityAlignedPassThrough(
@@ -1395,10 +1424,10 @@ class RotationStateMachine(
                 return
             }
 
-            val recoveryReason = if (pendingFoldRecheck) {
-                TriggerReason.FOLD_STATE_CHANGED
-            } else {
-                TriggerReason.CAMERA_RELEASED_RECHECK
+            val recoveryReason = when {
+                pendingFoldRecheck -> TriggerReason.FOLD_STATE_CHANGED
+                pendingUnlockRecheck -> TriggerReason.UNLOCK_RECHECK
+                else -> TriggerReason.CAMERA_RELEASED_RECHECK
             }
             val recoveryPlan = FollowUpPlan(
                 totalDelayMs = CAMERA_RELEASE_RECHECK_DELAY_MS,
@@ -1540,10 +1569,15 @@ class RotationStateMachine(
                     lastKnownGravity = event.proposedGravity
                 }
                 if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
+                    // A frame taken before the gesture cannot satisfy a deliberate recalibration.
+                    // Keep only the latest request, never open a second camera in parallel.
+                    if (!_isDebugCaptureRunning.value && settings.pitchNudgeEnabled) {
+                        pendingNudge = event
+                        deferredSettledEvent = null
+                    }
                     return
                 }
-                followUpJob?.cancel()
-                followUpJob = null
+                cancelFollowUp()
                 debounceJob?.cancel()
                 debounceJob = null
                 pendingGravityCandidate = null
@@ -1571,8 +1605,7 @@ class RotationStateMachine(
             is MotionEvent.Moving -> {
                 motionGeneration++
                 isDeviceMoving = true
-                followUpJob?.cancel()
-                followUpJob = null
+                cancelFollowUp()
                 debounceJob?.cancel()
                 debounceJob = null
                 pendingGravityCandidate = null
@@ -1604,8 +1637,7 @@ class RotationStateMachine(
                     pendingFoldRecheck = false
                     pendingFoldGravity = null
                     cancelUnlockDeferral()
-                    followUpJob?.cancel()
-                    followUpJob = null
+                    cancelFollowUp()
                     debounceJob?.cancel()
                     debounceJob = null
                     pendingGravityCandidate = null
@@ -1631,14 +1663,12 @@ class RotationStateMachine(
 
                 // Pocket-pull unlock deferral: hands settled after biometric unlock -> run the
                 // single clean UNLOCK_RECHECK probe now instead of wasting a blind mid-air frame.
-                if (pendingUnlockRecheck) {
-                    if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
-                        return
-                    }
+                if (pendingUnlockRecheck &&
+                    currentState != ServiceState.CAPTURING && currentState != ServiceState.INFERRING
+                ) {
                     val targetGravity = event.proposedGravity ?: unlockDeferProposedGravity ?: lastKnownGravity
                     cancelUnlockDeferral()
-                    followUpJob?.cancel()
-                    followUpJob = null
+                    cancelFollowUp()
                     debounceJob?.cancel()
                     debounceJob = null
                     pendingGravityCandidate = null
@@ -1665,7 +1695,7 @@ class RotationStateMachine(
                 val activeSettings = settings
                 val curOrient = _currentOrientation.value
                 val liveDisplayOrient = displayOrientationProvider?.invoke() ?: curOrient
-                val scene = currentForegroundScene()
+                val scene = currentForegroundScene(liveDisplayOrient)
                 val decision = MotionTriggerPolicy.evaluateSettled(
                     event = event,
                     scene = scene,
@@ -1715,7 +1745,7 @@ class RotationStateMachine(
                     deferredSettledEvent = event
                     if (probeJob?.isActive != true) {
                         val remainingMs = (cooldownUntilMs - clockMs()).coerceAtLeast(0L)
-                        followUpJob?.cancel()
+                        cancelFollowUp()
                         _state.value = ServiceState.COOLDOWN
                         followUpJob = scope.launch {
                             if (remainingMs > 0L) delay(remainingMs)
@@ -1739,8 +1769,7 @@ class RotationStateMachine(
         event: MotionEvent.Settled,
         allowConfirmationOverride: Boolean? = null
     ) {
-        followUpJob?.cancel()
-        followUpJob = null
+        cancelFollowUp()
         debounceJob?.cancel()
         debounceJob = null
         pendingGravityCandidate = null
@@ -1846,8 +1875,7 @@ class RotationStateMachine(
         }
         debounceJob?.cancel()
         debounceJob = null
-        followUpJob?.cancel()
-        followUpJob = null
+        cancelFollowUp()
         pendingGravityCandidate = null
         deferredSettledEvent = null
         if (reason != TriggerReason.MANUAL_DEBUG) {
@@ -1890,12 +1918,16 @@ class RotationStateMachine(
                 else -> null
             }
             if (skipReason != null) {
+                if (reason == TriggerReason.UNLOCK_RECHECK) {
+                    pendingUnlockRecheck = cameraBusyOnly && requestSettings.recheckOnUnlock
+                    if (pendingUnlockRecheck) externalCameraBusy = true
+                }
                 // Switching apps can cancel our own capture before Camera2 has released the
                 // lens. Its release callback may be suppressed as self-capture. Let the
                 // existing interactive health check recover this entry even when stationary.
-                if (cameraBusyOnly && faceRuleOwner != null &&
+                val busyRule = faceRuleOwner != null &&
                     (reason == TriggerReason.APP_RULE || reason == TriggerReason.CAMERA_RELEASED_RECHECK)
-                ) {
+                if (cameraBusyOnly && (busyRule || reason == TriggerReason.PITCH_NUDGE)) {
                     externalCameraBusy = true
                     movedDuringExternalCameraBusy = true
                 }
@@ -1976,9 +2008,12 @@ class RotationStateMachine(
         }
 
         probeJob?.cancel()
+        val startVisit = foregroundVisit
+        if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = true
         val startMotionGen = motionGeneration
         val startPreviewGeneration = previewGeneration
-        probeStartedAtMs = clockMs()
+        val startedAtMs = clockMs()
+        probeStartedAtMs = startedAtMs
         // Publish ownership before running the executor, including on Dispatchers.Main.immediate.
         // A standalone diagnostic must never masquerade as a running foreground service.
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -2009,6 +2044,7 @@ class RotationStateMachine(
                 // The camera may reject a changed app or display just before capture.
                 // An old job cancelled by its successor must not reset that successor.
                 if (probeJob === coroutineContext[Job] && !standaloneDiagnostic) {
+                    pendingNudge = null
                     _state.value = ServiceState.IDLE_MONITORING
                 }
                 throw ce
@@ -2024,6 +2060,7 @@ class RotationStateMachine(
                 )
             } finally {
                 if (probeJob === coroutineContext[Job]) {
+                    if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = false
                     probeStartedAtMs = null
                     _isDebugCaptureRunning.value = false
                 }
@@ -2036,6 +2073,19 @@ class RotationStateMachine(
             if (!isDebug && faceRuleOwner != null && !preconditions.canUseFaceRule()) {
                 execResult.debugRgbaBytes?.fill(0)
                 syncForegroundOverrideState()
+                return@launch
+            }
+            val nudge = pendingNudge
+            pendingNudge = null
+            // Face evidence can cross ordinary windows. A miss cannot authorize a fallback,
+            // dark backoff or retry in a different app. Re-evaluate newer motion there.
+            val staleMiss = startVisit != foregroundVisit && execResult.outcome is ProbeOutcome.NoFaceFound
+            if (!isDebug && (nudge != null || staleMiss)) {
+                execResult.debugRgbaBytes?.fill(0)
+                val pending = nudge ?: deferredSettledEvent
+                deferredSettledEvent = null
+                _state.value = ServiceState.IDLE_MONITORING
+                if (pending != null) onMotionEvent(pending)
                 return@launch
             }
             if (!standaloneDiagnostic) _state.value = ServiceState.INFERRING
@@ -2220,6 +2270,7 @@ class RotationStateMachine(
                 proposedGravityOrientation = proposedGravity,
                 previousOrientation = curOrientation,
                 appliedOrientation = decision.targetOrientation,
+                probeElapsedMs = (clockMs() - startedAtMs).coerceAtLeast(0L),
                 captureMs = execResult.captureMs,
                 inferMs = execResult.inferMs,
                 totalPasses = execResult.totalPasses,
@@ -2309,11 +2360,35 @@ class RotationStateMachine(
         job.start()
     }
 
-    private fun scheduleFollowUp(plan: FollowUpPlan, delayMs: Long) {
+    private fun cancelFollowUp() {
         followUpJob?.cancel()
+        followUpJob = null
+        scheduledFollowUp = null
+    }
+
+    private fun FollowUpPlan.isObsolete(): Boolean =
+        (noFaceVisit != null && noFaceVisit != foregroundVisit) ||
+            (reason == TriggerReason.UNLOCK_RECHECK && !pendingUnlockRecheck)
+
+    /** Cancel the timer as soon as its window or user preference no longer permits a retry. */
+    private fun cancelObsoleteFollowUp() {
+        if (scheduledFollowUp?.isObsolete() != true) return
+        cancelFollowUp()
+        if (_state.value == ServiceState.RECHECKING) _state.value = ServiceState.IDLE_MONITORING
+    }
+
+    private fun scheduleFollowUp(plan: FollowUpPlan, delayMs: Long) {
+        cancelFollowUp()
+        // The app may have changed during the cooldown, before this timer existed.
+        if (plan.isObsolete()) {
+            _state.value = ServiceState.IDLE_MONITORING
+            return
+        }
+        scheduledFollowUp = plan
         _state.value = ServiceState.RECHECKING
         followUpJob = scope.launch {
             delay(delayMs)
+            scheduledFollowUp = null
             if (_state.value != ServiceState.RECHECKING) return@launch
             onAnchorAcknowledged?.invoke()
             launchProbe(
@@ -2354,6 +2429,7 @@ class RotationStateMachine(
             return FollowUpPlan(
                 totalDelayMs = delayMs,
                 reason = TriggerReason.POST_SETTLE_RETRY,
+                noFaceVisit = if (outcome is ProbeOutcome.NoFaceFound) foregroundVisit else null,
                 nextContext = context.copy(
                     attempt = nextAttempt,
                     isConfirmation = false
@@ -2521,14 +2597,16 @@ class RotationStateMachine(
         pendingDesiredOrientation = null
     }
 
-    private fun cancelPendingWork() {
-        cancelUnlockDeferral()
+    private fun cancelPendingWork(preserveUnlock: Boolean = false) {
+        if (!preserveUnlock) cancelUnlockDeferral()
+        pendingNudge = null
         debounceJob?.cancel()
         debounceJob = null
-        probeJob?.cancel()
+        // Detach first so a synchronous cancellation cannot consume the pending unlock.
+        val previous = probeJob
         probeJob = null
-        followUpJob?.cancel()
-        followUpJob = null
+        previous?.cancel()
+        cancelFollowUp()
         clearPendingReapply()
         _isDebugCaptureRunning.value = false
         probeStartedAtMs = null

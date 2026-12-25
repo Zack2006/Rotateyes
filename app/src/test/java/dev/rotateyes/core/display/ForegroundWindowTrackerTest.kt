@@ -21,7 +21,10 @@ class ForegroundWindowTrackerTest {
     private val home = "com.miui.home"
     private val own = "dev.rotateyes.debug"
     private val main = "dev.rotateyes.ui.MainActivity"
-    private val tracker = ForegroundWindowTracker(own, main)
+    private val activityChanges = mutableListOf<Pair<String, String>>()
+    private val tracker = ForegroundWindowTracker(own, main, onActivityChanged = { pkg, cls ->
+        activityChanges += pkg to cls
+    })
     private val rules = mapOf(game to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))
     private var clock = 100L
 
@@ -123,6 +126,48 @@ class ForegroundWindowTrackerTest {
         assertNull(report(game, "UnityPlayerActivity", 2, time = 203))
         assertEquals(WindowCategory.RECENTS_OVERVIEW, report(home, "RecentsView", 1, WindowSignal.CONTENT, 204))
         assertEquals(WindowCategory.NORMAL_APP, report(game, "SurfaceView", 2, WindowSignal.FOCUS, 205))
+    }
+
+    @Test
+    fun onlyAnAcceptedNewActivityCanRefreshTheSamePackageScene() {
+        val reader = "org.reader"
+        assertEquals(WindowCategory.NORMAL_APP, report(reader, "PortraitActivity", 1, time = 100))
+        assertNull(report(reader, "GalleryActivity", 2, time = 200))
+        // A delayed portrait event, ignored popups and duplicate STATEs must not
+        // change the gallery's orientation class or cause new manifest lookups.
+        assertNull(report(reader, "PortraitActivity", 1, time = 150))
+        assertNull(report(reader, "ReaderPopupWindow", 3, time = 205))
+        repeat(100) { assertNull(report(reader, "GalleryActivity", 2, time = 210L + it)) }
+        assertEquals(listOf(reader to "GalleryActivity"), activityChanges)
+        assertNull(report(reader, "PortraitActivity", 4, time = 310))
+        assertEquals(listOf(reader to "GalleryActivity", reader to "PortraitActivity"), activityChanges)
+    }
+
+    @Test
+    fun samePackageRecreationSamplesThePanelOnceBeforeReassertingOverlay() {
+        val split = mapOf(game to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT, AppRotationRule.DEFAULT))
+        var panel = DisplayFoldProfile.OUTER_OR_SLAB
+        val applied = mutableListOf<AppRotationRule>()
+        fun dispatch(id: Int, signal: WindowSignal = WindowSignal.STATE) {
+            tracker.accept(signal, ++clock, id, game, "GameActivity", setOf(home), split) { error("unexpected") }
+                ?: return
+            if (needsRulePanelSample(game, game, split, serviceActive = true, standaloneControl = false)) {
+                applied += split.getValue(game).ruleFor(panel)
+            }
+        }
+        dispatch(1)
+        panel = DisplayFoldProfile.INNER_UNFOLDED
+        dispatch(2)
+        repeat(100) {
+            dispatch(2)
+            dispatch(2, WindowSignal.CONTENT)
+            dispatch(2, WindowSignal.FOCUS)
+        }
+        assertEquals(listOf(AppRotationRule.FORCE_LANDSCAPE_RIGHT, AppRotationRule.DEFAULT), applied)
+        assertTrue(activityChanges.isEmpty())
+        assertTrue(needsRulePanelSample(game, home, split, serviceActive = true, standaloneControl = false))
+        assertTrue(needsRulePanelSample(game, home, split, serviceActive = false, standaloneControl = true))
+        assertTrue(!needsRulePanelSample(home, "org.reader", split, serviceActive = true, standaloneControl = false))
     }
 
     @Test

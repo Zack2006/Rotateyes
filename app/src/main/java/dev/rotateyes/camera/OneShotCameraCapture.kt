@@ -11,8 +11,6 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.CaptureResult
-import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -97,19 +95,17 @@ private inline fun sampleYPlaneGridLuma(
 ): Float {
     if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0 || size <= 0) return 0f
     var sum = 0
-    var count = 0
+    // A shortened final row is valid, but a partial grid must not authorize an early stop.
+    val rowBytes = (width - 1L) * pixelStride + 1L
+    if (rowBytes > rowStride || (height - 1L) * rowStride + rowBytes > size) return 0f
     for (gy in 0 until 8) {
-        val rowOffset = (((gy * 2 + 1) * height) / 16) * rowStride
+        val rowOffset = (((gy * 2 + 1L) * height) / 16).toInt() * rowStride
         for (gx in 0 until 8) {
-            val x = ((gx * 2 + 1) * width) / 16
-            val idx = rowOffset + x * pixelStride
-            if (idx in 0 until size) {
-                sum += readUnsignedByte(idx)
-                count++
-            }
+            val x = (((gx * 2 + 1L) * width) / 16).toInt()
+            sum += readUnsignedByte(rowOffset + x * pixelStride)
         }
     }
-    return if (count > 0) sum.toFloat() / count else 0f
+    return sum / 64f
 }
 
 /**
@@ -137,19 +133,66 @@ internal fun estimateYPlaneLuma(
     height: Int,
     rowStride: Int,
     pixelStride: Int = 1
-): Float = sampleYPlaneGridLuma(
-    width = width,
-    height = height,
-    rowStride = rowStride,
-    pixelStride = pixelStride,
-    size = yBuffer.limit()
-) { idx -> yBuffer.get(idx).toInt() and 0xFF }
+): Float {
+    val start = yBuffer.position()
+    return sampleYPlaneGridLuma(
+        width = width,
+        height = height,
+        rowStride = rowStride,
+        pixelStride = pixelStride,
+        size = yBuffer.remaining()
+    ) { idx -> yBuffer.get(start + idx).toInt() and 0xFF }
+}
 
 /**
  * Returns true when sampled frame luma is safely well-exposed for frame-#2 early-stop
  * (excluding dim scenes `< 42` and overexposed highlights `> 220` that still need AE settling).
  */
 internal fun isHealthyEarlyStopLuma(luma: Float): Boolean = luma in 42f..220f
+
+/** Skip warm-up without materializing planes. Only the current image can end AE settling early. */
+internal inline fun <T : Any> selectCapturePlanes(
+    frameNumber: Int,
+    elapsedMs: Long,
+    maxFrames: Int,
+    maxWaitMs: Long,
+    readPlanes: () -> T,
+    sampleLuma: (T) -> Float
+): T? {
+    if (frameNumber < 2) return null
+    val planes = readPlanes()
+    if (frameNumber >= maxFrames || elapsedMs >= maxWaitMs) return planes
+    return if (isHealthyEarlyStopLuma(sampleLuma(planes))) planes else null
+}
+
+/** Consume the image's buffers before closing it. Never leave a partially copied frame behind. */
+internal inline fun copyYuvPlanes(
+    y: ByteBuffer,
+    u: ByteBuffer,
+    v: ByteBuffer,
+    assemble: (ByteArray, ByteArray, ByteArray) -> CapturedYuvFrame
+): CapturedYuvFrame {
+    // Allocate all destinations before copying any sensitive bytes.
+    val yCopy = ByteArray(y.remaining())
+    val uCopy = ByteArray(u.remaining())
+    val vCopy = ByteArray(v.remaining())
+    try {
+        y.get(yCopy)
+        u.get(uCopy)
+        v.get(vCopy)
+        return assemble(yCopy, uCopy, vCopy)
+    } catch (failure: Throwable) {
+        yCopy.fill(0)
+        uCopy.fill(0)
+        vCopy.fill(0)
+        throw failure
+    }
+}
+
+internal fun CompletableDeferred<CapturedYuvFrame>.publishFrame(frame: CapturedYuvFrame) {
+    // Disconnect, timeout or cancellation may win while the image listener is copying.
+    if (!complete(frame)) frame.clear()
+}
 
 /**
  * Serializes camera captures while allowing `CameraDevice.close()` teardown to finish
@@ -236,7 +279,7 @@ internal class FrameCallbackWorker<T : Any>(
  * - Per-camera metadata caching (sensor orientation, optimal size, target AE FPS range, fast ISP flags)
  * - Explicit target camera ID support (for foldable inner vs outer front cameras)
  * - Smallest viable YUV_420_888 resolution (~320x240)
- * - Fast AE + 64-point healthy-luma early-stop (frame #2 when healthy or AE converged, 5-frame / 260ms cap)
+ * - Fast AE + 64-point current-frame luma check (frame #2 when healthy, 5-frame / 260ms cap)
  * - Serialized async `CameraDevice.close()` off the AI inference critical path
  * - 1200ms coroutine watchdog for open/configure/capture, with mandatory cleanup on every path
  */
@@ -275,6 +318,8 @@ class OneShotCameraCapture(context: Context) {
         aeMaxFrames: Int = 5,
         onCameraClosed: (() -> Unit)? = null
     ): CapturedYuvFrame {
+        // Include serialization behind the previous camera close, setup and the actual image copy.
+        val startMs = SystemClock.elapsedRealtime()
         // Cancellation can win the race between completing the copy and returning to the caller.
         val copiedFrame = AtomicReference<CapturedYuvFrame?>(null)
         val closedNotified = AtomicBoolean(false)
@@ -291,6 +336,7 @@ class OneShotCameraCapture(context: Context) {
                         capture(
                             targetCameraId = targetCameraId,
                             displayProfile = displayProfile,
+                            startMs = startMs,
                             aeMaxWaitMs = aeMaxWaitMs,
                             aeMaxFrames = aeMaxFrames,
                             onFrameCopied = { copiedFrame.set(it) },
@@ -369,6 +415,7 @@ class OneShotCameraCapture(context: Context) {
     private suspend fun capture(
         targetCameraId: String?,
         displayProfile: DisplayFoldProfile,
+        startMs: Long,
         aeMaxWaitMs: Long,
         aeMaxFrames: Int,
         onFrameCopied: (CapturedYuvFrame) -> Unit,
@@ -384,7 +431,6 @@ class OneShotCameraCapture(context: Context) {
             ?: loadCameraConfig(frontId).also { cameraConfigCache[cacheKey] = it }
         val sensorOrientation = config.sensorOrientation
         val captureSize = config.optimalLowResSize
-        val startMs = SystemClock.elapsedRealtime()
         val openedDevice = CompletableDeferred<CameraDevice>()
         val configuredSession = CompletableDeferred<CameraCaptureSession>()
         val frameResult = CompletableDeferred<CapturedYuvFrame>()
@@ -469,8 +515,7 @@ class OneShotCameraCapture(context: Context) {
                 config.noiseReductionMode?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
             }.build()
 
-            // Both frame and AE callbacks use the same handler. Don't count HAL startup as AE time.
-            var readyToGrab = false
+            // Don't count HAL startup as AE time.
             var frameCount = 0
             val sessionStartMs = SystemClock.elapsedRealtime()
             reader.setOnImageAvailableListener({ r ->
@@ -480,58 +525,37 @@ class OneShotCameraCapture(context: Context) {
                     try {
                         val copied = r.acquireLatestImage()?.use { image ->
                             frameCount++
-                            val now = SystemClock.elapsedRealtime()
-                            // Always skip frame #1 for sensor warm-up; on frame #2+ grab immediately
-                            // if AE converged, wait cap expired, or 64-pt Y-plane luma is healthy
-                            // (42..220). Dim (<42) and overexposed (>220) scenes wait for AE settling.
-                            val shouldTake = if (frameCount >= aeMaxFrames) {
-                                true
-                            } else if (frameCount >= 2) {
-                                if (readyToGrab || now - sessionStartMs >= aeMaxWaitMs) {
-                                    true
-                                } else {
-                                    val yPlaneObj = image.planes[0]
-                                    val sampleLuma = estimateYPlaneLuma(
-                                        yBuffer = yPlaneObj.buffer,
+                            val planes = selectCapturePlanes(
+                                frameNumber = frameCount,
+                                elapsedMs = SystemClock.elapsedRealtime() - sessionStartMs,
+                                maxFrames = aeMaxFrames,
+                                maxWaitMs = aeMaxWaitMs,
+                                readPlanes = { image.planes },
+                                sampleLuma = { candidate ->
+                                    val y = candidate[0]
+                                    estimateYPlaneLuma(
+                                        yBuffer = y.buffer,
                                         width = image.width,
                                         height = image.height,
-                                        rowStride = yPlaneObj.rowStride,
-                                        pixelStride = yPlaneObj.pixelStride
+                                        rowStride = y.rowStride,
+                                        pixelStride = y.pixelStride
                                     )
-                                    isHealthyEarlyStopLuma(sampleLuma)
                                 }
-                            } else {
-                                false
-                            }
-                            if (!shouldTake) return@setOnImageAvailableListener
-                            copyYuvImage(frontId, image, sensorOrientation, now - startMs)
+                            ) ?: return@setOnImageAvailableListener
+                            if (frameResult.isCompleted) return@setOnImageAvailableListener
+                            copyYuvImage(frontId, image, planes, sensorOrientation, startMs)
                                 .also(onFrameCopied)
                         } ?: return@setOnImageAvailableListener
-                        frameResult.complete(copied)
+                        frameResult.publishFrame(copied)
                     } catch (e: Exception) {
                         frameResult.completeExceptionally(e)
                     }
                 }
             }, handler)
             currentCoroutineContext().ensureActive()
-            session.setRepeatingRequest(
-                request,
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        s: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult
-                    ) {
-                        if (frameResult.isCompleted) return
-                        val ae = result.get(CaptureResult.CONTROL_AE_STATE)
-                        if (ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                            ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
-                            ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
-                        ) readyToGrab = true
-                    }
-                },
-                handler
-            )
+            // Hardware AE remains enabled. A result callback can refer to an earlier exposure
+            // than acquireLatestImage(), so it must never authorize the next image.
+            session.setRepeatingRequest(request, null, handler)
             return frameResult.await().also { succeeded = true }
         } finally {
             closed = true
@@ -559,30 +583,26 @@ class OneShotCameraCapture(context: Context) {
     private fun copyYuvImage(
         cameraId: String,
         image: Image,
+        planes: Array<out Image.Plane>,
         sensorOrientationDeg: Int,
-        captureDurationMs: Long
+        startMs: Long
     ): CapturedYuvFrame {
-        val (yPlaneObj, uPlaneObj, vPlaneObj) = image.planes
-
-        fun copyBuffer(buf: ByteBuffer): ByteArray {
-            val dup = buf.duplicate()
-            dup.rewind()
-            return ByteArray(dup.remaining()).also { dup.get(it) }
+        val (yPlane, uPlane, vPlane) = planes
+        return copyYuvPlanes(yPlane.buffer, uPlane.buffer, vPlane.buffer) { y, u, v ->
+            CapturedYuvFrame(
+                cameraId = cameraId,
+                width = image.width,
+                height = image.height,
+                sensorOrientationDeg = sensorOrientationDeg,
+                yPlane = y,
+                uPlane = u,
+                vPlane = v,
+                yRowStride = yPlane.rowStride,
+                uvRowStride = uPlane.rowStride,
+                uvPixelStride = uPlane.pixelStride,
+                captureDurationMs = SystemClock.elapsedRealtime() - startMs
+            )
         }
-
-        return CapturedYuvFrame(
-            cameraId = cameraId,
-            width = image.width,
-            height = image.height,
-            sensorOrientationDeg = sensorOrientationDeg,
-            yPlane = copyBuffer(yPlaneObj.buffer),
-            uPlane = copyBuffer(uPlaneObj.buffer),
-            vPlane = copyBuffer(vPlaneObj.buffer),
-            yRowStride = yPlaneObj.rowStride,
-            uvRowStride = uPlaneObj.rowStride,
-            uvPixelStride = uPlaneObj.pixelStride,
-            captureDurationMs = captureDurationMs
-        )
     }
 
     companion object {

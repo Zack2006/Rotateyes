@@ -9,6 +9,30 @@ import org.junit.Test
 class GravityMonitorClockTest {
 
     @Test
+    fun batchedRotationVectorsKeepHardwareCadenceAndRejectHighRateDuplicates() {
+        for ((period, gate) in listOf(50L to 42L, 100L to 85L)) {
+            val clock = SensorSampleClock()
+            val delivery = 30_000L
+            for (step in 0..3) {
+                val sampleMs = 1000L + step * period
+                assertEquals(true, clock.advance(sampleMs * 1_000_000L, delivery, gate))
+                assertEquals(sampleMs, clock.timeMs)
+                assertEquals(false, clock.advance((sampleMs + 5L) * 1_000_000L, delivery, gate))
+                assertEquals(sampleMs, clock.timeMs)
+            }
+        }
+    }
+
+    @Test
+    fun fallbackTimestampsThrottleAgainstTheLastAcceptedDelivery() {
+        val clock = SensorSampleClock()
+        assertEquals(true, clock.advance(0L, 1000L, 42L))
+        assertEquals(false, clock.advance(0L, 1041L, 42L))
+        assertEquals(true, clock.advance(0L, 1042L, 42L))
+        assertEquals(1042L, clock.timeMs)
+    }
+
+    @Test
     fun resolveSampleTimestampMs_usesSensorClockWhenPositiveWithoutMixingBoottime() {
         // Simulate OEM Sensor Hub on CLOCK_MONOTONIC lagging 8 hours behind CLOCK_BOOTTIME after overnight sleep
         val monotonicSensorNs = 12_345_000_000L // 12_345 ms

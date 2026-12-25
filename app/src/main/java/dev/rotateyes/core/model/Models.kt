@@ -703,7 +703,9 @@ data class ProbeReport(
     val orientationScores: List<OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
-    val debugHeight: Int = 0
+    val debugHeight: Int = 0,
+    // Request to decision, including parallel engine initialization and any fallback.
+    val probeElapsedMs: Long? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -714,6 +716,7 @@ data class ProbeReport(
             proposedGravityOrientation == other.proposedGravityOrientation &&
             previousOrientation == other.previousOrientation &&
             appliedOrientation == other.appliedOrientation &&
+            probeElapsedMs == other.probeElapsedMs &&
             captureMs == other.captureMs &&
             inferMs == other.inferMs &&
             totalPasses == other.totalPasses &&

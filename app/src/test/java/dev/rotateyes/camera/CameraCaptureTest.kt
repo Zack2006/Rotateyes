@@ -13,6 +13,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -181,6 +182,95 @@ class CameraCaptureTest {
         assertFalse(isHealthyEarlyStopLuma(220.1f))
         assertFalse(isHealthyEarlyStopLuma(255f))
         assertFalse(isHealthyEarlyStopLuma(Float.NaN))
+    }
+
+    @Test
+    fun earlyCaptureChecksEachCandidateIncludingAfterABrightWarmupFrame() {
+        var reads = 0
+        var samples = 0
+        fun select(index: Int, luma: Float, elapsed: Long = index * 33L) =
+            selectCapturePlanes(index, elapsed, 5, 260L, { reads++; luma }, { samples++; it })
+
+        assertNull(select(1, 128f))
+        assertEquals(0, reads)
+        assertNull(select(2, 10f))
+        assertNull(select(3, 240f))
+        assertNull(select(4, 41.9f))
+        assertEquals(10f, select(5, 10f))
+        assertEquals(4, reads)
+        assertEquals(3, samples)
+
+        // No need to wait for a third frame in normal indoor light.
+        for (healthy in listOf(42f, 128f, 220f)) assertEquals(healthy, select(2, healthy))
+        assertNull(select(2, 255f, 259L))
+        assertEquals(255f, select(2, 255f, 260L))
+        assertNull(select(1, 128f, 300L))
+        assertEquals(7, samples)
+    }
+
+    @Test
+    fun samplingUsesCurrentBufferWindowAndRejectsIncompleteExposureGrids() {
+        val y = ByteBuffer.allocateDirect(32).apply {
+            repeat(8) { put(255.toByte()) }
+            repeat(2) { put(byteArrayOf(10, 0, 10, 0, 10, 0, 10, 0)) }
+            limit(23) // Short final row, includes its last pixel.
+            position(8)
+        }
+        assertEquals(10f, estimateYPlaneLuma(y, 4, 2, 8, 2), 0f)
+        assertEquals(8, y.position())
+        y.limit(22)
+        assertEquals(0f, estimateYPlaneLuma(y, 4, 2, 8, 2), 0f)
+        assertEquals(0f, estimateYPlaneLuma(y, Int.MAX_VALUE, 2, Int.MAX_VALUE, 2), 0f)
+    }
+
+    private fun copyTestFrame(): CapturedYuvFrame {
+        val y = ByteBuffer.allocateDirect(6).apply {
+            put(byteArrayOf(99, 1, 2, 3, 4, 99))
+            position(1)
+            limit(5)
+        }
+        return copyYuvPlanes(y, ByteBuffer.wrap(byteArrayOf(5)), ByteBuffer.wrap(byteArrayOf(6))) { a, b, c ->
+            CapturedYuvFrame("front", 2, 2, 270, a, b, c, 2, 1, 1, 70)
+        }
+    }
+
+    @Test
+    fun failedAssemblyWipesEveryCopiedPlaneAndPropagatesTheError() {
+        val error = IllegalStateException("frame metadata became unavailable")
+        var bytes = emptyList<ByteArray>()
+        val failure = runCatching {
+            copyYuvPlanes(ByteBuffer.wrap(byteArrayOf(1, 2, 3, 4)), ByteBuffer.wrap(byteArrayOf(5)),
+                ByteBuffer.wrap(byteArrayOf(6))) { y, u, v ->
+                bytes = listOf(y, u, v)
+                throw error
+            }
+        }.exceptionOrNull()
+        assertSame(error, failure)
+        assertEquals(3, bytes.size)
+        assertTrue(bytes.all { plane -> plane.isNotEmpty() && plane.all { it == 0.toByte() } })
+    }
+
+    @Test
+    fun cancelledOrDisconnectedReaderWipesLateCopyWithoutTouchingTheDeliveredFrame() = runTest {
+        val delivered = CompletableDeferred<CapturedYuvFrame>()
+        val frame = copyTestFrame()
+        delivered.publishFrame(frame)
+        val cancelled = CompletableDeferred<CapturedYuvFrame>().also { it.cancel() }
+        val disconnected = CompletableDeferred<CapturedYuvFrame>().also {
+            it.completeExceptionally(IllegalStateException("disconnected"))
+        }
+        for (completed in listOf(cancelled, disconnected, delivered)) {
+            val late = copyTestFrame()
+            completed.publishFrame(late)
+            assertArrayEquals(ByteArray(4), late.yPlane)
+            assertArrayEquals(ByteArray(1), late.uPlane)
+            assertArrayEquals(ByteArray(1), late.vPlane)
+        }
+        assertSame(frame, delivered.await())
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), frame.yPlane)
+        assertArrayEquals(byteArrayOf(5), frame.uPlane)
+        assertArrayEquals(byteArrayOf(6), frame.vPlane)
+        frame.clear()
     }
 
     @Test
