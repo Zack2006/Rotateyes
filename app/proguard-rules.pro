@@ -3,6 +3,7 @@
     native <methods>;
 }
 -keep class dev.rotateyes.vision.impl.NativeProbeOutput { *; }
+-keep class dev.rotateyes.vision.impl.NativeFusedYuvOutput { *; }
 
 # Preserve LiteRT (TFLite) JNI bindings
 -keep class org.tensorflow.lite.** { *; }

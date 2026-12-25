@@ -9,6 +9,7 @@ import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.Point2D
 import dev.rotateyes.vision.DetectorFrameResult
 import dev.rotateyes.vision.FaceOrientationDetector
+import dev.rotateyes.vision.FusedDarkFrameResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -128,6 +129,48 @@ class NcnnYuNetDetector(
             rotatedHeight = raw.rotatedHeight,
             meanLuma = raw.meanLuma,
             bgr = raw.bgr
+        )
+    }
+
+    override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? {
+        if (frames.isEmpty()) return null
+        val first = frames.first()
+        val sameSize = frames.filter { it.width == first.width && it.height == first.height }.take(8)
+        if (sameSize.isEmpty()) return null
+        val out = try {
+            NcnnYuNetNative.nativeFuseAndRestoreDarkBurst(
+                yPlanes = Array(sameSize.size) { sameSize[it].yPlane },
+                uPlanes = Array(sameSize.size) { sameSize[it].uPlane },
+                vPlanes = Array(sameSize.size) { sameSize[it].vPlane },
+                yRowStrides = IntArray(sameSize.size) { sameSize[it].yRowStride },
+                uvRowStrides = IntArray(sameSize.size) { sameSize[it].uvRowStride },
+                uvPixelStrides = IntArray(sameSize.size) { sameSize[it].uvPixelStride },
+                width = first.width,
+                height = first.height
+            )
+        } catch (_: LinkageError) {
+            null
+        } ?: return null
+
+        val uvWidth = (out.width + 1) / 2
+        val restored = CapturedYuvFrame(
+            cameraId = first.cameraId,
+            width = out.width,
+            height = out.height,
+            sensorOrientationDeg = first.sensorOrientationDeg,
+            yPlane = out.yPlane,
+            uPlane = out.uPlane,
+            vPlane = out.vPlane,
+            yRowStride = out.width,
+            uvRowStride = uvWidth,
+            uvPixelStride = 1,
+            captureDurationMs = frames.last().captureDurationMs
+        )
+        return FusedDarkFrameResult(
+            frame = restored,
+            rawMeanLuma = out.rawMeanLuma,
+            alignedFrames = out.alignedFrames,
+            droppedFrames = out.droppedFrames
         )
     }
 

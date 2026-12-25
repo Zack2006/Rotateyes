@@ -704,6 +704,7 @@ class SmartRotateService : Service() {
                 append(
                     "\n耗时：抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(java.util.Locale.US, report.meanLuma)}" +
                         (if (report.usedLowLightBoost) " · 暗光增强" else "") +
+                        (if (report.usedDarkRescue) " · 暗光兜底(${report.darkRescueFrames}帧)" else "") +
                         (if (report.usedPartialFaceExpansion) " · 半脸/局部补全" else "")
                 )
             }

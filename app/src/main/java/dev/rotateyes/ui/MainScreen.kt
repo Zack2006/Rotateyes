@@ -856,6 +856,13 @@ private fun MainControlScreen(
                 )
 
                 SettingToggleRow(
+                    title = "暗光深度兜底",
+                    subtitle = "暗光或强逆光即将回退时介入单帧降噪提亮与多帧长曝光融合；关闭后回退至旧版低光降级逻辑",
+                    checked = settings.darkRescueEnabled,
+                    onCheckedChange = { container.saveSetting { setDarkRescueEnabled(it) } }
+                )
+
+                SettingToggleRow(
                     title = "解锁自动校准",
                     subtitle = "亮屏解锁后自动校验一次方向",
                     checked = settings.recheckOnUnlock,

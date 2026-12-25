@@ -18,6 +18,17 @@ class NativeProbeOutput(
     val bgr: ByteArray?
 )
 
+class NativeFusedYuvOutput(
+    val yPlane: ByteArray,
+    val uPlane: ByteArray,
+    val vPlane: ByteArray,
+    val width: Int,
+    val height: Int,
+    val rawMeanLuma: Float,
+    val alignedFrames: Int,
+    val droppedFrames: Int
+)
+
 internal object NcnnYuNetNative {
     init {
         System.loadLibrary("rotateyes_vision")
@@ -48,6 +59,17 @@ internal object NcnnYuNetNative {
         returnBgr: Boolean,
         expandPartialFaceCanvas: Boolean = false
     ): NativeProbeOutput?
+
+    external fun nativeFuseAndRestoreDarkBurst(
+        yPlanes: Array<ByteArray>,
+        uPlanes: Array<ByteArray>,
+        vPlanes: Array<ByteArray>,
+        yRowStrides: IntArray,
+        uvRowStrides: IntArray,
+        uvPixelStrides: IntArray,
+        width: Int,
+        height: Int
+    ): NativeFusedYuvOutput?
 
     external fun nativeRelease(handle: Long)
 }

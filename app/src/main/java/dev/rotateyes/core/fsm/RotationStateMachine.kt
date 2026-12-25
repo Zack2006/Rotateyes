@@ -41,7 +41,9 @@ data class ProbeRequest(
     val proposedGravityOrientation: ScreenOrientation?,
     val currentOrientation: ScreenOrientation,
     val settings: AppSettings,
-    val includeDebugImage: Boolean = false
+    val includeDebugImage: Boolean = false,
+    val isFaceUpFlat: Boolean = false,
+    val allowDarkRescueBurst: Boolean = true
 )
 
 data class ProbeExecutionResult(
@@ -58,7 +60,11 @@ data class ProbeExecutionResult(
     val debugRgbaBytes: ByteArray? = null,
     val debugWidth: Int = 0,
     val debugHeight: Int = 0,
-    val usedPartialFaceExpansion: Boolean = false
+    val usedPartialFaceExpansion: Boolean = false,
+    val usedDarkRescue: Boolean = false,
+    val darkRescueFrames: Int = 0,
+    val darkRescueExposureMs: Float? = null,
+    val darkRescueIso: Int? = null
 )
 
 fun interface ProbeExecutor {
@@ -228,6 +234,7 @@ class RotationStateMachine(
         get() = beforeFixed != null &&
             _activeForegroundOverride.value == EffectiveForegroundOverride.LauncherWithdrawOverlayOnly
     private var cooldownUntilMs: Long = 0L
+    private var darkRescueBurstUsedInMotion: Boolean = false
     private var pendingGravityCandidate: ScreenOrientation? = null
     private var deferredSettledEvent: MotionEvent.Settled? = null
     private var pendingNudge: MotionEvent.PitchNudge? = null
@@ -2034,6 +2041,13 @@ class RotationStateMachine(
                 reason == TriggerReason.CAMERA_RELEASED_RECHECK || reason == TriggerReason.FOLD_STATE_CHANGED) &&
             isFaceUpDesk?.invoke() == true
         ) settleContext.copy(isFaceUpFlat = true, proposedGravity = null) else settleContext
+        val isFollowUpReason = reason == TriggerReason.POST_SETTLE_RETRY ||
+            reason == TriggerReason.POST_SETTLE_CONFIRM
+        if (!isFollowUpReason) {
+            darkRescueBurstUsedInMotion = false
+        }
+        val allowDarkRescueBurst = reason != TriggerReason.POST_SETTLE_RETRY &&
+            (!isFollowUpReason || !darkRescueBurstUsedInMotion)
         val startVisit = foregroundVisit
         if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = true
         val startMotionGen = motionGeneration
@@ -2052,7 +2066,9 @@ class RotationStateMachine(
                             proposedGravityOrientation = proposedGravity,
                             currentOrientation = curOrientation,
                             settings = requestSettings,
-                            includeDebugImage = isDebug && includeDebugImage
+                            includeDebugImage = isDebug && includeDebugImage,
+                            isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
+                            allowDarkRescueBurst = allowDarkRescueBurst
                         )
                     )
                 }
@@ -2289,6 +2305,10 @@ class RotationStateMachine(
                 }
             }
 
+            if (!isDebug && execResult.usedDarkRescue) {
+                darkRescueBurstUsedInMotion = true
+            }
+
             // Actively zero out any previous in-memory preview frame before replacing report
             _lastReport.value?.debugRgbaBytes?.fill(0)
             val keepPreview = isDebug && includeDebugImage && startPreviewGeneration == previewGeneration
@@ -2307,6 +2327,10 @@ class RotationStateMachine(
                 meanLuma = execResult.meanLuma,
                 usedLowLightBoost = execResult.usedLowLightBoost,
                 usedPartialFaceExpansion = execResult.usedPartialFaceExpansion,
+                usedDarkRescue = execResult.usedDarkRescue,
+                darkRescueFrames = execResult.darkRescueFrames,
+                darkRescueExposureMs = execResult.darkRescueExposureMs,
+                darkRescueIso = execResult.darkRescueIso,
                 outcome = execResult.outcome,
                 decisionSummary = finalSummary,
                 cameraId = execResult.cameraId,
@@ -2532,9 +2556,10 @@ class RotationStateMachine(
                     "${engineLabel}匹配切换至 ${outcome.orientation.shortLabel}"
                 }
                 val partialTag = if (outcome.usedPartialFaceExpansion) ", 半脸/局部补全" else ""
+                val rescueTag = if (outcome.usedDarkRescue) ", 暗光深度增强" else ""
                 DecisionAction.Apply(
                     targetOrientation = outcome.orientation,
-                    summary = "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)}$partialTag)"
+                    summary = "$action (Roll=${"%.1f".format(outcome.residualRollDeg)}°, 优势=+${"%.2f".format(outcome.marginVsOpposite)}$partialTag$rescueTag)"
                 )
             }
             is ProbeOutcome.InRollDeadzone -> {
@@ -2664,6 +2689,7 @@ class RotationStateMachine(
         _isDebugCaptureRunning.value = false
         probeStartedAtMs = null
         cooldownUntilMs = 0L
+        darkRescueBurstUsedInMotion = false
         pendingGravityCandidate = null
         deferredSettledEvent = null
     }

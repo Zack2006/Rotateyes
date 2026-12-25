@@ -733,6 +733,33 @@ fun DebugDiagnosticScreen(
                             MetricLine("本帧推理耗时", "${report.inferMs} ms（${report.totalPasses} 轮）")
                             MetricLine("画面平均亮度 (Y)", "${"%.1f".format(Locale.US, report.meanLuma)} / 255")
                             MetricLine("暗光二段增强", if (report.usedLowLightBoost) "已触发" else "未触发")
+                            val isBurstRescue = report.darkRescueFrames > 1 ||
+                                report.darkRescueExposureMs != null ||
+                                report.darkRescueIso != null
+                            val darkRescueLabel = when {
+                                !report.usedDarkRescue && !settings.darkRescueEnabled ->
+                                    "已关闭（沿用旧版低光降级）"
+                                !report.usedDarkRescue ->
+                                    "未触发（常规已命中或非暗光）"
+                                !isBurstRescue ->
+                                    "已触发（单帧深度降噪增强）"
+                                else -> buildString {
+                                    append(if (report.darkRescueFrames > 1) "已触发（多帧融合 " else "已触发（长曝光补拍 ")
+                                    append(report.darkRescueFrames)
+                                    append(" 帧")
+                                    report.darkRescueExposureMs?.let {
+                                        append(" · 曝光 ")
+                                        append("%.1f".format(Locale.US, it))
+                                        append("ms")
+                                    }
+                                    report.darkRescueIso?.let {
+                                        append(" · ISO ")
+                                        append(it)
+                                    }
+                                    append("）")
+                                }
+                            }
+                            MetricLine("暗光深度兜底", darkRescueLabel)
                             MetricLine(
                                 "半脸/边缘局部补全",
                                 if (report.usedPartialFaceExpansion) "已启用（Pass 3 镜像补全）" else "未触发（常规直出）"

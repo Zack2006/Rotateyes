@@ -16,6 +16,17 @@ data class DetectorFrameResult(
 )
 
 /**
+ * Compact restored YUV_420_888 frame produced by multi-frame dark-rescue fusion + bilateral
+ * denoising + noise-guarded 4x4 Tiled CLAHE. Callers MUST clear [frame] in a finally block.
+ */
+data class FusedDarkFrameResult(
+    val frame: CapturedYuvFrame,
+    val rawMeanLuma: Float,
+    val alignedFrames: Int,
+    val droppedFrames: Int
+)
+
+/**
  * Runtime-agnostic face + 5-point landmark detector abstraction.
  * Primary implementation: [dev.rotateyes.vision.impl.NcnnYuNetDetector] (ncnn C++ ARMv8.2 FP16 + YuNet).
  */
@@ -33,4 +44,10 @@ interface FaceOrientationDetector : Closeable {
         returnBgr: Boolean = false,
         expandPartialFaceCanvas: Boolean = false
     ): DetectorFrameResult
+
+    /**
+     * Fuses 1..8 same-size dark YUV_420_888 frames with motion-gated alignment, bilateral
+     * denoising, and 4x4 Tiled CLAHE. Returns null if unavailable or input is invalid.
+     */
+    fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? = null
 }

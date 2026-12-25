@@ -57,4 +57,48 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
  */
 void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive = false);
 
+struct YuvFrameView {
+    const uint8_t* yPlane = nullptr;
+    std::size_t ySize = 0;
+    const uint8_t* uPlane = nullptr;
+    std::size_t uSize = 0;
+    const uint8_t* vPlane = nullptr;
+    std::size_t vSize = 0;
+    int yRowStride = 0;
+    int uvRowStride = 0;
+    int uvPixelStride = 0;
+};
+
+struct FusedYuvFrame {
+    std::vector<uint8_t> yPlane; // Compact width * height
+    std::vector<uint8_t> uPlane; // Compact uvW * uvH
+    std::vector<uint8_t> vPlane; // Compact uvW * uvH
+    int width = 0;
+    int height = 0;
+    int uvWidth = 0;
+    int uvHeight = 0;
+    float rawMeanLuma = 0.0f;    // Un-enhanced physical mean luma of reference frame
+    int alignedFrames = 0;       // Count of frames fused (including reference)
+    int droppedFrames = 0;       // Count of frames rejected by motion/shake gate
+};
+
+/**
+ * Multi-frame (N = 1..8) low-light restoration kernel in compact YUV_420_888 space:
+ * 1. Picks the best-exposed reference frame and computes physical rawMeanLuma.
+ * 2. When N > 1, performs gain-normalized coarse-to-fine 2D (dx, dy) translation registration
+ *    with shake rejection and motion-gated 10-bit fixed-point temporal accumulation.
+ * 3. Runs adaptive 3x3 edge-preserving bilateral denoising on 10-bit Y and chroma smoothing.
+ * 4. Applies highlight-protected base lift + noise-floor-damped 4x4 Tiled CLAHE with bilinear
+ *    tile interpolation and shadow-safe chroma recombination.
+ *
+ * All temporary native buffers are scrubbed via secureZero before returning.
+ */
+FusedYuvFrame fuseAndRestoreDarkBurst(
+    const YuvFrameView* frames,
+    int numFrames,
+    int width,
+    int height
+);
+
 } // namespace rotateyes
+

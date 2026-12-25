@@ -65,6 +65,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val ALLOW_REVERSE_PORTRAIT = booleanPreferencesKey("allow_reverse_portrait")
         val RECHECK_ON_UNLOCK = booleanPreferencesKey("recheck_on_unlock")
         val LOW_LIGHT_BOOST = booleanPreferencesKey("low_light_boost")
+        val DARK_RESCUE_ENABLED = booleanPreferencesKey("dark_rescue_enabled_v814")
         val POST_SETTLE_RECHECK = booleanPreferencesKey("post_settle_recheck")
         val PITCH_NUDGE_ENABLED = booleanPreferencesKey("pitch_nudge_enabled_v84")
         val STATUS_NOTIFICATION_ENABLED = booleanPreferencesKey("status_notification_enabled")
@@ -104,6 +105,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 allowReversePortrait = prefs.read(Keys.ALLOW_REVERSE_PORTRAIT) ?: defaults.allowReversePortrait,
                 recheckOnUnlock = prefs.read(Keys.RECHECK_ON_UNLOCK) ?: defaults.recheckOnUnlock,
                 lowLightBoostEnabled = prefs.read(Keys.LOW_LIGHT_BOOST) ?: defaults.lowLightBoostEnabled,
+                darkRescueEnabled = prefs.read(Keys.DARK_RESCUE_ENABLED) ?: defaults.darkRescueEnabled,
                 postSettleRecheckEnabled = prefs.read(Keys.POST_SETTLE_RECHECK) ?: defaults.postSettleRecheckEnabled,
                 pitchNudgeEnabled = prefs.read(Keys.PITCH_NUDGE_ENABLED) ?: defaults.pitchNudgeEnabled,
                 statusNotificationEnabled = prefs.read(Keys.STATUS_NOTIFICATION_ENABLED) ?: defaults.statusNotificationEnabled,
@@ -225,6 +227,10 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setLowLightBoostEnabled(enabled: Boolean) {
         store.edit { it[Keys.LOW_LIGHT_BOOST] = enabled }
+    }
+
+    suspend fun setDarkRescueEnabled(enabled: Boolean) {
+        store.edit { it[Keys.DARK_RESCUE_ENABLED] = enabled }
     }
 
     suspend fun setPostSettleRecheckEnabled(enabled: Boolean) {

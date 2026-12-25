@@ -545,6 +545,7 @@ data class AppSettings(
     val allowReversePortrait: Boolean = false,
     val recheckOnUnlock: Boolean = true,
     val lowLightBoostEnabled: Boolean = true,
+    val darkRescueEnabled: Boolean = true,
     val postSettleRecheckEnabled: Boolean = true,
     val pitchNudgeEnabled: Boolean = true,
     val statusNotificationEnabled: Boolean = false,
@@ -744,7 +745,8 @@ sealed class ProbeOutcome {
         val fusedScore: Float = detection.score,
         val marginVsOpposite: Float = 1f,
         val anatomy: AnatomyLandmarks? = null,
-        val usedPartialFaceExpansion: Boolean = false
+        val usedPartialFaceExpansion: Boolean = false,
+        val usedDarkRescue: Boolean = false
     ) : ProbeOutcome()
 
     data class InRollDeadzone(
@@ -795,6 +797,10 @@ data class ProbeReport(
     val meanLuma: Float,
     val usedLowLightBoost: Boolean,
     val usedPartialFaceExpansion: Boolean = false,
+    val usedDarkRescue: Boolean = false,
+    val darkRescueFrames: Int = 0,
+    val darkRescueExposureMs: Float? = null,
+    val darkRescueIso: Int? = null,
     val outcome: ProbeOutcome,
     val decisionSummary: String,
     val cameraId: String = "",
@@ -823,6 +829,10 @@ data class ProbeReport(
             meanLuma == other.meanLuma &&
             usedLowLightBoost == other.usedLowLightBoost &&
             usedPartialFaceExpansion == other.usedPartialFaceExpansion &&
+            usedDarkRescue == other.usedDarkRescue &&
+            darkRescueFrames == other.darkRescueFrames &&
+            darkRescueExposureMs == other.darkRescueExposureMs &&
+            darkRescueIso == other.darkRescueIso &&
             outcome == other.outcome &&
             decisionSummary == other.decisionSummary &&
             cameraId == other.cameraId &&
