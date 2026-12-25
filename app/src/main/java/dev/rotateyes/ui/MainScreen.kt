@@ -83,6 +83,7 @@ import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.display.AdaptiveNavigationPolicy
 import dev.rotateyes.core.display.DisplayGeometry
+import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DeviceFormFactor
@@ -1083,10 +1084,10 @@ private fun PermissionsCard(
     val needsAccessibility = !accessibilityLive && (
         permissions.accessibilityGuardEnabled || settings.perAppRules.isNotEmpty() || needsOuterGuard || needsInnerGuard
         )
-    val hasFixedAppRules = settings.perAppRules.values.any { rules ->
-        if (isFoldable) rules.outer.isFixedDirection() || rules.inner.isFixedDirection()
-        else if (isTablet) rules.inner.isFixedDirection()
-        else rules.outer.isFixedDirection()
+    val hasActiveAppRules = settings.perAppRules.values.any { rules ->
+        if (isFoldable) rules.outer != AppRotationRule.DEFAULT || rules.inner != AppRotationRule.DEFAULT
+        else if (isTablet) rules.inner != AppRotationRule.DEFAULT
+        else rules.outer != AppRotationRule.DEFAULT
     }
     val gaps = missingForStart + listOfNotNull(
         "窗口感知无障碍".takeIf { needsAccessibility },
@@ -1094,8 +1095,8 @@ private fun PermissionsCard(
             isFoldable && isLargeScreen && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY &&
                 !permissions.overlayGranted
         },
-        "固定方向悬浮窗".takeIf {
-            hasFixedAppRules && !permissions.overlayGranted &&
+        "应用规则悬浮窗".takeIf {
+            hasActiveAppRules && !permissions.overlayGranted &&
                 !(settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY && !isLargeScreen) &&
                 !(isFoldable && isLargeScreen && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY)
         }
@@ -1124,14 +1125,14 @@ private fun PermissionsCard(
             onGrant = onRequestWriteSettings
         )
 
-        if (!isTablet || hasFixedAppRules) {
+        if (!isTablet || hasActiveAppRules) {
             PermissionRow(
                 title = "悬浮窗权限" + when {
                     usesOverlay && !isTablet -> if (isFoldable) "（外屏必需）" else "（当前模式必需）"
-                    hasFixedAppRules -> "（固定方向规则必需）"
+                    hasActiveAppRules -> "（应用规则强控必需）"
                     else -> "（可选）"
                 },
-                subtitle = "用于强锁固定方向游戏或应用，回桌面自动撤除",
+                subtitle = "用于按应用规则强行覆盖应用自身方向限制，回桌面自动撤除",
                 granted = permissions.overlayGranted,
                 onGrant = onRequestOverlay
             )

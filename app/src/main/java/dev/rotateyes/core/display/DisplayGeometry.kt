@@ -65,6 +65,22 @@ data class DisplayGeometry(
     }
 
     /**
+     * Resolves the forced [android.content.pm.ActivityInfo.SCREEN_ORIENTATION_*] constant matching
+     * Android's Control Center rotation state:
+     * - AUTO=1 (Auto-Rotate ON)  -> [ACTIVITY_ORIENTATION_FULL_SENSOR] (all 4 gravity directions)
+     * - AUTO=0 (Locked to angle) -> exact [toActivityOrientation] for `userRotation`
+     * - Unreadable fallback      -> [ACTIVITY_ORIENTATION_FULL_USER]
+     */
+    fun resolveSystemControlOrientation(
+        accelerometerRotation: Int?,
+        userRotation: Int?
+    ): Int = when (accelerometerRotation) {
+        1 -> ACTIVITY_ORIENTATION_FULL_SENSOR
+        0 -> toActivityOrientation(ScreenOrientation.fromSurfaceRotation(userRotation ?: 0))
+        else -> ACTIVITY_ORIENTATION_FULL_USER
+    }
+
+    /**
      * Whether 180° (Surface.ROTATION_180) should be permitted during 4-way visual arbitration.
      * On landscape-natural screens (e.g. Xiaomi 18 Fold unfolded 2364x1672), ROTATION_180 is
      * normal reverse-landscape rather than upside-down portrait; and unfolded inner screens
@@ -81,6 +97,8 @@ data class DisplayGeometry(
         const val ACTIVITY_ORIENTATION_PORTRAIT = 1
         const val ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE = 8
         const val ACTIVITY_ORIENTATION_REVERSE_PORTRAIT = 9
+        const val ACTIVITY_ORIENTATION_FULL_SENSOR = 10
+        const val ACTIVITY_ORIENTATION_FULL_USER = 13
         const val LARGE_SCREEN_SW_DP = 600f
 
         /**
@@ -293,7 +311,7 @@ object LauncherGuardPolicy {
         }
         return when (effectiveRule) {
             AppRotationRule.FOLLOW_ROTATEYES -> EffectiveForegroundOverride.None
-            AppRotationRule.SYSTEM_NATIVE -> EffectiveForegroundOverride.SystemNative
+            AppRotationRule.SYSTEM_NATIVE -> EffectiveForegroundOverride.ForceSystemControl
             AppRotationRule.SYSTEM_AUTO_ROTATE -> EffectiveForegroundOverride.ForceSystemAutoRotate
             AppRotationRule.LOCK_CURRENT -> EffectiveForegroundOverride.LockCurrent
             AppRotationRule.FORCE_PORTRAIT,
@@ -348,23 +366,26 @@ sealed class EffectiveForegroundOverride {
     /** Withdraws any Layer-1 overlay AND forces `USER_ROTATION = 0 / AUTO = 0` upright natural 0°. */
     data object LauncherNaturalLock : EffectiveForegroundOverride()
 
-    /** Whitelist skip: yield completely to Android's native auto-rotate / lock toggle. */
+    /** Passive standby yield (unconfigured app in rules-only mode or unavailable face rule): never attaches an overlay. */
     data object SystemNative : EffectiveForegroundOverride()
 
-    /** Temporarily force Android accelerometer auto-rotate ON while inside this app. */
+    /** Explicit per-app rule: enforce Android Control Center's live auto-rotate or locked angle via 1x1 overlay. */
+    data object ForceSystemControl : EffectiveForegroundOverride()
+
+    /** Explicit per-app rule: enforce gravity-sensor 4-way auto-rotation via FULL_SENSOR 1x1 overlay + AUTO=1. */
     data object ForceSystemAutoRotate : EffectiveForegroundOverride()
 
     /** Freeze whatever live display orientation was active when entering this app. */
     data object LockCurrent : EffectiveForegroundOverride()
 
-    /** Force a specific orientation (0°/90°/180°/270°) regardless of face AI or gyroscope. */
+    /** Force a specific orientation (0°/90°/180°/270°) regardless of face AI or gravity sensor. */
     data class ForceFixed(val orientation: ScreenOrientation) : EffectiveForegroundOverride()
 
     fun isLauncherGuard(): Boolean = this == LauncherNaturalLock || this == LauncherWithdrawOverlayOnly
 
     fun suspendsFaceProbes(): Boolean = when (this) {
         None, LauncherNaturalLock, LauncherWithdrawOverlayOnly -> false
-        SystemNative, ForceSystemAutoRotate, LockCurrent, is ForceFixed -> true
+        SystemNative, ForceSystemControl, ForceSystemAutoRotate, LockCurrent, is ForceFixed -> true
     }
 
     /** One source for the dashboard, notification and Quick Settings tile. */
@@ -384,8 +405,9 @@ sealed class EffectiveForegroundOverride {
         None -> ""
         LauncherWithdrawOverlayOnly -> "桌面/多任务连贯保护"
         LauncherNaturalLock -> "桌面防乱序(锁0°)"
-        SystemNative -> "听系统控制中心设置"
-        ForceSystemAutoRotate -> "听陀螺仪"
+        SystemNative -> "按应用待命"
+        ForceSystemControl -> "听系统控制中心设置"
+        ForceSystemAutoRotate -> "听重力传感器"
         LockCurrent -> "应用规则(纯锁定)"
         is ForceFixed -> "应用规则(${orientation.shortLabelForDisplay(isNaturalLandscape)})"
     }

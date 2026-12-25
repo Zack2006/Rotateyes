@@ -39,11 +39,11 @@ internal data class RuleSelection(
                 DisplayFoldProfile.INNER_UNFOLDED -> "内屏"
                 null -> ""
             }
-            "需相机权限。总开关关闭时，前台服务保持待命，仅在${where}使用此应用时通过前摄识别人脸方向。其他应用不会因此启动识别。"
+            "需相机与悬浮窗权限。仅在${where}使用此应用时调用前摄识别人脸，并通过悬浮窗强行旋转（总开关关闭时也可独立生效）。"
         }
-        AppRotationRule.SYSTEM_NATIVE -> "使用全程沿用系统的自动旋转或方向锁定设置。"
-        AppRotationRule.SYSTEM_AUTO_ROTATE -> "使用全程由系统随设备姿态旋转。"
-        else -> "使用全程${choice.shortLabel}，不跟随人脸。部分应用或系统可能限制旋转。"
+        AppRotationRule.SYSTEM_NATIVE -> "需悬浮窗权限。不改系统设置，实时跟随控制中心的自动旋转或锁定角度强行执行，覆盖应用自身限制。"
+        AppRotationRule.SYSTEM_AUTO_ROTATE -> "需悬浮窗权限。无视控制中心锁定，按重力传感器四向强行旋转，覆盖应用自身限制。"
+        else -> "需悬浮窗权限。使用全程强行${choice.shortLabel}，覆盖应用自身限制。"
     }
 
     companion object {
@@ -131,7 +131,7 @@ internal data class RecentRuleResult(val app: String, val outcome: String, val s
                 RuleStatus.BACKEND_MISMATCH -> "已匹配，锁定异常"
                 RuleStatus.MISSING_PERMISSION -> "权限不足"
                 RuleStatus.OUT_OF_SCOPE -> "此屏未启用"
-                RuleStatus.GRAVITY -> "听陀螺仪"
+                RuleStatus.GRAVITY -> "听重力传感器"
                 RuleStatus.SYSTEM -> "听系统控制中心设置"
                 RuleStatus.ROTATEYES -> "听 Rotateyes"
                 RuleStatus.INACTIVE -> "按应用识别未就绪"

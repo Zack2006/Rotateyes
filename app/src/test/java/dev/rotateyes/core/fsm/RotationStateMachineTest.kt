@@ -567,6 +567,8 @@ class RotationStateMachineTest {
             var probes = 0
             val fsm = RotationStateMachine(this, { probes++; matched(portrait) }, object : RotationApplier {
                 override fun applyOrientation(orientation: ScreenOrientation) { actions += "lock" }
+                override fun applyForceFaceOrientation(orientation: ScreenOrientation) { actions += "force-face" }
+                override fun withdrawForcedOverlay() { actions += "withdraw" }
                 override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { actions += "auto" }
                 override fun yieldToSystem() { actions += "release" }
             }, pre, { testScheduler.currentTime })
@@ -589,16 +591,24 @@ class RotationStateMachineTest {
                 fsm.onScreenUnlocked()
             }
             sleepAndWake()
-            assertTrue(fsm.isGravityPassThroughActive.value)
-            assertEquals(listOf("auto"), actions)
-            fsm.onLiveGravitySample(28f, false, portrait)
-            assertFalse(fsm.isGravityPassThroughActive.value)
-            sleepAndWake()
-            assertEquals(listOf("auto", "lock"), actions)
-            fsm.onMotionEvent(MotionEvent.Settled(portrait, 4f, 12f, 2f, false, false, false, false))
-            advanceTimeBy(8_000)
-            assertTrue(fsm.isGravityPassThroughActive.value)
-            assertEquals(listOf("auto", "lock", "auto"), actions)
+            if (!explicit) {
+                assertTrue(fsm.isGravityPassThroughActive.value)
+                assertEquals(listOf("auto"), actions)
+                fsm.onLiveGravitySample(28f, false, portrait)
+                assertFalse(fsm.isGravityPassThroughActive.value)
+                sleepAndWake()
+                assertEquals(listOf("auto", "lock"), actions)
+                fsm.onMotionEvent(MotionEvent.Settled(portrait, 4f, 12f, 2f, false, false, false, false))
+                advanceTimeBy(8_000)
+                assertTrue(fsm.isGravityPassThroughActive.value)
+                assertEquals(listOf("auto", "lock", "auto"), actions)
+            } else {
+                // Explicit FOLLOW_ROTATEYES never drops to gravity pass-through, withdraws overlay
+                // on screen off, and re-applies forced overlay cleanly on unlock.
+                assertFalse(fsm.isGravityPassThroughActive.value)
+                assertTrue("Expected withdraw on screen off: $actions", "withdraw" in actions)
+                assertEquals("force-face", actions.last())
+            }
             assertEquals(initialProbes, probes)
             fsm.stop()
         }
@@ -1014,7 +1024,7 @@ class RotationStateMachineTest {
             "game" to rules.copy(inner = AppRotationRule.SYSTEM_NATIVE)
         )))
         advanceTimeBy(3_600_000)
-        assertEquals(EffectiveForegroundOverride.SystemNative, fsm.activeForegroundOverride.value)
+        assertEquals(EffectiveForegroundOverride.ForceSystemControl, fsm.activeForegroundOverride.value)
         assertEquals(listOf("sample", "lock-270", "auto", "native"), actions)
     }
 
@@ -3898,5 +3908,160 @@ class RotationStateMachineTest {
             listOf("fixed-270", "release"),
             calls.actions
         )
+    }
+
+    @Test
+    fun explicitFollowRotateyes_forcesOverlayWithoutPassThrough_andWithdrawsOnExit() = runTest {
+        val actions = mutableListOf<String>()
+        var liveDisplay = ScreenOrientation.PORTRAIT
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+                override fun applyForceFaceOrientation(orientation: ScreenOrientation) { actions += "force-face-${orientation.degrees}" }
+                override fun reapplyForceFaceOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) {
+                    actions += "reapply-face-${desired.degrees}"
+                }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    actions += "pass-${alignedOrientation.degrees}"
+                }
+                override fun withdrawForcedOverlay() { actions += "withdraw" }
+                override fun suspendForLauncher(lockNatural: Boolean, coherentOrientation: ScreenOrientation?) {
+                    actions += "launcher"
+                }
+                override fun yieldToSystem() { actions += "yield" }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf("com.tencent.mm" to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES)),
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false
+            ),
+            restrictToFaceRules = false
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("com.tencent.mm", false)
+        fsm.onLiveGravitySample(0f, false, ScreenOrientation.LANDSCAPE)
+        runCurrent()
+
+        // Even when Face == Gravity, explicit FOLLOW_ROTATEYES must force overlay & never pass-through!
+        assertTrue(fsm.isExplicitFaceRuleActive)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertTrue("Expected force-face-90 in $actions", "force-face-90" in actions)
+        assertFalse("Explicit FOLLOW_ROTATEYES must not drop to pass-through: $actions", actions.any { it.startsWith("pass-") })
+
+        // Same-package Activity switch that fights back against verified LANDSCAPE triggers immediate reapply!
+        actions.clear()
+        liveDisplay = ScreenOrientation.PORTRAIT
+        fsm.onForegroundAppChanged("com.tencent.mm", false)
+        assertTrue("Expected reapply-face-90 on fightback: $actions", "reapply-face-90" in actions)
+
+        // Switching to an unconfigured DEFAULT app immediately withdraws the forced overlay without flashing yield!
+        actions.clear()
+        liveDisplay = ScreenOrientation.LANDSCAPE
+        fsm.onForegroundAppChanged("com.android.settings", false)
+        assertFalse(fsm.isExplicitFaceRuleActive)
+        assertFalse("GLOBAL exit to DEFAULT must not yield: $actions", "yield" in actions)
+        assertTrue(
+            "Expected withdraw or pass-through when leaving FOLLOW_ROTATEYES to DEFAULT: $actions",
+            "withdraw" in actions || "pass-90" in actions
+        )
+    }
+
+    @Test
+    fun explicitSystemNativeRule_callsForceSystemControl_andReassertsOnDisplayChange() = runTest {
+        val actions = mutableListOf<String>()
+        var controlDrifted = false
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("No face probe expected for SYSTEM_NATIVE") },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+                override fun forceSystemControl() { actions += "sys-ctrl" }
+                override fun needsForceSystemControlReassert(): Boolean = controlDrifted
+                override fun suspendForLauncher(lockNatural: Boolean, coherentOrientation: ScreenOrientation?) {
+                    actions += "launcher"
+                }
+                override fun yieldToSystem() { actions += "yield" }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf("com.miHoYo.Yuanshen" to AppScreenRules(AppRotationRule.SYSTEM_NATIVE))
+            ),
+            restrictToFaceRules = true
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        actions.clear()
+
+        // Unconfigured app in RULES standby resolves to passive SystemNative -> pure yield, NEVER sys-ctrl!
+        fsm.onForegroundAppChanged("com.other.app", false)
+        assertEquals(EffectiveForegroundOverride.SystemNative, fsm.activeForegroundOverride.value)
+        assertFalse("Unconfigured app must not invoke forceSystemControl: $actions", "sys-ctrl" in actions)
+        actions.clear()
+
+        // Explicit SYSTEM_NATIVE app resolves to ForceSystemControl -> calls forceSystemControl()!
+        fsm.onForegroundAppChanged("com.miHoYo.Yuanshen", false)
+        assertEquals(EffectiveForegroundOverride.ForceSystemControl, fsm.activeForegroundOverride.value)
+        assertEquals(listOf("sys-ctrl"), actions)
+
+        // When overlay already matches, same-package window / display hints do NOT spam redundant calls.
+        actions.clear()
+        fsm.onDisplayChangeHint()
+        assertTrue("Expected zero redundant sys-ctrl calls when already matched: $actions", actions.isEmpty())
+
+        // When display/overlay drifts away from Control Center state, onDisplayChangeHint reasserts immediately!
+        controlDrifted = true
+        fsm.onDisplayChangeHint()
+        assertEquals(listOf("sys-ctrl"), actions)
+
+        // Exiting to Home Desktop withdraws cleanly via yieldToSystem()!
+        actions.clear()
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        assertEquals(EffectiveForegroundOverride.SystemNative, fsm.activeForegroundOverride.value)
+        assertEquals(listOf("yield"), actions)
+    }
+
+    @Test
+    fun explicitGravitySensorRule_enforcesSensorAutoRotate_andRestoresOnHome() = runTest {
+        val actions = mutableListOf<String>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { error("No face probe expected for SYSTEM_AUTO_ROTATE") },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { actions += "ai-${orientation.degrees}" }
+                override fun forceSystemAutoRotate() { actions += "force-gravity" }
+                override fun suspendForLauncher(lockNatural: Boolean, coherentOrientation: ScreenOrientation?) {
+                    actions += "launcher"
+                }
+                override fun yieldToSystem() { actions += "yield" }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf("tv.danmaku.bili" to AppScreenRules(AppRotationRule.SYSTEM_AUTO_ROTATE))
+            ),
+            restrictToFaceRules = false
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        actions.clear()
+
+        fsm.onForegroundAppChanged("tv.danmaku.bili", false)
+        assertEquals(EffectiveForegroundOverride.ForceSystemAutoRotate, fsm.activeForegroundOverride.value)
+        assertEquals("听重力传感器", fsm.activeForegroundOverride.value.shortLabelZh())
+        assertEquals(listOf("force-gravity"), actions)
+
+        actions.clear()
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        assertTrue("Leaving gravity rule to Home must withdraw overlay: $actions", "yield" in actions || "launcher" in actions)
     }
 }

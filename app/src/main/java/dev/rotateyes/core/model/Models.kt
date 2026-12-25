@@ -317,19 +317,19 @@ enum class AppRotationRule(
         category = AppRuleCategory.FOLLOW,
         labelZh = "听 Rotateyes",
         shortLabel = "听 Rotateyes",
-        descZh = "即使总开关关闭，在此屏幕使用该应用时也会调用前摄识别人脸方向"
+        descZh = "按 Rotateyes 人脸识别结果强行旋转，覆盖应用自身限制（总开关关闭也可生效）"
     ),
     SYSTEM_NATIVE(
         category = AppRuleCategory.FOLLOW,
         labelZh = "听系统控制中心设置",
         shortLabel = "听系统控制中心设置",
-        descZh = "保留系统原有的自动旋转或方向锁定设置"
+        descZh = "按系统控制中心当前自动旋转或锁定状态强行执行，覆盖应用自身限制"
     ),
     SYSTEM_AUTO_ROTATE(
         category = AppRuleCategory.FOLLOW,
-        labelZh = "听陀螺仪",
-        shortLabel = "听陀螺仪",
-        descZh = "由系统根据设备姿态旋转屏幕"
+        labelZh = "听重力传感器",
+        shortLabel = "听重力传感器",
+        descZh = "无视控制中心锁定，按重力传感器四向强行旋转，覆盖应用自身限制"
     ),
     // Retain existing saved locks without exposing this as a new dynamic option.
     LOCK_CURRENT(
@@ -342,25 +342,25 @@ enum class AppRotationRule(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定竖屏",
         shortLabel = "固定竖屏",
-        descZh = "使用此应用时保持竖屏"
+        descZh = "使用此应用时强行保持竖屏"
     ),
     FORCE_LANDSCAPE_LEFT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定左横屏",
         shortLabel = "固定左横屏",
-        descZh = "使用此应用时保持左横屏"
+        descZh = "使用此应用时强行保持左横屏"
     ),
     FORCE_REVERSE_PORTRAIT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定倒置竖屏",
         shortLabel = "固定倒置竖屏",
-        descZh = "使用此应用时保持倒置竖屏"
+        descZh = "使用此应用时强行保持倒置竖屏"
     ),
     FORCE_LANDSCAPE_RIGHT(
         category = AppRuleCategory.FIXED_DIRECTION,
         labelZh = "固定右横屏",
         shortLabel = "固定右横屏",
-        descZh = "使用此应用时保持右横屏"
+        descZh = "使用此应用时强行保持右横屏"
     );
 
     fun isFixedDirection(): Boolean = category == AppRuleCategory.FIXED_DIRECTION

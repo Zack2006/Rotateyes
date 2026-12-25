@@ -439,5 +439,63 @@ class DisplayGeometryTest {
         assertEquals("应用规则(横屏 0°)", fixed.controlLabel(ScreenOrientation.LANDSCAPE, true, true, true))
         assertEquals("应用规则(竖屏 0°)", fixed.controlLabel(ScreenOrientation.LANDSCAPE, false, false, false))
         assertEquals("系统接管", EffectiveForegroundOverride.None.controlLabel(ScreenOrientation.PORTRAIT, false, true, false))
+        assertEquals("听系统控制中心设置", EffectiveForegroundOverride.ForceSystemControl.shortLabelZh())
+        assertEquals("听重力传感器", EffectiveForegroundOverride.ForceSystemAutoRotate.shortLabelZh())
+    }
+
+    @Test
+    fun resolveSystemControlOrientation_mapsAutoAndLockedOnPortraitAndLandscapeNaturalDisplays() {
+        val portraitOuter = DisplayGeometry.fromMetrics(1080, 2400, 3f, 0)
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_FULL_SENSOR,
+            portraitOuter.resolveSystemControlOrientation(accelerometerRotation = 1, userRotation = 0)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_PORTRAIT,
+            portraitOuter.resolveSystemControlOrientation(accelerometerRotation = 0, userRotation = 0)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_LANDSCAPE,
+            portraitOuter.resolveSystemControlOrientation(accelerometerRotation = 0, userRotation = 1)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_PORTRAIT,
+            portraitOuter.resolveSystemControlOrientation(accelerometerRotation = 0, userRotation = 2)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE,
+            portraitOuter.resolveSystemControlOrientation(accelerometerRotation = 0, userRotation = 3)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_FULL_USER,
+            portraitOuter.resolveSystemControlOrientation(accelerometerRotation = null, userRotation = null)
+        )
+
+        // Landscape-natural unfolded foldable inner screen (2364x1672): ROTATION_0 is natural landscape.
+        val landscapeInner = DisplayGeometry.fromMetrics(2364, 1672, 2.75f, 0)
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_FULL_SENSOR,
+            landscapeInner.resolveSystemControlOrientation(accelerometerRotation = 1, userRotation = 0)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_LANDSCAPE,
+            landscapeInner.resolveSystemControlOrientation(accelerometerRotation = 0, userRotation = 0)
+        )
+        assertEquals(
+            DisplayGeometry.ACTIVITY_ORIENTATION_PORTRAIT,
+            landscapeInner.resolveSystemControlOrientation(accelerometerRotation = 0, userRotation = 3)
+        )
+
+        // Explicit SYSTEM_NATIVE per-app rule resolves to ForceSystemControl (distinct from standby SystemNative).
+        assertEquals(
+            EffectiveForegroundOverride.ForceSystemControl,
+            LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.SYSTEM_NATIVE,
+                windowCategory = WindowCategory.NORMAL_APP,
+                outerPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerPolicy = InnerLauncherPolicy.ALLOW_ROTATE,
+                foldProfile = DisplayFoldProfile.OUTER_OR_SLAB
+            )
+        )
     }
 }

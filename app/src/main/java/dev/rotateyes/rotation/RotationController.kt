@@ -64,11 +64,20 @@ interface RotationController {
         applyOrientation(orientation)
 
     /**
-     * Temporarily enables Android's native gyroscope auto-rotate (ACCELEROMETER_ROTATION = 1,
-     * removing any overlay) for per-app "Force Gyroscope" rules while preserving the pre-control
+     * Enforces gravity-sensor 4-way auto-rotation (`SCREEN_ORIENTATION_FULL_SENSOR` overlay +
+     * `ACCELEROMETER_ROTATION = 1`) for per-app "听重力传感器" rules while preserving the pre-control
      * snapshot so leaving the app restores the previous state cleanly.
      */
     fun forceSystemAutoRotate() {}
+
+    /**
+     * Enforces Android's live Control Center rotation state via overlay without modifying
+     * `Settings.System` (restores any prior Rotateyes write first, then mirrors `AUTO=1` as
+     * `FULL_SENSOR` or `AUTO=0` as the exact locked `USER_ROTATION`).
+     */
+    fun forceSystemControl() {
+        yieldToSystem()
+    }
 
     /**
      * Temporarily hands rotation control back to Android's native behavior (respecting the user's

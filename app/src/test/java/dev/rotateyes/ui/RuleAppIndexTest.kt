@@ -158,15 +158,15 @@ class RuleAppIndexTest {
         assertEquals(system, selected.rule)
         assertEquals(right, selected.copy(mode = RuleMode.FIXED).rule)
         assertEquals(none, selected.copy(mode = RuleMode.NONE).rule)
-        assertTrue(fixed.preview().contains("不跟随人脸"))
+        assertTrue(fixed.preview().contains("悬浮窗"))
         assertTrue(fixed.preview().contains("使用全程"))
-        assertTrue(fixed.preview().contains("部分应用或系统可能限制旋转。"))
+        assertTrue(fixed.preview().contains("覆盖应用自身限制"))
     }
 
     @Test
     fun dynamicChoicesUseTheRequestedLabelsAndExplainRequirements() {
         assertEquals(
-            listOf("听系统控制中心设置", "听 Rotateyes", "听陀螺仪"),
+            listOf("听系统控制中心设置", "听 Rotateyes", "听重力传感器"),
             RuleSelection.dynamicChoices.map { it.shortLabel }
         )
         for (rule in RuleSelection.dynamicChoices) {
@@ -176,12 +176,13 @@ class RuleAppIndexTest {
         }
         val face = RuleSelection.fromStored(AppRotationRule.FOLLOW_ROTATEYES)
         val preview = face.preview()
-        for (phrase in listOf("需相机权限", "总开关关闭", "前台服务保持待命", "仅在使用此应用时", "其他应用不会因此启动识别")) {
+        for (phrase in listOf("需相机与悬浮窗权限", "总开关关闭", "仅在使用此应用时", "悬浮窗强行旋转")) {
             assertTrue(preview.contains(phrase))
         }
         assertTrue(face.preview(outer).contains("仅在外屏使用此应用时"))
         assertTrue(face.preview(inner).contains("仅在内屏使用此应用时"))
-        assertTrue(RuleSelection.fromStored(AppRotationRule.SYSTEM_AUTO_ROTATE).preview().contains("系统随设备姿态"))
+        assertTrue(RuleSelection.fromStored(AppRotationRule.SYSTEM_NATIVE).preview().contains("控制中心"))
+        assertTrue(RuleSelection.fromStored(AppRotationRule.SYSTEM_AUTO_ROTATE).preview().contains("重力传感器四向强行旋转"))
     }
 
     @Test

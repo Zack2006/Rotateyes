@@ -190,7 +190,20 @@ class OverlayRotationController(
     }
 
     /**
-     * Safely withdraws any temporary per-app ForceFixed overlay without disturbing
+     * Checks whether the forced 1x1 overlay (and optional system lock) still matches [desiredOrientation]
+     * for an explicit per-app rule (`ForceFixed` or `FOLLOW_ROTATEYES`).
+     */
+    fun needsForceFixedReassert(desiredOrientation: ScreenOrientation): Boolean {
+        val geometry = displayGeometryReader.read()
+        val overlayMismatch = hasPermission() &&
+            !matchesFixedRequest(geometry.toActivityOrientation(desiredOrientation))
+        val systemMismatch = systemSettingsFallback.hasPermission() &&
+            systemSettingsFallback.needsReassert(desiredOrientation)
+        return overlayMismatch || systemMismatch || geometry.currentOrientation != desiredOrientation
+    }
+
+    /**
+     * Safely withdraws any temporary per-app forced overlay without disturbing
      * [systemSettingsFallback] state owned by [SystemSettingsRotationController].
      */
     fun withdrawOverlayIfAttached() {
@@ -204,10 +217,54 @@ class OverlayRotationController(
         if (systemSettingsFallback.hasPermission()) {
             usingSystemSettings = true
             systemSettingsFallback.forceSystemAutoRotate()
-            removeOverlayOnly()
-        } else if (hasPermission()) {
-            showOverlay(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR)
         }
+        // Always mount the 1x1 FULL_SENSOR overlay when permitted so portrait/landscape-locked apps
+        // (WeChat, Bilibili, Genshin, etc.) unconditionally obey the gravity sensor in all 4 directions.
+        if (hasPermission()) {
+            showOverlay(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR)
+        } else {
+            removeOverlayOnly()
+        }
+    }
+
+    override fun forceSystemControl() {
+        applyForceSystemControl()
+    }
+
+    /**
+     * Enforces Android's live Control Center rotation state via 1x1 overlay without overwriting
+     * `Settings.System`. Restores any prior Rotateyes snapshot first so we read the user's real setting.
+     */
+    fun applyForceSystemControl(): SystemRotationSnapshot {
+        usingSystemSettings = false
+        systemSettingsFallback.yieldToSystem()
+        val geometry = displayGeometryReader.read()
+        val live = systemSettingsFallback.readLiveSnapshot()
+        if (hasPermission()) {
+            val target = geometry.resolveSystemControlOrientation(
+                accelerometerRotation = live.accelerometerRotation,
+                userRotation = live.userRotation
+            )
+            val reassert = live.accelerometerRotation == 0 &&
+                geometry.currentOrientation != ScreenOrientation.fromSurfaceRotation(live.userRotation ?: 0)
+            showOverlay(target, reassert = reassert)
+        } else {
+            removeOverlayOnly()
+        }
+        return live
+    }
+
+    fun needsForceSystemControlReassert(): Boolean {
+        if (!hasPermission()) return false
+        val geometry = displayGeometryReader.read()
+        val live = systemSettingsFallback.readLiveSnapshot()
+        val expected = geometry.resolveSystemControlOrientation(
+            accelerometerRotation = live.accelerometerRotation,
+            userRotation = live.userRotation
+        )
+        if (!matchesFixedRequest(expected)) return true
+        return live.accelerometerRotation == 0 &&
+            geometry.currentOrientation != ScreenOrientation.fromSurfaceRotation(live.userRotation ?: 0)
     }
 
     override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {

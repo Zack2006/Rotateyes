@@ -141,10 +141,10 @@ fun AppRulesScreen(
 
     val rules = settings.perAppRules
     val configuredCount = rules.size
-    val needsOverlayForFixed = remember(rules, isFoldable, geometry.foldProfile, permissions.overlayGranted) {
+    val needsOverlayForRules = remember(rules, isFoldable, geometry.foldProfile, permissions.overlayGranted) {
         !permissions.overlayGranted && rules.values.any { entry ->
-            if (isFoldable) entry.outer.isFixedDirection() || entry.inner.isFixedDirection()
-            else entry.ruleFor(geometry.foldProfile).isFixedDirection()
+            if (isFoldable) entry.outer != AppRotationRule.DEFAULT || entry.inner != AppRotationRule.DEFAULT
+            else entry.ruleFor(geometry.foldProfile) != AppRotationRule.DEFAULT
         }
     }
     val needsGravityPermission = remember(rules, isFoldable, geometry, permissions.writeSettingsGranted) {
@@ -156,7 +156,7 @@ fun AppRulesScreen(
     val needsCameraPermission = remember(rules, isFoldable, geometry.foldProfile, permissions.cameraGranted) {
         !permissions.cameraGranted && rules.values.any { it.needsCamera(isFoldable, geometry.foldProfile) }
     }
-    val showPermissions = !accessibilityLive || !hasRotationPerm || needsOverlayForFixed ||
+    val showPermissions = !accessibilityLive || !hasRotationPerm || needsOverlayForRules ||
         needsGravityPermission || needsCameraPermission
     val latest = remember(ruleTrace.packageName, ruleTrace.status, installedApps) {
         RecentRuleResult.from(ruleTrace, installedApps)
@@ -182,7 +182,7 @@ fun AppRulesScreen(
         ) {
             item(key = "header_description") {
                 Text(
-                    text = "应用规则不受总开关影响，独立配置",
+                    text = "此处的自定义规则不受总开关影响，均会强制生效，无视应用自身的横竖屏限制（动态与固定均适用）。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -198,8 +198,8 @@ fun AppRulesScreen(
                                         "无障碍服务已断开，请在系统设置中重新开关"
                                     !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
                                     !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
-                                    needsOverlayForFixed -> "固定方向规则需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略系统设置"
-                                    needsGravityPermission -> "大屏/内屏听陀螺仪需允许修改系统设置"
+                                    needsOverlayForRules -> "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略规则"
+                                    needsGravityPermission -> "大屏/内屏听重力传感器建议允许修改系统设置"
                                     else -> "「听 Rotateyes」需要相机权限"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
@@ -214,11 +214,11 @@ fun AppRulesScreen(
                                         OutlinedButton(onClick = onOpenAppDetails) { Text("受限设置") }
                                     }
                                 } else {
+                                    if (needsOverlayForRules || (!hasRotationPerm && !needsGravityPermission)) {
+                                        FilledTonalButton(onClick = onRequestOverlay) { Text("授予悬浮窗权限") }
+                                    }
                                     if (!hasRotationPerm || needsGravityPermission) {
                                         FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
-                                    }
-                                    if (needsOverlayForFixed || (!hasRotationPerm && !needsGravityPermission)) {
-                                        FilledTonalButton(onClick = onRequestOverlay) { Text("授予悬浮窗权限") }
                                     }
                                 }
                                 if (needsCameraPermission) {
@@ -647,22 +647,26 @@ private fun AppRulePickerDialog(
                     (geometry.isLargeScreen && draft.editing == geometry.foldProfile) ||
                         (isFoldable && draft.editing == DisplayFoldProfile.INNER_UNFOLDED)
                     )
+                val needsRuleOverlay = selection.rule != null &&
+                    selection.rule != AppRotationRule.DEFAULT &&
+                    suggestOverlay
                 if (selection.needsCamera && !cameraGranted) {
                     FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
-                } else if (needsInnerGravityPerm) {
-                    FilledTonalButton(onClick = onRequestWriteSettings) {
-                        Text("授予修改系统设置（大屏/内屏必需）")
-                    }
-                } else if (selection.rule?.isFixedDirection() == true && suggestOverlay) {
+                }
+                if (needsRuleOverlay) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "固定方向需要「悬浮窗权限」，否则锁死竖屏或横屏的应用和游戏会忽略系统方向设置。",
+                            text = "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏或横屏的应用和游戏会忽略规则。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
                         FilledTonalButton(onClick = onRequestOverlay) {
                             Text("授予悬浮窗权限")
                         }
+                    }
+                } else if (needsInnerGravityPerm) {
+                    FilledTonalButton(onClick = onRequestWriteSettings) {
+                        Text("授予修改系统设置（大屏/内屏建议）")
                     }
                 }
             }

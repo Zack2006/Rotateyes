@@ -199,6 +199,8 @@ class AppContainer(private val appContext: Context) {
     }
 
     private val standaloneFixed = MutableStateFlow(false)
+    private val standaloneSystemControl = MutableStateFlow(false)
+    private val standaloneGravity = MutableStateFlow(false)
 
     /** One binding for the main-thread service lifecycle. Clear before releasing any listeners. */
     internal class MonitoringSession(
@@ -285,6 +287,20 @@ class AppContainer(private val appContext: Context) {
                 applyFixedRule(orientation)
             }
 
+            override fun applyForceFaceOrientation(orientation: ScreenOrientation) {
+                overlayController.applyForceFixedOrientation(orientation)
+            }
+
+            override fun needsForceFaceReassert(desiredOrientation: ScreenOrientation): Boolean =
+                overlayController.needsForceFixedReassert(desiredOrientation)
+
+            override fun reapplyForceFaceOrientation(
+                actualCurrent: ScreenOrientation,
+                desired: ScreenOrientation
+            ) {
+                overlayController.applyForceFixedOrientation(desired)
+            }
+
             override fun needsForceFixedReassert(orientation: ScreenOrientation) =
                 checkFixedRule(orientation)
 
@@ -293,10 +309,18 @@ class AppContainer(private val appContext: Context) {
             }
 
             override fun forceSystemAutoRotate() {
-                if (activeController != overlayController) {
-                    overlayController.withdrawOverlayIfAttached()
-                }
-                activeController?.forceSystemAutoRotate()
+                applyGravitySensorRule()
+            }
+
+            override fun forceSystemControl() {
+                applySystemControlRule()
+            }
+
+            override fun needsForceSystemControlReassert(): Boolean =
+                overlayController.needsForceSystemControlReassert()
+
+            override fun withdrawForcedOverlay() {
+                overlayController.withdrawOverlayIfAttached()
             }
 
             override fun yieldToSystem() {
@@ -365,22 +389,33 @@ class AppContainer(private val appContext: Context) {
     }
 
     // A control-center change can rewrite AUTO / USER without changing Display.rotation.
-    // Observe these two settings only while a fixed rule owns the screen. Own writes and
-    // external changes go through the same coalescing and retry budget as display hints.
+    // Observe these two settings while a fixed rule OR a live ForceSystemControl rule owns the screen.
     private fun observeFixedSettings() {
         val resolver = appContext.contentResolver
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                if (stateMachine.activeForegroundOverride.value is EffectiveForegroundOverride.ForceFixed) {
-                    stateMachine.onDisplayChangeHint()
-                } else standaloneGuard.checkNow()
+                val activeOv = stateMachine.activeForegroundOverride.value
+                when {
+                    activeOv == EffectiveForegroundOverride.ForceSystemControl ||
+                        standaloneSystemControl.value -> applySystemControlRule()
+                    activeOv is EffectiveForegroundOverride.ForceFixed ->
+                        stateMachine.onDisplayChangeHint()
+                    else -> standaloneGuard.checkNow()
+                }
             }
         }
         appScope.launch {
-            combine(stateMachine.activeForegroundOverride, standaloneFixed) { active, fixed ->
-                active is EffectiveForegroundOverride.ForceFixed || fixed
-            }.distinctUntilChanged().collect { fixed ->
-                if (fixed && systemSettingsController.hasPermission()) {
+            combine(
+                stateMachine.activeForegroundOverride,
+                standaloneFixed,
+                standaloneSystemControl
+            ) { active, fixed, sysCtrl ->
+                val needSysControl = active == EffectiveForegroundOverride.ForceSystemControl || sysCtrl
+                val needFixed = (active is EffectiveForegroundOverride.ForceFixed || fixed) &&
+                    systemSettingsController.hasPermission()
+                needSysControl || needFixed
+            }.distinctUntilChanged().collect { shouldObserve ->
+                if (shouldObserve) {
                     runCatching {
                         for (key in listOf(Settings.System.ACCELEROMETER_ROTATION, Settings.System.USER_ROTATION)) {
                             resolver.registerContentObserver(Settings.System.getUriFor(key), false, observer)
@@ -408,7 +443,11 @@ class AppContainer(private val appContext: Context) {
             if (changedPanel(geometry)) onFoldProfileChanged(geometry)
             else if (geometry.currentOrientation != lastStandaloneOrientation) {
                 lastStandaloneOrientation = geometry.currentOrientation
-                standaloneGuard.checkNow()
+                if (standaloneSystemControl.value) {
+                    applySystemControlRule(geometry.isNaturalLandscape)
+                } else {
+                    standaloneGuard.checkNow()
+                }
             }
         }
     }
@@ -420,6 +459,8 @@ class AppContainer(private val appContext: Context) {
             onScreenOff = {
                 standaloneGuard.clear()
                 standaloneFixed.value = false
+                standaloneSystemControl.value = false
+                standaloneGravity.value = false
                 standaloneController?.yieldToSystem()
             },
             onScreenUnlocked = {
@@ -453,6 +494,48 @@ class AppContainer(private val appContext: Context) {
             RuleStatus.PENDING,
             "$lastForegroundPackage · 已请求固定 ${target.shortLabelForDisplay(isNaturalLandscape)}，等待屏幕反馈"
         )
+    }
+
+    private fun applyGravitySensorRule() {
+        overlayController.forceSystemAutoRotate()
+        val canOverlay = overlayController.hasPermission()
+        val canWrite = systemSettingsController.hasPermission()
+        when {
+            !canOverlay && !canWrite -> recordRuleTrace(
+                RuleStatus.MISSING_PERMISSION,
+                "$lastForegroundPackage · 听重力传感器缺少悬浮窗与系统设置权限"
+            )
+            !canOverlay -> recordRuleTrace(
+                RuleStatus.MISSING_PERMISSION,
+                "$lastForegroundPackage · 听重力传感器缺少悬浮窗权限（仅尝试系统自动旋转）"
+            )
+            else -> recordRuleTrace(
+                RuleStatus.GRAVITY,
+                "$lastForegroundPackage · 听重力传感器（悬浮窗四向强控）"
+            )
+        }
+    }
+
+    private fun applySystemControlRule(
+        isNaturalLandscape: Boolean = controllerDisplay.isNaturalLandscape
+    ) {
+        val live = overlayController.applyForceSystemControl()
+        if (!overlayController.hasPermission()) {
+            recordRuleTrace(
+                RuleStatus.MISSING_PERMISSION,
+                "$lastForegroundPackage · 听系统控制中心设置缺少悬浮窗权限（仅沿用原生）"
+            )
+            return
+        }
+        val modeDetail = when (live.accelerometerRotation) {
+            1 -> "自动旋转开 · 悬浮窗四向强控"
+            0 -> {
+                val locked = ScreenOrientation.fromSurfaceRotation(live.userRotation ?: 0)
+                "已锁 ${locked.shortLabelForDisplay(isNaturalLandscape)} · 悬浮窗强控"
+            }
+            else -> "悬浮窗跟随控制中心"
+        }
+        recordRuleTrace(RuleStatus.SYSTEM, "$lastForegroundPackage · 听系统控制中心设置（$modeDetail）")
     }
 
     private fun checkFixedRule(target: ScreenOrientation): Boolean {
@@ -801,19 +884,38 @@ class AppContainer(private val appContext: Context) {
     }
 
     fun currentActiveBackendLabel(): String {
-        if (stateMachine.activeForegroundOverride.value is EffectiveForegroundOverride.ForceFixed ||
-            standaloneGuard.isWatching
-        ) {
-            return when {
-                !overlayController.hasPermission() -> if (systemSettingsController.hasPermission()) "系统方向锁" else "缺少方向控制权限"
-                systemSettingsController.hasPermission() -> "应用固定方向 · 悬浮窗与系统方向锁"
-                else -> "应用固定方向 · 悬浮窗"
+        val activeOv = stateMachine.activeForegroundOverride.value
+        val canOverlay = overlayController.hasPermission()
+        val canWrite = systemSettingsController.hasPermission()
+        return when {
+            activeOv is EffectiveForegroundOverride.ForceFixed || standaloneGuard.isWatching -> when {
+                !canOverlay -> if (canWrite) "系统方向锁" else "缺少方向控制权限"
+                canWrite -> "应用固定方向 · 悬浮窗与系统方向锁"
+                else -> "应用固定方向 · 悬浮窗强控"
+            }
+            activeOv == EffectiveForegroundOverride.ForceSystemAutoRotate || standaloneGravity.value -> when {
+                canOverlay && canWrite -> "应用规则(听重力传感器) · 悬浮窗四向与系统强控"
+                canOverlay -> "应用规则(听重力传感器) · 悬浮窗四向强控"
+                canWrite -> "应用规则(听重力传感器) · 仅系统自动旋转（缺悬浮窗）"
+                else -> "缺少方向控制权限"
+            }
+            activeOv == EffectiveForegroundOverride.ForceSystemControl || standaloneSystemControl.value -> when {
+                canOverlay -> "应用规则(听系统控制中心) · 悬浮窗强控"
+                else -> "应用规则(听系统控制中心) · 仅原生（缺悬浮窗）"
+            }
+            stateMachine.isExplicitFaceRuleActive -> when {
+                canOverlay && canWrite -> "应用规则(听 Rotateyes) · 悬浮窗与系统方向锁"
+                canOverlay -> "应用规则(听 Rotateyes) · 悬浮窗强控"
+                canWrite -> "应用规则(听 Rotateyes) · 系统方向锁（缺悬浮窗）"
+                else -> "缺少方向控制权限"
+            }
+            else -> {
+                val controller = activeController
+                    ?: standaloneController
+                    ?: getControllerForEngine(settings.value.outerRotationEngine)
+                controller.activeBackendLabel()
             }
         }
-        val controller = activeController
-            ?: standaloneController
-            ?: getControllerForEngine(settings.value.outerRotationEngine)
-        return controller.activeBackendLabel()
     }
 
     fun attachRotationController(initial: DisplayGeometry) {
@@ -872,6 +974,7 @@ class AppContainer(private val appContext: Context) {
         val saved = settings.value.perAppRules[lastForegroundPackage]?.ruleFor(controllerProfile)
         if ((saved?.isFixedDirection() == true ||
                 saved == AppRotationRule.SYSTEM_AUTO_ROTATE ||
+                saved == AppRotationRule.SYSTEM_NATIVE ||
                 ruleSession.overrideFor(lastForegroundPackage) != null) &&
             powerManager.isInteractive && !keyguardManager.isKeyguardLocked
         ) {
@@ -940,21 +1043,22 @@ class AppContainer(private val appContext: Context) {
             AppRotationRule.DEFAULT -> recordRuleTrace(RuleStatus.OUT_OF_SCOPE, "$pkg · 当前屏幕无配置")
             AppRotationRule.FOLLOW_ROTATEYES -> {
                 if (isServiceActive() && foreground.confirmed && hasPermissionsToStartService()) {
-                    recordRuleTrace(RuleStatus.ROTATEYES, "$pkg · 听 Rotateyes")
+                    if (overlayController.hasPermission()) {
+                        recordRuleTrace(RuleStatus.ROTATEYES, "$pkg · 听 Rotateyes（悬浮窗强控）")
+                    } else {
+                        recordRuleTrace(
+                            RuleStatus.MISSING_PERMISSION,
+                            "$pkg · 听 Rotateyes 缺少悬浮窗权限（受限应用可能拒绝旋转）"
+                        )
+                    }
                 } else if (isServiceActive() && !foreground.confirmed && hasPermissionsToStartService()) {
                     recordRuleTrace(RuleStatus.PENDING, "$pkg · 听 Rotateyes（等待前台窗口确认）")
                 } else {
                     recordRuleTrace(RuleStatus.INACTIVE, "$pkg · 按应用识别未就绪，请检查相机、方向控制权限和服务状态")
                 }
             }
-            AppRotationRule.SYSTEM_NATIVE -> recordRuleTrace(RuleStatus.SYSTEM, "$pkg · 听系统控制中心设置")
-            AppRotationRule.SYSTEM_AUTO_ROTATE -> if (isServiceActive()) {
-                if (controllerDisplay.isLargeScreen && !systemSettingsController.hasPermission()) {
-                    recordRuleTrace(RuleStatus.MISSING_PERMISSION, "$pkg · 大屏听陀螺仪缺少修改系统设置权限")
-                } else {
-                    recordRuleTrace(RuleStatus.GRAVITY, "$pkg · 听陀螺仪")
-                }
-            }
+            AppRotationRule.SYSTEM_NATIVE,
+            AppRotationRule.SYSTEM_AUTO_ROTATE -> Unit // Detailed live traces recorded by applySystemControlRule / applyGravitySensorRule.
             else -> Unit // Fixed directions have their own display-based diagnostic.
         }
     }
@@ -973,9 +1077,7 @@ class AppContainer(private val appContext: Context) {
         }
         val geometry = sample ?: currentDisplayGeometry()
         val rule = saved.ruleFor(geometry.foldProfile)
-        if (rule == AppRotationRule.DEFAULT || rule == AppRotationRule.FOLLOW_ROTATEYES ||
-            rule == AppRotationRule.SYSTEM_NATIVE
-        ) {
+        if (rule == AppRotationRule.DEFAULT || rule == AppRotationRule.FOLLOW_ROTATEYES) {
             // A covered screen with no lock can unfold onto a configured one without a new window.
             val watchPanel = saved.outer != saved.inner
             releaseStandaloneController(keepPanelWatch = watchPanel)
@@ -994,14 +1096,17 @@ class AppContainer(private val appContext: Context) {
 
         val fixed = override as? EffectiveForegroundOverride.ForceFixed
         if (fixed == null) standaloneGuard.clear()
-        // The overlay controller also implements system-only fallback and gravity.
-        // Reuse that owner on handoff to AUTO to avoid restoring the old direction first.
         val controller = overlayController.takeIf {
-            systemSettingsController.hasPermission() ||
-                ((fixed != null || !geometry.isLargeScreen) && it.hasPermission())
+            it.hasPermission() ||
+                (override != EffectiveForegroundOverride.ForceSystemControl && systemSettingsController.hasPermission())
         }
         if (controller == null) {
-            recordRuleTrace(RuleStatus.MISSING_PERMISSION, "$packageName → 独立规则跳过（缺少系统设置/悬浮窗权限）")
+            val missingMsg = if (override == EffectiveForegroundOverride.ForceSystemControl) {
+                "$packageName · 听系统控制中心设置缺少悬浮窗权限"
+            } else {
+                "$packageName · 独立规则跳过（缺少悬浮窗/系统设置权限）"
+            }
+            recordRuleTrace(RuleStatus.MISSING_PERMISSION, missingMsg)
             releaseStandaloneController()
             return
         }
@@ -1016,20 +1121,26 @@ class AppContainer(private val appContext: Context) {
         lastStandaloneOrientation = geometry.currentOrientation
         if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) {
             standaloneFixed.value = false
+            standaloneSystemControl.value = false
+            standaloneGravity.value = false
             standaloneGuard.clear()
             controller.yieldToSystem()
             return
         }
         standaloneFixed.value = fixed != null
+        standaloneSystemControl.value = override == EffectiveForegroundOverride.ForceSystemControl
+        standaloneGravity.value = override == EffectiveForegroundOverride.ForceSystemAutoRotate
 
         when (override) {
+            EffectiveForegroundOverride.ForceSystemControl -> {
+                applySystemControlRule(geometry.isNaturalLandscape)
+            }
             EffectiveForegroundOverride.ForceSystemAutoRotate -> {
-                controller.forceSystemAutoRotate()
-                recordRuleTrace(RuleStatus.GRAVITY, "$packageName · 跟随重力")
+                applyGravitySensorRule()
             }
             EffectiveForegroundOverride.LockCurrent -> {
                 val cur = currentDisplayOrientation()
-                controller.applyOrientation(cur)
+                controller.applyForceFixedOrientation(cur)
                 recordRuleTrace(
                     RuleStatus.KEEP_CURRENT,
                     "$packageName → 独立规则(纯锁定 ${cur.shortLabelForDisplay(geometry.isNaturalLandscape)})"
@@ -1063,12 +1174,19 @@ class AppContainer(private val appContext: Context) {
         if (!transfer) controller.release()
         standaloneController = null
         standaloneFixed.value = false
+        standaloneSystemControl.value = false
+        standaloneGravity.value = false
     }
 
     private fun syncActiveRotationController(engine: OuterRotationEngine) {
         val desired = getControllerForEngine(engine)
         if (activeController != desired) {
-            if (stateMachine.activeForegroundOverride.value !is EffectiveForegroundOverride.ForceFixed) {
+            val activeOv = stateMachine.activeForegroundOverride.value
+            val hasExplicitForcedRule = activeOv is EffectiveForegroundOverride.ForceFixed ||
+                activeOv == EffectiveForegroundOverride.ForceSystemControl ||
+                activeOv == EffectiveForegroundOverride.ForceSystemAutoRotate ||
+                stateMachine.isExplicitFaceRuleActive
+            if (!hasExplicitForcedRule) {
                 overlayController.withdrawOverlayIfAttached()
                 activeController?.release()
             }
