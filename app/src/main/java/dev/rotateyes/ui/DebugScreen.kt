@@ -133,7 +133,7 @@ fun DebugDiagnosticScreen(
         }
     }
 
-    val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, configuration to diagRefreshTick)
+    val frontCameras = rememberFrontCameras(container, permissions, configuration to diagRefreshTick)
     val displayGeo = remember(configuration, currentOrientation, lastReport?.timestampMs, diagRefreshTick) {
         container.currentDisplayGeometry()
     }
@@ -437,7 +437,11 @@ fun DebugDiagnosticScreen(
                     }
                     if (frontCameras.isEmpty()) {
                         Text(
-                            text = "未发现可用前置摄像头",
+                            text = when {
+                                !permissions.loaded -> "正在读取权限"
+                                !permissions.cameraGranted -> "请先允许相机权限"
+                                else -> "未发现可用前置摄像头"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -756,6 +760,7 @@ fun DebugDiagnosticScreen(
                                     else -> buildString {
                                         if (report.darkRescueFrames == 0) {
                                             append("深度兜底 · 补拍未取得可用帧")
+                                            if (report.usedPartialFaceExpansion) append("，已用原图补全")
                                         } else {
                                             append(if (report.darkRescueFrames > 1) "深度兜底 · 多帧融合（" else "深度兜底 · 补拍（")
                                             append(report.darkRescueFrames)

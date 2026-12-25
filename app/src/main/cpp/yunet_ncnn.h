@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -67,9 +68,10 @@ public:
 
     /**
      * Detects faces from packed BGR uint8 [width * height * 3].
+     * nullopt means inference failed. An empty vector is a valid negative observation.
      * Matches OpenCV FaceDetectorYN (BGR [0..255], bottom-right zero pad to multiple of 32).
      */
-    std::vector<YuNetFace> detectBgr(
+    std::optional<std::vector<YuNetFace>> detectBgr(
         const uint8_t* bgr,
         int width,
         int height,

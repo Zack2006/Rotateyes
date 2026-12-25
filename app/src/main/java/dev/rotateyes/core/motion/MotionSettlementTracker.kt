@@ -257,6 +257,9 @@ class MotionSettlementTracker(
         proposedOrientation = gravityReading.proposedOrientation
     )
 
+    /** An actual hub outage must not join two unrelated wrist movements. */
+    internal fun onGyroGap() = pitchNudgeDetector.resetImpulse()
+
     /** Zero-allocation primitive hot path driven by [dev.rotateyes.sensor.GravityMonitor]. */
     internal fun onRawSample(
         timestampMs: Long,
@@ -275,7 +278,9 @@ class MotionSettlementTracker(
         proposedOrientation: ScreenOrientation?,
         peakGyroXRadPerSec: Float = gyroXRadPerSec,
         peakGyroYRadPerSec: Float = gyroYRadPerSec,
-        peakGyroZRadPerSec: Float = gyroZRadPerSec
+        peakGyroZRadPerSec: Float = gyroZRadPerSec,
+        freshGyroWindow: Boolean = true,
+        stoppedAtWindowEnd: Boolean = false
     ): MotionEvent? {
         // Do not let invalid samples poison the filter or overwrite the anchor's gravity bucket.
         if (hasSmoothedPose && timestampMs <= prevTimestampMs) return null
@@ -340,7 +345,7 @@ class MotionSettlementTracker(
         // 1) Deliberate "把手机顶一下" pitch-axis nod detection (fires immediately across ALL tiers)
         // 2) Horizontal-plane yaw integration around Earth's vertical axis (flat-desk & overhead spins)
         var gyroSpeedDegPerSec = 0f
-        if (hasGyroscope && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
+        if (hasGyroscope && freshGyroWindow && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
             val wx = gyroXRadPerSec
             val wy = gyroYRadPerSec
             val wz = gyroZRadPerSec
@@ -365,7 +370,8 @@ class MotionSettlementTracker(
                     cfg = cfg.pitchNudge,
                     peakWxDegPerSec = peakWxDeg,
                     peakWyDegPerSec = peakWyDeg,
-                    peakWzDegPerSec = peakWzDeg
+                    peakWzDegPerSec = peakWzDeg,
+                    stoppedAtWindowEnd = stoppedAtWindowEnd
                 )
                 if (nudge != null) {
                     val isFaceUpFlat = currPose.ugz >= cfg.faceUpFlatZRatio
@@ -411,9 +417,10 @@ class MotionSettlementTracker(
                 integratedYawDeg += stepYawDeg
                 quietIntegratedYawDeg += stepYawDeg
             }
-        } else {
-            // A lost gyro stream cannot complete a gesture that began before the gap.
-            pitchNudgeDetector.reset()
+        } else if (!hasGyroscope || !cfg.pitchNudge.enabled || dtSec > MAX_GYRO_INTEGRATION_DT_SEC) {
+            // Preserve a partial impulse only for a fresh stream with no delivery in
+            // this gravity window. Never invent a calm sample, or reuse its angle.
+            pitchNudgeDetector.resetImpulse()
         }
 
         // Compare the original clamped Float cosines before converting.

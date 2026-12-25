@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 
@@ -27,10 +28,12 @@ constexpr size_t kAllocHeaderBytes = kAllocAlign;
 constexpr size_t kAllocOverreadBytes = NCNN_MALLOC_OVERREAD;
 static_assert(kAllocHeaderBytes >= sizeof(size_t) && (kAllocHeaderBytes % kAllocAlign) == 0);
 
-struct MatScrubGuard {
+// The input's own allocator always erases it on release. Only scrub early
+// on an exceptional unwind, in case third-party code leaked a tensor alias.
+struct InputUnwindGuard {
     ncnn::Mat& mat;
-    ~MatScrubGuard() {
-        if (!mat.empty() && mat.data) {
+    ~InputUnwindGuard() {
+        if (std::uncaught_exceptions() && !mat.empty() && mat.data) {
             secureZero(mat.data, mat.total() * mat.elemsize);
         }
     }
@@ -55,8 +58,7 @@ void ScrubbingAllocator::fastFree(void* ptr) {
     uint8_t* base = static_cast<uint8_t*>(ptr) - kAllocHeaderBytes;
     size_t size = 0;
     std::memcpy(&size, base, sizeof(size));
-    secureZero(ptr, size + kAllocOverreadBytes);
-    secureZero(base, kAllocHeaderBytes);
+    secureZero(base, kAllocHeaderBytes + size + kAllocOverreadBytes);
     std::free(base);
 }
 
@@ -172,7 +174,7 @@ float YuNetNcnnEngine::computeIoU(const YuNetFace& a, const YuNetFace& b) {
     return unionArea > 1e-6f ? (inter / unionArea) : 0.0f;
 }
 
-std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
+std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
     const uint8_t* bgr,
     int width,
     int height,
@@ -181,8 +183,9 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     int topK
 ) const {
     std::vector<YuNetFace> results;
-    if (!loaded_ || !bgr || width <= 0 || height <= 0 || width > 4096 || height > 4096 || topK <= 0) {
-        return results;
+    if (!loaded_ || !bgr || width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        topK <= 0 || !std::isfinite(scoreThreshold) || !std::isfinite(nmsThreshold)) {
+        return std::nullopt;
     }
 
     // Pad bottom & right with zeros to multiple of 32 (exact OpenCV FaceDetectorYN contract).
@@ -192,8 +195,8 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     const int padH = ((height - 1) / kDivisor + 1) * kDivisor;
 
     ncnn::Mat in(padW, padH, 3, sizeof(float), &allocator_);
-    if (in.empty()) return results;
-    MatScrubGuard inGuard{in};
+    if (in.empty()) return std::nullopt;
+    InputUnwindGuard inGuard{in};
 
     float* chB = static_cast<float*>(in.data);
     float* chG = chB + in.cstep;
@@ -226,30 +229,32 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
     }
 
     ncnn::Extractor ex = net_.create_extractor();
-    if (ex.input(inBlobIdx_, in) != 0) return results;
+    if (ex.input(inBlobIdx_, in) != 0) return std::nullopt;
 
     const float clampedThreshold = std::max(0.0f, scoreThreshold);
     const float threshSq = clampedThreshold * clampedThreshold;
     std::vector<YuNetFace> candidates;
 
     for (int sIdx = 0; sIdx < 3; ++sIdx) {
-        ncnn::Mat clsMat, objMat;
-        if (ex.extract(clsBlobIdx_[sIdx], clsMat) != 0) continue;
-        if (ex.extract(objBlobIdx_[sIdx], objMat) != 0) continue;
-
         const int stride = kStrides[sIdx];
         const int cols = padW / stride;
         const int rows = padH / stride;
         const int anchors = rows * cols;
 
-        if (clsMat.h < anchors || objMat.h < anchors || clsMat.w < 1 || objMat.w < 1) {
-            continue;
-        }
+        // A missing scale must not become a false negative or allow an
+        // incomplete set of candidates to decide the final orientation.
+        const auto extractHead = [&](int index, ncnn::Mat& output, int columns) {
+            return ex.extract(index, output) == 0 && !output.empty() &&
+                output.elemsize == sizeof(float) && output.elempack == 1 &&
+                output.h >= anchors && output.w >= columns;
+        };
+        ncnn::Mat clsMat, objMat;
+        if (!extractHead(clsBlobIdx_[sIdx], clsMat, 1) ||
+            !extractHead(objBlobIdx_[sIdx], objMat, 1)) return std::nullopt;
 
         // Lazily extract bbox & landmark heads only when at least one anchor clears threshSq.
         // On non-face orientations (3 of 4 in every probe), bbox/kps heads are never evaluated!
         bool headsLoaded = false;
-        bool headsValid = false;
         ncnn::Mat bboxMat, kpsMat;
 
         for (int r = 0; r < rows; ++r) {
@@ -268,13 +273,10 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
                 if (!std::isfinite(score) || score < clampedThreshold) continue;
 
                 if (!headsLoaded) {
+                    if (!extractHead(bboxBlobIdx_[sIdx], bboxMat, 4) ||
+                        !extractHead(kpsBlobIdx_[sIdx], kpsMat, 10)) return std::nullopt;
                     headsLoaded = true;
-                    headsValid = ex.extract(bboxBlobIdx_[sIdx], bboxMat) == 0 &&
-                        ex.extract(kpsBlobIdx_[sIdx], kpsMat) == 0 &&
-                        bboxMat.h >= anchors && kpsMat.h >= anchors &&
-                        bboxMat.w >= 4 && kpsMat.w >= 10;
                 }
-                if (!headsValid) break;
 
                 const float* bRow = bboxMat.row(idx);
                 const float cx = (static_cast<float>(c) + bRow[0]) * stride;
@@ -301,7 +303,6 @@ std::vector<YuNetFace> YuNetNcnnEngine::detectBgr(
                     return std::isfinite(value);
                 })) candidates.push_back(face);
             }
-            if (headsLoaded && !headsValid) break;
         }
     }
 

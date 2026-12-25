@@ -25,6 +25,7 @@ import androidx.core.app.ServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.display.FaceServiceMode
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.ForegroundWindow
@@ -901,7 +902,9 @@ class SmartRotateService : Service() {
                 return false
             }
             container.refreshSystemPowerSaveMode(reason = "start_from_foreground", allowBackgroundRecovery = false)
-            if (!container.hasPermissionsToStartService()) {
+            val requestedMode = if (restoreOnly) FaceServiceMode.forSettings(container.effectiveSettings.value)
+                else FaceServiceMode.GLOBAL
+            if (!container.hasPermissionsToStartService(requestedMode)) {
                 if (showToastOnFailure) {
                     Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
                 }

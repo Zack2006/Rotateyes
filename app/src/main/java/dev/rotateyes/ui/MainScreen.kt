@@ -306,11 +306,14 @@ fun RotateyesAppScaffold(
 @Composable
 internal fun rememberFrontCameras(
     container: AppContainer,
-    cameraGranted: Boolean,
+    permissions: PermissionSnapshot,
     refreshKey: Any?
 ): List<FrontCameraInfo> {
-    var cameras by remember(container, cameraGranted) { mutableStateOf(emptyList<FrontCameraInfo>()) }
-    LaunchedEffect(container, cameraGranted, refreshKey) {
+    // Avoid enumerating twice while the initial permission snapshot is loading.
+    // Cameras visible without a grant must remain selectable before first use.
+    if (!permissions.loaded) return emptyList()
+    var cameras by remember(container, permissions.cameraGranted) { mutableStateOf(emptyList<FrontCameraInfo>()) }
+    LaunchedEffect(container, permissions.cameraGranted, refreshKey) {
         cameras = withContext(Dispatchers.IO) { container.cameraAvailabilityTracker.listFrontCameras() }
     }
     return cameras
@@ -940,10 +943,10 @@ private fun MainControlScreen(
                     )
                 }
 
-                val frontCameras = rememberFrontCameras(container, permissions.cameraGranted, displayProfile)
+                val frontCameras = rememberFrontCameras(container, permissions, displayProfile)
                 val hasCameraPreference = settings.preferredInnerCameraId.isNotBlank() ||
                     settings.preferredOuterCameraId.isNotBlank()
-                if (isFoldable || frontCameras.size >= 2 || hasCameraPreference) {
+                if (permissions.loaded && (isFoldable || frontCameras.size >= 2 || hasCameraPreference)) {
                     HorizontalDivider()
                     FoldableCameraSection(
                         frontCameras = frontCameras,

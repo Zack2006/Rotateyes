@@ -87,7 +87,8 @@ class PitchNudgeDetector {
         lastTriggerMs = Long.MIN_VALUE / 4
     }
 
-    private fun resetImpulse() {
+    internal fun resetImpulse() {
+        if (phase == Phase.IDLE) return
         phase = Phase.IDLE
         forwardAngleDeg = 0f
         offOtherDeg = 0f
@@ -119,7 +120,8 @@ class PitchNudgeDetector {
         cfg: PitchNudgeConfig,
         peakWxDegPerSec: Float = wxDegPerSec,
         peakWyDegPerSec: Float = wyDegPerSec,
-        peakWzDegPerSec: Float = wzDegPerSec
+        peakWzDegPerSec: Float = wzDegPerSec,
+        stoppedAtWindowEnd: Boolean = false
     ): PitchNudgeDetection? {
         if (!cfg.enabled || !wxDegPerSec.isFinite() || !wyDegPerSec.isFinite() ||
             !wzDegPerSec.isFinite() || !peakWxDegPerSec.isFinite() ||
@@ -138,7 +140,7 @@ class PitchNudgeDetector {
         val absPeakWy = abs(peakWyDegPerSec)
         val absPeakWz = abs(peakWzDegPerSec)
         // Most samples are idle or mid-impulse. Only compute the full speed on a settle check.
-        fun isCalm() = sqrt(wxDegPerSec * wxDegPerSec + wyDegPerSec * wyDegPerSec +
+        fun isCalm() = stoppedAtWindowEnd || sqrt(wxDegPerSec * wxDegPerSec + wyDegPerSec * wyDegPerSec +
             wzDegPerSec * wzDegPerSec) <= SETTLE_CALM_SPEED_DEG_PER_SEC
 
         when (phase) {
@@ -222,7 +224,7 @@ class PitchNudgeDetector {
                 }
 
                 // Also allow crisp trigger when forward speed drops below end threshold after peaking
-                if (primarySigned <= END_IMPULSE_SPEED_DEG_PER_SEC &&
+                if ((primarySigned <= END_IMPULSE_SPEED_DEG_PER_SEC || stoppedAtWindowEnd) &&
                     forwardAngleDeg >= cfg.minAngleDeg &&
                     peakForwardSpeedDegPerSec >= cfg.minPeakSpeedDegPerSec
                 ) {
@@ -295,7 +297,7 @@ class PitchNudgeDetector {
         private const val MIN_START_SPEED_DEG_PER_SEC = 22f
         private const val START_Z_DOMINANCE_RATIO = 1.4f
         private const val START_OTHER_DOMINANCE_RATIO = 1.35f
-        private const val GYRO_NOISE_FLOOR_DEG_PER_SEC = 3.0f
+        internal const val GYRO_NOISE_FLOOR_DEG_PER_SEC = 3.0f
         private const val END_IMPULSE_SPEED_DEG_PER_SEC = 22f
         private const val SETTLE_CALM_SPEED_DEG_PER_SEC = 38f
         private const val ABORT_SETTLE_Z_SPEED_DEG_PER_SEC = 75f

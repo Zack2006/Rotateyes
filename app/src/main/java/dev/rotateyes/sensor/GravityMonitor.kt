@@ -14,6 +14,7 @@ import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.motion.DeskEvidence
 import dev.rotateyes.core.motion.MotionEvent
 import dev.rotateyes.core.motion.MotionSettlementTracker
+import dev.rotateyes.core.motion.PitchNudgeDetector
 import dev.rotateyes.core.motion.SettlementConfig
 import java.util.function.BooleanSupplier
 
@@ -299,13 +300,14 @@ class GravityMonitor(
             }
             Sensor.TYPE_GYROSCOPE -> {
                 if (!gyroClock.advance(event.timestamp, wallNowMs)) return
-                gyroWindow.onGyroSample(
+                val continuous = gyroWindow.onGyroSample(
                     timestampNs = event.timestamp,
                     wallMs = wallNowMs,
                     wx = event.values[0],
                     wy = event.values[1],
                     wz = event.values[2]
                 )
+                if (!continuous) tracker.onGyroGap()
                 lastGyroWallMs = wallNowMs
                 hasGyro = true
                 return
@@ -367,11 +369,9 @@ class GravityMonitor(
         // 12.5 Hz (80ms) averaging from hiding crisp PitchNudge peaks. Empty windows feed 0
         // (eliminating the old single-tick reuse that double-counted angular displacement).
         val gravityDtSec = if (prevFeedMs != 0L) (sampleMs - prevFeedMs).coerceAtLeast(1L) / 1000f else 0f
-        if (hasGyro && gravityDtSec > 0f) {
-            gyroWindow.consume(gravityDtSec)
-        } else {
-            gyroWindow.consume(0f)
-        }
+        // A phase beat gives zero integrated displacement but no evidence that
+        // the wrist has actually stopped. Only a real sample can settle a gesture.
+        val freshGyroWindow = hasGyro && gyroWindow.consume(gravityDtSec)
 
         val motionEvent = tracker.onRawSample(
             timestampMs = sampleMs,
@@ -387,6 +387,8 @@ class GravityMonitor(
             gyroYRadPerSec = gyroWindow.outAvgY,
             gyroZRadPerSec = gyroWindow.outAvgZ,
             hasGyroscope = hasGyro,
+            freshGyroWindow = freshGyroWindow,
+            stoppedAtWindowEnd = gyroWindow.stoppedAtWindowEnd,
             proposedOrientation = gravityScratch.proposedOrientation,
             peakGyroXRadPerSec = gyroWindow.outPeakX,
             peakGyroYRadPerSec = gyroWindow.outPeakY,
@@ -461,6 +463,10 @@ internal class GyroWindowIntegrator {
     var outPeakZ: Float = 0f
         private set
 
+    var stoppedAtWindowEnd = false
+        private set
+    private var catchingUp = false
+
     private var lastSampleNs: Long = 0L
     private var lastWallMs: Long = 0L
     private var hasPrevious: Boolean = false
@@ -473,6 +479,8 @@ internal class GyroWindowIntegrator {
         outPeakX = 0f
         outPeakY = 0f
         outPeakZ = 0f
+        stoppedAtWindowEnd = false
+        catchingUp = false
         lastSampleNs = 0L
         lastWallMs = 0L
         hasPrevious = false
@@ -489,13 +497,14 @@ internal class GyroWindowIntegrator {
         sampleCount = 0
     }
 
+    /** False only for a real discontinuity in the sensor timeline. */
     fun onGyroSample(
         timestampNs: Long,
         wallMs: Long,
         wx: Float,
         wy: Float,
         wz: Float
-    ) {
+    ): Boolean {
         val dtSec = when {
             lastSampleNs > 0L && timestampNs > 0L -> (timestampNs - lastSampleNs) * 1e-9f
             hasPrevious -> (wallMs - lastWallMs).coerceAtLeast(1L) / 1000f
@@ -504,7 +513,18 @@ internal class GyroWindowIntegrator {
         lastSampleNs = if (timestampNs > 0L) timestampNs else 0L
         lastWallMs = wallMs
         hasPrevious = true
-        if (dtSec > 0f && dtSec <= MAX_GYRO_SAMPLE_DT_SEC) {
+        if (dtSec > MAX_GYRO_SAMPLE_DT_SEC) {
+            catchingUp = false
+            stoppedAtWindowEnd = false
+            resetWindow()
+            return false
+        }
+        if (dtSec > 0f) {
+            // If an empty window is followed by a delayed impulse and a real
+            // stationary reading, do not make the user wait a further gravity
+            // tick. Keep the complete displacement and peak of the catch-up.
+            stoppedAtWindowEnd = catchingUp && sampleCount > 0 &&
+                wx * wx + wy * wy + wz * wz < NOISE_FLOOR_RAD * NOISE_FLOOR_RAD
             sumAngleX += wx * dtSec
             sumAngleY += wy * dtSec
             sumAngleZ += wz * dtSec
@@ -514,6 +534,7 @@ internal class GyroWindowIntegrator {
             if (kotlin.math.abs(wz) > kotlin.math.abs(peakZ)) peakZ = wz
             sampleCount++
         }
+        return true
     }
 
     fun consume(gravityDtSec: Float): Boolean {
@@ -524,6 +545,7 @@ internal class GyroWindowIntegrator {
             outPeakX = peakX
             outPeakY = peakY
             outPeakZ = peakZ
+            catchingUp = false
             resetWindow()
             return true
         }
@@ -533,12 +555,16 @@ internal class GyroWindowIntegrator {
         outPeakX = 0f
         outPeakY = 0f
         outPeakZ = 0f
+        stoppedAtWindowEnd = false
+        catchingUp = hasPrevious && gravityDtSec > 0f
         resetWindow()
         return false
     }
 
     companion object {
         internal const val MAX_GYRO_SAMPLE_DT_SEC = 0.15f
+        private const val NOISE_FLOOR_RAD = PitchNudgeDetector.GYRO_NOISE_FLOOR_DEG_PER_SEC *
+            (kotlin.math.PI / 180.0)
     }
 }
 

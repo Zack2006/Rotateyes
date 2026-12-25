@@ -448,11 +448,20 @@ class OrientationProbePipeline private constructor(
         val attempt = RescueAttempt(elapsedRealtimeMs)
         val raw = source.frame
 
-        suspend fun fuse(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? =
-            withContext(inferDispatcher) {
-                attempt.checkBudget()
-                detector.fuseAndRestoreDarkBurst(frames)
+        suspend fun fuse(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? {
+            // withContext can discard a successful JNI return if the caller was
+            // cancelled during native work. Retain ownership across that handoff.
+            var pending: FusedDarkFrameResult? = null
+            try {
+                withContext(inferDispatcher) {
+                    attempt.checkBudget()
+                    pending = detector.fuseAndRestoreDarkBurst(frames)
+                }
+                return pending.also { pending = null }
+            } finally {
+                pending?.frame?.clear()
             }
+        }
 
         suspend fun evaluateRestored(
             fused: FusedDarkFrameResult,
@@ -518,8 +527,12 @@ class OrientationProbePipeline private constructor(
                         }
                     }
 
+                    val reserve = attempt.inferenceReserveMs()
                     suspend fun runDeferredPartialIfPossible(): ProbeExecutionResult? {
                         if (!deferredPartial || attempt.remainingMs <= 0L || !current()) return null
+                        // A failed open still leaves the original single frame usable.
+                        // Do not start more model work in an exhausted capture window.
+                        if (attempt.burstAttempted && attempt.remainingMs < reserve) return null
                         deferredPartial = false
                         val partialEval = evaluateRestored(
                             singleFused, burst = false, mode = RescueEvalMode.PARTIAL_ONLY
@@ -530,7 +543,6 @@ class OrientationProbePipeline private constructor(
                     }
 
                     if (burstCapture == null) return@withTimeoutOrNull null
-                    val reserve = attempt.inferenceReserveMs()
                     if (!current()) return@withTimeoutOrNull null
                     if (attempt.remainingMs - reserve < MIN_BURST_BUDGET_MS) {
                         return@withTimeoutOrNull runDeferredPartialIfPossible()
@@ -549,7 +561,7 @@ class OrientationProbePipeline private constructor(
                     if (remaining - reserve < MIN_BURST_BUDGET_MS) {
                         return@withTimeoutOrNull runDeferredPartialIfPossible()
                     }
-                    clearSingleFused()
+                    if (!deferredPartial) clearSingleFused()
                     val priorReleaseWaitMs = attempt.captureMs
                     val started = elapsedRealtimeMs()
                     val onClosed = beginCapture(raw.cameraId)
@@ -566,24 +578,33 @@ class OrientationProbePipeline private constructor(
                             priorReleaseWaitMs,
                             onClosed
                         ).also { received = true }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
                     } finally {
                         if (!received) {
                             attempt.captureMs += elapsedRealtimeMs() - started
                             onClosed()
                         }
                     }
+                    if (burst == null) return@withTimeoutOrNull runDeferredPartialIfPossible()
                     try {
                         attempt.captureMs += burst.captureDurationMs
                         attempt.exposureMs = burst.maxExposureTimeNs?.let { it / 1_000_000f }
                         attempt.iso = burst.maxIso
-                        if (burst.abortedPitchBlack || burst.frames.isEmpty() || !current() ||
-                            burst.frames.any {
+                        if (burst.abortedPitchBlack || burst.frames.isEmpty()) {
+                            return@withTimeoutOrNull runDeferredPartialIfPossible()
+                        }
+                        if (!current() || burst.frames.any {
                                 it.cameraId != raw.cameraId ||
                                     it.sensorOrientationDeg != raw.sensorOrientationDeg
                             }
                         ) return@withTimeoutOrNull null
-                        val burstFused = fuse(burst.frames) ?: return@withTimeoutOrNull null
+                        val burstFused = fuse(burst.frames)
+                            ?: return@withTimeoutOrNull runDeferredPartialIfPossible()
                         try {
+                            clearSingleFused()
                             attempt.aligned = burstFused.alignedFrames
                             val burstEval = evaluateRestored(
                                 burstFused, burst = true, mode = RescueEvalMode.FULL_AND_PARTIAL

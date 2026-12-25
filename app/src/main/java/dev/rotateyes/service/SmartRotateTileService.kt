@@ -10,6 +10,7 @@ import androidx.core.service.quicksettings.PendingIntentActivityWrapper
 import androidx.core.service.quicksettings.TileServiceCompat
 import dev.rotateyes.R
 import dev.rotateyes.app.RotateyesApplication
+import dev.rotateyes.core.display.FaceServiceMode
 import dev.rotateyes.core.recovery.AutoRecoveryPolicy
 import dev.rotateyes.core.recovery.TileDisplayMode
 import kotlinx.coroutines.Job
@@ -94,7 +95,7 @@ class SmartRotateTileService : TileService() {
             val pausedByPowerSave = saving && container.settings.value.powerSaveModePolicy ==
                 dev.rotateyes.core.model.PowerSaveModePolicy.PAUSE_GLOBAL
             if (container.hasLoadedSettings &&
-                container.hasPermissionsToStartService() &&
+                container.hasPermissionsToStartService(FaceServiceMode.GLOBAL) &&
                 (container.isServiceActive() || pausedByPowerSave) &&
                 SmartRotateService.startFromForeground(this, showToastOnFailure = pausedByPowerSave)
             ) {

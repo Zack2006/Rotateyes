@@ -14,6 +14,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.DarkEnhancementMode
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.SensitivityProfile
@@ -49,6 +50,37 @@ class SettingsRepositoryTest {
                 data.value = it
                 writes++
             }
+    }
+
+    @Test
+    fun legacyEnhancementPreferencesResolveToTheSingleDisplayedMode() = runTest {
+        val light = booleanPreferencesKey("low_light_boost")
+        val deep = booleanPreferencesKey("dark_rescue_enabled_v814")
+        for (boost in listOf(null, false, true)) for (rescue in listOf(null, false, true)) {
+            val initial = androidx.datastore.preferences.core.mutablePreferencesOf()
+            if (boost != null) initial[light] = boost
+            if (rescue != null) initial[deep] = rescue
+            val store = Store(initial)
+            val repository = SettingsRepository(store)
+            val expected = when {
+                rescue == true -> DarkEnhancementMode.DEEP_RESCUE
+                boost == false -> DarkEnhancementMode.OFF
+                rescue == false -> DarkEnhancementMode.LIGHT_BOOST_ONLY
+                else -> DarkEnhancementMode.DEEP_RESCUE
+            }
+            val settings = repository.settingsFlow.first()
+            assertEquals("boost=$boost rescue=$rescue", expected, settings.darkEnhancementMode)
+            assertEquals(expected.lowLightBoostEnabled, settings.lowLightBoostEnabled)
+            assertEquals(expected.darkRescueEnabled, settings.darkRescueEnabled)
+            assertEquals(0, store.writes)
+            for (mode in DarkEnhancementMode.entries) {
+                repository.setDarkEnhancementMode(mode)
+                val read = repository.settingsFlow.first()
+                assertEquals(mode, read.darkEnhancementMode)
+                assertEquals(mode.lowLightBoostEnabled, read.lowLightBoostEnabled)
+                assertEquals(mode.darkRescueEnabled, read.darkRescueEnabled)
+            }
+        }
     }
 
     @Test

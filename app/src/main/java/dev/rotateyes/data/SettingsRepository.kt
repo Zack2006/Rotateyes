@@ -90,6 +90,11 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
             true
         }
         .map { prefs ->
+            // Before v0.8.14 a user could only disable the light pass. Do not
+            // implicitly reopen the camera on upgrade. An explicit rescue opt-in
+            // wins in the legacy rescue-only combination and includes light first.
+            val boost = prefs.read(Keys.LOW_LIGHT_BOOST) ?: defaults.lowLightBoostEnabled
+            val rescue = prefs.read(Keys.DARK_RESCUE_ENABLED) ?: (boost && defaults.darkRescueEnabled)
             val settings = AppSettings(
                 outerRotationEngine = prefs.readEnum(Keys.OUTER_ROTATION_ENGINE_V5, defaults.outerRotationEngine),
                 outerLauncherPolicy = prefs.readEnum(Keys.OUTER_LAUNCHER_POLICY_V5, defaults.outerLauncherPolicy),
@@ -103,8 +108,8 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                     ?: defaults.gravityAlignedPassThroughEnabled,
                 allowReversePortrait = prefs.read(Keys.ALLOW_REVERSE_PORTRAIT) ?: defaults.allowReversePortrait,
                 recheckOnUnlock = prefs.read(Keys.RECHECK_ON_UNLOCK) ?: defaults.recheckOnUnlock,
-                lowLightBoostEnabled = prefs.read(Keys.LOW_LIGHT_BOOST) ?: defaults.lowLightBoostEnabled,
-                darkRescueEnabled = prefs.read(Keys.DARK_RESCUE_ENABLED) ?: defaults.darkRescueEnabled,
+                lowLightBoostEnabled = boost || rescue,
+                darkRescueEnabled = rescue,
                 postSettleRecheckEnabled = prefs.read(Keys.POST_SETTLE_RECHECK) ?: defaults.postSettleRecheckEnabled,
                 pitchNudgeEnabled = prefs.read(Keys.PITCH_NUDGE_ENABLED) ?: defaults.pitchNudgeEnabled,
                 statusNotificationEnabled = prefs.read(Keys.STATUS_NOTIFICATION_ENABLED) ?: defaults.statusNotificationEnabled,
@@ -220,14 +225,6 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setRecheckOnUnlock(enabled: Boolean) {
         store.edit { it[Keys.RECHECK_ON_UNLOCK] = enabled }
-    }
-
-    suspend fun setLowLightBoostEnabled(enabled: Boolean) {
-        store.edit { it[Keys.LOW_LIGHT_BOOST] = enabled }
-    }
-
-    suspend fun setDarkRescueEnabled(enabled: Boolean) {
-        store.edit { it[Keys.DARK_RESCUE_ENABLED] = enabled }
     }
 
     suspend fun setDarkEnhancementMode(mode: DarkEnhancementMode) {

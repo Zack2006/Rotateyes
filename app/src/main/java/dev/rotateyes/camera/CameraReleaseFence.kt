@@ -14,9 +14,20 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class CameraReleaseFence(private val nowMs: () -> Long) {
     // Do not retain the device, its callback or any frame after teardown.
     class Signal {
+        private var opened = false
         var closed = false
             private set
         var waiter: CompletableDeferred<Unit>? = null
+
+        fun onOpened() {
+            opened = true
+        }
+
+        // A rejected open may never receive onClosed. A disconnected *open*
+        // device, however, still owns its resources until close has finished.
+        fun onFailure() {
+            if (!opened) onClosed()
+        }
 
         fun onClosed() {
             closed = true

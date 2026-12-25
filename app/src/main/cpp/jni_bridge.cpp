@@ -200,7 +200,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         return nullptr;
     }
 
-    std::vector<rotateyes::YuNetFace> faces = engine->detectBgr(
+    auto faces = engine->detectBgr(
         pre.bgr.data(),
         pre.dstWidth,
         pre.dstHeight,
@@ -208,9 +208,10 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         static_cast<float>(nmsThreshold)
     );
 
+    if (!faces) return nullptr;
     std::vector<float> flat;
-    flat.reserve(faces.size() * 15);
-    for (const auto& f : faces) {
+    flat.reserve(faces->size() * 15);
+    for (const auto& f : *faces) {
         flat.push_back(f.x);
         flat.push_back(f.y);
         flat.push_back(f.w);
@@ -232,6 +233,21 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     if (returnBgr == JNI_TRUE && !pre.bgr.empty()) {
         bgrArr = env->NewByteArray(static_cast<jsize>(pre.bgr.size()));
         if (!bgrArr) return nullptr;
+    }
+
+    // Allocate every Java object before populating image buffers. A failed
+    // constructor must never leave an unreachable, unowned copy of the frame.
+    jobject output = env->NewObject(
+        gOutputClass,
+        gOutputCtor,
+        flatArr,
+        static_cast<jint>(pre.dstWidth),
+        static_cast<jint>(pre.dstHeight),
+        static_cast<jfloat>(pre.meanLuma),
+        bgrArr
+    );
+    if (!output || env->ExceptionCheck()) return nullptr;
+    if (bgrArr) {
         env->SetByteArrayRegion(
             bgrArr,
             0,
@@ -241,15 +257,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         if (env->ExceptionCheck()) return nullptr;
     }
 
-    return env->NewObject(
-        gOutputClass,
-        gOutputCtor,
-        flatArr,
-        static_cast<jint>(pre.dstWidth),
-        static_cast<jint>(pre.dstHeight),
-        static_cast<jfloat>(pre.meanLuma),
-        bgrArr
-    );
+    return output;
 } catch (...) {
     return nullptr;
 }
@@ -323,17 +331,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
     if (!outU) return nullptr;
     jbyteArray outV = env->NewByteArray(static_cast<jsize>(fused.vPlane.size()));
     if (!outV) return nullptr;
-    env->SetByteArrayRegion(outY, 0, static_cast<jsize>(fused.yPlane.size()),
-                            reinterpret_cast<const jbyte*>(fused.yPlane.data()));
-    if (env->ExceptionCheck()) return nullptr;
-    env->SetByteArrayRegion(outU, 0, static_cast<jsize>(fused.uPlane.size()),
-                            reinterpret_cast<const jbyte*>(fused.uPlane.data()));
-    if (env->ExceptionCheck()) return nullptr;
-    env->SetByteArrayRegion(outV, 0, static_cast<jsize>(fused.vPlane.size()),
-                            reinterpret_cast<const jbyte*>(fused.vPlane.data()));
-    if (env->ExceptionCheck()) return nullptr;
-
-    return env->NewObject(
+    jobject output = env->NewObject(
         gFusedOutputClass,
         gFusedOutputCtor,
         outY,
@@ -345,6 +343,18 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
         static_cast<jint>(fused.alignedFrames),
         static_cast<jint>(fused.droppedFrames)
     );
+    if (!output || env->ExceptionCheck()) return nullptr;
+    env->SetByteArrayRegion(outY, 0, static_cast<jsize>(fused.yPlane.size()),
+                            reinterpret_cast<const jbyte*>(fused.yPlane.data()));
+    if (env->ExceptionCheck()) return nullptr;
+    env->SetByteArrayRegion(outU, 0, static_cast<jsize>(fused.uPlane.size()),
+                            reinterpret_cast<const jbyte*>(fused.uPlane.data()));
+    if (env->ExceptionCheck()) return nullptr;
+    env->SetByteArrayRegion(outV, 0, static_cast<jsize>(fused.vPlane.size()),
+                            reinterpret_cast<const jbyte*>(fused.vPlane.data()));
+    if (env->ExceptionCheck()) return nullptr;
+
+    return output;
 } catch (...) {
     return nullptr;
 }

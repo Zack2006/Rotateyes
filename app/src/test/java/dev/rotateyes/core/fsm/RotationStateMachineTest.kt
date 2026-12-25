@@ -5739,7 +5739,10 @@ class RotationStateMachineTest {
             arrayOf("4B boundary roll=15 margin=0.30", true, 15f, 0.30f, false),
             arrayOf("4B tilted >15 deg", true, 18f, 0.55f, true),
             arrayOf("4B low margin <0.30", true, 6f, 0.25f, true),
-            arrayOf("4A single frame upright", false, 4f, 0.70f, true)
+            arrayOf("4A single frame upright", false, 4f, 0.70f, true),
+            arrayOf("4B early stop on one frame", true, 4f, 0.70f, true, 1),
+            arrayOf("4B unavailable, deferred 4A hit", true, 4f, 0.70f, true, 0),
+            arrayOf("4B aligned two frames", true, 4f, 0.70f, false, 2)
         )
         for (c in cases) {
             val label = c[0] as String
@@ -5758,7 +5761,7 @@ class RotationStateMachineTest {
                         meanLuma = 9f,
                         usedLowLightBoost = true,
                         usedDarkRescue = true,
-                        darkRescueFrames = if (burst) 4 else 1,
+                        darkRescueFrames = c.getOrNull(5) as? Int ?: if (burst) 4 else 1,
                         darkBurstAttempted = burst,
                         outcome = (base.outcome as ProbeOutcome.FaceMatched).copy(
                             residualRollDeg = roll,
@@ -6333,6 +6336,122 @@ class RotationStateMachineTest {
         assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), reasons)
         fsm.stop()
     }
+
+    @Test
+    fun cancelledDarkEnhancementCannotYieldOrApplyBackoffToNewMotion() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(this, { request ->
+            reasons += request.reason
+            if (reasons.size == 1) {
+                try {
+                    kotlinx.coroutines.withTimeoutOrNull(850L) {
+                        request.onRescueJob?.invoke(coroutineContext[kotlinx.coroutines.Job])
+                        delay(500)
+                    }
+                } catch (_: RescueInvalidated) {
+                    // A cancelled rescue falls back to the original miss without claiming a hit.
+                } finally {
+                    request.onRescueJob?.invoke(null)
+                }
+                matched().copy(
+                    meanLuma = 8f,
+                    usedDarkRescue = false,
+                    darkBurstAttempted = true,
+                    outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                )
+            } else matched()
+        }, applier(), FakePreconditions(), { testScheduler.currentTime })
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        advanceTimeBy(90L)
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.LANDSCAPE, 75f, 90f))
+        runCurrent()
+        assertFalse(fsm.isYieldedToSystem.value)
+        assertNull(fsm.lastReport.value)
+        assertNull(fsm.currentSceneDiagnosticTag())
+        assertEquals(ServiceState.DEBOUNCING, fsm.state.value)
+        fsm.onMotionEvent(MotionEvent.Settled(
+            ScreenOrientation.LANDSCAPE, 36f, 40f, 0f, false, false, false, false
+        ))
+        runCurrent()
+        assertEquals(listOf(TriggerReason.SERVICE_STARTED, TriggerReason.POSTURE_SETTLED), reasons)
+        fsm.stop()
+    }
+
+    @Test
+    fun interruptedFoldCalibrationSurvivesSensorRestartWhileTheNewAnchorStaysStill() = runTest {
+        val calls = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(this, { calls += it.reason; matched() },
+            applier(), FakePreconditions(), { testScheduler.currentTime })
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED, ScreenOrientation.LANDSCAPE)
+        advanceTimeBy(80L)
+        fsm.onMotionEvent(MotionEvent.Moving(null, 50f, 30f))
+        advanceTimeBy(80L)
+        fsm.onMotionStreamRestarted()
+        advanceTimeBy(40L)
+        fsm.onMotionStreamRestarted()
+        advanceTimeBy(4_000L)
+        assertEquals(listOf(TriggerReason.FOLD_STATE_CHANGED), calls)
+        assertEquals(ServiceState.IDLE_MONITORING, fsm.state.value)
+        fsm.stop()
+    }
+
+    @Test
+    fun screenUnlockRestoresOnlyTheMissingGlobalOverlayWithoutReopeningCamera() = runTest {
+        val left = ScreenOrientation.LANDSCAPE
+        var probes = 0
+        var writes = 0
+        var attached = false
+        val fsm = RotationStateMachine(this, { probes++; matched(left) }, object : RotationApplier {
+            override fun needsReassert(desiredOrientation: ScreenOrientation) = !attached
+            override fun applyOrientation(orientation: ScreenOrientation) { attached = true; writes++ }
+            override fun withdrawForcedOverlay() { attached = false }
+        }, FakePreconditions(), { testScheduler.currentTime })
+        fsm.updateSettings(AppSettings(
+            recheckOnUnlock = false, gravityAlignedPassThroughEnabled = false,
+            outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY
+        ))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        assertTrue(attached)
+        fsm.onScreenOff()
+        assertFalse(attached)
+        fsm.onScreenUnlocked()
+        assertTrue(attached)
+        fsm.onScreenUnlocked()
+        advanceTimeBy(1_000L)
+        assertEquals(2, writes)
+        assertEquals(1, probes)
+        fsm.stop()
+    }
+
+    @Test
+    fun leavingDiagnosticsWithPendingMotionDoesNotMistakeSlowSelfReleaseForAnotherApp() = runTest {
+        val pre = FakePreconditions()
+        val reasons = mutableListOf<TriggerReason>()
+        val fsm = RotationStateMachine(this, { req ->
+            reasons += req.reason
+            delay(250L)
+            matched()
+        }, applier(), pre, { testScheduler.currentTime })
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false,
+            cameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM))
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_DEBUG)
+        advanceTimeBy(50L)
+        fsm.onMotionEvent(MotionEvent.Settled(
+            ScreenOrientation.LANDSCAPE, 90f, 90f, 0f, true, false, false, false
+        ))
+        pre.cameraAvailable = false
+        fsm.cancelDebugCapture(resumePendingMotion = true)
+        assertFalse(fsm.isYieldedToSystem.value)
+        advanceTimeBy(120L)
+        pre.cameraAvailable = true
+        assertTrue(fsm.onCameraAvailableHint())
+        advanceTimeBy(1_000L)
+        assertEquals(listOf(TriggerReason.MANUAL_DEBUG, TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+        fsm.stop()
+    }
 }
-
-

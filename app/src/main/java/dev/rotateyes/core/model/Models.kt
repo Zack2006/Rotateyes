@@ -318,10 +318,7 @@ enum class SensitivityProfile(
     }
 }
 
-/**
- * 面向用户的统一暗光增强层级（底层仍原子映射至 `lowLightBoostEnabled` 与 `darkRescueEnabled`，
- * 100% 兼容历史配置升级，同时彻底消除“关闭轻量提亮反触发重度多帧补拍”的倒挂体验）。
- */
+/** SettingsRepository maps legacy preferences onto these three coherent modes. */
 enum class DarkEnhancementMode(
     val labelZh: String,
     val descZh: String,

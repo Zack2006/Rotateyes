@@ -299,16 +299,25 @@ RegistrationResult estimateTranslationShift(
         int cth = 0;
         buildBoxThumbnail4x(cand, width, height, candThumb, ctw, cth);
 
-        uint64_t bestErr = UINT64_MAX;
+        // Every offset uses the same exposure correction. Normalize each
+        // sample once instead of recomputing it for all 25 candidate shifts.
+        if (gainFixed != 256) {
+            for (auto& value : candThumb) {
+                value = static_cast<uint16_t>(std::min(4080, (value * gainFixed + 128) >> 8));
+            }
+        }
+        // All three absolute-error sums fit even at the 4096x4096 input
+        // limit. A 4x4 tile sums at most 16*255 and covers 16 pixels.
+        static_assert(4096ull * 4096 * 255 <= UINT32_MAX);
+        uint32_t bestErr = UINT32_MAX;
         for (int tdy = -2; tdy <= 2; ++tdy) {
             for (int tdx = -2; tdx <= 2; ++tdx) {
-                uint64_t err = 0;
+                uint32_t err = 0;
                 for (int ty = 2; ty < th - 2; ++ty) {
                     const uint16_t* refRow = refThumb.data() + static_cast<size_t>(ty) * tw;
                     const uint16_t* candRow = candThumb.data() + static_cast<size_t>(ty + tdy) * tw;
                     for (int tx = 2; tx < tw - 2; ++tx) {
-                        const int scaled = std::min(4080, (static_cast<int>(candRow[tx + tdx]) * gainFixed + 128) >> 8);
-                        err += static_cast<uint64_t>(std::abs(scaled - static_cast<int>(refRow[tx])));
+                        err += std::abs(candRow[tx + tdx] - refRow[tx]);
                     }
                 }
                 const int distance = tdx * tdx + tdy * tdy;
@@ -331,7 +340,7 @@ RegistrationResult estimateTranslationShift(
     // Compare small blocks rather than isolated pixels, which lock onto sensor
     // noise in very dim scenes. Include zero even when the coarse search missed it.
     const auto blockError = [&](int dx, int dy) {
-        uint64_t err = 0;
+        uint32_t err = 0;
         for (int y = maxShift; y + 1 < height - maxShift; y += 4) {
             const uint8_t* a = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
             const uint8_t* b = cand.yPlane + static_cast<size_t>(y + dy) * cand.yRowStride;
@@ -368,7 +377,7 @@ RegistrationResult estimateTranslationShift(
 
     // Reject motion on raw pixels, not the denoised blocks. Alternating noise
     // or a checkerboard can have a perfectly matching block average.
-    uint64_t absError = 0;
+    uint32_t absError = 0;
     for (int y = maxShift; y < height - maxShift; ++y) {
         const auto* a = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
         const auto* b = cand.yPlane + static_cast<size_t>(y + res.dy) * cand.yRowStride;
@@ -526,8 +535,6 @@ struct OwnedYuvFrame {
 };
 
 void downsampleBox2x(const YuvFrameView& src, int srcW, int srcH, OwnedYuvFrame& dst) {
-    // Scrub any prior larger frame before shrinking so no tail bytes linger in vector capacity.
-    dst.scrub();
     const int dstW = srcW / 2;
     const int dstH = srcH / 2;
     const int srcUvW = (srcW + 1) / 2;
@@ -535,6 +542,9 @@ void downsampleBox2x(const YuvFrameView& src, int srcW, int srcH, OwnedYuvFrame&
     const int dstUvW = (dstW + 1) / 2;
     const int dstUvH = (dstH + 1) / 2;
 
+    // An equal-sized workspace is fully overwritten below without any
+    // allocation. Wipe prior contents before any resize could release them.
+    if (dst.width != dstW || dst.height != dstH) dst.scrub();
     dst.width = dstW;
     dst.height = dstH;
     dst.uvWidth = dstUvW;
@@ -786,14 +796,19 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
 
     std::array<OwnedYuvFrame, kMaxFrames> downsampledFrames;
     if (downsamplePasses > 0) {
-        OwnedYuvFrame scratch;
+        // Keep the two largest workspaces shared across a burst. Reusing a
+        // final vector for e.g. 1920x1080 -> 960x540 -> 480x270 -> 240x135
+        // would retain a 960x540 capacity in *every* burst frame. With just
+        // one input, keep alternating with its output to avoid a third buffer.
+        std::array<OwnedYuvFrame, 2> scratch;
         for (size_t i = 0; i < validCount; ++i) {
             int curW = width;
             int curH = height;
             YuvFrameView curView = workViews[i];
             for (int p = 0; p < downsamplePasses; ++p) {
-                const bool toFinal = ((downsamplePasses - 1 - p) & 1) == 0;
-                OwnedYuvFrame& target = toFinal ? downsampledFrames[i] : scratch;
+                const int remaining = downsamplePasses - p;
+                const bool useOutput = remaining == 1 || (validCount == 1 && remaining % 2 == 1);
+                auto& target = useOutput ? downsampledFrames[i] : scratch[p % 2];
                 downsampleBox2x(curView, curW, curH, target);
                 curW = target.width;
                 curH = target.height;
@@ -904,6 +919,11 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         }
         for (int cy = 0; cy < uvH; ++cy) {
             const size_t rowOff = static_cast<size_t>(cy) * ref.uvRowStride;
+            if (ref.uvPixelStride == 1) {
+                std::memcpy(uFused.data() + static_cast<size_t>(cy) * uvW, ref.uPlane + rowOff, uvW);
+                std::memcpy(vFused.data() + static_cast<size_t>(cy) * uvW, ref.vPlane + rowOff, uvW);
+                continue;
+            }
             for (int cx = 0; cx < uvW; ++cx) {
                 const size_t off = rowOff + static_cast<size_t>(cx) * ref.uvPixelStride;
                 uFused[static_cast<size_t>(cy) * uvW + cx] = ref.uPlane[off];

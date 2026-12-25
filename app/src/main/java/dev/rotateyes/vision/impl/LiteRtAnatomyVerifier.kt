@@ -158,11 +158,8 @@ class LiteRtAnatomyVerifier(
             if (!dirty) return false
             columns.fill(0)
             rowBuffer.fill(0f)
-            floats.clear()
-            for (dy in 0 until size) {
-                floats.put(rowBuffer)
-            }
-            floats.rewind()
+            // Use bulk writes for the direct tensor too, independent of row width.
+            zeroFloatBuffer(floats)
             dirty = false
             return true
         }

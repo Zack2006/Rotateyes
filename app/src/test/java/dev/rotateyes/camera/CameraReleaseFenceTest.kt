@@ -124,26 +124,48 @@ class CameraReleaseFenceTest {
     }
 
     @Test
-    fun errorOrDisconnectReleaseClearsFenceImmediatelyWithoutWaiting() = runTest {
+    fun rejectedOpenClearsFenceImmediatelyWithoutWaiting() = runTest {
         val fence = CameraReleaseFence { testScheduler.currentTime }
         // onError/onDisconnected fires before retire() -> zero wait.
         val failedBeforeRetire = CameraReleaseFence.Signal()
-        failedBeforeRetire.onClosed()
+        failedBeforeRetire.onFailure()
         fence.retire(failedBeforeRetire)
         fence.awaitPrevious(null)
         assertEquals(0L, testScheduler.currentTime)
 
-        // Cancelled openCamera retired, then onError/onDisconnected triggers onClosed() at +12 ms.
+        // Cancelled openCamera retired, then onError/onDisconnected at +12 ms.
         val cancelledOpen = CameraReleaseFence.Signal()
         fence.retire(cancelledOpen)
         val next = async { fence.awaitPrevious(null) }
         runCurrent()
         assertFalse(next.isCompleted)
         delay(12)
-        cancelledOpen.onClosed()
+        cancelledOpen.onFailure()
         next.await()
         assertEquals(12L, testScheduler.currentTime)
         assertNull(cancelledOpen.waiter)
+    }
+
+    @Test
+    fun failureAfterOpenStillRequiresActualCloseOrGraceExpiry() = runTest {
+        for (receiveClose in listOf(false, true)) {
+            val start = testScheduler.currentTime
+            val fence = CameraReleaseFence { testScheduler.currentTime }
+            val signal = CameraReleaseFence.Signal()
+            signal.onOpened()
+            signal.onFailure()
+            fence.retire(signal)
+            val next = async { fence.awaitPrevious(null) }
+            runCurrent()
+            assertFalse(next.isCompleted)
+            delay(20)
+            signal.onFailure()
+            assertFalse(next.isCompleted)
+            if (receiveClose) signal.onClosed()
+            next.await()
+            assertEquals(if (receiveClose) 20L else RescueCameraGate.MAX_WAIT_MS, testScheduler.currentTime - start)
+            assertNull(signal.waiter)
+        }
     }
 
     @Test

@@ -471,6 +471,9 @@ class RotationStateMachine(
         if (!_isDebugCaptureRunning.value) return
         val capture = probeJob
         val pending = deferredSettledEvent
+        if (resumePendingMotion && pending != null && probeWork?.isActive == true) {
+            markOwnCameraHandoffWindow()
+        }
         probeJob = null
         probeWork = null
         rescueWork = null
@@ -503,8 +506,16 @@ class RotationStateMachine(
             pendingGravityCandidate = null
             if (_state.value == ServiceState.DEBOUNCING) _state.value = ServiceState.IDLE_MONITORING
         }
-        // A fresh tracker cannot emit the old motion episode's settlement.
-        if (cameraRecoveryAtMs != 0L && scheduledFollowUp == null) resumeCameraRecovery(null)
+        // A fresh tracker cannot emit the old motion episode's settlement. Re-arm a
+        // fold timer cancelled by movement, but never duplicate an active calibration.
+        if (scheduledFollowUp == null && _state.value == ServiceState.IDLE_MONITORING &&
+            !externalCameraBusy && !_activeForegroundOverride.value.suspendsFaceProbes()
+        ) {
+            when {
+                cameraRecoveryAtMs != 0L -> resumeCameraRecovery(null)
+                pendingFoldRecheck -> scheduleFoldRecheckFollowUp(null)
+            }
+        }
     }
 
     fun start(
@@ -639,6 +650,14 @@ class RotationStateMachine(
             if (!settings.recheckOnUnlock && !pendingFoldRecheck) {
                 return
             }
+        } else if (settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY &&
+            _activeForegroundOverride.value == EffectiveForegroundOverride.None &&
+            hasAppliedControl && !_isYieldedToSystem.value && !_isGravityPassThroughActive.value &&
+            rotationApplier.needsReassert(_currentOrientation.value)
+        ) {
+            // Screen-off removes global overlays too. A disabled or inconclusive unlock
+            // probe must not leave a previously verified app without direction control.
+            applyVerifiedLock()
         }
         externalCameraBusy = preconditions.hasCameraPermission() && !preconditions.isFrontCameraAvailable()
         val shouldForceFold = pendingFoldRecheck
@@ -746,6 +765,8 @@ class RotationStateMachine(
         }
         clearDarkBackoff()
         cancelUnlockDeferral()
+        if (newProfile != currentFoldProfile) recentDarkRoomAtMs = Long.MIN_VALUE
+        lastPitchNudgeAtMs = Long.MIN_VALUE
         currentFoldProfile = newProfile
         currentIsNaturalLandscape = isNaturalLandscape
         currentIsLargeScreen = isLargeScreen
@@ -763,7 +784,9 @@ class RotationStateMachine(
             if (st != ServiceState.PAUSED_SCREEN_OFF) {
                 leaveFixedRule()
                 cancelPendingWork()
+                clearDebugPreview()
                 clearSuspendedMotion()
+                rotationApplier.withdrawForcedOverlay()
                 setActiveForegroundOverride(EffectiveForegroundOverride.None)
                 _state.value = ServiceState.PAUSED_SCREEN_OFF
             }
@@ -1237,6 +1260,7 @@ class RotationStateMachine(
     // Sensors can be parked for the entire rule. Neither old samples nor queued callbacks
     // may enable native auto-rotate on exit.
     private fun clearSuspendedMotion() {
+        lastPitchNudgeAtMs = Long.MIN_VALUE
         isDeviceMoving = false
         lastKnownGravity = null
         lastKnownIsFlat = false
@@ -2223,23 +2247,17 @@ class RotationStateMachine(
                 execResult?.debugRgbaBytes?.fill(0)
                 return@launch
             }
-            if (!isDebug && execResult != null && execResult.meanLuma.isFinite()) {
-                when {
-                    execResult.meanLuma in DARK_ROOM_MEMORY_MIN_LUMA..DARK_ROOM_MEMORY_MAX_LUMA ->
-                        recentDarkRoomAtMs = clockMs()
-                    execResult.meanLuma >= DARK_ROOM_MEMORY_CLEAR_LUMA ->
-                        recentDarkRoomAtMs = Long.MIN_VALUE
-                }
-            }
-            // A fresh, actionable settlement can arrive before the optional
-            // enhancement even starts. Never yield or cool down on the old miss.
-            val supersededMiss = deferredSettledEvent != null && execResult?.outcome !is ProbeOutcome.FaceMatched
+            // A cancelled enhancement falls back to the original miss and reports
+            // usedDarkRescue=false. Never let that stale evidence authorize a yield,
+            // cooldown or dark backoff for a new motion. A clear ordinary face can
+            // still transfer across ordinary windows and motion as before.
+            fun staleEvidence(result: ProbeExecutionResult): Boolean =
+                (result.usedDarkRescue || result.outcome !is ProbeOutcome.FaceMatched) &&
+                    (startVisit != foregroundVisit || startMotionGen != motionGeneration ||
+                        deferredSettledEvent != null)
+
             val visitChanged = startVisit != foregroundVisit
-            val staleUncertain = visitChanged && execResult?.outcome !is ProbeOutcome.FaceMatched
-            val staleRescue = execResult?.usedDarkRescue == true &&
-                (visitChanged || startMotionGen != motionGeneration || deferredSettledEvent != null)
-            val willDiscard = execResult == null ||
-                (!isDebug && (pendingNudge != null || supersededMiss || staleUncertain || staleRescue))
+            val willDiscard = execResult == null || (!isDebug && (pendingNudge != null || staleEvidence(execResult)))
             val touchedCamera = execResult == null || execResult.darkBurstAttempted || execResult.captureMs > 0L
             val hasImmediateFollowOn = pendingNudge != null || deferredSettledEvent != null || visitChanged
             if (!isDebug && willDiscard && touchedCamera) {
@@ -2259,14 +2277,8 @@ class RotationStateMachine(
             }
             val nudge = pendingNudge
             pendingNudge = null
-            // Face evidence can cross ordinary windows. Any non-match / uncertain / failed outcome
-            // from a previous app cannot authorize fallback yield, dark backoff, or retries here.
-            val supersededMissNow = deferredSettledEvent != null && execResult?.outcome !is ProbeOutcome.FaceMatched
-            val visitChangedNow = startVisit != foregroundVisit
-            val staleUncertainNow = visitChangedNow && execResult?.outcome !is ProbeOutcome.FaceMatched
-            val staleRescueNow = execResult?.usedDarkRescue == true &&
-                (visitChangedNow || startMotionGen != motionGeneration || deferredSettledEvent != null)
-            if (execResult == null || (!isDebug && (nudge != null || supersededMissNow || staleUncertainNow || staleRescueNow))) {
+            // Recheck after the suspending camera handoff. The latest motion wins.
+            if (execResult == null || (!isDebug && (nudge != null || staleEvidence(execResult)))) {
                 execResult?.debugRgbaBytes?.fill(0)
                 val pending = nudge ?: deferredSettledEvent
                 deferredSettledEvent = null
@@ -2278,6 +2290,14 @@ class RotationStateMachine(
                 if (probeJob === coroutineContext[Job]) probeJob = null
                 if (pending != null) onMotionEvent(pending)
                 return@launch
+            }
+            if (!isDebug && execResult.meanLuma.isFinite()) {
+                when {
+                    execResult.meanLuma in DARK_ROOM_MEMORY_MIN_LUMA..DARK_ROOM_MEMORY_MAX_LUMA ->
+                        recentDarkRoomAtMs = clockMs()
+                    execResult.meanLuma >= DARK_ROOM_MEMORY_CLEAR_LUMA ->
+                        recentDarkRoomAtMs = Long.MIN_VALUE
+                }
             }
             if (!standaloneDiagnostic) _state.value = ServiceState.INFERRING
             if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = false
@@ -2535,7 +2555,7 @@ class RotationStateMachine(
                     context = if (execResult.usedDarkRescue) contextAtStart.copy(rescueConsumed = true)
                         else contextAtStart,
                     settings = activeSettings,
-                    darkBurstAttempted = execResult.darkBurstAttempted
+                    fusedMultipleFrames = execResult.darkBurstAttempted && execResult.darkRescueFrames >= 2
                 )
             } else {
                 null
@@ -2642,7 +2662,7 @@ class RotationStateMachine(
         meanLuma: Float,
         context: SettleContext,
         settings: AppSettings,
-        darkBurstAttempted: Boolean = false
+        fusedMultipleFrames: Boolean = false
     ): FollowUpPlan? {
         val profile = settings.sensitivityProfile
         if (context.isConfirmation || context.attempt >= 2) return null
@@ -2681,7 +2701,7 @@ class RotationStateMachine(
         // for 4A single-frame hits or tilted (>15°) / low-margin (<0.30) detections.
         if (outcome is ProbeOutcome.FaceMatched &&
             outcome.usedDarkRescue &&
-            darkBurstAttempted &&
+            fusedMultipleFrames &&
             abs(outcome.residualRollDeg) <= HIGH_CONFIDENCE_DARK_BURST_MAX_ROLL_DEG &&
             outcome.marginVsOpposite >= HIGH_CONFIDENCE_DARK_BURST_MIN_MARGIN
         ) {

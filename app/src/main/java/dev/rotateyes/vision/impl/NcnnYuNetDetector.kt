@@ -100,7 +100,7 @@ class NcnnYuNetDetector(
             enhanceLowLight = enhanceLowLight,
             returnBgr = returnBgr,
             expandPartialFaceCanvas = expandPartialFaceCanvas
-        ) ?: throw IllegalStateException("前摄图像无效或预处理失败")
+        ) ?: throw IllegalStateException("前摄图像无效或离线视觉处理失败")
 
         val flat = raw.detectionsFlat
         val count = flat.size / 15

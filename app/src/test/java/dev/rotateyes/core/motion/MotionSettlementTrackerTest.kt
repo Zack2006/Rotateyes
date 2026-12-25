@@ -736,4 +736,57 @@ class MotionSettlementTrackerTest {
         assertEquals(14.6f, detected!!.detection.pitchAngleDeg, 0.2f)
         assertEquals(120f, detected.detection.peakSpeedDegPerSec, 0.5f)
     }
+
+    @Test
+    fun emptyGyroWindowIsNeitherACalmSampleNorAnInterruptedGesture() {
+        // 50 ms gravity with one empty window and two gyro deliveries in the next one.
+        // A 6° first impulse must not be lost, a 12° first impulse must not fire early.
+        for (first in listOf(120f, 240f)) {
+            val tracker = MotionSettlementTracker()
+            val window = dev.rotateyes.sensor.GyroWindowIntegrator()
+            fun gyro(t: Long, wx: Float) {
+                if (!window.onGyroSample(t * 1_000_000L, t, wx * (PI / 180).toFloat(), 0f, 0f)) {
+                    tracker.onGyroGap()
+                }
+            }
+            fun gravity(t: Long): MotionEvent? {
+                val fresh = window.consume(0.05f)
+                return tracker.onRawSample(
+                    t, 0f, 9.81f, 0f, 0f, 0f, 0f, 1f, false,
+                    window.outAvgX, 0f, 0f, true, ScreenOrientation.PORTRAIT,
+                    peakGyroXRadPerSec = window.outPeakX, freshGyroWindow = fresh,
+                    stoppedAtWindowEnd = window.stoppedAtWindowEnd
+                )
+            }
+            gyro(1000, 0f)
+            gravity(1000)
+            gyro(1050, first)
+            gravity(1050)
+            assertFalse(gravity(1100) is MotionEvent.PitchNudge)
+            gyro(1102, 100f)
+            gyro(1150, 90f)
+            gravity(1150)
+            gyro(1200, 0f)
+            val got = gravity(1200) as MotionEvent.PitchNudge
+            assertEquals(first * 0.05f + 100f * 0.052f + 90f * 0.048f, got.detection.pitchAngleDeg, 0.001f)
+            tracker.reset()
+            gyro(1210, 0f)
+            gravity(1210)
+            gyro(1260, first)
+            gravity(1260)
+            assertFalse(gravity(1310) is MotionEvent.PitchNudge)
+            gyro(1312, 120f)
+            gyro(1360, 0f)
+            assertTrue(gravity(1360) is MotionEvent.PitchNudge)
+            tracker.reset()
+            gyro(1410, 0f)
+            gravity(1410)
+            gyro(1460, 240f)
+            gravity(1460)
+            // Even a gap shorter than the 180 ms stale threshold breaks continuity.
+            gyro(1620, 0f)
+            gyro(1660, 0f)
+            assertFalse(gravity(1660) is MotionEvent.PitchNudge)
+        }
+    }
 }

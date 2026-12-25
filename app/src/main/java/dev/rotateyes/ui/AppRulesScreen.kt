@@ -164,8 +164,8 @@ fun AppRulesScreen(
     val needsCameraPermission = remember(rules, isFoldable, geometry.foldProfile, permissions.cameraGranted) {
         !permissions.cameraGranted && rules.values.any { it.needsCamera(isFoldable, geometry.foldProfile) }
     }
-    val showPermissions = !accessibilityLive || !hasRotationPerm || needsOverlayForRules ||
-        needsGravityPermission || needsCameraPermission
+    val showPermissions = permissions.loaded && (!accessibilityLive || !hasRotationPerm ||
+        needsOverlayForRules || needsGravityPermission || needsCameraPermission)
     val latest = remember(ruleTrace.packageName, ruleTrace.status, installedApps) {
         RecentRuleResult.from(ruleTrace, installedApps)
     }

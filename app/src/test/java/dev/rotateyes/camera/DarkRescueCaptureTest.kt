@@ -369,6 +369,51 @@ class DarkRescueCaptureTest {
     }
 
     @Test
+    fun slowBlackAbortChecksVisibleYEvenIfGridMissesEveryBrightPixel() {
+        val width = 64
+        val stride = width + 8
+        val offset = 13
+        // The last row has no padding, and the visible image starts at a nonzero position.
+        val pixels = ByteArray(offset + stride * 63 + width) { 255.toByte() }
+        val plane = ByteBuffer.wrap(pixels).apply { position(offset) }
+        for (row in 0 until 64) {
+            val start = offset + row * stride
+            pixels.fill(0, start, start + width)
+        }
+        pixels[offset + 25] = 80
+        assertTrue(confirmBlackPlane(plane, width, 64, stride))
+        for (row in 0 until 64) {
+            val start = offset + row * stride
+            pixels.fill(40, start + 25, start + 28)
+        }
+        val sparse = estimateYPlaneGridStats(plane, width, 64, stride)
+        assertEquals(0, sparse.maxLuma)
+        assertFalse(confirmBlackPlane(plane, width, 64, stride))
+        assertEquals(offset, plane.position())
+    }
+
+    @Test
+    fun oneDetailedExposureCannotBeAveragedAwayByThreeDarkFrames() {
+        var index = 0
+        Collector {
+            frame().copy(
+                width = 64, height = 64, yRowStride = 64,
+                yPlane = ByteArray(4096) { 1 }.apply {
+                    if (++index == 3) fill(40, 0, 48) // 1.17% in this frame, 0.29% across the burst.
+                }
+            )
+        }.use { c ->
+            val stats = YPlaneGridStats(1f, 1f, 1, 1)
+            for (i in 1L..4L) assertNull(c.onImage(Input(i, stats, false), i * 33, i * 33))
+            val burst = checkNotNull(c.onImage(Input(5, stats, false), 165, 165))
+            assertFalse(burst.abortedPitchBlack)
+            assertEquals(4, burst.frames.size)
+            burst.clear()
+            c.copies.forEach(::assertWiped)
+        }
+    }
+
+    @Test
     fun exactDeadlineKeepsTheBoundaryImageAndItsOwnEarlierMetadata() {
         Collector().use { c ->
             assertNull(c.feed(1))

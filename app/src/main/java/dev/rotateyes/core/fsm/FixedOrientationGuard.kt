@@ -91,7 +91,12 @@ internal class FixedOrientationGuard(
         current.nextCheckMs = Long.MIN_VALUE
         trailingHint?.cancel()
         trailingHint = null
-        return handleHint(current)
+        // The first display sample can still reflect the splash Activity. Replace
+        // its verification schedule even when the new window is initially correct.
+        verification?.cancel()
+        val repaired = verify(current)
+        if (watch === current) schedule(current)
+        return repaired
     }
 
     private fun handleHint(current: Watch): Boolean {

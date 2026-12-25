@@ -14,6 +14,18 @@ internal enum class FaceServiceMode {
     fun needsService(windowObserverConnected: Boolean): Boolean =
         this == GLOBAL || (this == RULES && windowObserverConnected)
 
+    /** Per-app face results use the force-fixed controller. Never grant a
+     * global start on a rule's behalf or query unused AppOps. */
+    inline fun canControl(
+        global: () -> Boolean,
+        overlay: () -> Boolean,
+        write: () -> Boolean
+    ): Boolean = when (this) {
+        GLOBAL -> global()
+        RULES -> overlay() || write()
+        OFF -> false
+    }
+
     companion object {
         fun forSettings(settings: AppSettings): FaceServiceMode = when {
             settings.serviceDesiredEnabled -> GLOBAL
@@ -30,11 +42,16 @@ internal data class ForegroundWindow(
     val confirmed: Boolean = true,
     val manifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
 ) {
-    fun allowsAutomaticCapture(settings: AppSettings, profile: DisplayFoldProfile): Boolean {
-        if (pkg.isEmpty() || category != WindowCategory.NORMAL_APP) return settings.serviceDesiredEnabled
-        return when (settings.perAppRules[pkg]?.ruleFor(profile) ?: AppRotationRule.DEFAULT) {
-            AppRotationRule.DEFAULT -> settings.serviceDesiredEnabled
-            AppRotationRule.FOLLOW_ROTATEYES -> confirmed
+    inline fun allowsAutomaticCapture(
+        settings: AppSettings,
+        profile: DisplayFoldProfile,
+        permitted: (FaceServiceMode) -> Boolean = { true }
+    ): Boolean {
+        val rule = if (pkg.isEmpty() || category != WindowCategory.NORMAL_APP) null
+            else settings.perAppRules[pkg]?.ruleFor(profile)
+        return when (rule) {
+            null, AppRotationRule.DEFAULT -> settings.serviceDesiredEnabled && permitted(FaceServiceMode.GLOBAL)
+            AppRotationRule.FOLLOW_ROTATEYES -> confirmed && permitted(FaceServiceMode.RULES)
             else -> false
         }
     }

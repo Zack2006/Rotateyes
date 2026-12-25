@@ -17,6 +17,41 @@ class FaceRulePolicyTest {
     private val game = "com.miHoYo.Yuanshen"
     private val face = AppRotationRule.FOLLOW_ROTATEYES
 
+    @Test fun explicitRuleUsesItsOwnBackendEvenWithTheGlobalSwitchOff() {
+        val profile = DisplayFoldProfile.OUTER_OR_SLAB
+        val flags = listOf(false, true)
+        for (global in flags) for (overlay in flags) for (write in flags) {
+            for (engine in dev.rotateyes.core.model.OuterRotationEngine.entries) {
+                val settings = AppSettings(
+                    serviceDesiredEnabled = global, outerRotationEngine = engine,
+                    perAppRules = mapOf(game to AppScreenRules(outer = face, inner = AppRotationRule.DEFAULT))
+                )
+                val globalGranted = engine.hasRotationPermission(false, write, overlay)
+                fun granted(mode: FaceServiceMode) = mode.canControl(
+                    global = { globalGranted }, overlay = { overlay }, write = { write }
+                )
+                val window = ForegroundWindow(game)
+                assertEquals(overlay || write, window.allowsAutomaticCapture(settings, profile, ::granted))
+                assertEquals(global && globalGranted,
+                    window.allowsAutomaticCapture(settings, DisplayFoldProfile.INNER_UNFOLDED, ::granted))
+                assertFalse(window.copy(confirmed = false).allowsAutomaticCapture(settings, profile) {
+                    error("Unconfirmed window cannot initiate a permission check")
+                })
+                assertEquals(if (global) globalGranted else overlay || write,
+                    granted(FaceServiceMode.forSettings(settings)))
+                assertFalse(granted(FaceServiceMode.OFF))
+                assertEquals(globalGranted, granted(FaceServiceMode.GLOBAL))
+            }
+        }
+    }
+
+    @Test fun capabilityChecksDoNotQueryUnusedAppOps() {
+        fun unused(): Boolean = error("Unused permission should not be queried")
+        assertTrue(FaceServiceMode.RULES.canControl(::unused, { true }, ::unused))
+        assertTrue(FaceServiceMode.GLOBAL.canControl({ true }, ::unused, ::unused))
+        assertFalse(FaceServiceMode.OFF.canControl(::unused, ::unused, ::unused))
+    }
+
     @Test fun onlyDefaultDependsOnGlobalAndNeitherPanelGrantsAccessToTheOther() {
         for (global in listOf(false, true)) for (outer in AppRotationRule.entries) for (inner in AppRotationRule.entries) {
             val settings = AppSettings(

@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
             ?.let { name -> AppTab.entries.firstOrNull { it.name == name } }
             ?: AppTab.CONTROL
         container = (application as RotateyesApplication).container
-        refreshPermissions()
+        // onResume owns the initial read as well as returns from system settings.
 
         // Keep ActivityManager recents-hiding preference synced live and across restarts
         lifecycleScope.launch {
@@ -481,8 +481,9 @@ private fun DebugPreviewFlagSecureGuard(
     selectedTab: AppTab,
     window: Window
 ) {
+    if (selectedTab != AppTab.DEBUG) return
     val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-    val hasLiveDebugPreview = selectedTab == AppTab.DEBUG && latestReport?.debugRgbaBytes != null
+    val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null
     // Prevent recents thumbnail and screen capture from ever persisting a live face frame,
     // while still letting users screenshot text-only sensor/score diagnostics for bug reports.
     if (hasLiveDebugPreview) {

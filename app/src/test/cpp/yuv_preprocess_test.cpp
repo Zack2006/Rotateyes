@@ -617,6 +617,51 @@ int main() {
             const int hi230 = brOut.yPlane[72 * fw + 112];
             assert(hi230 - hi195 >= 35);
         }
+
+        // Three reduction passes, an odd final plane and four different
+        // exposures. Every 8x8 source block encodes one compact sample.
+        // Shared scratch must never alias a previous frame's final planes.
+        {
+            constexpr int w = 1545, h = 521, n = 4;
+            struct Planes { std::vector<uint8_t> y, u, v; };
+            Planes raw[n], compact[n];
+            YuvFrameView large[n], small[n];
+            auto make = [](Planes& data, int width, int height, int scale, int idx) {
+                const int uvW = (width + 1) / 2;
+                const int uvH = (height + 1) / 2;
+                const int step = scale == 1 ? 1 : 2;
+                const int uvStride = uvW * step + 3;
+                data.y.resize(width * height);
+                data.u.resize((uvH - 1) * uvStride + (uvW - 1) * step + 1);
+                data.v.resize(data.u.size());
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        data.y[y * width + x] = 12 + ((x / scale + y / scale) % 17) + idx * 2;
+                    }
+                }
+                for (int y = 0; y < uvH; ++y) {
+                    for (int x = 0; x < uvW; ++x) {
+                        const int offset = y * uvStride + x * step;
+                        data.u[offset] = 114 + (x / scale) % 15 + idx;
+                        data.v[offset] = 136 - (y / scale) % 8 - idx;
+                    }
+                }
+                return YuvFrameView{data.y.data(), data.y.size(), data.u.data(), data.u.size(),
+                                    data.v.data(), data.v.size(), width, uvStride, step};
+            };
+            for (int i = 0; i < n; ++i) {
+                large[i] = make(raw[i], w, h, 8, i);
+                small[i] = make(compact[i], w / 8, h / 8, 1, i);
+            }
+            for (int count : {1, n}) {
+                const auto actual = fuseAndRestoreDarkBurst(large, count, w, h);
+                const auto expected = fuseAndRestoreDarkBurst(small, count, w / 8, h / 8);
+                assert(actual.width == w / 8 && actual.height == h / 8);
+                assert(actual.alignedFrames == count && actual.droppedFrames == 0);
+                assert(actual.yPlane == expected.yPlane && actual.rawMeanLuma == expected.rawMeanLuma);
+                assert(actual.uPlane == expected.uPlane && actual.vPlane == expected.vPlane);
+            }
+        }
     }
 }
 

@@ -167,9 +167,10 @@ class AppContainer(private val appContext: Context) {
         anatomyVerifier = anatomyVerifier,
         canRunDiagnostic = { powerManager.isInteractive && !keyguardManager.isKeyguardLocked },
         canProbeDisplay = { liveGeo ->
-            foreground.allowsAutomaticCapture(effectiveSettings.value, liveGeo.foldProfile) &&
+            foreground.allowsAutomaticCapture(effectiveSettings.value, liveGeo.foldProfile) { mode ->
                 powerManager.isInteractive && !keyguardManager.isKeyguardLocked &&
-                hasRotationPermission(liveGeo)
+                    hasRotationPermission(mode, liveGeo)
+            }
         }
     )
 
@@ -349,7 +350,7 @@ class AppContainer(private val appContext: Context) {
         },
         preconditions = object : PreconditionChecker {
             override fun canUseFaceRule() = foreground.confirmed && hasCameraPermission() &&
-                hasRotationPermission(controllerDisplay)
+                hasRotationPermission(FaceServiceMode.RULES)
             override fun hasWindowObserver() = LauncherGuardAccessibilityService.isRunning.value
             override fun hasCameraPermission() =
                 appContext.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -825,14 +826,21 @@ class AppContainer(private val appContext: Context) {
         return st != ServiceState.STOPPED && st != ServiceState.DEGRADED
     }
 
-    private fun hasRotationPermission(geometry: DisplayGeometry): Boolean =
-        if (geometry.isLargeScreen || settings.value.outerRotationEngine == OuterRotationEngine.SYSTEM_COHERENT) {
-            systemSettingsController.hasPermission()
-        } else overlayController.hasPermission()
+    private fun hasRotationPermission(mode: FaceServiceMode, live: DisplayGeometry? = null): Boolean =
+        mode.canControl(
+            global = {
+                if (settings.value.outerRotationEngine == OuterRotationEngine.SYSTEM_COHERENT ||
+                    (live ?: currentDisplayGeometry()).isLargeScreen
+                ) systemSettingsController.hasPermission() else overlayController.hasPermission()
+            },
+            overlay = { overlayController.hasPermission() },
+            write = { systemSettingsController.hasPermission() }
+        )
 
-    fun hasPermissionsToStartService(): Boolean =
-        appContext.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
-            hasRotationPermission(currentDisplayGeometry())
+    internal fun hasPermissionsToStartService(
+        mode: FaceServiceMode = FaceServiceMode.forSettings(effectiveSettings.value)
+    ): Boolean = appContext.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
+        hasRotationPermission(mode)
 
     fun needsAutoRecoveryFastCheck(): Boolean =
         hasLoadedSettings && !isServiceActive() && !foregroundStart.inFlight && wantsFaceService()
@@ -1203,7 +1211,7 @@ class AppContainer(private val appContext: Context) {
         when (saved.ruleFor(controllerProfile)) {
             AppRotationRule.DEFAULT -> recordRuleTrace(RuleStatus.OUT_OF_SCOPE, "$pkg · 当前屏幕无配置")
             AppRotationRule.FOLLOW_ROTATEYES -> {
-                if (isServiceActive() && foreground.confirmed && hasPermissionsToStartService()) {
+                if (isServiceActive() && foreground.confirmed && hasPermissionsToStartService(FaceServiceMode.RULES)) {
                     if (overlayController.hasPermission()) {
                         recordRuleTrace(RuleStatus.ROTATEYES, "$pkg · 依据 Rotateyes（悬浮窗强控）")
                     } else {
@@ -1212,7 +1220,7 @@ class AppContainer(private val appContext: Context) {
                             "$pkg · 依据 Rotateyes 缺少悬浮窗权限（受限应用可能拒绝旋转）"
                         )
                     }
-                } else if (isServiceActive() && !foreground.confirmed && hasPermissionsToStartService()) {
+                } else if (isServiceActive() && !foreground.confirmed && hasPermissionsToStartService(FaceServiceMode.RULES)) {
                     recordRuleTrace(RuleStatus.PENDING, "$pkg · 依据 Rotateyes（等待前台窗口确认）")
                 } else {
                     recordRuleTrace(RuleStatus.INACTIVE, "$pkg · 按应用识别未就绪，请检查相机、方向控制权限和服务状态")

@@ -388,6 +388,42 @@ class CameraCaptureTest {
     }
 
     @Test
+    fun missingAeStateKeepsLastExposureUntilDeadlineInEitherOrder() {
+        for (metadataFirst in listOf(false, true)) warmedSelector().use { selector ->
+            val image = TestImage(20, 10f)
+            if (metadataFirst) assertNull(selector.onResult(20, null))
+            assertNull(selector.onImage(image, 66))
+            if (!metadataFirst) assertNull(selector.onResult(20, null))
+            assertTrue(selector.hasPending)
+            assertEquals(0, image.closes)
+            assertTrue(selector.copies.isEmpty())
+            checkNotNull(selector.flushPending()).clear()
+            assertEquals(listOf(image), selector.copies)
+            assertEquals(1, image.closes)
+        }
+    }
+
+    @Test
+    fun staleImagesCannotReplacePendingSingleShotOrCountAsFreshExposures() {
+        warmedSelector().use { selector ->
+            val duplicateWarmup = TestImage(10, 100f)
+            assertNull(selector.onImage(duplicateWarmup, 44))
+            val pending = TestImage(30)
+            assertNull(selector.onImage(pending, 75))
+            for (stamp in listOf(20L, 30L, 30L)) {
+                val stale = TestImage(stamp, 100f)
+                assertNull(selector.onImage(stale, 100))
+                assertEquals(0, stale.reads)
+                assertEquals(1, stale.closes)
+            }
+            assertTrue(selector.hasPending)
+            checkNotNull(selector.onResult(30, CaptureResult.CONTROL_AE_STATE_CONVERGED)).clear()
+            assertEquals(listOf(pending), selector.copies)
+            assertEquals(1, pending.closes)
+        }
+    }
+
+    @Test
     fun pendingImageIsReleasedOnWatchdogAndLateResultsCannotResurrectIt() = runTest {
         val selector = warmedSelector()
         val pending = TestImage(30)
@@ -637,6 +673,20 @@ class CameraCaptureTest {
     }
 
     @Test
+    fun singleShotSelectsResponsiveRangeEvenWithSlowerBurstModes() {
+        val mixed = listOf(5 to 15, 30 to 30, 15 to 30)
+        assertEquals(30 to 30, chooseOptimalAeFpsRange(mixed))
+        assertEquals(5 to 15, chooseLowLightRescueAeFpsRange(mixed))
+        for (ranges in listOf(mixed, mixed.reversed())) {
+            assertEquals(15 to 30, chooseLowLightSingleAeFpsRange(ranges))
+            assertEquals(8 to 24, chooseLowLightSingleAeFpsRange(ranges + (8 to 24)))
+        }
+        assertEquals(30 to 30, chooseLowLightSingleAeFpsRange(listOf(5 to 15, 30 to 30)))
+        assertEquals(15 to 15, chooseLowLightSingleAeFpsRange(listOf(5 to 15, 15 to 15)))
+        assertNull(chooseLowLightSingleAeFpsRange(emptyList()))
+    }
+
+    @Test
     fun chooseOptimalLowResPairPrefersFullSensorAspectOverNarrowCropsWithoutJumpingToHeavyModes() {
         assertEquals(320 to 240, chooseOptimalLowResPair(emptyList(), activeArrayAspectRatio = 4f / 3f))
 
@@ -656,6 +706,32 @@ class CameraCaptureTest {
         val legacy = chooseOptimalLowResPair(listOf(640 to 360, 640 to 480), activeArrayAspectRatio = null)
         for (invalid in listOf(0f, -1.5f, Float.NaN, Float.POSITIVE_INFINITY)) {
             assertEquals(legacy, chooseOptimalLowResPair(listOf(640 to 360, 640 to 480), activeArrayAspectRatio = invalid))
+        }
+    }
+
+    @Test
+    fun copyYuvBuffersExcludesTrailingAllocationWithoutChangingVisiblePixelsOrStride() {
+        fun plane(offset: Int) = ByteBuffer.wrap(ByteArray(4096) { it.toByte() }).apply { position(offset) }
+        for (missingChroma in listOf(false, true)) {
+            val y = plane(1)
+            val u = plane(17)
+            val v = plane(18)
+            val frame = copyYuvBuffers(
+                5, 3, y, 8, 1, u, 8, 2, if (missingChroma) null else v, 8, 2
+            ) { luma, cb, cr, row, pixel ->
+                CapturedYuvFrame("1", 5, 3, 270, luma, cb, cr, 8, row, pixel, 80L)
+            }
+            assertArrayEquals(ByteArray(21) { (it + 1).toByte() }, frame.yPlane)
+            if (missingChroma) {
+                assertArrayEquals(ByteArray(6) { 128.toByte() }, frame.uPlane)
+                assertArrayEquals(frame.uPlane, frame.vPlane)
+            } else {
+                assertEquals(8, frame.uvRowStride)
+                assertEquals(2, frame.uvPixelStride)
+                assertArrayEquals(ByteArray(13) { (it + 17).toByte() }, frame.uPlane)
+                assertArrayEquals(ByteArray(13) { (it + 18).toByte() }, frame.vPlane)
+            }
+            frame.clear()
         }
     }
 

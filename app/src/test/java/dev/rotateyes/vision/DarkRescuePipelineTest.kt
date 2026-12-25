@@ -34,6 +34,7 @@ import dev.rotateyes.core.model.TriggerReason
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -738,7 +739,8 @@ class DarkRescuePipelineTest {
                 assertNotNull(fsm.lastReport.value)
                 assertFalse(fsm.lastReport.value!!.usedDarkRescue)
             } else if (event == "move") {
-                assertFalse(fsm.lastReport.value?.usedDarkRescue == true)
+                assertNull(fsm.lastReport.value)
+                assertFalse(fsm.isYieldedToSystem.value)
             } else if (event != "debug") {
                 assertNull(fsm.lastReport.value)
                 assertFalse(fsm.isYieldedToSystem.value)
@@ -857,7 +859,8 @@ class DarkRescuePipelineTest {
             ).execute(normalRequest)
             // Fast & mid-range phones (10 ms / 36 ms) keep full 8-scan Stage 4A half-face zero-reopen path;
             // slow phones (42 ms) dynamically defer 4A half-face so Stage 4B is not starved of its 350 ms floor.
-            val expectedScans = if (scanMs == 42L) 4 else 8
+            // The empty burst returns early enough to run the deferred single-frame view.
+            val expectedScans = 8
             assertEquals(expectedScans, scans)
             assertEquals(expectedScans * scanMs, result.inferMs)
             assertEquals(when (scanMs) {
@@ -906,6 +909,65 @@ class DarkRescuePipelineTest {
             assertEquals(280L, result.captureMs)
             assertEquals(if (covered) 1 else 0, detector.restored.size)
             assertTrue(a.cleared() && b.cleared())
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun cancelledNativeReturnScrubsFusedPixelsBeforeResumingCaller() = runTest {
+        for (cancelOnBurst in listOf(false, true)) {
+            var rescue: Job? = null
+            val detector = TestDetector().apply {
+                onRestore = { count ->
+                    if ((count > 1) == cancelOnBurst) checkNotNull(rescue).cancel(RescueInvalidated())
+                }
+            }
+            val pipeline = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close -> close(); dim() },
+                detector = detector,
+                inferDispatcher = StandardTestDispatcher(testScheduler, "worker"),
+                captureDarkRescueBurst = { _, _, _, close ->
+                    close()
+                    CapturedYuvBurst(listOf(dim(), dim()), 40L)
+                }
+            )
+            val result = pipeline.execute(normalRequest.copy(onRescueJob = { rescue = it }))
+            assertFalse(result.usedDarkRescue)
+            assertEquals(if (cancelOnBurst) 2 else 1, detector.restored.size)
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun failedBurstKeepsDeferredSingleFrameOpportunityWithinBudgetOnly() = runTest {
+        for (failure in listOf("open", "empty", "stale", "deadline", "success")) {
+            var now = 0L
+            var scans = 0
+            var current = true
+            val detector = TestDetector().apply {
+                onScan = { if (it == 71) { now += 42; scans++ } }
+                face = { _, tag -> (tag == 71 && scans > 4) || tag == 72 }
+            }
+            var attempts = 0
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close -> close(); dim() }, detector = detector,
+                elapsedRealtimeMs = { now },
+                captureDarkRescueBurst = { _, _, _, close ->
+                    attempts++
+                    now += if (failure == "deadline") 681 else 30
+                    close()
+                    if (failure == "open") error("camera disconnected")
+                    if (failure == "stale") current = false
+                    CapturedYuvBurst(if (failure == "success") listOf(dim(), dim()) else emptyList(), 30L)
+                }
+            ).execute(normalRequest.copy(isRescueCurrent = { current }))
+            val backfilled = failure == "open" || failure == "empty"
+            assertEquals(failure, backfilled || failure == "success", result.outcome is ProbeOutcome.FaceMatched)
+            assertEquals(failure, backfilled, result.usedPartialFaceExpansion)
+            assertEquals(failure, if (backfilled) 8 else 4, scans)
+            assertEquals(1, attempts)
+            assertTrue(result.darkBurstAttempted)
+            assertEquals(if (failure == "success") 2 else 0, result.darkRescueFrames)
             detector.assertClean()
         }
     }

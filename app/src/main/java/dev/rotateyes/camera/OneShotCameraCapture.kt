@@ -167,6 +167,18 @@ internal fun resolveSingleFrameAeFpsRange(
     targetFpsRange
 }
 
+/** The best range for a burst may be capped at 15 fps even when 15–30 is also supported. */
+internal fun chooseLowLightSingleAeFpsRange(
+    ranges: List<Pair<Int, Int>>,
+    target: Pair<Int, Int>? = chooseOptimalAeFpsRange(ranges),
+    burst: Pair<Int, Int>? = chooseLowLightRescueAeFpsRange(ranges)
+): Pair<Int, Int>? {
+    val responsive = if (burst != null && burst.second < 24) {
+        chooseLowLightRescueAeFpsRange(ranges.filter { it.second in 24..30 })
+    } else burst
+    return resolveSingleFrameAeFpsRange(target, responsive, preferLowLightExposure = true)
+}
+
 /**
  * Gently extends single-frame AE wait when [preferLowLightExposure] is active so the relaxed
  * FPS floor has time to land a longer exposure on the first shot.
@@ -426,14 +438,22 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     private var pending: I? = null
     private var pendingPlanes: P? = null
     private var pendingTimestamp = 0L
+    private var newestTimestamp = 0L
 
     /** Takes ownership immediately, including failures while reading image metadata. */
     fun onImage(image: I, elapsedMs: Long): CapturedYuvFrame? {
         var copied: CapturedYuvFrame? = null
         try {
             if (finished) return null
+            // Never let an out-of-order image displace a newer pending exposure or
+            // count a duplicate warm-up frame toward the five-frame cap.
+            val stamp = timestamp(image)
+            if (stamp > 0L) {
+                if (stamp <= newestTimestamp) return null
+                newestTimestamp = stamp
+            }
             discardPending()
-            val stamp = if (++frameNumber > 1) timestamp(image) else 0L
+            if (++frameNumber < 2) return null
             val settled = tracker.convergenceForImage(stamp)
             val planes = selectCapturePlanes(
                 frameNumber, elapsedMs, maxFrames, maxWaitMs, settled == true,
@@ -456,7 +476,9 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     }
 
     fun onResult(sensorTimestampNs: Long?, aeState: Int?): CapturedYuvFrame? {
-        if (finished) return null
+        // CONTROL_AE_STATE is optional on legacy devices. An absent result must
+        // neither authorize early stop nor evict the image used at the deadline.
+        if (finished || aeState == null) return null
         val settled = tracker.recordResult(sensorTimestampNs, aeState)
         if (pending == null || sensorTimestampNs != pendingTimestamp) return null
         if (settled) return flushPending()
@@ -526,12 +548,15 @@ internal inline fun copyYuvPlanes(
     y: ByteBuffer,
     u: ByteBuffer,
     v: ByteBuffer,
+    yLength: Int = y.remaining(),
+    uLength: Int = u.remaining(),
+    vLength: Int = v.remaining(),
     assemble: (ByteArray, ByteArray, ByteArray) -> CapturedYuvFrame
 ): CapturedYuvFrame {
     // Allocate all destinations before copying any sensitive bytes.
-    val yCopy = ByteArray(y.remaining())
-    val uCopy = ByteArray(u.remaining())
-    val vCopy = ByteArray(v.remaining())
+    val yCopy = ByteArray(yLength)
+    val uCopy = ByteArray(uLength)
+    val vCopy = ByteArray(vLength)
     try {
         y.get(yCopy)
         u.get(uCopy)
@@ -567,21 +592,25 @@ internal inline fun copyYuvBuffers(
     require(yPixelStride == 1 && isPlaneReadable(width, height, yRowStride, 1, yBuffer.remaining())) {
         "前摄 YUV 图像布局无效"
     }
-    val uvWidth = (width + 1) / 2
-    val uvHeight = (height + 1) / 2
+    // isPlaneReadable proves that these extents fit in Int. Camera buffers may
+    // include extra rows or allocation tails beyond the last addressable pixel.
+    val yLength = (height - 1) * yRowStride + width
+    val uvWidth = (width - 1) / 2 + 1
+    val uvHeight = (height - 1) / 2 + 1
     if (uBuffer != null && vBuffer != null &&
         uPixelStride == vPixelStride &&
         uRowStride == vRowStride &&
         isPlaneReadable(uvWidth, uvHeight, uRowStride, uPixelStride, uBuffer.remaining()) &&
         isPlaneReadable(uvWidth, uvHeight, vRowStride, vPixelStride, vBuffer.remaining())
     ) {
-        return copyYuvPlanes(yBuffer, uBuffer, vBuffer) { y, u, v ->
+        val uvLength = (uvHeight - 1) * uRowStride + (uvWidth - 1) * uPixelStride + 1
+        return copyYuvPlanes(yBuffer, uBuffer, vBuffer, yLength, uvLength, uvLength) { y, u, v ->
             assemble(y, u, v, uRowStride, uPixelStride)
         }
     }
     val uvSize = uvWidth * uvHeight
     // Allocate all destinations before copying any sensitive Y bytes.
-    val yCopy = ByteArray(yBuffer.remaining())
+    val yCopy = ByteArray(yLength)
     val uCopy = ByteArray(uvSize) { 128.toByte() }
     val vCopy = ByteArray(uvSize) { 128.toByte() }
     try {
@@ -604,6 +633,45 @@ internal fun CompletableDeferred<CapturedYuvBurst>.publishBurst(burst: CapturedY
     if (!complete(burst)) burst.clear()
 }
 
+// Inspect only visible pixels. The 8x8 grid can miss a dim subject between
+// samples. Never average its one useful exposure with several covered frames.
+private inline fun isNoiseFloor(
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    lone: Boolean,
+    read: (Int) -> Int
+): Boolean {
+    val pixels = width.toLong() * height
+    if (pixels <= 0L) return false
+    // A lone exposure must be entirely zero. For multiple exposures tolerate
+    // sparse high-ISO hot pixels (>= 99.5% <= 3, >= 95% <= 2, mean <= 2.2).
+    val floor = if (lone) 0 else 2
+    val maxAboveFloor = if (lone) 0L else pixels / 20L
+    val maxAboveHot = if (lone) 0L else pixels / 200L
+    var aboveFloor = 0L
+    var aboveHot = 0L
+    var sum = 0L
+    for (row in 0 until height) {
+        val offset = row * rowStride
+        for (x in 0 until width) {
+            val v = read(offset + x)
+            sum += v
+            if (v > floor) {
+                if (++aboveFloor > maxAboveFloor) return false
+                if (v > 3 && ++aboveHot > maxAboveHot) return false
+            }
+        }
+    }
+    return lone || sum * 10L <= pixels * 22L
+}
+
+internal fun confirmBlackPlane(buffer: ByteBuffer, width: Int, height: Int, stride: Int): Boolean {
+    if (!isPlaneReadable(width, height, stride, 1, buffer.remaining())) return false
+    val start = buffer.position()
+    return isNoiseFloor(width, height, stride, lone = false) { buffer.get(start + it).toInt() and 0xff }
+}
+
 /**
  * Frame #1 warms up the adjusted exposure. All subsequent YUV copies are owned here until
  * handed off as a burst. A late result can annotate a retained frame, but only the latest
@@ -620,6 +688,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     protected abstract fun timestamp(image: I): Long
     protected abstract fun readPlanes(image: I): P
     protected abstract fun sampleStats(image: I, planes: P): YPlaneGridStats
+    protected open fun confirmBlack(image: I, planes: P): Boolean = true
     protected abstract fun copyFrame(image: I, planes: P): CapturedYuvFrame?
 
     init {
@@ -675,7 +744,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
             if (++frameNumber < 2) return null
             val planes = readPlanes(image)
             val stats = sampleStats(image, planes)
-            val black = stats.meanLuma < 1f && stats.maxLuma < 5
+            val black = stats.meanLuma < 1f && stats.maxLuma < 5 && confirmBlack(image, planes)
             // A discarded black glitch must not invalidate metadata for the last
             // retained exposure. Only a new retained frame replaces its AE candidate.
             if (!black || blackOnly) {
@@ -734,36 +803,12 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
 
     private fun hasNoVisibleSignal(): Boolean {
         if (!noiseFloorOnly || collected.isEmpty()) return false
-        var totalPixels = 0L
-        for (frame in collected) {
-            totalPixels += frame.width.toLong() * frame.height.toLong()
-        }
-        if (totalPixels <= 0L) return false
-        // At 25–30 fps a covered burst can hit the frame cap before the 220 ms early-abort
-        // window. Inspect every visible pixel (never stride padding). A lone exposure must
-        // stay strictly all-zero; multi-frame dark bursts tolerate sparse high-ISO hot pixels
-        // (>= 99.5% <= 3, >= 95% <= 2, mean <= 2.2) while preserving real weak face detail.
-        val lone = collected.size < 2
-        val floor = if (lone) 0 else 2
-        val maxAboveFloor = if (lone) 0L else (totalPixels * 5L) / 100L
-        val maxAboveHot = if (lone) 0L else (totalPixels * 5L) / 1000L
-        var aboveFloor = 0L
-        var aboveHot = 0L
-        var lumaSum = 0L
-        for (frame in collected) {
-            for (row in 0 until frame.height) {
-                val offset = row * frame.yRowStride
-                for (x in 0 until frame.width) {
-                    val v = frame.yPlane[offset + x].toInt() and 0xff
-                    lumaSum += v
-                    if (v > floor) {
-                        if (++aboveFloor > maxAboveFloor) return false
-                        if (v > 3 && ++aboveHot > maxAboveHot) return false
-                    }
-                }
+        val lone = collected.size == 1
+        return collected.all { frame ->
+            isNoiseFloor(frame.width, frame.height, frame.yRowStride, lone) {
+                frame.yPlane[it].toInt() and 0xff
             }
         }
-        return lone || lumaSum * 10L <= totalPixels * 22L
     }
 
     private fun finish(elapsedMs: Long, aborted: Boolean = false): CapturedYuvBurst? {
@@ -939,6 +984,7 @@ class OneShotCameraCapture(context: Context) {
         val sensorOrientation: Int,
         val optimalLowResSize: Size,
         val targetFpsRange: Range<Int>?,
+        val lowLightSingleFpsRange: Range<Int>?,
         val lowLightFpsRange: Range<Int>?,
         val lowLightExposureCompensation: Int?,
         val edgeMode: Int?,
@@ -1088,8 +1134,9 @@ class OneShotCameraCapture(context: Context) {
         val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.map { it.lower to it.upper }
             .orEmpty()
-        val targetFpsRange = chooseOptimalAeFpsRange(fpsRanges)?.let { (lo, hi) -> Range(lo, hi) }
-        val lowLightFpsRange = chooseLowLightRescueAeFpsRange(fpsRanges)?.let { (lo, hi) -> Range(lo, hi) }
+        val targetFpsRange = chooseOptimalAeFpsRange(fpsRanges)
+        val lowLightFpsRange = chooseLowLightRescueAeFpsRange(fpsRanges)
+        val lowLightSingle = chooseLowLightSingleAeFpsRange(fpsRanges, targetFpsRange, lowLightFpsRange)
 
         val aeCompRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         val aeCompStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
@@ -1154,8 +1201,9 @@ class OneShotCameraCapture(context: Context) {
         return CachedCameraConfig(
             sensorOrientation = sensorOrientation,
             optimalLowResSize = optimalSize,
-            targetFpsRange = targetFpsRange,
-            lowLightFpsRange = lowLightFpsRange,
+            targetFpsRange = targetFpsRange?.let { (lo, hi) -> Range(lo, hi) },
+            lowLightSingleFpsRange = lowLightSingle?.let { (lo, hi) -> Range(lo, hi) },
+            lowLightFpsRange = lowLightFpsRange?.let { (lo, hi) -> Range(lo, hi) },
             lowLightExposureCompensation = lowLightExposureCompensation,
             edgeMode = edgeMode,
             aberrationMode = aberrationMode,
@@ -1211,8 +1259,19 @@ class OneShotCameraCapture(context: Context) {
         var captureSession: CameraCaptureSession? = null
         var imageReader: ImageReader? = null
         var closed = false
+        var closeRequested = false
         var succeeded = false
         val handler = frameWorker.acquire()
+
+        fun closeDevice(device: CameraDevice) {
+            if (closeRequested) return
+            closeRequested = true
+            try {
+                device.close()
+            } catch (_: Exception) {
+                closeRequested = false // allow teardown to retry
+            }
+        }
 
         fun releaseImages() {
             synchronized(readerLock) { runCatching { selector.close() } }
@@ -1242,13 +1301,14 @@ class OneShotCameraCapture(context: Context) {
                 private var traceName: String? = null
 
                 override fun onOpened(camera: CameraDevice) {
+                    release.onOpened()
                     if (Trace.isEnabled()) {
                         val name = if (budget == null) "Rotateyes.camera.single" else "Rotateyes.camera.rescue"
                         traceName = name
                         Trace.beginAsyncSection(name, System.identityHashCode(release))
                     }
                     if (closed || !captureJob.isActive || result.isCompleted) {
-                        runCatching { camera.close() }
+                        closeDevice(camera)
                         return
                     }
                     cameraDevice = camera
@@ -1256,6 +1316,7 @@ class OneShotCameraCapture(context: Context) {
                 }
 
                 override fun onClosed(camera: CameraDevice) {
+                    closeRequested = true
                     traceName?.let { Trace.endAsyncSection(it, System.identityHashCode(release)) }
                     traceName = null
                     release.onClosed()
@@ -1263,19 +1324,15 @@ class OneShotCameraCapture(context: Context) {
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    traceName?.let { Trace.endAsyncSection(it, System.identityHashCode(release)) }
-                    traceName = null
-                    release.onClosed()
+                    release.onFailure()
                     fail("前摄已断开")
-                    runCatching { camera.close() }
+                    closeDevice(camera)
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    traceName?.let { Trace.endAsyncSection(it, System.identityHashCode(release)) }
-                    traceName = null
-                    release.onClosed()
+                    release.onFailure()
                     fail("前摄打开失败 (code=$error)")
-                    runCatching { camera.close() }
+                    closeDevice(camera)
                 }
             })
 
@@ -1345,11 +1402,7 @@ class OneShotCameraCapture(context: Context) {
                 config.edgeMode?.let { set(CaptureRequest.EDGE_MODE, it) }
                 config.aberrationMode?.let { set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, it) }
                 if (budget == null) {
-                    val fpsRange = if (preferLowLightExposure) {
-                        config.lowLightFpsRange?.takeIf { it.upper >= 24 } ?: config.targetFpsRange
-                    } else {
-                        config.targetFpsRange
-                    }
+                    val fpsRange = if (preferLowLightExposure) config.lowLightSingleFpsRange else config.targetFpsRange
                     fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                     config.noiseReductionMode?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                 } else {
@@ -1386,7 +1439,7 @@ class OneShotCameraCapture(context: Context) {
                 }
                 val dev = cameraDevice
                 if (dev != null) {
-                    runCatching { dev.close() }
+                    closeDevice(dev)
                 } else {
                     runCatching { captureSession?.close() }
                 }
@@ -1559,6 +1612,10 @@ class OneShotCameraCapture(context: Context) {
             override fun sampleStats(image: Image, planes: Array<out Image.Plane>): YPlaneGridStats {
                 val y = planes[0]
                 return estimateYPlaneGridStats(y.buffer, image.width, image.height, y.rowStride, y.pixelStride, samples)
+            }
+            override fun confirmBlack(image: Image, planes: Array<out Image.Plane>): Boolean {
+                val y = planes[0]
+                return y.pixelStride == 1 && confirmBlackPlane(y.buffer, image.width, image.height, y.rowStride)
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
                 if (!job.isActive || burstResult.isCompleted) return null
