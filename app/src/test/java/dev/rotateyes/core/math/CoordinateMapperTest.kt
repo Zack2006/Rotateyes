@@ -634,4 +634,236 @@ class CoordinateMapperTest {
                 oppOutcome is dev.rotateyes.core.model.ProbeOutcome.Failed)
         }
     }
+
+    @Test
+    fun evaluateFaceRoll_bottomClippedMissingChin_passesViaEyesNoseTriangleAndRejectsInverted() {
+        // Upright face near the bottom border of a 256x192 frame: chin/mouth clipped off so mouth
+        // landmarks compress upward (downDy = 18 < eyeDist * 0.35 = 21), while eyes + nose form
+        // an unambiguous downward upright triangle.
+        val missingChin = FaceDetection(
+            x = 78f, y = 112f, width = 100f, height = 78f, score = 0.88f,
+            rightEye = Point2D(98f, 152f),
+            leftEye = Point2D(158f, 152f),
+            nose = Point2D(128f, 174f),
+            rightMouth = Point2D(114f, 170f),
+            leftMouth = Point2D(142f, 170f)
+        )
+        // Without imageHeight (non-clipped), compressed mouth fails the standard ratio
+        assertEquals(
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(missingChin).verdict
+        )
+        // With imageHeight = 192, bottom clipping is detected and rigid eyes+nose triangle confirms upright!
+        val confirmed = CoordinateMapper.evaluateFaceRoll(missingChin, imageWidth = 256, imageHeight = 192)
+        assertEquals(RollVerdict.CONFIRMED_UPRIGHT, confirmed.verdict)
+        assertEquals(0f, confirmed.residualRollDeg, 0.5f)
+
+        // Upside-down face near bottom border (nose or mouth above eyes) MUST STILL be rejected!
+        val invertedNearBottom = missingChin.copy(
+            nose = Point2D(128f, 136f),
+            rightMouth = Point2D(114f, 128f),
+            leftMouth = Point2D(142f, 128f)
+        )
+        assertEquals(
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(invertedNearBottom, imageWidth = 256, imageHeight = 192).verdict
+        )
+    }
+
+    @Test
+    fun arbitrateFourWay_rejectedBlazeRollGeometry_cannotBeOverriddenByCanonicalFaceMesh() {
+        val anatomy = dev.rotateyes.core.model.AnatomyLandmarks(
+            forehead = Point2D(100f, 40f),
+            rightEyeOuter = Point2D(70f, 80f),
+            leftEyeOuter = Point2D(130f, 80f),
+            noseTip = Point2D(100f, 110f),
+            upperLip = Point2D(100f, 140f),
+            lowerLip = Point2D(100f, 148f),
+            chin = Point2D(100f, 180f),
+            rightEar = Point2D(50f, 105f),
+            leftEar = Point2D(150f, 105f)
+        )
+        for (rejected in listOf(
+            FaceRollEvaluation(RollVerdict.REJECTED_GEOMETRY, 180f, "mouth_not_below_eyes"),
+            FaceRollEvaluation(RollVerdict.REJECTED_GEOMETRY, 0f, "eye_distance_too_small")
+        )) {
+            val upsideDownBlazeMesh = FourWayCandidate(
+                scoreCard = OrientationScoreCard(
+                    orientation = ScreenOrientation.REVERSE_PORTRAIT,
+                    cwRotateDeg = 90,
+                    yunetScore = 0f,
+                    blazeScore = 0.82f,
+                    meshLogit = 12f,
+                    meshProb = 0.92f,
+                    fusedScore = 0.55f,
+                    rollDeg = 0f, // Even if canonical FaceMesh reported 0°
+                    anatomyOrderValid = true
+                ),
+                detection = uprightSampleFace(0.82f),
+                rollEvaluation = rejected,
+                anatomy = anatomy,
+                rotatedWidth = 240,
+                rotatedHeight = 320
+            )
+            val candidates = listOf(
+                makeCandidate(ScreenOrientation.PORTRAIT, 0f, 0.1f, -50f, false),
+                makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.1f, -50f, false),
+                upsideDownBlazeMesh,
+                makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.1f, -50f, false)
+            )
+            val (_, outcome) = CoordinateMapper.arbitrateFourWay(
+                candidates = candidates,
+                currentOrientation = ScreenOrientation.PORTRAIT,
+                allowReversePortrait = true,
+                isDarkFrame = false,
+                hasAnatomyVerifier = true,
+                partialFaceMode = true
+            )
+            assertTrue(
+                "Rejected roll (${rejected.geometryReason}) must never win via anatomyOverrideOk, got $outcome",
+                outcome is dev.rotateyes.core.model.ProbeOutcome.NoFaceFound
+            )
+        }
+    }
+
+    @Test
+    fun isGroundedInMirroredCanvas_acceptsRealSideCroppedHalfFaceAndRejectsMirroredBorderHallucination() {
+        // 176x132 -> MirrorSides expands to 308x210 (real center ~ [66..242] x [39..171])
+        val realSideHalfFace = FaceDetection(
+            x = 22f, y = 55f, width = 90f, height = 100f, score = 0.45f,
+            rightEye = Point2D(46f, 88f),   // mirrored left side
+            leftEye = Point2D(86f, 88f),    // real eye strictly inside [66..242]
+            nose = Point2D(66f, 108f),      // nose right at real boundary
+            rightMouth = Point2D(52f, 130f),
+            leftMouth = Point2D(80f, 130f)
+        )
+        assertTrue(CoordinateMapper.isGroundedInMirroredCanvas(realSideHalfFace, 308, 210))
+
+        // Hallucinated artifact living mostly inside left mirrored border
+        val borderHallucination = FaceDetection(
+            x = 4f, y = 55f, width = 72f, height = 96f, score = 0.48f,
+            rightEye = Point2D(22f, 88f),
+            leftEye = Point2D(54f, 88f),
+            nose = Point2D(38f, 108f),
+            rightMouth = Point2D(26f, 128f),
+            leftMouth = Point2D(50f, 128f)
+        )
+        assertFalse(CoordinateMapper.isGroundedInMirroredCanvas(borderHallucination, 308, 210))
+
+        // Artifact with nose inside top black padding bar
+        val topPaddingArtifact = realSideHalfFace.copy(
+            y = 2f,
+            rightEye = Point2D(80f, 16f),
+            leftEye = Point2D(120f, 16f),
+            nose = Point2D(100f, 30f)
+        )
+        assertFalse(CoordinateMapper.isGroundedInMirroredCanvas(topPaddingArtifact, 308, 210))
+    }
+
+    @Test
+    fun arbitrateFourWay_30to45DegHeadTilt_90DegAdjacentConflictKeepsCurrentInsteadOfFlipping() {
+        fun tiltedFace(score: Float, rollDeg: Float): FaceDetection {
+            val angleRad = Math.toRadians(rollDeg.toDouble())
+            fun rot(x: Float, y: Float): Point2D {
+                val dx = x - 110f
+                val dy = y - 110f
+                return Point2D(
+                    (110f + dx * cos(angleRad) - dy * sin(angleRad)).toFloat(),
+                    (110f + dx * sin(angleRad) + dy * cos(angleRad)).toFloat()
+                )
+            }
+            return FaceDetection(
+                x = 50f, y = 30f, width = 120f, height = 140f, score = score,
+                rightEye = rot(85f, 80f),
+                leftEye = rot(135f, 80f),
+                nose = rot(110f, 110f),
+                rightMouth = rot(90f, 140f),
+                leftMouth = rot(130f, 140f)
+            )
+        }
+
+        fun makeTiltedCandidate(
+            orientation: ScreenOrientation,
+            yunet: Float,
+            blaze: Float,
+            meshLogit: Float,
+            rollDeg: Float
+        ): FourWayCandidate {
+            val det = tiltedFace(yunet, rollDeg)
+            val rollEval = CoordinateMapper.evaluateFaceRoll(det)
+            val meshProb = CoordinateMapper.meshLogitToProb(meshLogit)
+            val fused = CoordinateMapper.computeFusedUprightScore(
+                yunetScore = yunet,
+                blazeScore = blaze,
+                meshLogit = meshLogit,
+                meshProb = meshProb,
+                anatomyOrderValid = true,
+                hasAnatomyVerifier = true
+            )
+            return FourWayCandidate(
+                scoreCard = OrientationScoreCard(
+                    orientation = orientation,
+                    cwRotateDeg = CoordinateMapper.frontCameraCwRotationDeg(270, orientation),
+                    yunetScore = yunet,
+                    blazeScore = blaze,
+                    meshLogit = meshLogit,
+                    meshProb = meshProb,
+                    fusedScore = fused,
+                    rollDeg = rollEval.residualRollDeg,
+                    anatomyOrderValid = true
+                ),
+                detection = det,
+                rollEvaluation = rollEval,
+                anatomy = null,
+                rotatedWidth = 256,
+                rotatedHeight = 192
+            )
+        }
+
+        // 1. User lies tilted ~38° in bed: PORTRAIT sees face at +38° (DEADZONE, fused ~0.68),
+        //    LANDSCAPE fires simultaneously with landmark noise at -32° (fused ~0.71).
+        //    Must NOT flip to LANDSCAPE — must return InRollDeadzone(PORTRAIT)!
+        val diagonalConflict = listOf(
+            makeTiltedCandidate(ScreenOrientation.PORTRAIT, yunet = 0.72f, blaze = 0.65f, meshLogit = +4.0f, rollDeg = 38f),
+            makeTiltedCandidate(ScreenOrientation.LANDSCAPE, yunet = 0.75f, blaze = 0.68f, meshLogit = +5.0f, rollDeg = -32f),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.1f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.1f, -50f, false)
+        )
+        val (_, conflictOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = diagonalConflict,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true
+        )
+        assertTrue(
+            "30°-45° 90°-adjacent conflict must stay in InRollDeadzone instead of flipping, got $conflictOutcome",
+            conflictOutcome is dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone
+        )
+        assertEquals(
+            ScreenOrientation.PORTRAIT,
+            (conflictOutcome as dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone).candidateOrientation
+        )
+
+        // 2. Strong YuNet tilted face at +40° whose un-derotated Blaze/FaceMesh dipped (fused ~0.46 < 0.50)
+        //    must still resolve cleanly to InRollDeadzone instead of false NoFaceFound -> YieldToSystem!
+        val dippedDeadzone = listOf(
+            makeTiltedCandidate(ScreenOrientation.PORTRAIT, yunet = 0.66f, blaze = 0.36f, meshLogit = -3.0f, rollDeg = 40f),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.1f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.1f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.1f, -50f, false)
+        )
+        val (_, dippedOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = dippedDeadzone,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true
+        )
+        assertTrue(
+            "Strong YuNet 40° deadzone face must not degrade into NoFaceFound, got $dippedOutcome",
+            dippedOutcome is dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone
+        )
+    }
 }
+

@@ -663,6 +663,91 @@ int main() {
             }
         }
     }
+
+    // ---- CanvasExpandMode::NeutralBorder tests (Pass 3A vertical-crop canvas expansion) ----
+    {
+        using rotateyes::CanvasExpandMode;
+
+        // 1. Bright asymmetric frame: verify exact unperturbed center, non-zero smooth fade on all
+        //    4 sides, zero horizontal mirroring of interior pixels, and invariant meanLuma.
+        constexpr int nw = 64, nh = 48;
+        std::vector<uint8_t> ny(static_cast<size_t>(nw) * nh, 160);
+        std::vector<uint8_t> nu(static_cast<size_t>(nw / 2) * (nh / 2), 128);
+        std::vector<uint8_t> nv(static_cast<size_t>(nw / 2) * (nh / 2), 128);
+        // Put a distinctive interior dark bar at x=2..6 (away from left edge x=0 which stays Y=160)
+        // so MirrorSides would mirror that dark bar onto the left pad, while NeutralBorder must NOT.
+        for (int r = 0; r < nh; ++r) {
+            for (int c = 2; c <= 6; ++c) {
+                ny[static_cast<size_t>(r) * nw + c] = 20;
+            }
+        }
+        const auto base = preprocessYuvToRotatedBgr(
+            ny.data(), ny.size(), nu.data(), nu.size(), nv.data(), nv.size(),
+            nw, nh, nw, nw / 2, 1, 0, 256, false, CanvasExpandMode::None
+        );
+        const auto neutral = preprocessYuvToRotatedBgr(
+            ny.data(), ny.size(), nu.data(), nu.size(), nv.data(), nv.size(),
+            nw, nh, nw, nw / 2, 1, 0, 256, false, CanvasExpandMode::NeutralBorder
+        );
+        assert(neutral.dstWidth > base.dstWidth && neutral.dstHeight > base.dstHeight);
+        assert(neutral.bgr.size() == static_cast<size_t>(neutral.dstWidth) * neutral.dstHeight * 3);
+        assert(neutral.meanLuma == base.meanLuma);
+
+        const int padX = (neutral.dstWidth - base.dstWidth) / 2;
+        const int padY = (neutral.dstHeight - base.dstHeight) / 2;
+        assert(padX >= 14 && padY >= 14);
+
+        // Center region matches unpadded frame bit-for-bit
+        for (int r = 0; r < base.dstHeight; ++r) {
+            for (int c = 0; c < base.dstWidth; ++c) {
+                for (int k = 0; k < 3; ++k) {
+                    const size_t nIdx = (static_cast<size_t>(r + padY) * neutral.dstWidth + (c + padX)) * 3 + k;
+                    const size_t bIdx = (static_cast<size_t>(r) * base.dstWidth + c) * 3 + k;
+                    assert(neutral.bgr[nIdx] == base.bgr[bIdx]);
+                }
+            }
+        }
+        // Top and bottom borders stay bright & smooth (never harsh Y=0 black cliff!)
+        assert(neutral.bgr[0] > 100 && neutral.bgr[1] > 100 && neutral.bgr[2] > 100);
+        assert(neutral.bgr.back() > 100);
+        // Left border at (padX - 4, padY + 24) must NOT reflect the interior Y=20 bar at x=4!
+        const size_t leftPadIdx = (static_cast<size_t>(padY + 24) * neutral.dstWidth + (padX - 4)) * 3;
+        assert(neutral.bgr[leftPadIdx] > 120);
+
+        // 2. Boosted NeutralBorder keeps histogram strictly isolated to real center pixels
+        const auto neutralBoost = preprocessYuvToRotatedBgr(
+            ny.data(), ny.size(), nu.data(), nu.size(), nv.data(), nv.size(),
+            nw, nh, nw, nw / 2, 1, 90, 256, true, CanvasExpandMode::NeutralBorder
+        );
+        auto baseBoost = preprocessYuvToRotatedBgr(
+            ny.data(), ny.size(), nu.data(), nu.size(), nv.data(), nv.size(),
+            nw, nh, nw, nw / 2, 1, 90, 256, false, CanvasExpandMode::None
+        );
+        rotateyes::applyLowLightBoostBgr(baseBoost.bgr.data(), baseBoost.dstWidth, baseBoost.dstHeight, true);
+        const int bPadX = (neutralBoost.dstWidth - baseBoost.dstWidth) / 2;
+        const int bPadY = (neutralBoost.dstHeight - baseBoost.dstHeight) / 2;
+        for (int r = 0; r < baseBoost.dstHeight; ++r) {
+            for (int c = 0; c < baseBoost.dstWidth; ++c) {
+                for (int k = 0; k < 3; ++k) {
+                    const size_t nIdx = (static_cast<size_t>(r + bPadY) * neutralBoost.dstWidth + (c + bPadX)) * 3 + k;
+                    const size_t bIdx = (static_cast<size_t>(r) * baseBoost.dstWidth + c) * 3 + k;
+                    assert(neutralBoost.bgr[nIdx] == baseBoost.bgr[bIdx]);
+                }
+            }
+        }
+
+        // 3. Small expandable frame (20x14 where dstW/2 < 14 and dstH/2 < 14): zero clamp UB
+        std::vector<uint8_t> sy(20 * 14, 90);
+        std::vector<uint8_t> suv(10 * 7, 128);
+        const auto smallNeutral = preprocessYuvToRotatedBgr(
+            sy.data(), sy.size(), suv.data(), suv.size(), suv.data(), suv.size(),
+            20, 14, 20, 10, 1, 0, 256, false, CanvasExpandMode::NeutralBorder
+        );
+        assert(smallNeutral.dstWidth == 20 + 2 * 10);
+        assert(smallNeutral.dstHeight == 14 + 2 * 7);
+        assert(smallNeutral.bgr.size() == static_cast<size_t>(smallNeutral.dstWidth) * smallNeutral.dstHeight * 3);
+    }
 }
+
 
 

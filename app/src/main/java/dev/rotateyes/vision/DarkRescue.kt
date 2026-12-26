@@ -108,7 +108,8 @@ internal class RescueAttempt(private val now: () -> Long) {
         cancelled: Boolean = false
     ): ProbeExecutionResult {
         val extraMs = (now() - started - captureMs).coerceAtLeast(0L)
-        return (match ?: original).copy(
+        val chosen = match ?: original
+        return chosen.copy(
             captureMs = original.captureMs + captureMs,
             inferMs = original.inferMs + extraMs,
             totalPasses = original.totalPasses + passes,
@@ -117,7 +118,12 @@ internal class RescueAttempt(private val now: () -> Long) {
             darkBurstAttempted = burstAttempted,
             darkRescueFrames = aligned,
             darkRescueExposureMs = exposureMs,
-            darkRescueIso = iso
+            darkRescueIso = iso,
+            rawSensorOrientationDeg = original.rawSensorOrientationDeg,
+            activePhysicalCameraId = chosen.activePhysicalCameraId ?: original.activePhysicalCameraId,
+            halRotateAndCropMode = chosen.halRotateAndCropMode ?: original.halRotateAndCropMode,
+            captureWidth = if (original.captureWidth > 0) original.captureWidth else chosen.captureWidth,
+            captureHeight = if (original.captureHeight > 0) original.captureHeight else chosen.captureHeight
         )
     }
 }

@@ -843,7 +843,14 @@ data class ProbeReport(
     val debugWidth: Int = 0,
     val debugHeight: Int = 0,
     // Request to decision, including parallel engine initialization and any fallback.
-    val probeElapsedMs: Long? = null
+    val probeElapsedMs: Long? = null,
+    val rawSensorOrientationDeg: Int = sensorOrientationDeg,
+    val activePhysicalCameraId: String? = null,
+    val halRotateAndCropMode: Int? = null,
+    val captureWidth: Int = 0,
+    val captureHeight: Int = 0,
+    val debugOrientation: ScreenOrientation? = null,
+    val debugCwRotateDeg: Int? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -851,6 +858,11 @@ data class ProbeReport(
         return timestampMs == other.timestampMs &&
             triggerReason == other.triggerReason &&
             sensorOrientationDeg == other.sensorOrientationDeg &&
+            rawSensorOrientationDeg == other.rawSensorOrientationDeg &&
+            activePhysicalCameraId == other.activePhysicalCameraId &&
+            halRotateAndCropMode == other.halRotateAndCropMode &&
+            captureWidth == other.captureWidth &&
+            captureHeight == other.captureHeight &&
             proposedGravityOrientation == other.proposedGravityOrientation &&
             previousOrientation == other.previousOrientation &&
             appliedOrientation == other.appliedOrientation &&
@@ -873,7 +885,9 @@ data class ProbeReport(
             yieldedToSystem == other.yieldedToSystem &&
             orientationScores == other.orientationScores &&
             debugWidth == other.debugWidth &&
-            debugHeight == other.debugHeight
+            debugHeight == other.debugHeight &&
+            debugOrientation == other.debugOrientation &&
+            debugCwRotateDeg == other.debugCwRotateDeg
     }
 
     override fun hashCode(): Int = timestampMs.hashCode() * 31 + decisionSummary.hashCode()

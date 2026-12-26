@@ -448,23 +448,7 @@ class LiteRtAnatomyVerifier(
             )
             if (!isAnatomyFinite(anatomy)) return INVALID_MESH
 
-            val eyeMidY = (rightEyeOuter.y + leftEyeOuter.y) * 0.5f
-            val lipMidY = (upperLip.y + lowerLip.y) * 0.5f
-
-            // Partial-face friendly monotonic vertical polarity check:
-            // At least 3 of 4 vertical anatomical intervals (forehead<eyes, eyes<nose, nose<lips,
-            // lips<chin) must hold AND overall top-to-bottom polarity must never be inverted.
-            // Works cleanly even when chin/mouth OR forehead is cropped off-frame!
-            var orderedPairs = 0
-            if (forehead.y < eyeMidY) orderedPairs++
-            if (eyeMidY < noseTip.y) orderedPairs++
-            if (noseTip.y < lipMidY) orderedPairs++
-            if (lipMidY < chin.y) orderedPairs++
-
-            val corePolarityOk = (forehead.y < noseTip.y) || (eyeMidY < lipMidY)
-            val anatomyValid = orderedPairs >= 3 &&
-                corePolarityOk &&
-                (chin.y - forehead.y) >= min(faceBox.width, faceBox.height) * 0.35f
+            val anatomyValid = evaluateMeshAnatomyValid(faceBox, anatomy)
 
             val eyeRoll = Math.toDegrees(
                 atan2(
@@ -536,6 +520,51 @@ class LiteRtAnatomyVerifier(
                 }
             }
             return best
+        }
+
+        /**
+         * Partial-face friendly yet anti-garble FaceMesh geometry check:
+         * - Keeps missing-forehead and missing-chin tolerance (`orderedPairs >= 3`),
+         * - Strictly enforces non-inverted horizontal eye order (`leftEyeOuter.x > rightEyeOuter.x`),
+         *   minimum eye span, `eyeMidY < noseTip.y`, and spatial grounding inside the face box
+         *   envelope so garbled upside-down/sideways canonical mesh fits cannot masquerade as upright.
+         */
+        internal fun evaluateMeshAnatomyValid(
+            faceBox: FaceDetection,
+            anatomy: AnatomyLandmarks
+        ): Boolean {
+            if (!isAnatomyFinite(anatomy)) return false
+            val minBox = min(faceBox.width, faceBox.height)
+            if (!minBox.isFinite() || minBox <= 0f) return false
+
+            val eyeMidX = (anatomy.rightEyeOuter.x + anatomy.leftEyeOuter.x) * 0.5f
+            val eyeMidY = (anatomy.rightEyeOuter.y + anatomy.leftEyeOuter.y) * 0.5f
+            val lipMidY = (anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f
+            val eyeDx = anatomy.leftEyeOuter.x - anatomy.rightEyeOuter.x
+            val eyeDy = anatomy.leftEyeOuter.y - anatomy.rightEyeOuter.y
+            val eyeSpan = kotlin.math.hypot(eyeDx, eyeDy)
+
+            var orderedPairs = 0
+            if (anatomy.forehead.y < eyeMidY) orderedPairs++
+            if (eyeMidY < anatomy.noseTip.y) orderedPairs++
+            if (anatomy.noseTip.y < lipMidY) orderedPairs++
+            if (lipMidY < anatomy.chin.y) orderedPairs++
+
+            val boxMarginX = faceBox.width * 0.45f
+            val boxMarginY = faceBox.height * 0.45f
+            fun inFaceEnvelope(x: Float, y: Float): Boolean =
+                x in (faceBox.x - boxMarginX)..(faceBox.x + faceBox.width + boxMarginX) &&
+                    y in (faceBox.y - boxMarginY)..(faceBox.y + faceBox.height + boxMarginY)
+
+            val eyesValid = eyeDx > 0f && eyeSpan >= minBox * 0.14f
+            val corePolarityOk = (eyeMidY < anatomy.noseTip.y) &&
+                ((anatomy.forehead.y < anatomy.noseTip.y) || (eyeMidY < lipMidY))
+            return orderedPairs >= 3 &&
+                eyesValid &&
+                corePolarityOk &&
+                inFaceEnvelope(eyeMidX, eyeMidY) &&
+                inFaceEnvelope(anatomy.noseTip.x, anatomy.noseTip.y) &&
+                (anatomy.chin.y - anatomy.forehead.y) >= minBox * 0.32f
         }
 
         private fun isPointFinite(p: Point2D): Boolean = p.x.isFinite() && p.y.isFinite()

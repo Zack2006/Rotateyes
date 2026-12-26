@@ -113,6 +113,8 @@ fun RotateyesAppScaffold(
     container: AppContainer,
     permissions: PermissionSnapshot,
     selectedTab: AppTab,
+    preventDebugScreenshots: Boolean = false,
+    onTogglePreventDebugScreenshots: (Boolean) -> Unit = {},
     onSelectTab: (AppTab) -> Unit,
     onRefreshPermissions: () -> Unit,
     onToggleService: (Boolean) -> Unit,
@@ -171,6 +173,8 @@ fun RotateyesAppScaffold(
                 modifier = contentModifier,
                 container = container,
                 permissions = permissions,
+                preventDebugScreenshots = preventDebugScreenshots,
+                onTogglePreventDebugScreenshots = onTogglePreventDebugScreenshots,
                 onRefreshPermissions = onRefreshPermissions,
                 onRequestCamera = onRequestCamera
             )

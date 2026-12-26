@@ -82,6 +82,30 @@ void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressi
     }
 }
 
+inline int whenExpandPadX(CanvasExpandMode mode, int dstW) {
+    switch (mode) {
+        case CanvasExpandMode::NeutralBorder:
+            return std::min(dstW / 2, std::max(14, dstW * 26 / 100));
+        case CanvasExpandMode::MirrorSides:
+            return std::clamp(dstW * 38 / 100, 16, dstW - 1);
+        case CanvasExpandMode::None:
+        default:
+            return 0;
+    }
+}
+
+inline int whenExpandPadY(CanvasExpandMode mode, int dstH) {
+    switch (mode) {
+        case CanvasExpandMode::NeutralBorder:
+            return std::min(dstH / 2, std::max(14, dstH * 28 / 100));
+        case CanvasExpandMode::MirrorSides:
+            return std::clamp(dstH * 30 / 100, 12, dstH);
+        case CanvasExpandMode::None:
+        default:
+            return 0;
+    }
+}
+
 } // namespace
 
 void applyLowLightBoostBgr(uint8_t* bgr, int width, int height, bool aggressive) {
@@ -105,7 +129,7 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int cwRotateDeg,
     int maxLongEdge,
     bool enhanceLowLight,
-    bool expandPartialFaceCanvas
+    CanvasExpandMode expandMode
 ) {
     PreprocessedFrame out;
     if (!yPlane || !uPlane || !vPlane || srcWidth <= 0 || srcHeight <= 0) {
@@ -139,9 +163,10 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     // Allocate the final canvas before writing any pixels. An allocation
     // failure can no longer release an unscrubbed intermediate face image.
     // The padded path also avoids copying and wiping a second BGR buffer.
-    const bool expand = expandPartialFaceCanvas && dstW >= 17 && dstH >= 12;
-    const int padX = expand ? std::clamp(dstW * 38 / 100, 16, dstW - 1) : 0;
-    const int padY = expand ? std::clamp(dstH * 30 / 100, 12, dstH) : 0;
+    const bool canExpand = dstW >= 17 && dstH >= 12;
+    const CanvasExpandMode activeExpand = canExpand ? expandMode : CanvasExpandMode::None;
+    const int padX = whenExpandPadX(activeExpand, dstW);
+    const int padY = whenExpandPadY(activeExpand, dstH);
     out.dstWidth = dstW + 2 * padX;
     out.dstHeight = dstH + 2 * padY;
     const int stride = out.dstWidth * 3;
@@ -200,11 +225,11 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     out.meanLuma = static_cast<float>(lumaSum) / static_cast<float>(dstW * dstH);
 
     if (enhanceLowLight) {
-        boostBgrRows(center, dstW, dstH, stride, expandPartialFaceCanvas);
+        boostBgrRows(center, dstW, dstH, stride, expandMode != CanvasExpandMode::None);
     }
 
-    if (expand) {
-        // Reflect the sides (BORDER_REFLECT_101) for cropped faces. Keep
+    if (activeExpand == CanvasExpandMode::MirrorSides) {
+        // Reflect the sides (BORDER_REFLECT_101) for left/right cropped half-faces. Keep
         // black above/below the frame to preserve the 180-degree polarity.
         for (int y = 0; y < dstH; ++y) {
             auto* row = center + static_cast<size_t>(y) * stride;
@@ -213,9 +238,82 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
                 std::memcpy(row + (dstW - 1 + i) * 3, row + (dstW - 1 - i) * 3, 3);
             }
         }
+    } else if (activeExpand == CanvasExpandMode::NeutralBorder) {
+        // Smooth edge-clamped fade toward the frame's neutral perimeter mean on all 4 sides:
+        // gives top-cropped (missing forehead) and bottom-cropped (missing chin) faces clean
+        // detector anchor room with zero harsh black cliff and zero mirroring artifacts.
+        uint64_t sumB = 0, sumG = 0, sumR = 0;
+        uint64_t count = 0;
+        const auto accum = [&](const uint8_t* px) {
+            sumB += px[0];
+            sumG += px[1];
+            sumR += px[2];
+            ++count;
+        };
+        const uint8_t* topRow = center;
+        const uint8_t* botRow = center + static_cast<size_t>(dstH - 1) * stride;
+        for (int x = 0; x < dstW; ++x) {
+            accum(topRow + x * 3);
+            accum(botRow + x * 3);
+        }
+        for (int y = 1; y + 1 < dstH; ++y) {
+            const uint8_t* row = center + static_cast<size_t>(y) * stride;
+            accum(row);
+            accum(row + (dstW - 1) * 3);
+        }
+        const int avgB = count ? static_cast<int>(sumB / count) : 64;
+        const int avgG = count ? static_cast<int>(sumG / count) : 64;
+        const int avgR = count ? static_cast<int>(sumR / count) : 64;
+        const int fadeLen = std::max(10, std::min(padX, padY));
+
+        for (int py = 0; py < out.dstHeight; ++py) {
+            const int ry = py - padY;
+            const int cy = std::clamp(ry, 0, dstH - 1);
+            const int distY = ry < 0 ? -ry : (ry >= dstH ? ry - (dstH - 1) : 0);
+            uint8_t* dstRow = out.bgr.data() + static_cast<size_t>(py) * stride;
+            const uint8_t* srcRow = center + static_cast<size_t>(cy) * stride;
+            for (int px = 0; px < out.dstWidth; ++px) {
+                const int rx = px - padX;
+                if (distY == 0 && rx >= 0 && rx < dstW) continue;
+                const int cx = std::clamp(rx, 0, dstW - 1);
+                const int distX = rx < 0 ? -rx : (rx >= dstW ? rx - (dstW - 1) : 0);
+                const int dist = std::max(distX, distY);
+                const int alpha = std::min(256, (dist * 256) / fadeLen);
+                const int inv = 256 - alpha;
+                const uint8_t* edgePx = srcRow + cx * 3;
+                dstRow[px * 3 + 0] = static_cast<uint8_t>((edgePx[0] * inv + avgB * alpha + 128) >> 8);
+                dstRow[px * 3 + 1] = static_cast<uint8_t>((edgePx[1] * inv + avgG * alpha + 128) >> 8);
+                dstRow[px * 3 + 2] = static_cast<uint8_t>((edgePx[2] * inv + avgR * alpha + 128) >> 8);
+            }
+        }
     }
 
     return out;
+}
+
+PreprocessedFrame preprocessYuvToRotatedBgr(
+    const uint8_t* yPlane,
+    size_t ySize,
+    const uint8_t* uPlane,
+    size_t uSize,
+    const uint8_t* vPlane,
+    size_t vSize,
+    int srcWidth,
+    int srcHeight,
+    int yRowStride,
+    int uvRowStride,
+    int uvPixelStride,
+    int cwRotateDeg,
+    int maxLongEdge,
+    bool enhanceLowLight,
+    bool expandPartialFaceCanvas
+) {
+    return preprocessYuvToRotatedBgr(
+        yPlane, ySize, uPlane, uSize, vPlane, vSize,
+        srcWidth, srcHeight, yRowStride, uvRowStride, uvPixelStride,
+        cwRotateDeg, maxLongEdge, enhanceLowLight,
+        expandPartialFaceCanvas ? CanvasExpandMode::MirrorSides : CanvasExpandMode::None
+    );
 }
 
 namespace {

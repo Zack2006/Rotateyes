@@ -3356,10 +3356,11 @@ class RotationStateMachineTest {
         assertEquals(1, probeCount)
         assertTrue(fsm.isGravityPassThroughActive.value)
 
-        // Brief 28° tilt triggers instant pre-lock (AUTO=0), then user settles straight back at PORTRAIT (delta=4°)
-        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        // Brief 28° tilt triggers instant pre-lock (AUTO=0), then user returns upright (4°) and settles at PORTRAIT
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 28f)
         assertFalse(fsm.isGravityPassThroughActive.value)
         assertEquals(listOf(ScreenOrientation.PORTRAIT), lockedApplies)
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 4f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 4f)
 
         fsm.onMotionEvent(
             MotionEvent.Settled(
@@ -4614,9 +4615,10 @@ class RotationStateMachineTest {
         val initialPassThroughCalls = passThroughCalls
         val initialAnchors = anchorAcks
 
-        // 1. Brief bounce-back (pre-locks at 28° then returns upright with net 6° delta) -> 0 camera wakes & auto-resumes AUTO=1!
-        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT)
+        // 1. Brief bounce-back (pre-locks at 28° then returns upright at 6° and settles) -> 0 camera wakes & auto-resumes AUTO=1!
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 28f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 28f)
         assertFalse(fsm.isGravityPassThroughActive.value)
+        fsm.onLiveGravitySample(tiltFromCurrentDeg = 6f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 6f)
         fsm.onMotionEvent(
             MotionEvent.Settled(
                 proposedGravity = ScreenOrientation.PORTRAIT,
@@ -6338,6 +6340,128 @@ class RotationStateMachineTest {
     }
 
     @Test
+    fun v092_45degSideLying_neverEnablesGravityPassThroughOrPingPongsAutoRotate() = runTest {
+        val lockedApplies = mutableListOf<ScreenOrientation>()
+        val passThroughApplies = mutableListOf<ScreenOrientation>()
+        var faceTarget = ScreenOrientation.PORTRAIT
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(faceTarget) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    lockedApplies += orientation
+                }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughApplies += alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, DisplayFoldProfile.INNER_UNFOLDED)
+
+        // User lies on side holding unfolded foldable at ~45° CCW:
+        // proposedGravity is still PORTRAIT (45° < 55° switch threshold), face is upright at PORTRAIT,
+        // yet enabling AUTO=1 would let Android's ~45° WindowOrientationListener jump to LANDSCAPE!
+        fsm.onLiveGravitySample(
+            tiltFromCurrentDeg = 45f,
+            isFlat = false,
+            proposedGravity = ScreenOrientation.PORTRAIT,
+            continuousCcwDeg = 45f
+        )
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+
+        assertFalse("45° side-lying must NOT activate AUTO=1 pass-through", fsm.isGravityPassThroughActive.value)
+        assertTrue("No pass-through enable allowed while tilted 45°", passThroughApplies.isEmpty())
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), lockedApplies)
+
+        // Slight hand jitter around 42°..48° triggers filtered Settled events: must stay locked (zero AUTO=1 strobe!)
+        for (tilt in listOf(42f, 48f, 44f, 46f)) {
+            fsm.onLiveGravitySample(
+                tiltFromCurrentDeg = tilt,
+                isFlat = false,
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                continuousCcwDeg = tilt
+            )
+            fsm.onMotionEvent(
+                MotionEvent.Settled(
+                    proposedGravity = ScreenOrientation.PORTRAIT,
+                    delta3DDeg = 5f,
+                    peakExcursionDeg = 10f,
+                    pitchDeltaDeg = 2f,
+                    gravityBucketChanged = false,
+                    isFaceUpFlat = false,
+                    isFaceDownFlat = false,
+                    isBedPosture = true
+                )
+            )
+            runCurrent()
+            assertFalse("Must stay locked at tilt=$tilt°", fsm.isGravityPassThroughActive.value)
+            assertTrue("Must never strobe pass-through at tilt=$tilt°", passThroughApplies.isEmpty())
+        }
+
+        // Cross-orientation check: tilting to 64° (26° away from LANDSCAPE) with face matching LANDSCAPE
+        // must still hold AUTO=0 locked rather than letting Android snap back to PORTRAIT.
+        advanceTimeBy(1_000L)
+        faceTarget = ScreenOrientation.LANDSCAPE
+        fsm.onLiveGravitySample(
+            tiltFromCurrentDeg = 64f,
+            isFlat = false,
+            proposedGravity = ScreenOrientation.LANDSCAPE,
+            continuousCcwDeg = 64f
+        )
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 25f,
+                peakExcursionDeg = 25f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+        )
+        runCurrent()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertFalse("26° away from LANDSCAPE must stay locked", fsm.isGravityPassThroughActive.value)
+        assertTrue(passThroughApplies.isEmpty())
+
+        // Sitting upright at 94° (only 4° away from LANDSCAPE) smoothly activates pass-through!
+        advanceTimeBy(1_000L)
+        fsm.onLiveGravitySample(
+            tiltFromCurrentDeg = 4f,
+            isFlat = false,
+            proposedGravity = ScreenOrientation.LANDSCAPE,
+            continuousCcwDeg = 94f
+        )
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 4f,
+                peakExcursionDeg = 8f,
+                pitchDeltaDeg = 2f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertTrue("Upright 4° from LANDSCAPE should cleanly resume pass-through", fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), passThroughApplies)
+        fsm.stop()
+    }
+
+    @Test
     fun cancelledDarkEnhancementCannotYieldOrApplyBackoffToNewMotion() = runTest {
         val reasons = mutableListOf<TriggerReason>()
         val fsm = RotationStateMachine(this, { request ->
@@ -6452,6 +6576,159 @@ class RotationStateMachineTest {
         assertTrue(fsm.onCameraAvailableHint())
         advanceTimeBy(1_000L)
         assertEquals(listOf(TriggerReason.MANUAL_DEBUG, TriggerReason.CAMERA_RELEASED_RECHECK), reasons)
+        fsm.stop()
+    }
+
+    @Test
+    fun v092_30to45DegBedTilt_brightConfirmMissTransientRetryAndDeadzoneNeverFlashLandscape() = runTest {
+        val reasons = mutableListOf<TriggerReason>()
+        val applied = mutableListOf<ScreenOrientation>()
+        var yieldCount = 0
+        var nextOutcome: (TriggerReason) -> ProbeOutcome = {
+            ProbeOutcome.FaceMatched(
+                orientation = ScreenOrientation.PORTRAIT,
+                detection = sampleFace(),
+                residualRollDeg = 31f,
+                probePassIndex = 0,
+                rotatedWidth = 180,
+                rotatedHeight = 240,
+                cwRotateDeg = 270
+            )
+        }
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                reasons += req.reason
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 120L,
+                    inferMs = 18L,
+                    totalPasses = 4,
+                    meanLuma = 120f,
+                    usedLowLightBoost = false,
+                    outcome = nextOutcome(req.reason)
+                )
+            },
+            rotationApplier = applier(
+                onApply = { applied += it },
+                onYield = { yieldCount++ }
+            ),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = true,
+                cooldownMs = 600L,
+                settleConfirmDelayMs = 1650L,
+                settleRetryDelayMs = 1250L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. User lies tilted 40° in bed (bright room): Probe #1 matches PORTRAIT at 31° roll,
+        //    schedules POST_SETTLE_CONFIRM, and POST_SETTLE_CONFIRM misses (NoFaceFound bright).
+        //    Must keep PORTRAIT locked with ZERO yieldToSystem!
+        fsm.onLiveGravitySample(40f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 40f)
+        nextOutcome = { reason ->
+            if (reason == TriggerReason.POST_SETTLE_CONFIRM) {
+                ProbeOutcome.NoFaceFound(isDark = false)
+            } else {
+                ProbeOutcome.FaceMatched(
+                    orientation = ScreenOrientation.PORTRAIT,
+                    detection = sampleFace(),
+                    residualRollDeg = 31f,
+                    probePassIndex = 0,
+                    rotatedWidth = 180,
+                    rotatedHeight = 240,
+                    cwRotateDeg = 270
+                )
+            }
+        }
+        val bedShift = MotionEvent.Settled(
+            proposedGravity = ScreenOrientation.PORTRAIT,
+            delta3DDeg = 25f,
+            peakExcursionDeg = 25f,
+            pitchDeltaDeg = 10f,
+            gravityBucketChanged = false,
+            isFaceUpFlat = false,
+            isFaceDownFlat = false,
+            isBedPosture = true
+        )
+        fsm.onMotionEvent(bedShift)
+        advanceTimeBy(4_000L)
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_CONFIRM), reasons)
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals("Bright POST_SETTLE_CONFIRM miss must NEVER yield AUTO=1", 0, yieldCount)
+        assertFalse(fsm.isYieldedToSystem.value)
+
+        // 2. Transient bright NoFaceFound on attempt 0 followed by FaceMatched on POST_SETTLE_RETRY:
+        //    must defer YieldToSystem during the 1.25s retry wait so screen NEVER flashes Landscape -> Portrait!
+        reasons.clear()
+        nextOutcome = { reason ->
+            if (reason == TriggerReason.POST_SETTLE_RETRY) {
+                ProbeOutcome.FaceMatched(
+                    orientation = ScreenOrientation.PORTRAIT,
+                    detection = sampleFace(),
+                    residualRollDeg = 28f,
+                    probePassIndex = 0,
+                    rotatedWidth = 180,
+                    rotatedHeight = 240,
+                    cwRotateDeg = 270
+                )
+            } else {
+                ProbeOutcome.NoFaceFound(isDark = false)
+            }
+        }
+        fsm.onMotionEvent(bedShift)
+        advanceTimeBy(4_000L)
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_RETRY), reasons)
+        assertEquals("Transient bright miss recovered on retry must produce ZERO yields", 0, yieldCount)
+        assertFalse(fsm.isYieldedToSystem.value)
+
+        // 3. Persistent bright NoFaceFound on BOTH attempt 0 and POST_SETTLE_RETRY: yields cleanly once retries exhaust.
+        reasons.clear()
+        nextOutcome = { ProbeOutcome.NoFaceFound(isDark = false) }
+        fsm.onMotionEvent(bedShift)
+        advanceTimeBy(4_000L)
+        runCurrent()
+
+        assertEquals(listOf(TriggerReason.POSTURE_SETTLED, TriggerReason.POST_SETTLE_RETRY), reasons)
+        assertEquals("Exhausted bright retries should cleanly yield once", 1, yieldCount)
+        assertTrue(fsm.isYieldedToSystem.value)
+
+        // 4. Same-orientation InRollDeadzone (head tilted 40° while screen is PORTRAIT) recovers lock
+        //    from yielded state AND spawns ZERO motionless POST_SETTLE_RETRY camera flashes!
+        reasons.clear()
+        applied.clear()
+        nextOutcome = {
+            ProbeOutcome.InRollDeadzone(
+                candidateOrientation = ScreenOrientation.PORTRAIT,
+                detection = sampleFace(),
+                residualRollDeg = 40f,
+                rotatedWidth = 180,
+                rotatedHeight = 240,
+                cwRotateDeg = 270
+            )
+        }
+        fsm.onMotionEvent(bedShift)
+        advanceTimeBy(5_000L)
+        runCurrent()
+
+        assertEquals(
+            "Same-orientation InRollDeadzone must NOT spam motionless POST_SETTLE_RETRY flashes",
+            listOf(TriggerReason.POSTURE_SETTLED),
+            reasons
+        )
+        assertFalse("Same-orientation InRollDeadzone must re-assert control instead of staying yielded", fsm.isYieldedToSystem.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
         fsm.stop()
     }
 }

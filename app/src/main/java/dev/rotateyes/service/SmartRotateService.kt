@@ -275,11 +275,12 @@ class SmartRotateService : Service() {
             lowPowerCadenceProvider = {
                 container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence
             },
-            onLiveGravitySample = { tiltDeg, isFlat, proposedGravity ->
+            onLiveGravitySample = { tiltDeg, isFlat, proposedGravity, continuousCcwDeg ->
                 container.stateMachine.onLiveGravitySample(
                     tiltFromCurrentDeg = tiltDeg,
                     isFlat = isFlat,
-                    proposedGravity = proposedGravity
+                    proposedGravity = proposedGravity,
+                    continuousCcwDeg = continuousCcwDeg
                 )
             },
             onRestart = container.stateMachine::onMotionStreamRestarted,

@@ -37,7 +37,7 @@ class GravityMonitor(
     private val switchThresholdProvider: SwitchThresholdProvider,
     private val settlementConfigProvider: () -> SettlementConfig = { SettlementConfig() },
     private val lowPowerCadenceProvider: () -> Boolean = { false },
-    private val onLiveGravitySample: GravitySampleListener = GravitySampleListener { _, _, _ -> },
+    private val onLiveGravitySample: GravitySampleListener = GravitySampleListener { _, _, _, _ -> },
     private val onRestart: () -> Unit = {},
     private val onMotionEvent: (MotionEvent) -> Unit
 ) : SensorEventListener {
@@ -48,7 +48,12 @@ class GravityMonitor(
     }
 
     fun interface GravitySampleListener {
-        fun onSample(tiltFromCurrentDeg: Float, isFlat: Boolean, proposedGravity: ScreenOrientation?)
+        fun onSample(
+            tiltFromCurrentDeg: Float,
+            isFlat: Boolean,
+            proposedGravity: ScreenOrientation?,
+            continuousCcwDeg: Float
+        )
     }
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -351,7 +356,10 @@ class GravityMonitor(
         latestProposedOrientation = gravityScratch.proposedOrientation
         deskEvidence.accept(wallNowMs, gravityScratch.isFlat, lastGz)
         onLiveGravitySample.onSample(
-            gravityScratch.tiltFromCurrentDeg, gravityScratch.isFlat, gravityScratch.proposedOrientation
+            gravityScratch.tiltFromCurrentDeg,
+            gravityScratch.isFlat,
+            gravityScratch.proposedOrientation,
+            gravityScratch.continuousCcwDeg
         )
 
         // Wait briefly for the first quaternion sample when a rotation vector sensor is registered

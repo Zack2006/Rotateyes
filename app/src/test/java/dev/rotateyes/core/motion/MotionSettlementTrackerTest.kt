@@ -789,4 +789,60 @@ class MotionSettlementTrackerTest {
             assertFalse(gravity(1660) is MotionEvent.PitchNudge)
         }
     }
+
+    @Test
+    fun stationaryAt45Deg_orientationFlipNeverSynthesizesFakeBucketMotion() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 190L) }
+        var t = 0L
+
+        // Establish anchor resting at 45° CCW with PORTRAIT currentOrientation (45° < 55° -> PORTRAIT bucket).
+        assertNull(tracker.onSample(sampleForTiltZ(t, rollDeg = 45f, pitchDeg = -15f), ScreenOrientation.PORTRAIT, false, 55f))
+        tracker.acknowledgeAnchor()
+
+        // Now flip currentOrientation PORTRAIT <-> LANDSCAPE repeatedly with ZERO physical movement
+        // (and with mild ±1.5° reading tremor): proposedOrientation jumps PORTRAIT <-> LANDSCAPE purely
+        // due to 55° hysteresis, and must NEVER synthesize fake Moving or Settled events!
+        val fakeEvents = mutableListOf<MotionEvent>()
+        val orientations = listOf(
+            ScreenOrientation.LANDSCAPE,
+            ScreenOrientation.LANDSCAPE,
+            ScreenOrientation.PORTRAIT,
+            ScreenOrientation.PORTRAIT,
+            ScreenOrientation.LANDSCAPE
+        )
+        for (cycle in orientations.indices) {
+            val curOrient = orientations[cycle]
+            for (step in 1..12) {
+                t += 50L
+                val tremor = if (step % 2 == 0) 1.2f else -1.2f
+                val ev = tracker.onSample(
+                    sampleForTiltZ(t, rollDeg = 45f + tremor, pitchDeg = -15f),
+                    curOrient,
+                    false,
+                    55f
+                )
+                if (ev != null) fakeEvents += ev
+            }
+        }
+        assertTrue(
+            "Zero-movement hysteresis bucket flips near 45° must emit ZERO events, got $fakeEvents",
+            fakeEvents.isEmpty()
+        )
+
+        // Real physical rotation crossing the 55° threshold (45° -> 60°, +15° genuine tilt) STILL triggers cleanly!
+        var realSettled: MotionEvent.Settled? = null
+        for (step in 1..4) {
+            t += 50L
+            val deg = 45f + 15f * (step / 4f)
+            tracker.onSample(sampleForTiltZ(t, rollDeg = deg, pitchDeg = -15f), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+        for (step in 1..10) {
+            t += 50L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = 60f, pitchDeg = -15f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) realSettled = ev
+        }
+        assertNotNull("Real 15° physical tilt crossing 55° must still emit Settled", realSettled)
+        assertTrue(realSettled!!.gravityBucketChanged)
+        assertEquals(ScreenOrientation.LANDSCAPE, realSettled.proposedGravity)
+    }
 }

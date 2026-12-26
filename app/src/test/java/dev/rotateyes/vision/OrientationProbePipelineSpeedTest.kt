@@ -899,4 +899,180 @@ class OrientationProbePipelineSpeedTest {
         assertFalse("Detector must close once idle", detector.isInitialized())
         assertFalse("Verifier must close once idle", verifier.isInitialized())
     }
+
+    @Test
+    fun pass3RunsNeutralBorderBeforeMirrorSides_andRejectsUngroundedMirroredDetections() = runTest {
+        val observedModes = mutableListOf<Pair<CanvasExpandMode, Int>>()
+        // Case 1: Vertical crop recovered by Pass 3A (NEUTRAL_BORDER at 224px) -> Pass 3B (MIRROR_SIDES) never runs!
+        val neutralOnlyDetector = object : FaceOrientationDetector {
+            override val engineName = "neutral-first"
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+            ): DetectorFrameResult = error("Should call CanvasExpandMode overload")
+
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
+            ): DetectorFrameResult {
+                observedModes += canvasExpandMode to maxLongEdge
+                val dets = if (canvasExpandMode == CanvasExpandMode.NEUTRAL_BORDER && cwRotateDeg == 270) {
+                    listOf(makeFace(score = 0.78f, rollDeg = 0f))
+                } else {
+                    emptyList()
+                }
+                return DetectorFrameResult(dets, 256, 192, meanLuma = 120f)
+            }
+        }
+        val resNeutral = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = neutralOnlyDetector
+        ).execute(makeRequest())
+        assertTrue(resNeutral.outcome is ProbeOutcome.FaceMatched)
+        assertTrue(resNeutral.usedPartialFaceExpansion)
+        assertTrue(observedModes.any { it == (CanvasExpandMode.NEUTRAL_BORDER to 224) })
+        assertFalse(observedModes.any { it.first == CanvasExpandMode.MIRROR_SIDES })
+
+        // Case 2: Pass 3A misses; Pass 3B returns an ungrounded hallucination in the left mirrored margin -> rejected!
+        val mirrorModes = mutableListOf<Pair<CanvasExpandMode, Int>>()
+        val hallucinatedBorderFace = FaceDetection(
+            x = 4f, y = 55f, width = 70f, height = 90f, score = 0.65f,
+            rightEye = Point2D(20f, 84f),
+            leftEye = Point2D(52f, 84f),
+            nose = Point2D(36f, 102f),
+            rightMouth = Point2D(24f, 122f),
+            leftMouth = Point2D(48f, 122f)
+        )
+        val mirrorRejectDetector = object : FaceOrientationDetector {
+            override val engineName = "mirror-guard"
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+            ): DetectorFrameResult = error("Should call CanvasExpandMode overload")
+
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
+            ): DetectorFrameResult {
+                mirrorModes += canvasExpandMode to maxLongEdge
+                val dets = if (canvasExpandMode == CanvasExpandMode.MIRROR_SIDES && cwRotateDeg == 0) {
+                    listOf(hallucinatedBorderFace)
+                } else {
+                    emptyList()
+                }
+                return DetectorFrameResult(dets, 308, 210, meanLuma = 120f)
+            }
+        }
+        val resRejected = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = mirrorRejectDetector
+        ).execute(makeRequest())
+        assertTrue("Mirrored border artifact must be rejected, got ${resRejected.outcome}",
+            resRejected.outcome is ProbeOutcome.NoFaceFound)
+        assertTrue(mirrorModes.any { it == (CanvasExpandMode.MIRROR_SIDES to 176) })
+    }
+
+    @Test
+    fun noFaceFoundDebugPreview_usesCurrentOrientationAndCarriesCamera2Telemetry() = runTest {
+        val detector = FakeDetector(meanLuma = 120f, detectionsByOrientation = emptyMap())
+        val verifier = FakeVerifier(
+            // Noise BlazeFace score is higher at REVERSE_PORTRAIT (180°) than PORTRAIT (0°),
+            // yet NoFaceFound debug preview MUST stay anchored to request.currentOrientation (PORTRAIT)!
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.05f,
+                ScreenOrientation.LANDSCAPE to 0.08f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.34f,
+                ScreenOrientation.REVERSE_LANDSCAPE to 0.12f
+            )
+        )
+        val rawFrame = makeFrame().copy(
+            sensorOrientationDeg = 270,
+            rawSensorOrientationDeg = 0,
+            activePhysicalCameraId = "4",
+            halRotateAndCropMode = dev.rotateyes.camera.HAL_ROTATE_AND_CROP_90
+        )
+        val result = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); rawFrame },
+            detector = detector,
+            anatomyVerifier = verifier
+        ).execute(makeRequest(current = ScreenOrientation.PORTRAIT, includeDebugImage = true))
+
+        assertTrue(result.outcome is ProbeOutcome.NoFaceFound)
+        assertEquals(ScreenOrientation.PORTRAIT, result.debugOrientation)
+        assertEquals(270, result.debugCwRotateDeg)
+        assertEquals(270, result.sensorOrientationDeg)
+        assertEquals(0, result.rawSensorOrientationDeg)
+        assertEquals("4", result.activePhysicalCameraId)
+        assertEquals(dev.rotateyes.camera.HAL_ROTATE_AND_CROP_90, result.halRotateAndCropMode)
+        assertEquals(rawFrame.width, result.captureWidth)
+        assertEquals(rawFrame.height, result.captureHeight)
+    }
+
+    @Test
+    fun liteRtEvaluateMeshAnatomyValid_toleratesVerticalCropsAndRejectsGarbledOrSwappedEyes() {
+        val box = FaceDetection(
+            x = 60f, y = 40f, width = 100f, height = 120f, score = 0.85f,
+            rightEye = Point2D(85f, 80f), leftEye = Point2D(135f, 80f),
+            nose = Point2D(110f, 105f), rightMouth = Point2D(92f, 130f), leftMouth = Point2D(128f, 130f)
+        )
+        val upright = AnatomyLandmarks(
+            forehead = Point2D(110f, 48f),
+            rightEyeOuter = Point2D(82f, 80f),
+            leftEyeOuter = Point2D(138f, 80f),
+            noseTip = Point2D(110f, 108f),
+            upperLip = Point2D(110f, 128f),
+            lowerLip = Point2D(110f, 136f),
+            chin = Point2D(110f, 158f),
+            rightEar = Point2D(62f, 95f),
+            leftEar = Point2D(158f, 95f)
+        )
+        assertTrue(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright))
+        // Missing forehead (forehead collapsed onto eyes) still passes via eyes < nose < lips < chin
+        assertTrue(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright.copy(forehead = Point2D(110f, 82f))
+            )
+        )
+        // Missing chin (chin collapsed onto lips) still passes via forehead < eyes < nose < lips
+        assertTrue(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright.copy(chin = Point2D(110f, 130f))
+            )
+        )
+        // Swapped left/right eyes (inverted horizontal polarity) MUST be rejected
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright.copy(rightEyeOuter = Point2D(138f, 80f), leftEyeOuter = Point2D(82f, 80f))
+            )
+        )
+        // Collapsed eyes (eye span < 14% of box) MUST be rejected
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright.copy(rightEyeOuter = Point2D(108f, 80f), leftEyeOuter = Point2D(112f, 80f))
+            )
+        )
+        // Nose above eyes MUST be rejected
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright.copy(noseTip = Point2D(110f, 70f))
+            )
+        )
+        // Landmarks drifted far outside faceBox envelope MUST be rejected
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright.copy(noseTip = Point2D(250f, 108f))
+            )
+        )
+    }
 }
+

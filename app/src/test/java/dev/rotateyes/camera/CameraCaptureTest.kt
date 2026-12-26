@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -265,7 +266,13 @@ class CameraCaptureTest {
         }
     }
 
-    private inner class TestSelector : AeFrameSelector<TestImage, Any>(maxFrames = 5, maxWaitMs = 260L) {
+    private inner class TestSelector(
+        waitForMetadataBeforeEarlyStop: Boolean = false
+    ) : AeFrameSelector<TestImage, Any>(
+        maxFrames = 5,
+        maxWaitMs = 260L,
+        waitForMetadataBeforeEarlyStop = waitForMetadataBeforeEarlyStop
+    ) {
         val copies = mutableListOf<TestImage>()
         var failCopy = false
         var copiedFrame: CapturedYuvFrame? = null
@@ -823,4 +830,49 @@ class CameraCaptureTest {
         assertEquals(3, capturedPlanes.size)
         assertTrue(capturedPlanes.all { plane -> plane.isNotEmpty() && plane.all { it == 0.toByte() } })
     }
+
+    @Test
+    fun resolveEffectiveSensorOrientationDeg_compensatesHalRotateAndCropAndFormatsLabels() {
+        assertEquals(270, resolveEffectiveSensorOrientationDeg(270, null))
+        assertEquals(270, resolveEffectiveSensorOrientationDeg(270, HAL_ROTATE_AND_CROP_NONE))
+        assertEquals(270, resolveEffectiveSensorOrientationDeg(270, HAL_ROTATE_AND_CROP_AUTO))
+        assertEquals(180, resolveEffectiveSensorOrientationDeg(270, HAL_ROTATE_AND_CROP_90))
+        assertEquals(90, resolveEffectiveSensorOrientationDeg(270, HAL_ROTATE_AND_CROP_180))
+        assertEquals(0, resolveEffectiveSensorOrientationDeg(270, HAL_ROTATE_AND_CROP_270))
+        assertEquals(0, resolveEffectiveSensorOrientationDeg(90, HAL_ROTATE_AND_CROP_90))
+        assertEquals(270, resolveEffectiveSensorOrientationDeg(0, HAL_ROTATE_AND_CROP_90))
+
+        assertNull(formatHalRotateAndCropLabel(null))
+        assertEquals("NONE", formatHalRotateAndCropLabel(HAL_ROTATE_AND_CROP_NONE))
+        assertEquals("90°", formatHalRotateAndCropLabel(HAL_ROTATE_AND_CROP_90))
+        assertEquals("180°", formatHalRotateAndCropLabel(HAL_ROTATE_AND_CROP_180))
+        assertEquals("270°", formatHalRotateAndCropLabel(HAL_ROTATE_AND_CROP_270))
+        assertEquals("AUTO", formatHalRotateAndCropLabel(HAL_ROTATE_AND_CROP_AUTO))
+    }
+
+    @Test
+    fun aeFrameSelector_waitForMetadataBeforeEarlyStop_holdsHealthyFrame2UntilResultPopulatesHalMetadata() {
+        val selector = TestSelector(waitForMetadataBeforeEarlyStop = true)
+        val frame1 = TestImage(stamp = 100L, luma = 120f)
+        val frame2 = TestImage(stamp = 200L, luma = 120f)
+
+        assertNull(selector.onImage(frame1, elapsedMs = 20L))
+        assertEquals(1, frame1.closes)
+
+        // Bright healthy Frame #2 arrives BEFORE any TotalCaptureResult: hold pending instead of copying
+        // with stale/null activePhysicalId and SCALER_ROTATE_AND_CROP metadata!
+        assertNull(selector.onImage(frame2, elapsedMs = 55L))
+        assertTrue(selector.hasPending)
+        assertEquals(0, frame2.closes)
+        assertTrue(selector.copies.isEmpty())
+
+        // The instant first TotalCaptureResult arrives (even with null aeState), flush Frame #2 immediately!
+        val copied = selector.onResult(sensorTimestampNs = 100L, aeState = null)
+        assertNotNull(copied)
+        assertEquals(listOf(frame2), selector.copies)
+        assertEquals(1, frame2.closes)
+        assertFalse(selector.hasPending)
+        selector.close()
+    }
 }
+

@@ -77,7 +77,14 @@ data class ProbeExecutionResult(
     val darkBurstAttempted: Boolean = false,
     val darkRescueExposureMs: Float? = null,
     val darkRescueIso: Int? = null,
-    val usedTwoModelFastPath: Boolean = totalPasses == 2
+    val usedTwoModelFastPath: Boolean = totalPasses == 2,
+    val rawSensorOrientationDeg: Int = sensorOrientationDeg,
+    val activePhysicalCameraId: String? = null,
+    val halRotateAndCropMode: Int? = null,
+    val captureWidth: Int = 0,
+    val captureHeight: Int = 0,
+    val debugOrientation: ScreenOrientation? = null,
+    val debugCwRotateDeg: Int? = null
 )
 
 fun interface ProbeExecutor {
@@ -292,6 +299,8 @@ class RotationStateMachine(
     private var flatBeforeExternalCameraBusy: Boolean = false
     private var lastKnownGravity: ScreenOrientation? = null
     private var lastKnownIsFlat: Boolean = false
+    private var lastKnownTiltFromCurrentDeg: Float = Float.NaN
+    private var lastKnownGravityCcwDeg: Float = Float.NaN
     private var preLockedFromPassThrough: Boolean = false
     private var withheldPassThroughBecauseFlat: Boolean = false
     private var ownHandoffRetryUntilMs: Long = Long.MIN_VALUE
@@ -572,6 +581,8 @@ class RotationStateMachine(
         pendingFoldGravity = null
         lastKnownGravity = null
         lastKnownIsFlat = false
+        lastKnownTiltFromCurrentDeg = Float.NaN
+        lastKnownGravityCcwDeg = Float.NaN
         preLockedFromPassThrough = false
         withheldPassThroughBecauseFlat = false
         isDeviceMoving = false
@@ -607,6 +618,8 @@ class RotationStateMachine(
         rotationApplier.withdrawForcedOverlay()
         // Ordinary face control still owns its system snapshot. Preserve both AUTO=1
         // and its temporary pre-lock so the first fresh sample can guard or resume it.
+        lastKnownTiltFromCurrentDeg = Float.NaN
+        lastKnownGravityCcwDeg = Float.NaN
         externalCameraBusy = false
         movedDuringExternalCameraBusy = false
         gravityBeforeExternalCameraBusy = null
@@ -809,6 +822,8 @@ class RotationStateMachine(
         _state.value = ServiceState.IDLE_MONITORING
         lastKnownGravity = proposedGravity
         lastKnownIsFlat = false
+        lastKnownTiltFromCurrentDeg = Float.NaN
+        lastKnownGravityCcwDeg = Float.NaN
         hasAppliedControl = false
         // A busy old panel must not suppress the new one. Only inspect the camera
         // inventory after the new panel's rules have allowed face probes.
@@ -1333,6 +1348,17 @@ class RotationStateMachine(
         }
         if (isFlatPosture) return false
         if (proposedGravity == null || proposedGravity != targetOrientation) return false
+        // Never enable native AUTO=1 when the phone is tilted sideways (e.g. 45° side-lying in bed,
+        // where proposedGravity still equals targetOrientation under 55° hysteresis, yet Android's
+        // WindowOrientationListener would immediately rotate 90° and ping-pong with our 26° pre-lock!).
+        val tiltFromTargetDeg = when {
+            lastKnownGravityCcwDeg.isFinite() ->
+                ScreenOrientation.angularDistance(lastKnownGravityCcwDeg, targetOrientation.degrees.toFloat())
+            targetOrientation == _currentOrientation.value && lastKnownTiltFromCurrentDeg.isFinite() ->
+                lastKnownTiltFromCurrentDeg
+            else -> 0f
+        }
+        if (tiltFromTargetDeg >= PASS_THROUGH_RESUME_MAX_TILT_DEG) return false
         if (targetOrientation == ScreenOrientation.REVERSE_PORTRAIT &&
             currentFoldProfile != DisplayFoldProfile.INNER_UNFOLDED
         ) {
@@ -1355,15 +1381,22 @@ class RotationStateMachine(
     fun onLiveGravitySample(
         tiltFromCurrentDeg: Float,
         isFlat: Boolean,
-        proposedGravity: ScreenOrientation?
+        proposedGravity: ScreenOrientation?,
+        continuousCcwDeg: Float = Float.NaN
     ) {
         if (_activeForegroundOverride.value.suspendsFaceProbes()) return
         lastKnownIsFlat = isFlat
         if (isFlat) {
             // Clear stale pre-desk gravity so flat-desk probes or transitions never inherit an old bucket.
             lastKnownGravity = null
-        } else if (proposedGravity != null) {
-            lastKnownGravity = proposedGravity
+            lastKnownTiltFromCurrentDeg = Float.NaN
+            lastKnownGravityCcwDeg = Float.NaN
+        } else {
+            lastKnownTiltFromCurrentDeg = tiltFromCurrentDeg
+            lastKnownGravityCcwDeg = continuousCcwDeg
+            if (proposedGravity != null) {
+                lastKnownGravity = proposedGravity
+            }
         }
 
         if (!_isGravityPassThroughActive.value) return
@@ -2015,9 +2048,13 @@ class RotationStateMachine(
         settleContext: SettleContext?
     ) {
         val prevState = _state.value
-        val curOrientation = _currentOrientation.value
-        val requestSettings = settings
         val isDebug = reason == TriggerReason.MANUAL_DEBUG
+        val curOrientation = if (isDebug || _isYieldedToSystem.value || _isGravityPassThroughActive.value) {
+            displayOrientationProvider?.invoke() ?: _currentOrientation.value
+        } else {
+            _currentOrientation.value
+        }
+        val requestSettings = settings
         val recoveringCamera = cameraRecoveryAtMs != 0L
         cameraRecoveryAtMs = 0L
         val standaloneDiagnostic = isDebug && (prevState == ServiceState.STOPPED ||
@@ -2304,24 +2341,58 @@ class RotationStateMachine(
 
             // A settings change during inference (e.g. disabling pass-through) takes effect now.
             val activeSettings = settings
-            // A one-shot rescue cannot be repeated by the confirmation. Lack of
-            // evidence in the unenhanced confirmation frame (including bimodal backlight
-            // or borderline dark AE where isDark == false) cannot refute the rescued face.
-            val inconclusiveCheck = reason == TriggerReason.POST_SETTLE_CONFIRM &&
-                contextAtStart?.confirmingRescuedFace == true && when (execResult.outcome) {
+            // An inconclusive POST_SETTLE_CONFIRM (dark OR bright!) has zero affirmative evidence
+            // contradicting the verified orientation from ~1.65s ago — never strip control or yield
+            // AUTO=1 and flash a side-lying user's screen to Landscape.
+            val isInconclusiveConfirm = reason == TriggerReason.POST_SETTLE_CONFIRM &&
+                (contextAtStart?.confirmingRescuedFace == true || (hasAppliedControl && !_isYieldedToSystem.value)) &&
+                when (execResult.outcome) {
                     is ProbeOutcome.NoFaceFound, is ProbeOutcome.Ambiguous180, is ProbeOutcome.Failed -> true
                     else -> false
                 }
-            val decision = if (inconclusiveCheck) {
-                DecisionAction.KeepOnly(curOrientation, "暗光复核未获有效方向，保持 ${curOrientation.shortLabel}")
-            } else resolveDecision(
-                outcome = execResult.outcome,
-                currentOrientation = curOrientation,
-                proposedGravity = proposedGravity,
-                policy = activeSettings.fallbackPolicy,
-                isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
-                usedTwoModelFastPath = execResult.usedTwoModelFastPath
-            )
+            val preserveRescuedReport = isInconclusiveConfirm && contextAtStart?.confirmingRescuedFace == true
+            // When already face-verified and a bright-room NoFaceFound will immediately schedule
+            // a POST_SETTLE_RETRY in ~1.25s, hold the current orientation during the retry window
+            // instead of slamming AUTO=1 (which flashes Landscape -> Portrait on tilted bed postures).
+            val willRetryBrightNoFace = !isDebug &&
+                hasAppliedControl &&
+                !_isYieldedToSystem.value &&
+                activeSettings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
+                activeSettings.postSettleRecheckEnabled &&
+                execResult.outcome is ProbeOutcome.NoFaceFound &&
+                !execResult.outcome.isDark &&
+                contextAtStart != null &&
+                !contextAtStart.isConfirmation &&
+                !contextAtStart.isFaceUpFlat &&
+                contextAtStart.attempt < MotionTriggerPolicy.maxRetriesForOutcome(
+                    profile = activeSettings.sensitivityProfile,
+                    fallbackPolicy = activeSettings.fallbackPolicy,
+                    outcome = execResult.outcome,
+                    meanLuma = execResult.meanLuma,
+                    isFaceUpFlat = contextAtStart.isFaceUpFlat
+                )
+            val decision = when {
+                isInconclusiveConfirm -> DecisionAction.KeepOnly(
+                    curOrientation,
+                    if (preserveRescuedReport) {
+                        "暗光复核未获有效方向，保持 ${curOrientation.shortLabel}"
+                    } else {
+                        "复核未获更明确方向，保持 ${curOrientation.shortLabel}"
+                    }
+                )
+                willRetryBrightNoFace -> DecisionAction.KeepOnly(
+                    curOrientation,
+                    "未检测到清晰人脸，暂保持 ${curOrientation.shortLabel} 并等待复检"
+                )
+                else -> resolveDecision(
+                    outcome = execResult.outcome,
+                    currentOrientation = curOrientation,
+                    proposedGravity = proposedGravity,
+                    policy = activeSettings.fallbackPolicy,
+                    isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
+                    usedTwoModelFastPath = execResult.usedTwoModelFastPath
+                )
+            }
 
             var yieldedNow = _isYieldedToSystem.value
             var finalSummary = decision.summary
@@ -2400,7 +2471,11 @@ class RotationStateMachine(
                         } else {
                             val wasPassThrough = _isGravityPassThroughActive.value
                             _isGravityPassThroughActive.value = false
-                            preLockedFromPassThrough = false
+                            preLockedFromPassThrough = isFaceMatch &&
+                                !effectiveIsFlat &&
+                                effectiveGravity == decision.targetOrientation &&
+                                activeOv == EffectiveForegroundOverride.None &&
+                                activeSettings.gravityAlignedPassThroughEnabled
                             withheldPassThroughBecauseFlat = isFaceMatch &&
                                 effectiveIsFlat &&
                                 activeSettings.gravityAlignedPassThroughEnabled
@@ -2423,6 +2498,8 @@ class RotationStateMachine(
                                 appliedNow = true
                             } else if (!hasAppliedControl && isFaceMatch) {
                                 val gravityDisagrees = effectiveGravity != null && effectiveGravity != decision.targetOrientation
+                                val tiltedAwayFromUpright = lastKnownTiltFromCurrentDeg.isFinite() &&
+                                    lastKnownTiltFromCurrentDeg >= PASS_THROUGH_RESUME_MAX_TILT_DEG
                                 val forceAssertReason = reason == TriggerReason.SERVICE_STARTED ||
                                     reason == TriggerReason.APP_RULE ||
                                     (faceRuleOwner != null && (reason == TriggerReason.UNLOCK_RECHECK ||
@@ -2431,6 +2508,7 @@ class RotationStateMachine(
                                     reason == TriggerReason.PITCH_NUDGE
                                 if (forceAssertReason ||
                                     effectiveIsFlat ||
+                                    tiltedAwayFromUpright ||
                                     (gravityDisagrees && reason != TriggerReason.GRAVITY_CHANGE)
                                 ) {
                                     applyActiveFaceOrientation(decision.targetOrientation)
@@ -2459,12 +2537,51 @@ class RotationStateMachine(
                         yieldedNow = true
                     }
                     is DecisionAction.KeepOnly -> {
-                        // Keep current control state unchanged
+                        // A tilted face cleanly detected in the deadzone for the current orientation
+                        // must not be left abandoned to OS AUTO=1 when not yet under Rotateyes control.
+                        if (execResult.outcome is ProbeOutcome.InRollDeadzone &&
+                            execResult.outcome.candidateOrientation == curOrientation &&
+                            (!hasAppliedControl || _isYieldedToSystem.value || _isGravityPassThroughActive.value)
+                        ) {
+                            beforeFixed = null
+                            _currentOrientation.value = curOrientation
+                            _isGravityPassThroughActive.value = false
+                            preLockedFromPassThrough = false
+                            withheldPassThroughBecauseFlat = false
+                            when (_activeForegroundOverride.value) {
+                                EffectiveForegroundOverride.LauncherNaturalLock -> {
+                                    clearPendingReapply()
+                                    rotationApplier.suspendForLauncher(
+                                        lockNatural = true,
+                                        coherentOrientation = ScreenOrientation.PORTRAIT
+                                    )
+                                }
+                                EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
+                                    clearPendingReapply()
+                                    rotationApplier.suspendForLauncher(
+                                        lockNatural = false,
+                                        coherentOrientation = curOrientation
+                                    )
+                                }
+                                EffectiveForegroundOverride.None -> {
+                                    applyActiveFaceOrientation(curOrientation)
+                                    if (displayOrientationProvider != null) {
+                                        startPendingReapplyWatchdog(curOrientation)
+                                    } else {
+                                        clearPendingReapply()
+                                    }
+                                }
+                                else -> Unit
+                            }
+                            hasAppliedControl = true
+                            _isYieldedToSystem.value = false
+                            yieldedNow = false
+                        }
                     }
                 }
             }
 
-            if (!isDebug && !inconclusiveCheck) {
+            if (!isDebug && !isInconclusiveConfirm) {
                 when (val out = execResult.outcome) {
                     is ProbeOutcome.NoFaceFound -> {
                         if (out.isDark) {
@@ -2481,7 +2598,7 @@ class RotationStateMachine(
                 }
             }
 
-            if (inconclusiveCheck) {
+            if (preserveRescuedReport) {
                 // Preserve the prior dark-rescue telemetry report (frames / exposure / ISO)
                 // when an unenhanced confirmation check fails to see a clear face.
                 execResult.debugRgbaBytes?.fill(0)
@@ -2517,7 +2634,14 @@ class RotationStateMachine(
                     orientationScores = execResult.orientationScores,
                     debugRgbaBytes = if (keepPreview) execResult.debugRgbaBytes else null,
                     debugWidth = if (keepPreview) execResult.debugWidth else 0,
-                    debugHeight = if (keepPreview) execResult.debugHeight else 0
+                    debugHeight = if (keepPreview) execResult.debugHeight else 0,
+                    rawSensorOrientationDeg = execResult.rawSensorOrientationDeg,
+                    activePhysicalCameraId = execResult.activePhysicalCameraId,
+                    halRotateAndCropMode = execResult.halRotateAndCropMode,
+                    captureWidth = execResult.captureWidth,
+                    captureHeight = execResult.captureHeight,
+                    debugOrientation = if (keepPreview) execResult.debugOrientation else null,
+                    debugCwRotateDeg = if (keepPreview) execResult.debugCwRotateDeg else null
                 )
             }
 
@@ -2666,6 +2790,13 @@ class RotationStateMachine(
     ): FollowUpPlan? {
         val profile = settings.sensitivityProfile
         if (context.isConfirmation || context.attempt >= 2) return null
+
+        // When a tilted face is cleanly detected for the ALREADY-ACTIVE orientation in the roll
+        // deadzone (e.g. reading tilted 36°-45° in bed), keeping the current orientation is already
+        // the right decision — retrying motionless camera flashes only wastes battery & flashes the green dot.
+        if (outcome is ProbeOutcome.InRollDeadzone && outcome.candidateOrientation == appliedOrientation) {
+            return null
+        }
 
         val isUncertain = outcome is ProbeOutcome.NoFaceFound ||
             outcome is ProbeOutcome.InRollDeadzone ||
@@ -2911,6 +3042,7 @@ class RotationStateMachine(
         private const val REAPPLY_MAX_ATTEMPTS = 25
         private const val OBSERVED_REAPPLY_ATTEMPTS = 3
         private const val PASS_THROUGH_PRELOCK_TILT_DEG = 26f
+        private const val PASS_THROUGH_RESUME_MAX_TILT_DEG = 20f
         private const val PASS_THROUGH_FAST_PRELOCK_TILT_DEG = 16f
         private const val PROBE_HARD_TIMEOUT_MS = 6_500L
         private const val PROBE_STUCK_RECOVERY_MS = 10_000L

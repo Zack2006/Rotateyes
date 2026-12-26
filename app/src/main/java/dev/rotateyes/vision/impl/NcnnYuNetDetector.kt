@@ -7,6 +7,7 @@ import android.content.Context
 import dev.rotateyes.camera.CapturedYuvFrame
 import dev.rotateyes.core.model.FaceDetection
 import dev.rotateyes.core.model.Point2D
+import dev.rotateyes.vision.CanvasExpandMode
 import dev.rotateyes.vision.DetectorFrameResult
 import dev.rotateyes.vision.FaceOrientationDetector
 import dev.rotateyes.vision.FusedDarkFrameResult
@@ -71,6 +72,27 @@ class NcnnYuNetDetector(
         enhanceLowLight: Boolean,
         returnBgr: Boolean,
         expandPartialFaceCanvas: Boolean
+    ): DetectorFrameResult = detectFromYuv(
+        frame = frame,
+        cwRotateDeg = cwRotateDeg,
+        maxLongEdge = maxLongEdge,
+        scoreThreshold = scoreThreshold,
+        nmsThreshold = nmsThreshold,
+        enhanceLowLight = enhanceLowLight,
+        returnBgr = returnBgr,
+        canvasExpandMode = if (expandPartialFaceCanvas) CanvasExpandMode.MIRROR_SIDES else CanvasExpandMode.NONE
+    )
+
+    @Synchronized
+    override fun detectFromYuv(
+        frame: CapturedYuvFrame,
+        cwRotateDeg: Int,
+        maxLongEdge: Int,
+        scoreThreshold: Float,
+        nmsThreshold: Float,
+        enhanceLowLight: Boolean,
+        returnBgr: Boolean,
+        canvasExpandMode: CanvasExpandMode
     ): DetectorFrameResult {
         val handle = nativeHandle
         if (handle == 0L) {
@@ -99,7 +121,7 @@ class NcnnYuNetDetector(
             nmsThreshold = nmsThreshold,
             enhanceLowLight = enhanceLowLight,
             returnBgr = returnBgr,
-            expandPartialFaceCanvas = expandPartialFaceCanvas
+            canvasExpandMode = canvasExpandMode.nativeCode
         ) ?: throw IllegalStateException("前摄图像无效或离线视觉处理失败")
 
         val flat = raw.detectionsFlat
@@ -166,7 +188,10 @@ class NcnnYuNetDetector(
             yRowStride = out.width,
             uvRowStride = uvWidth,
             uvPixelStride = 1,
-            captureDurationMs = frames.last().captureDurationMs
+            captureDurationMs = frames.last().captureDurationMs,
+            activePhysicalCameraId = first.activePhysicalCameraId,
+            halRotateAndCropMode = first.halRotateAndCropMode,
+            rawSensorOrientationDeg = first.rawSensorOrientationDeg
         )
         return FusedDarkFrameResult(
             frame = restored,

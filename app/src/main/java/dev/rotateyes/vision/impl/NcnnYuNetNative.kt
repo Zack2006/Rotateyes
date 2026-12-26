@@ -57,7 +57,7 @@ internal object NcnnYuNetNative {
         nmsThreshold: Float,
         enhanceLowLight: Boolean,
         returnBgr: Boolean,
-        expandPartialFaceCanvas: Boolean = false
+        canvasExpandMode: Int = 0
     ): NativeProbeOutput?
 
     external fun nativeFuseAndRestoreDarkBurst(

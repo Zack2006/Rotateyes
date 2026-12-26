@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
         )
     )
     private var selectedTab by mutableStateOf(AppTab.CONTROL)
+    private var preventDebugScreenshots by mutableStateOf(false)
     private var resumeJob: Job? = null
     private var permissionRefreshJob: Job? = null
 
@@ -116,6 +117,7 @@ class MainActivity : ComponentActivity() {
         selectedTab = savedInstanceState?.getString("selectedTab")
             ?.let { name -> AppTab.entries.firstOrNull { it.name == name } }
             ?: AppTab.CONTROL
+        preventDebugScreenshots = savedInstanceState?.getBoolean("preventDebugScreenshots", false) ?: false
         container = (application as RotateyesApplication).container
         // onResume owns the initial read as well as returns from system settings.
 
@@ -132,13 +134,16 @@ class MainActivity : ComponentActivity() {
             DebugPreviewFlagSecureGuard(
                 container = container,
                 selectedTab = selectedTab,
-                window = window
+                window = window,
+                enabled = preventDebugScreenshots
             )
             RotateyesTheme {
                 RotateyesAppScaffold(
                     container = container,
                     permissions = permissionSnapshot,
                     selectedTab = selectedTab,
+                    preventDebugScreenshots = preventDebugScreenshots,
+                    onTogglePreventDebugScreenshots = { preventDebugScreenshots = it },
                     onSelectTab = { newTab ->
                         if (selectedTab == AppTab.DEBUG && newTab != AppTab.DEBUG) {
                             container.leaveDiagnostics(switchingTabs = true)
@@ -215,6 +220,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("selectedTab", selectedTab.name)
+        outState.putBoolean("preventDebugScreenshots", preventDebugScreenshots)
         super.onSaveInstanceState(outState)
     }
 
@@ -479,13 +485,13 @@ class MainActivity : ComponentActivity() {
 private fun DebugPreviewFlagSecureGuard(
     container: AppContainer,
     selectedTab: AppTab,
-    window: Window
+    window: Window,
+    enabled: Boolean
 ) {
-    if (selectedTab != AppTab.DEBUG) return
+    // Opt-in screenshot guard (default off so users can freely screenshot DebugScreen for bug reports).
+    if (!enabled || selectedTab != AppTab.DEBUG) return
     val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
     val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null
-    // Prevent recents thumbnail and screen capture from ever persisting a live face frame,
-    // while still letting users screenshot text-only sensor/score diagnostics for bug reports.
     if (hasLiveDebugPreview) {
         DisposableEffect(window) {
             val secure = WindowManager.LayoutParams.FLAG_SECURE

@@ -428,7 +428,8 @@ class OrientationProbePipeline private constructor(
     private enum class RescueEvalMode {
         FULL_AND_PARTIAL,
         FULL_ONLY,
-        PARTIAL_ONLY
+        PARTIAL_ONLY,
+        PARTIAL_BEFORE_BURST
     }
 
     /** Enhancement is optional. Only fresh, definite evidence can replace the ordinary decision. */
@@ -518,7 +519,9 @@ class OrientationProbePipeline private constructor(
                         // Only defer on slow devices where 4A half-face would crowd out 4B.
                         if (burstCapture == null || attempt.canFitHalfFaceBeforeBurst()) {
                             val partialEval = evaluateRestored(
-                                singleFused, burst = false, mode = RescueEvalMode.PARTIAL_ONLY
+                                singleFused,
+                                burst = false,
+                                mode = if (burstCapture == null) RescueEvalMode.PARTIAL_ONLY else RescueEvalMode.PARTIAL_BEFORE_BURST
                             )
                             if (partialEval.outcome.sawDefiniteFace()) return@withTimeoutOrNull partialEval
                             images.discard(partialEval.debugRgbaBytes)
@@ -535,7 +538,7 @@ class OrientationProbePipeline private constructor(
                         if (attempt.burstAttempted && attempt.remainingMs < reserve) return null
                         deferredPartial = false
                         val partialEval = evaluateRestored(
-                            singleFused, burst = false, mode = RescueEvalMode.PARTIAL_ONLY
+                            singleFused, burst = false, mode = RescueEvalMode.PARTIAL_BEFORE_BURST
                         )
                         if (partialEval.outcome.sawDefiniteFace()) return partialEval
                         images.discard(partialEval.debugRgbaBytes)
@@ -666,10 +669,17 @@ class OrientationProbePipeline private constructor(
 
         fun evaluatePass(
             enhanceLowLight: Boolean,
-            partialFaceExpand: Boolean = false,
+            canvasExpandMode: CanvasExpandMode = CanvasExpandMode.NONE,
             preEnhancedRescue: Boolean = false,
             forceDarkFrame: Boolean = false
         ): PassEvaluation {
+            val isPartialMode = canvasExpandMode != CanvasExpandMode.NONE
+            val isMirroredCanvas = canvasExpandMode == CanvasExpandMode.MIRROR_SIDES
+            val maxLongEdge = when (canvasExpandMode) {
+                CanvasExpandMode.NONE -> 256
+                CanvasExpandMode.NEUTRAL_BORDER -> 224
+                CanvasExpandMode.MIRROR_SIDES -> 176
+            }
             val perOrientation = LinkedHashMap<ScreenOrientation, RawOrientationProbe>(4)
             var meanLuma = 0f
 
@@ -683,9 +693,10 @@ class OrientationProbePipeline private constructor(
                 val yunetRes = detector.detectFromYuv(
                     frame = frame,
                     cwRotateDeg = cwRotate,
-                    maxLongEdge = if (partialFaceExpand) 160 else 256,
+                    maxLongEdge = maxLongEdge,
                     scoreThreshold = when {
-                        partialFaceExpand -> 0.30f
+                        canvasExpandMode == CanvasExpandMode.MIRROR_SIDES -> 0.34f
+                        canvasExpandMode == CanvasExpandMode.NEUTRAL_BORDER -> 0.32f
                         preEnhancedRescue -> 0.38f
                         enhanceLowLight -> 0.40f
                         else -> 0.44f
@@ -693,19 +704,29 @@ class OrientationProbePipeline private constructor(
                     nmsThreshold = 0.30f,
                     enhanceLowLight = if (preEnhancedRescue) false else enhanceLowLight,
                     returnBgr = verifierReady || request.includeDebugImage,
-                    expandPartialFaceCanvas = partialFaceExpand
+                    canvasExpandMode = canvasExpandMode
                 )
                 images.track(yunetRes.bgr)
                 totalPasses++
                 if (rescue != null) rescue.passes++
                 meanLuma = yunetRes.meanLuma
 
-                fun validRoll(det: FaceDetection) = CoordinateMapper.evaluateFaceRoll(
-                    detection = det,
-                    confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
-                    deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
-                    partialFaceMode = partialFaceExpand
-                ).takeUnless { it.verdict == RollVerdict.REJECTED_GEOMETRY }
+                fun validRoll(det: FaceDetection): FaceRollEvaluation? {
+                    if (isMirroredCanvas && !CoordinateMapper.isGroundedInMirroredCanvas(
+                            det, yunetRes.rotatedWidth, yunetRes.rotatedHeight
+                        )
+                    ) {
+                        return null
+                    }
+                    return CoordinateMapper.evaluateFaceRoll(
+                        detection = det,
+                        confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                        deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                        partialFaceMode = isPartialMode,
+                        imageWidth = yunetRes.rotatedWidth,
+                        imageHeight = yunetRes.rotatedHeight
+                    ).takeUnless { it.verdict == RollVerdict.REJECTED_GEOMETRY }
+                }
 
                 // The common empty/single-face orientations need no candidate lists or pairs.
                 val primaryFace: FaceDetection?
@@ -744,11 +765,18 @@ class OrientationProbePipeline private constructor(
                 val bgr = probe.bgr ?: return
                 context.ensureActive()
                 rescue?.checkBudget()
-                val blaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
-                perOrientation[ori] = probe.copy(blaze = if (blaze.isUsable()) blaze else INVALID_BLAZE)
+                val rawBlaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
+                val sanitizedBlaze = when {
+                    !rawBlaze.isUsable() -> INVALID_BLAZE
+                    isMirroredCanvas && rawBlaze.detection != null &&
+                        !CoordinateMapper.isGroundedInMirroredCanvas(rawBlaze.detection, probe.width, probe.height) ->
+                        BlazeFaceDetection(0f, null)
+                    else -> rawBlaze
+                }
+                perOrientation[ori] = probe.copy(blaze = sanitizedBlaze)
             }
 
-            val allowShortcut = !request.includeDebugImage && !partialFaceExpand &&
+            val allowShortcut = !request.includeDebugImage && !isPartialMode &&
                 !enhanceLowLight && !preEnhancedRescue && verifierReady && orientations.size == 4
 
             fun pairAgrees(probe: RawOrientationProbe): Boolean {
@@ -787,7 +815,7 @@ class OrientationProbePipeline private constructor(
             }
 
             val allowPitchBlackShortCircuit =
-                !request.includeDebugImage && !preEnhancedRescue && !partialFaceExpand
+                !request.includeDebugImage && !preEnhancedRescue && !isPartialMode
 
             fun pitchBlackExitIfTriggered(probe: RawOrientationProbe): PassEvaluation? {
                 if (!allowPitchBlackShortCircuit || !meanLuma.isFinite() ||
@@ -801,7 +829,9 @@ class OrientationProbePipeline private constructor(
                     scoreCards = emptyList(),
                     debugBgr = null,
                     debugWidth = 0,
-                    debugHeight = 0
+                    debugHeight = 0,
+                    debugOrientation = null,
+                    debugCwRotateDeg = null
                 )
             }
 
@@ -848,7 +878,7 @@ class OrientationProbePipeline private constructor(
 
             // Step B: Keep the original orientation order, including opposite-pair verification.
             if (verifierReady) {
-                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || partialFaceExpand || preEnhancedRescue || needsFullVerification) {
+                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || isPartialMode || preEnhancedRescue || needsFullVerification) {
                     orientations
                 } else {
                     buildSet<ScreenOrientation> {
@@ -933,13 +963,23 @@ class OrientationProbePipeline private constructor(
                 }
 
                 val effectiveDet = probe.primaryFace ?: probe.blazeBox
+                // Preserve REJECTED_GEOMETRY from BlazeFace so arbitrateFourWay never falls back to
+                // canonical upright FaceMesh rollDeg on an inverted/sideways cropped face!
                 val effectiveRollEval = probe.rollEval ?: probe.blazeBox?.let { bBox ->
                     CoordinateMapper.evaluateFaceRoll(
                         detection = bBox,
                         confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
                         deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
-                        partialFaceMode = partialFaceExpand
-                    ).takeIf { it.verdict != RollVerdict.REJECTED_GEOMETRY }
+                        partialFaceMode = isPartialMode,
+                        imageWidth = probe.width,
+                        imageHeight = probe.height
+                    )
+                }
+                val cardRollDeg = when {
+                    effectiveRollEval == null -> meshRes.meshRollDeg
+                    effectiveRollEval.verdict == RollVerdict.REJECTED_GEOMETRY &&
+                        effectiveRollEval.geometryReason == "eye_distance_too_small" -> null
+                    else -> effectiveRollEval.residualRollDeg
                 }
 
                 val scoreCard = OrientationScoreCard(
@@ -950,7 +990,7 @@ class OrientationProbePipeline private constructor(
                     meshLogit = meshRes.faceFlagLogit,
                     meshProb = meshRes.faceFlagProb,
                     fusedScore = fused,
-                    rollDeg = effectiveRollEval?.residualRollDeg ?: meshRes.meshRollDeg,
+                    rollDeg = cardRollDeg,
                     anatomyOrderValid = meshRes.anatomyOrderValid
                 )
 
@@ -970,20 +1010,20 @@ class OrientationProbePipeline private constructor(
                 allowReversePortrait = allow180,
                 isDarkFrame = isDark,
                 hasAnatomyVerifier = verifierReady,
-                partialFaceMode = partialFaceExpand,
+                partialFaceMode = isPartialMode,
                 confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
                 deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg
             )
 
             if (outcome is ProbeOutcome.Failed) {
                 perOrientation.values.forEach { images.discard(it.bgr) }
-                return PassEvaluation(meanLuma, isDark, outcome, emptyList(), null, 0, 0)
+                return PassEvaluation(meanLuma, isDark, outcome, emptyList(), null, 0, 0, null, null)
             }
 
             val displayProbe = if (request.includeDebugImage) {
-                val chosenOri = winner?.scoreCard?.orientation
-                    ?: candidates.maxByOrNull { it.scoreCard.fusedScore }?.scoreCard?.orientation
-                    ?: request.currentOrientation
+                // On NoFaceFound (winner == null), always show the user's current screen perspective
+                // instead of picking an arbitrary 180°/90° view from noise scores.
+                val chosenOri = winner?.scoreCard?.orientation ?: request.currentOrientation
                 perOrientation[chosenOri]
             } else {
                 null
@@ -999,7 +1039,9 @@ class OrientationProbePipeline private constructor(
                 scoreCards = candidates.map { it.scoreCard }.sortedBy { it.orientation.degrees },
                 debugBgr = displayProbe?.bgr,
                 debugWidth = displayProbe?.width ?: 0,
-                debugHeight = displayProbe?.height ?: 0
+                debugHeight = displayProbe?.height ?: 0,
+                debugOrientation = displayProbe?.orientation,
+                debugCwRotateDeg = displayProbe?.cwRotateDeg
             )
         }
 
@@ -1008,21 +1050,56 @@ class OrientationProbePipeline private constructor(
         var usedPartial = false
         var physicalMeanLuma = rawPhysicalMeanLuma
 
+        fun runTwoStagePartialPass(
+            enhanceLowLight: Boolean,
+            preEnhancedRescue: Boolean,
+            forceDarkFrame: Boolean,
+            allowMirrorFallback: () -> Boolean = { true }
+        ): PassEvaluation {
+            val neutralEval = evaluatePass(
+                enhanceLowLight = enhanceLowLight,
+                canvasExpandMode = CanvasExpandMode.NEUTRAL_BORDER,
+                preEnhancedRescue = preEnhancedRescue,
+                forceDarkFrame = forceDarkFrame
+            )
+            if (neutralEval.outcome.sawDefiniteFace() || !allowMirrorFallback()) {
+                return neutralEval
+            }
+            if (rescue != null && rescue.remainingMs <= 0L) {
+                return neutralEval
+            }
+            val mirrorEval = evaluatePass(
+                enhanceLowLight = enhanceLowLight,
+                canvasExpandMode = CanvasExpandMode.MIRROR_SIDES,
+                preEnhancedRescue = preEnhancedRescue,
+                forceDarkFrame = forceDarkFrame
+            )
+            return if (mirrorEval.outcome.sawDefiniteFace()) {
+                images.discard(neutralEval.debugBgr)
+                mirrorEval
+            } else {
+                images.discard(mirrorEval.debugBgr)
+                neutralEval
+            }
+        }
+
         var eval: PassEvaluation
         if (usedDarkRescue) {
             // Both restored views need full arbitration, including peripheral conflicts.
-            if (rescueEvalMode == RescueEvalMode.PARTIAL_ONLY) {
-                eval = evaluatePass(
+            if (rescueEvalMode == RescueEvalMode.PARTIAL_ONLY ||
+                rescueEvalMode == RescueEvalMode.PARTIAL_BEFORE_BURST
+            ) {
+                eval = runTwoStagePartialPass(
                     enhanceLowLight = false,
-                    partialFaceExpand = true,
                     preEnhancedRescue = true,
-                    forceDarkFrame = true
+                    forceDarkFrame = true,
+                    allowMirrorFallback = { rescueEvalMode == RescueEvalMode.PARTIAL_ONLY }
                 )
                 if (eval.outcome.sawDefiniteFace()) usedPartial = true
             } else {
                 eval = evaluatePass(
                     enhanceLowLight = false,
-                    partialFaceExpand = false,
+                    canvasExpandMode = CanvasExpandMode.NONE,
                     preEnhancedRescue = true,
                     forceDarkFrame = true
                 )
@@ -1030,9 +1107,8 @@ class OrientationProbePipeline private constructor(
                 if (rescueEvalMode == RescueEvalMode.FULL_AND_PARTIAL &&
                     (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180)
                 ) {
-                    val partialRescue = evaluatePass(
+                    val partialRescue = runTwoStagePartialPass(
                         enhanceLowLight = false,
-                        partialFaceExpand = true,
                         preEnhancedRescue = true,
                         forceDarkFrame = true
                     )
@@ -1047,7 +1123,7 @@ class OrientationProbePipeline private constructor(
             }
         } else {
             // Pass 1: Standard fast multi-model evaluation (opposite-pair fast-path or 4-way arbitration)
-            eval = evaluatePass(enhanceLowLight = false, partialFaceExpand = false)
+            eval = evaluatePass(enhanceLowLight = false, canvasExpandMode = CanvasExpandMode.NONE)
             physicalMeanLuma = eval.meanLuma
             val isPitchBlack = eval.meanLuma < PITCH_BLACK_LUMA_THRESHOLD
 
@@ -1059,7 +1135,7 @@ class OrientationProbePipeline private constructor(
                 eval.isDark
             ) {
                 usedBoost = true
-                val boosted = evaluatePass(enhanceLowLight = true, partialFaceExpand = false)
+                val boosted = evaluatePass(enhanceLowLight = true, canvasExpandMode = CanvasExpandMode.NONE)
                 if (boosted.outcome.sawDefiniteFace() || eval.outcome is ProbeOutcome.NoFaceFound) {
                     images.discard(eval.debugBgr)
                     eval = boosted
@@ -1068,16 +1144,18 @@ class OrientationProbePipeline private constructor(
                 }
             }
 
-            // Pass 3: Partial-face / half-face / edge-cropped / close-up edge-completion recovery:
-            // Horizontal mirror reflection (+38% L/R, strictly preserving upright vertical polarity!) +
-            // dark vertical canvas padding (+30% T/B for forehead+eyes / eyes+nose / nose+mouth crops).
+            // Pass 3A -> 3B: Partial-face / edge-cropped recovery:
+            // First try Pass 3A (NeutralBorder at 224px, zero mirroring, smooth 4-sided fade) for
+            // missing-forehead / missing-chin vertical crops; only if 3A misses, fall back to
+            // Pass 3B (MirrorSides at 176px with strict real-frame grounding) for side-cropped faces.
             if (!isPitchBlack &&
                 (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180)
             ) {
                 val needPartialBoost = request.settings.lowLightBoostEnabled && (eval.isDark || eval.meanLuma < 85f)
-                val partialEval = evaluatePass(
+                val partialEval = runTwoStagePartialPass(
                     enhanceLowLight = needPartialBoost,
-                    partialFaceExpand = true
+                    preEnhancedRescue = false,
+                    forceDarkFrame = false
                 )
                 if (partialEval.outcome.sawDefiniteFace()) {
                     images.discard(eval.debugBgr)
@@ -1114,7 +1192,14 @@ class OrientationProbePipeline private constructor(
             orientationScores = eval.scoreCards,
             debugRgbaBytes = preview,
             debugWidth = eval.debugWidth,
-            debugHeight = eval.debugHeight
+            debugHeight = eval.debugHeight,
+            rawSensorOrientationDeg = frame.rawSensorOrientationDeg,
+            activePhysicalCameraId = frame.activePhysicalCameraId,
+            halRotateAndCropMode = frame.halRotateAndCropMode,
+            captureWidth = frame.width,
+            captureHeight = frame.height,
+            debugOrientation = eval.debugOrientation,
+            debugCwRotateDeg = eval.debugCwRotateDeg
         )
     }
 
@@ -1140,7 +1225,9 @@ class OrientationProbePipeline private constructor(
         val scoreCards: List<OrientationScoreCard>,
         val debugBgr: ByteArray?,
         val debugWidth: Int,
-        val debugHeight: Int
+        val debugHeight: Int,
+        val debugOrientation: ScreenOrientation?,
+        val debugCwRotateDeg: Int?
     )
 
     companion object {

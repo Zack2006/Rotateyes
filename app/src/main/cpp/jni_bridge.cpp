@@ -171,7 +171,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     jfloat nmsThreshold,
     jboolean enhanceLowLight,
     jboolean returnBgr,
-    jboolean expandPartialFaceCanvas
+    jint canvasExpandMode
 ) try {
     if (handle == 0 || !yPlaneArr || !uPlaneArr || !vPlaneArr) {
         return nullptr;
@@ -179,6 +179,14 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
 
     auto* engine = reinterpret_cast<rotateyes::YuNetNcnnEngine*>(handle);
     if (!engine->isLoaded()) return nullptr;
+
+    const auto expandMode = [&]() {
+        switch (canvasExpandMode) {
+            case 1: return rotateyes::CanvasExpandMode::NeutralBorder;
+            case 2: return rotateyes::CanvasExpandMode::MirrorSides;
+            default: return rotateyes::CanvasExpandMode::None;
+        }
+    }();
 
     rotateyes::PreprocessedFrame pre;
     BgrScrubGuard bgrScrub{pre.bgr};
@@ -192,7 +200,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
             src.yPlane, src.ySize, src.uPlane, src.uSize, src.vPlane, src.vSize,
             srcWidth, srcHeight, yRowStride, uvRowStride, uvPixelStride,
             cwRotateDeg, maxLongEdge, enhanceLowLight == JNI_TRUE,
-            expandPartialFaceCanvas == JNI_TRUE
+            expandMode
         );
     }
 

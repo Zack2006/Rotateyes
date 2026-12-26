@@ -26,6 +26,12 @@ data class FusedDarkFrameResult(
     val droppedFrames: Int
 )
 
+enum class CanvasExpandMode(val nativeCode: Int) {
+    NONE(0),
+    NEUTRAL_BORDER(1),
+    MIRROR_SIDES(2)
+}
+
 /**
  * Runtime-agnostic face + 5-point landmark detector abstraction.
  * Primary implementation: [dev.rotateyes.vision.impl.NcnnYuNetDetector] (ncnn C++ ARMv8.2 FP16 + YuNet).
@@ -44,6 +50,26 @@ interface FaceOrientationDetector : Closeable {
         returnBgr: Boolean = false,
         expandPartialFaceCanvas: Boolean = false
     ): DetectorFrameResult
+
+    fun detectFromYuv(
+        frame: CapturedYuvFrame,
+        cwRotateDeg: Int,
+        maxLongEdge: Int,
+        scoreThreshold: Float,
+        nmsThreshold: Float,
+        enhanceLowLight: Boolean,
+        returnBgr: Boolean,
+        canvasExpandMode: CanvasExpandMode
+    ): DetectorFrameResult = detectFromYuv(
+        frame = frame,
+        cwRotateDeg = cwRotateDeg,
+        maxLongEdge = maxLongEdge,
+        scoreThreshold = scoreThreshold,
+        nmsThreshold = nmsThreshold,
+        enhanceLowLight = enhanceLowLight,
+        returnBgr = returnBgr,
+        expandPartialFaceCanvas = canvasExpandMode != CanvasExpandMode.NONE
+    )
 
     /**
      * Fuses 1..8 same-size dark YUV_420_888 frames with motion-gated alignment, sliding-window

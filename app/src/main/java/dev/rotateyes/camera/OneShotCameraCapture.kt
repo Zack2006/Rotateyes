@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
@@ -17,6 +18,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -62,13 +64,51 @@ data class CapturedYuvFrame(
     val uvPixelStride: Int,
     val captureDurationMs: Long,
     val exposureTimeNs: Long? = null,
-    val iso: Int? = null
+    val iso: Int? = null,
+    val activePhysicalCameraId: String? = null,
+    val halRotateAndCropMode: Int? = null,
+    val rawSensorOrientationDeg: Int = sensorOrientationDeg
 ) {
     fun clear() {
         yPlane.fill(0)
         uPlane.fill(0)
         vPlane.fill(0)
     }
+}
+
+internal const val HAL_ROTATE_AND_CROP_NONE = 0
+internal const val HAL_ROTATE_AND_CROP_90 = 1
+internal const val HAL_ROTATE_AND_CROP_180 = 2
+internal const val HAL_ROTATE_AND_CROP_270 = 3
+internal const val HAL_ROTATE_AND_CROP_AUTO = 4
+
+/**
+ * Compensates [rawSensorOrientationDeg] when an Android 12+ Camera2 HAL reports a non-zero
+ * `CaptureResult.SCALER_ROTATE_AND_CROP` rotation (90°/180°/270° clockwise already applied to
+ * the output buffer). Requesting `SCALER_ROTATE_AND_CROP_NONE` prevents HAL cropping/rotation
+ * on compliant devices, and this guard protects against OEM HALs that still override it.
+ */
+internal fun resolveEffectiveSensorOrientationDeg(
+    rawSensorOrientationDeg: Int,
+    halRotateAndCropMode: Int?
+): Int {
+    val halCwDeg = when (halRotateAndCropMode) {
+        HAL_ROTATE_AND_CROP_90 -> 90
+        HAL_ROTATE_AND_CROP_180 -> 180
+        HAL_ROTATE_AND_CROP_270 -> 270
+        else -> 0
+    }
+    return (((rawSensorOrientationDeg - halCwDeg) % 360) + 360) % 360
+}
+
+internal fun formatHalRotateAndCropLabel(mode: Int?): String? = when (mode) {
+    null -> null
+    HAL_ROTATE_AND_CROP_NONE -> "NONE"
+    HAL_ROTATE_AND_CROP_90 -> "90°"
+    HAL_ROTATE_AND_CROP_180 -> "180°"
+    HAL_ROTATE_AND_CROP_270 -> "270°"
+    HAL_ROTATE_AND_CROP_AUTO -> "AUTO"
+    else -> "#$mode"
 }
 
 /**
@@ -425,7 +465,8 @@ internal class TimestampedAeTracker {
  */
 internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     private val maxFrames: Int,
-    private val maxWaitMs: Long
+    private val maxWaitMs: Long,
+    private val waitForMetadataBeforeEarlyStop: Boolean = false
 ) : AutoCloseable {
     protected abstract fun timestamp(image: I): Long
     protected abstract fun readPlanes(image: I): P
@@ -435,9 +476,11 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     private val tracker = TimestampedAeTracker()
     private var frameNumber = 0
     private var finished = false
+    private var metadataObserved = false
     private var pending: I? = null
     private var pendingPlanes: P? = null
     private var pendingTimestamp = 0L
+    private var pendingReadyForMetadata = false
     private var newestTimestamp = 0L
 
     /** Takes ownership immediately, including failures while reading image metadata. */
@@ -464,9 +507,17 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
                         pendingTimestamp = stamp
                         pendingPlanes = it
                         pending = image
+                        pendingReadyForMetadata = false
                     }
                 }
             ) ?: return null
+            if (waitForMetadataBeforeEarlyStop && !metadataObserved && elapsedMs < maxWaitMs) {
+                pendingTimestamp = stamp
+                pendingPlanes = planes
+                pending = image
+                pendingReadyForMetadata = true
+                return null
+            }
             finished = true
             copied = copyFrame(image, planes)
             return copied
@@ -476,6 +527,10 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     }
 
     fun onResult(sensorTimestampNs: Long?, aeState: Int?): CapturedYuvFrame? {
+        metadataObserved = true
+        if (!finished && pending != null && pendingReadyForMetadata) {
+            return flushPending()
+        }
         // CONTROL_AE_STATE is optional on legacy devices. An absent result must
         // neither authorize early stop nor evict the image used at the deadline.
         if (finished || aeState == null) return null
@@ -505,6 +560,7 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
         val image = pending ?: return
         pending = null
         pendingPlanes = null
+        pendingReadyForMetadata = false
         closeImage(image, copied)
     }
 
@@ -995,7 +1051,10 @@ class OneShotCameraCapture(context: Context) {
         val faceDetectOffSupported: Boolean,
         val sceneModeDisabledSupported: Boolean,
         val opticalStabilizationOffSupported: Boolean,
-        val highQualityHotPixelMode: Int?
+        val highQualityHotPixelMode: Int?,
+        val rotateAndCropNoneSupported: Boolean,
+        val isLogicalMultiCamera: Boolean,
+        val hasNonNoneRotateAndCropModes: Boolean
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -1197,6 +1256,20 @@ class OneShotCameraCapture(context: Context) {
             CaptureRequest.HOT_PIXEL_MODE_FAST in hotPixelModes -> CaptureRequest.HOT_PIXEL_MODE_FAST
             else -> null
         }
+        var rotateAndCropNoneSupported = false
+        var hasNonNoneRotateAndCropModes = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val rotateAndCropModes = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)
+            if (rotateAndCropModes != null) {
+                rotateAndCropNoneSupported = CameraMetadata.SCALER_ROTATE_AND_CROP_NONE in rotateAndCropModes
+                hasNonNoneRotateAndCropModes = rotateAndCropModes.any {
+                    it != CameraMetadata.SCALER_ROTATE_AND_CROP_NONE
+                }
+            }
+        }
+        val capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        val isLogicalMultiCamera = capabilities != null &&
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in capabilities
 
         return CachedCameraConfig(
             sensorOrientation = sensorOrientation,
@@ -1213,8 +1286,18 @@ class OneShotCameraCapture(context: Context) {
             faceDetectOffSupported = faceDetectOffSupported,
             sceneModeDisabledSupported = sceneModeDisabledSupported,
             opticalStabilizationOffSupported = opticalStabilizationOffSupported,
-            highQualityHotPixelMode = highQualityHotPixelMode
+            highQualityHotPixelMode = highQualityHotPixelMode,
+            rotateAndCropNoneSupported = rotateAndCropNoneSupported,
+            isLogicalMultiCamera = isLogicalMultiCamera,
+            hasNonNoneRotateAndCropModes = hasNonNoneRotateAndCropModes
         )
+    }
+
+    private fun readLiveSensorOrientationDeg(cameraId: String, fallbackDeg: Int): Int {
+        return runCatching {
+            cameraManager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.SENSOR_ORIENTATION)
+        }.getOrNull() ?: fallbackDeg
     }
 
     private fun frontCameraId(targetCameraId: String?): String =
@@ -1387,6 +1470,11 @@ class OneShotCameraCapture(context: Context) {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && config.rotateAndCropNoneSupported) {
+                    // Explicitly disable Android 12+ large-screen/foldable compat rotate-and-crop so
+                    // ImageReader always receives the raw full-FOV sensor buffer aligned to SENSOR_ORIENTATION.
+                    set(CaptureRequest.SCALER_ROTATE_AND_CROP, CameraMetadata.SCALER_ROTATE_AND_CROP_NONE)
+                }
                 if (config.faceDetectOffSupported) {
                     set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
                 }
@@ -1486,10 +1574,19 @@ class OneShotCameraCapture(context: Context) {
         val frontId = frontCameraId(targetCameraId)
         job.ensureActive()
         val config = configFor(frontId, displayProfile)
+        // Always query live SENSOR_ORIENTATION (API 32+ allows dynamic changes with fold posture).
+        val baseSensorOrientationDeg = readLiveSensorOrientationDeg(frontId, config.sensorOrientation)
         val effectiveAeMaxWaitMs = resolveSingleFrameAeMaxWaitMs(aeMaxWaitMs, preferLowLightExposure)
         val frameResult = CompletableDeferred<CapturedYuvFrame>()
         val readerLock = Any()
-        val frames = object : AeFrameSelector<Image, Array<out Image.Plane>>(aeMaxFrames, effectiveAeMaxWaitMs) {
+        var activePhysicalId: String? = null
+        var activeRawSensorDeg: Int = baseSensorOrientationDeg
+        var activeHalRotateAndCrop: Int? = null
+        val frames = object : AeFrameSelector<Image, Array<out Image.Plane>>(
+            maxFrames = aeMaxFrames,
+            maxWaitMs = effectiveAeMaxWaitMs,
+            waitForMetadataBeforeEarlyStop = config.isLogicalMultiCamera || config.hasNonNoneRotateAndCropModes
+        ) {
             override fun timestamp(image: Image) = image.timestamp
             override fun readPlanes(image: Image) = image.planes
             override fun sampleLuma(image: Image, planes: Array<out Image.Plane>): Float {
@@ -1498,7 +1595,18 @@ class OneShotCameraCapture(context: Context) {
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
                 if (!job.isActive || frameResult.isCompleted) return null
-                return copyYuvImage(frontId, image, planes, config.sensorOrientation, startMs).also(onFrameCopied)
+                val rawDeg = activeRawSensorDeg
+                val effectiveDeg = resolveEffectiveSensorOrientationDeg(rawDeg, activeHalRotateAndCrop)
+                return copyYuvImage(
+                    cameraId = frontId,
+                    image = image,
+                    planes = planes,
+                    sensorOrientationDeg = effectiveDeg,
+                    rawSensorOrientationDeg = rawDeg,
+                    activePhysicalCameraId = activePhysicalId,
+                    halRotateAndCropMode = activeHalRotateAndCrop,
+                    startMs = startMs
+                ).also(onFrameCopied)
             }
         }
         return withCameraSession(
@@ -1525,6 +1633,15 @@ class OneShotCameraCapture(context: Context) {
                     synchronized(readerLock) {
                         if (!job.isActive || frameResult.isCompleted) return
                         try {
+                            val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                                ?.takeIf { it.isNotBlank() }
+                            if (phys != null && phys != activePhysicalId) {
+                                activePhysicalId = phys
+                                activeRawSensorDeg = readLiveSensorOrientationDeg(phys, baseSensorOrientationDeg)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                activeHalRotateAndCrop = result.get(CaptureResult.SCALER_ROTATE_AND_CROP)
+                            }
                             val copied = frames.onResult(
                                 result.get(CaptureResult.SENSOR_TIMESTAMP),
                                 result.get(CaptureResult.CONTROL_AE_STATE)
@@ -1598,8 +1715,12 @@ class OneShotCameraCapture(context: Context) {
         val frontId = frontCameraId(targetCameraId)
         job.ensureActive()
         val config = configFor(frontId, displayProfile)
+        val baseSensorOrientationDeg = readLiveSensorOrientationDeg(frontId, config.sensorOrientation)
         val burstResult = CompletableDeferred<CapturedYuvBurst>()
         val readerLock = Any()
+        var activePhysicalId: String? = null
+        var activeRawSensorDeg: Int = baseSensorOrientationDeg
+        var activeHalRotateAndCrop: Int? = null
         val selector = object : DarkRescueBurstSelector<Image, Array<out Image.Plane>>(
             targetFrames = targetFrames,
             maxFrames = maxFrames,
@@ -1619,7 +1740,18 @@ class OneShotCameraCapture(context: Context) {
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
                 if (!job.isActive || burstResult.isCompleted) return null
-                return copyYuvImage(frontId, image, planes, config.sensorOrientation, startMs)
+                val rawDeg = activeRawSensorDeg
+                val effectiveDeg = resolveEffectiveSensorOrientationDeg(rawDeg, activeHalRotateAndCrop)
+                return copyYuvImage(
+                    cameraId = frontId,
+                    image = image,
+                    planes = planes,
+                    sensorOrientationDeg = effectiveDeg,
+                    rawSensorOrientationDeg = rawDeg,
+                    activePhysicalCameraId = activePhysicalId,
+                    halRotateAndCropMode = activeHalRotateAndCrop,
+                    startMs = startMs
+                )
             }
         }
         return withCameraSession(
@@ -1643,6 +1775,15 @@ class OneShotCameraCapture(context: Context) {
                     synchronized(readerLock) {
                         if (!job.isActive || burstResult.isCompleted) return
                         try {
+                            val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                                ?.takeIf { it.isNotBlank() }
+                            if (phys != null && phys != activePhysicalId) {
+                                activePhysicalId = phys
+                                activeRawSensorDeg = readLiveSensorOrientationDeg(phys, baseSensorOrientationDeg)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                activeHalRotateAndCrop = result.get(CaptureResult.SCALER_ROTATE_AND_CROP)
+                            }
                             val now = SystemClock.elapsedRealtime()
                             if (now - startMs > budget.totalMs) return
                             val burst = selector.onResult(
@@ -1691,6 +1832,9 @@ class OneShotCameraCapture(context: Context) {
         image: Image,
         planes: Array<out Image.Plane>,
         sensorOrientationDeg: Int,
+        rawSensorOrientationDeg: Int = sensorOrientationDeg,
+        activePhysicalCameraId: String? = null,
+        halRotateAndCropMode: Int? = null,
         startMs: Long
     ): CapturedYuvFrame {
         require(planes.isNotEmpty()) { "前摄 YUV 图像布局无效" }
@@ -1721,7 +1865,10 @@ class OneShotCameraCapture(context: Context) {
                 yRowStride = yPlane.rowStride,
                 uvRowStride = uvRowStride,
                 uvPixelStride = uvPixelStride,
-                captureDurationMs = SystemClock.elapsedRealtime() - startMs
+                captureDurationMs = SystemClock.elapsedRealtime() - startMs,
+                activePhysicalCameraId = activePhysicalCameraId,
+                halRotateAndCropMode = halRotateAndCropMode,
+                rawSensorOrientationDeg = rawSensorOrientationDeg
             )
         }
     }

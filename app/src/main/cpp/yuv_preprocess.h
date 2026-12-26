@@ -29,11 +29,44 @@ struct PreprocessedFrame {
 };
 
 /**
+ * Canvas padding strategy for edge-cropped faces:
+ * - None: raw rotated & scaled frame.
+ * - NeutralBorder: smooth edge-to-border-mean fade on all 4 sides with ZERO mirroring;
+ *   recovers top-cropped (missing forehead) and bottom-cropped (missing chin) faces without
+ *   ever fabricating 90°/270° mirrored artifacts.
+ * - MirrorSides: horizontal BORDER_REFLECT_101 + black vertical border for last-resort
+ *   left/right vertical-split half-face recovery.
+ */
+enum class CanvasExpandMode : int {
+    None = 0,
+    NeutralBorder = 1,
+    MirrorSides = 2
+};
+
+/**
  * Single-pass YUV_420_888 -> rotated, downsampled BGR uint8 conversion with optional
- * robust percentile + gamma low-light contrast enhancement.
+ * robust percentile + gamma low-light contrast enhancement and canvas expansion.
  *
  * cwRotateDeg must be one of {0, 90, 180, 270}.
  */
+PreprocessedFrame preprocessYuvToRotatedBgr(
+    const uint8_t* yPlane,
+    std::size_t ySize,
+    const uint8_t* uPlane,
+    std::size_t uSize,
+    const uint8_t* vPlane,
+    std::size_t vSize,
+    int srcWidth,
+    int srcHeight,
+    int yRowStride,
+    int uvRowStride,
+    int uvPixelStride,
+    int cwRotateDeg,
+    int maxLongEdge,
+    bool enhanceLowLight,
+    CanvasExpandMode expandMode
+);
+
 PreprocessedFrame preprocessYuvToRotatedBgr(
     const uint8_t* yPlane,
     std::size_t ySize,

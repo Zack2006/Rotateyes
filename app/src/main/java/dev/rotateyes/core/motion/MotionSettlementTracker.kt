@@ -431,7 +431,19 @@ class MotionSettlementTracker(
         val anchorCos = distanceCosine(anchorPose, currPose)
         val anchorAngle = if (anchorCos == stepCos) stepAngle else angleDegrees(anchorCos)
         val deltaFromAnchor = max(anchorAngle, abs(integratedYawDeg))
-        val bucketChanged = currentBucket != null && currentBucket != anchorGravityBucket
+        val rawBucketChanged = currentBucket != null && currentBucket != anchorGravityBucket
+        val bucketChanged = if (rawBucketChanged &&
+            deltaFromAnchor < BUCKET_CHANGE_MIN_PHYSICAL_DEG &&
+            peakExcursionDeg < BUCKET_CHANGE_MIN_PHYSICAL_DEG
+        ) {
+            // A bucket flip with < 6° physical rotation is a software hysteresis artifact
+            // (e.g. currentOrientation changed while holding still near 45°). Re-sync silently
+            // so it can never synthesize fake motion or wake the camera in a motionless loop.
+            anchorGravityBucket = currentBucket
+            false
+        } else {
+            rawBucketChanged
+        }
 
         lastObservedDelta3DDeg = deltaFromAnchor
         lastObservedYawDeg = integratedYawDeg
@@ -682,5 +694,6 @@ class MotionSettlementTracker(
         private const val MAX_GYRO_INTEGRATION_DT_SEC = 0.5f
         private const val GYRO_DRIFT_MIN_WINDOW_MS = 4_000L
         private const val GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC = 2.5f
+        private const val BUCKET_CHANGE_MIN_PHYSICAL_DEG = 6.0f
     }
 }

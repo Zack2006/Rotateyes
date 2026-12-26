@@ -47,6 +47,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -80,6 +81,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.BuildConfig
 import dev.rotateyes.app.AppContainer
+import dev.rotateyes.camera.formatHalRotateAndCropLabel
 import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.DeviceFormFactor
@@ -104,6 +106,8 @@ fun DebugDiagnosticScreen(
     modifier: Modifier,
     container: AppContainer,
     permissions: PermissionSnapshot,
+    preventDebugScreenshots: Boolean = false,
+    onTogglePreventDebugScreenshots: (Boolean) -> Unit = {},
     onRefreshPermissions: () -> Unit,
     onRequestCamera: () -> Unit
 ) {
@@ -212,19 +216,22 @@ fun DebugDiagnosticScreen(
                 color = MaterialTheme.colorScheme.secondaryContainer
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Default.Lock,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .size(16.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Text(
                             text = "仅驻内存 · 零落盘",
                             style = MaterialTheme.typography.labelMedium,
@@ -232,9 +239,27 @@ fun DebugDiagnosticScreen(
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
-                            text = "预览图显示期间禁止截屏；离开页面、退至后台、重新抓拍或点击销毁时立即清除。",
+                            text = if (preventDebugScreenshots) {
+                                "已开启防截屏保护；离开页面、退至后台、重新抓拍或点击销毁时立即清除预览帧。"
+                            } else {
+                                "预览帧仅驻内存，离开页面、退至后台或销毁时立即清除；默认允许截屏以便反馈问题。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f)
+                        )
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "防截屏",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Switch(
+                            checked = preventDebugScreenshots,
+                            onCheckedChange = onTogglePreventDebugScreenshots
                         )
                     }
                 }
@@ -590,8 +615,21 @@ fun DebugDiagnosticScreen(
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold
                                     )
+                                    val previewOrientationLabel = report.debugOrientation
+                                        ?.labelForDisplay(displayGeo.isNaturalLandscape)
+                                    val previewMeta = buildString {
+                                        append("${imgW}×${imgH}")
+                                        if (previewOrientationLabel != null && report.debugCwRotateDeg != null) {
+                                            append(" · 视角 ")
+                                            append(previewOrientationLabel)
+                                            append("（旋 ")
+                                            append(report.debugCwRotateDeg)
+                                            append("°）")
+                                        }
+                                        append(" · 未落盘")
+                                    }
                                     Text(
-                                        text = "${imgW}×${imgH} · 未落盘",
+                                        text = previewMeta,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -741,7 +779,29 @@ fun DebugDiagnosticScreen(
                                 "${report.displayProfile.labelZh} / " +
                                     if (report.cameraId.isNotBlank()) "前摄 #${report.cameraId}" else "默认前摄"
                             )
-                            MetricLine("前摄 SENSOR_ORIENTATION", "${report.sensorOrientationDeg}°")
+                            val sensorOriText = if (report.rawSensorOrientationDeg != report.sensorOrientationDeg) {
+                                "有效 ${report.sensorOrientationDeg}°（原始 ${report.rawSensorOrientationDeg}°）"
+                            } else {
+                                "${report.sensorOrientationDeg}°"
+                            }
+                            MetricLine("前摄 SENSOR_ORIENTATION", sensorOriText)
+                            val halLabel = formatHalRotateAndCropLabel(report.halRotateAndCropMode)
+                            val captureMeta = buildList {
+                                if (report.captureWidth > 0 && report.captureHeight > 0) {
+                                    add("${report.captureWidth}×${report.captureHeight}")
+                                }
+                                if (halLabel != null) {
+                                    add("HAL=$halLabel")
+                                }
+                                if (!report.activePhysicalCameraId.isNullOrBlank() &&
+                                    report.activePhysicalCameraId != report.cameraId
+                                ) {
+                                    add("物理 #${report.activePhysicalCameraId}")
+                                }
+                            }.joinToString(" · ")
+                            if (captureMeta.isNotEmpty()) {
+                                MetricLine("抓拍画幅 / HAL 状态", captureMeta)
+                            }
                             report.probeElapsedMs?.let { MetricLine("识别请求到决策", "$it ms") }
                             MetricLine("Camera2 抓拍耗时", "${report.captureMs} ms")
                         }
@@ -784,7 +844,7 @@ fun DebugDiagnosticScreen(
                             MetricLine("暗光识别增强", darkEnhancementLabel)
                             MetricLine(
                                 "半脸/边缘局部补全",
-                                if (report.usedPartialFaceExpansion) "已启用（Pass 3 镜像补全）" else "未触发（常规直出）"
+                                if (report.usedPartialFaceExpansion) "已启用（Pass 3 局部补全）" else "未触发（常规直出）"
                             )
                         }
 
