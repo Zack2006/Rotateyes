@@ -9,7 +9,8 @@ import java.io.Closeable
 
 data class BlazeFaceDetection(
     val score: Float,
-    val detection: FaceDetection?
+    val detection: FaceDetection?,
+    val detections: List<FaceDetection> = listOfNotNull(detection)
 )
 
 data class MeshVerificationResult(

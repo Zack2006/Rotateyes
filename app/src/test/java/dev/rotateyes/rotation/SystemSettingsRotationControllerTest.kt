@@ -236,4 +236,28 @@ class SystemSettingsRotationControllerTest {
         ctrl.yieldToSystem()
         assertEquals(saved, store.read())
     }
+
+    @Test fun delayedVerificationDoesNotPrematurelyPulseOrExhaustReapplyPulse() {
+        var liveDisplay = PORTRAIT
+        val ctrl = SystemSettingsRotationController(
+            store,
+            verificationDisplay = { liveDisplay },
+            displayOrientationProvider = { liveDisplay }
+        )
+        store.auto = 1
+        store.rotation = 0
+        ctrl.applyOrientation(LANDSCAPE)
+        val delayed = checkNotNull(store.pending)
+        store.writes.clear()
+
+        // At 120ms, Settings already hold AUTO=0 and USER=1 while the 300ms rotation animation
+        // hasn't finished (liveDisplay is still PORTRAIT). scheduleVerify MUST NOT pulse or burn
+        // hasPulsedForTarget!
+        delayed.run()
+        assertTrue("120ms verify must not pulse when Settings already match target: ${store.writes}", store.writes.isEmpty())
+
+        // Later, if a blocked window genuinely requires a reapply pulse, the single pulse MUST still work!
+        ctrl.reapplyOrientation(PORTRAIT, LANDSCAPE)
+        assertEquals(listOf("rotation=0", "rotation=1"), store.writes)
+    }
 }

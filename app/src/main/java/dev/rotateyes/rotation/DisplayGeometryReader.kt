@@ -28,12 +28,19 @@ class DisplayGeometryReader(context: Context) {
     fun readLive(): DisplayGeometry? {
         val display = defaultDisplay() ?: return null
         val metrics = DisplayMetrics()
+        // Guard against torn IPC reads if the display rotates between getRealMetrics() and display.rotation.
+        val rotBefore = display.rotation
         display.getRealMetrics(metrics)
+        var rotAfter = display.rotation
+        if (rotBefore != rotAfter) {
+            display.getRealMetrics(metrics)
+            rotAfter = display.rotation
+        }
         return DisplayGeometry.fromMetrics(
             widthPx = metrics.widthPixels,
             heightPx = metrics.heightPixels,
             density = metrics.density,
-            surfaceRotation = display.rotation
+            surfaceRotation = rotAfter
         )
     }
 

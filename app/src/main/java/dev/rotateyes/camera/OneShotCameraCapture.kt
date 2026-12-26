@@ -477,6 +477,8 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     private var frameNumber = 0
     private var finished = false
     private var metadataObserved = false
+    private var lastMetadataTimestampNs = 0L
+    private var hasMetadataWithoutTimestamp = false
     private var pending: I? = null
     private var pendingPlanes: P? = null
     private var pendingTimestamp = 0L
@@ -511,7 +513,12 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
                     }
                 }
             ) ?: return null
-            if (waitForMetadataBeforeEarlyStop && !metadataObserved && elapsedMs < maxWaitMs) {
+            val metadataReadyForFrame = hasMetadataWithoutTimestamp ||
+                (stamp > 0L && lastMetadataTimestampNs >= stamp) ||
+                (stamp <= 0L && metadataObserved)
+            if (waitForMetadataBeforeEarlyStop && !metadataReadyForFrame &&
+                frameNumber < maxFrames && elapsedMs < maxWaitMs
+            ) {
                 pendingTimestamp = stamp
                 pendingPlanes = planes
                 pending = image
@@ -528,8 +535,21 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
 
     fun onResult(sensorTimestampNs: Long?, aeState: Int?): CapturedYuvFrame? {
         metadataObserved = true
+        if (sensorTimestampNs != null && sensorTimestampNs > 0L) {
+            if (sensorTimestampNs > lastMetadataTimestampNs) {
+                lastMetadataTimestampNs = sensorTimestampNs
+            }
+        } else {
+            hasMetadataWithoutTimestamp = true
+        }
         if (!finished && pending != null && pendingReadyForMetadata) {
-            return flushPending()
+            val matchesPendingFrame = sensorTimestampNs == null ||
+                sensorTimestampNs <= 0L ||
+                pendingTimestamp <= 0L ||
+                sensorTimestampNs >= pendingTimestamp
+            if (matchesPendingFrame) {
+                return flushPending()
+            }
         }
         // CONTROL_AE_STATE is optional on legacy devices. An absent result must
         // neither authorize early stop nor evict the image used at the deadline.
@@ -745,6 +765,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     protected abstract fun readPlanes(image: I): P
     protected abstract fun sampleStats(image: I, planes: P): YPlaneGridStats
     protected open fun confirmBlack(image: I, planes: P): Boolean = true
+    protected open fun annotateFrameMetadata(frame: CapturedYuvFrame): CapturedYuvFrame = frame
     protected abstract fun copyFrame(image: I, planes: P): CapturedYuvFrame?
 
     init {
@@ -782,8 +803,13 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         val stamp = stamps[index]
         val exposure = tracker.exposureForImage(stamp)
         val iso = tracker.isoForImage(stamp)
+        var frame = collected[index]
         if (exposure != null || iso != null) {
-            collected[index] = collected[index].copy(exposureTimeNs = exposure, iso = iso)
+            frame = frame.copy(exposureTimeNs = exposure, iso = iso)
+        }
+        frame = annotateFrameMetadata(frame)
+        if (frame !== collected[index]) {
+            collected[index] = frame
         }
     }
 
@@ -869,6 +895,10 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
 
     private fun finish(elapsedMs: Long, aborted: Boolean = false): CapturedYuvBurst? {
         if (finished || collected.isEmpty()) return null
+        for (index in collected.indices) {
+            val annotated = annotateFrameMetadata(collected[index])
+            if (annotated !== collected[index]) collected[index] = annotated
+        }
         val result = CapturedYuvBurst(
             frames = collected.toList(),
             captureDurationMs = maxOf(lastTotalElapsedMs, elapsedMs),
@@ -1721,6 +1751,7 @@ class OneShotCameraCapture(context: Context) {
         var activePhysicalId: String? = null
         var activeRawSensorDeg: Int = baseSensorOrientationDeg
         var activeHalRotateAndCrop: Int? = null
+        var metadataObserved = false
         val selector = object : DarkRescueBurstSelector<Image, Array<out Image.Plane>>(
             targetFrames = targetFrames,
             maxFrames = maxFrames,
@@ -1737,6 +1768,24 @@ class OneShotCameraCapture(context: Context) {
             override fun confirmBlack(image: Image, planes: Array<out Image.Plane>): Boolean {
                 val y = planes[0]
                 return y.pixelStride == 1 && confirmBlackPlane(y.buffer, image.width, image.height, y.rowStride)
+            }
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame): CapturedYuvFrame {
+                if (!metadataObserved) return frame
+                val rawDeg = activeRawSensorDeg
+                val effectiveDeg = resolveEffectiveSensorOrientationDeg(rawDeg, activeHalRotateAndCrop)
+                if (frame.sensorOrientationDeg == effectiveDeg &&
+                    frame.rawSensorOrientationDeg == rawDeg &&
+                    frame.activePhysicalCameraId == activePhysicalId &&
+                    frame.halRotateAndCropMode == activeHalRotateAndCrop
+                ) {
+                    return frame
+                }
+                return frame.copy(
+                    sensorOrientationDeg = effectiveDeg,
+                    rawSensorOrientationDeg = rawDeg,
+                    activePhysicalCameraId = activePhysicalId,
+                    halRotateAndCropMode = activeHalRotateAndCrop
+                )
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
                 if (!job.isActive || burstResult.isCompleted) return null
@@ -1784,6 +1833,7 @@ class OneShotCameraCapture(context: Context) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                 activeHalRotateAndCrop = result.get(CaptureResult.SCALER_ROTATE_AND_CROP)
                             }
+                            metadataObserved = true
                             val now = SystemClock.elapsedRealtime()
                             if (now - startMs > budget.totalMs) return
                             val burst = selector.onResult(

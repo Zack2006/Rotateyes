@@ -82,30 +82,37 @@ object CoordinateMapper {
             !meshLogit.isFinite() || !meshProb.isFinite()
         ) return Float.NaN
         if (!hasAnatomyVerifier) return yunetScore
-        // In dim screen-glow bedrooms, BlazeFace (128x128) can miss all 4 orientations while YuNet
-        // still sees the face cleanly. Redistribute BlazeFace's weight dynamically so low-light
-        // faces are not artificially rejected below threshold, while keeping full 3-model anti-180°
-        // voting whenever BlazeFace sees any signal on the frame.
+        // Give 478-pt FaceMesh real discriminative weight alongside YuNet and BlazeFace, while
+        // redistributing BlazeFace's weight cleanly in dim bedrooms where 128x128 BlazeFace is blind.
         val base = if (blazeActiveAcrossFrame) {
-            0.45f * yunetScore + 0.35f * blazeScore + 0.20f * meshProb
+            0.38f * yunetScore + 0.30f * blazeScore + 0.32f * meshProb
         } else {
-            0.72f * yunetScore + 0.28f * meshProb
+            0.66f * yunetScore + 0.34f * meshProb
         }
-        val penalty = if (meshLogit > 0f && !anatomyOrderValid) 0.12f else 0f
-        return (base - penalty).coerceIn(0f, 1f)
+        // When FaceMesh actually evaluated this view (meshLogit > -45f), strongly suppress
+        // upside-down/sideways hallucinations with deep negative logits (e.g. -10.8 / -10.2)
+        // without harming ~40° tilted real faces whose un-derotated logit dips mildly to ~-3.0.
+        val negMeshPenalty = if (meshLogit > -45f && meshLogit < -3.5f) {
+            ((-meshLogit - 3.5f) / 5.5f).coerceIn(0f, 1f) * 0.24f
+        } else {
+            0f
+        }
+        val anatomyPenalty = if (meshLogit > 0f && !anatomyOrderValid) 0.18f else 0f
+        return (base - negMeshPenalty - anatomyPenalty).coerceIn(0f, 1f)
     }
 
     /**
      * Mirrors a face bounding box 180° inside an image of size [width] x [height] so FaceMesh
      * can directly inspect the 180°-opposite orientation even if YuNet missed one side.
+     * Preserves exact box center symmetry even when the source box extends slightly past frame edges.
      */
     fun rotateFaceBox180(box: FaceDetection, width: Int, height: Int): FaceDetection {
         val w = width.toFloat()
         val h = height.toFloat()
         fun rotPt(p: Point2D) = Point2D(w - p.x, h - p.y)
         return FaceDetection(
-            x = (w - (box.x + box.width)).coerceIn(0f, w),
-            y = (h - (box.y + box.height)).coerceIn(0f, h),
+            x = w - (box.x + box.width),
+            y = h - (box.y + box.height),
             width = box.width,
             height = box.height,
             score = 0f,
@@ -113,7 +120,9 @@ object CoordinateMapper {
             leftEye = rotPt(box.rightEye),
             nose = rotPt(box.nose),
             rightMouth = rotPt(box.leftMouth),
-            leftMouth = rotPt(box.rightMouth)
+            leftMouth = rotPt(box.rightMouth),
+            rightEar = box.leftEar?.let(::rotPt),
+            leftEar = box.rightEar?.let(::rotPt)
         )
     }
 
@@ -137,7 +146,8 @@ object CoordinateMapper {
         minOppositeMargin: Float = 0.08f,
         partialFaceMode: Boolean = false,
         confirmMaxRollDeg: Float = 35f,
-        deadzoneMaxRollDeg: Float = 55f
+        deadzoneMaxRollDeg: Float = 55f,
+        currentOrientationVerified: Boolean = true
     ): Pair<FourWayCandidate?, ProbeOutcome> {
         if (candidates.isEmpty()) {
             return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
@@ -245,12 +255,12 @@ object CoordinateMapper {
         }
 
         // 90°-adjacent conflict guard (Schmitt-trigger hysteresis around ~30°-50° head tilt):
-        // When a tilted face fires in BOTH currentOrientation and an adjacent 90° view simultaneously,
-        // refuse to flip away from currentOrientation unless the new orientation is clearly upright,
-        // substantially better aligned than currentOrientation, and decisively higher scoring.
+        // Only protect a face-verified currentOrientation against genuinely ambiguous diagonal
+        // competition — NEVER protect an unverified OS-flashed orientation and NEVER hijack an
+        // unambiguously upright winner whose FaceMesh decisively crushes a sideways hallucination.
         val isAdjacentSwitch = winCard.orientation != currentOrientation &&
             winCard.orientation != currentOrientation.opposite()
-        if (isAdjacentSwitch) {
+        if (isAdjacentSwitch && currentOrientationVerified) {
             val currentCandidate = candidates.lastOrNull { it.scoreCard.orientation == currentOrientation }
             if (currentCandidate != null) {
                 val curSc = currentCandidate.scoreCard
@@ -266,11 +276,20 @@ object CoordinateMapper {
                 if (curCredible) {
                     val curAbsRoll = abs(curRoll!!)
                     val scoreMargin = winCard.fusedScore - curSc.fusedScore
-                    val winnerDecisiveScore = scoreMargin >= ADJACENT_SWITCH_MIN_SCORE_MARGIN
+                    val rollAdvantage = curAbsRoll - absEffectiveRoll
                     val winnerClearlyUpright = absEffectiveRoll <= minOf(confirmMaxRollDeg, ADJACENT_SWITCH_DIRECT_ROLL_DEG)
-                    val winnerTiltedButDecisive = absEffectiveRoll <= minOf(confirmMaxRollDeg, ADJACENT_SWITCH_MAX_ROLL_DEG) &&
-                        (curAbsRoll - absEffectiveRoll) >= ADJACENT_SWITCH_MIN_ROLL_ADVANTAGE_DEG
-                    val allowAdjacentFlip = winnerDecisiveScore && (winnerClearlyUpright || winnerTiltedButDecisive)
+                    val winnerDecisiveMesh = winnerClearlyUpright &&
+                        hasAnatomyVerifier &&
+                        winCard.anatomyOrderValid &&
+                        winCard.meshLogit >= ADJACENT_SWITCH_DECISIVE_MESH_LOGIT &&
+                        (winCard.meshLogit - curSc.meshLogit) >= ADJACENT_SWITCH_DECISIVE_MESH_GAP
+                    val winnerDecisiveScore = scoreMargin >= ADJACENT_SWITCH_MIN_SCORE_MARGIN
+                    val winnerTiltedButDecisive = absEffectiveRoll <= confirmMaxRollDeg &&
+                        ((winnerDecisiveScore && rollAdvantage >= ADJACENT_SWITCH_MIN_ROLL_ADVANTAGE_DEG) ||
+                            (scoreMargin >= ADJACENT_SWITCH_ESCAPE_SCORE_MARGIN && rollAdvantage >= ADJACENT_SWITCH_ESCAPE_ROLL_ADVANTAGE_DEG))
+                    val allowAdjacentFlip = winnerDecisiveMesh ||
+                        (winnerDecisiveScore && winnerClearlyUpright) ||
+                        winnerTiltedButDecisive
                     if (!allowAdjacentFlip) {
                         val keepDet = currentCandidate.detection
                             ?: currentCandidate.anatomy?.let { synthesizeDetectionFromAnatomy(it, curSc.fusedScore) }
@@ -371,8 +390,10 @@ object CoordinateMapper {
         }
 
         val maxSnapDist = (90f - switchThresholdDeg).coerceIn(15f, 45f)
-        var proposed = currentOrientation
+        var proposed: ScreenOrientation? = null
         var bestDist = Float.POSITIVE_INFINITY
+        var fallbackNearest: ScreenOrientation? = null
+        var fallbackDist = Float.POSITIVE_INFINITY
         for (candidate in GRAVITY_CANDIDATES) {
             if (!allowReversePortrait && candidate == ScreenOrientation.REVERSE_PORTRAIT) continue
             val distance = if (candidate == currentOrientation) distFromCurrent
@@ -381,8 +402,17 @@ object CoordinateMapper {
                 proposed = candidate
                 bestDist = distance
             }
+            if (candidate != currentOrientation && distance < fallbackDist) {
+                fallbackNearest = candidate
+                fallbackDist = distance
+            }
         }
+        // Eliminate far-side 20° dead holes (e.g. 215°–235° when currentOrientation=90°) that used
+        // to teleport proposedOrientation 135° back to currentOrientation, while still preserving
+        // pure upside-down (~180°, dist=90° from both landscapes) fallback when allowReversePortrait=false.
         out.proposedOrientation = proposed
+            ?: fallbackNearest?.takeIf { fallbackDist < GRAVITY_FAR_HOLE_MAX_SNAP_DEG }
+            ?: currentOrientation
     }
 
     /**
@@ -513,6 +543,31 @@ object CoordinateMapper {
         val mouthMidX = (detection.rightMouth.x + detection.leftMouth.x) * 0.5f
         val mouthMidY = (detection.rightMouth.y + detection.leftMouth.y) * 0.5f
 
+        // Real eyes and nose must lie inside the actual captured frame (with tiny sub-pixel border margin).
+        // Immediately eliminates sideways/edge hallucinations where a regressed eye sits off-frame (e.g. y < 0).
+        if (imageWidth > 0 && imageHeight > 0) {
+            val tol = 1.5f
+            fun inBounds(p: Point2D): Boolean =
+                p.x in -tol..(imageWidth + tol) && p.y in -tol..(imageHeight + tol)
+            if (!inBounds(detection.rightEye) || !inBounds(detection.leftEye) || !inBounds(detection.nose)) {
+                return FaceRollEvaluation(
+                    verdict = RollVerdict.REJECTED_GEOMETRY,
+                    residualRollDeg = 0f,
+                    geometryReason = "landmarks_out_of_frame"
+                )
+            }
+            val bottomMouthAllowance = maxOf(18f, eyeDist * 0.55f)
+            if (mouthMidX !in -6f..(imageWidth + 6f) ||
+                mouthMidY !in -4f..(imageHeight + bottomMouthAllowance)
+            ) {
+                return FaceRollEvaluation(
+                    verdict = RollVerdict.REJECTED_GEOMETRY,
+                    residualRollDeg = 0f,
+                    geometryReason = "mouth_out_of_frame"
+                )
+            }
+        }
+
         val downDx = mouthMidX - eyeMidX
         val downDy = mouthMidY - eyeMidY
         val faceVertDist = hypot(downDx, downDy)
@@ -522,6 +577,28 @@ object CoordinateMapper {
         val noseDist = hypot(noseDx, noseDy)
 
         val eyeRollDeg = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
+
+        // When BlazeFace ear keypoints are available, reject swapped/sideways ear polarity.
+        val rEar = detection.rightEar
+        val lEar = detection.leftEar
+        if (rEar != null && lEar != null &&
+            rEar.x.isFinite() && rEar.y.isFinite() && lEar.x.isFinite() && lEar.y.isFinite()
+        ) {
+            val earDx = lEar.x - rEar.x
+            val earDy = lEar.y - rEar.y
+            val earSpan = hypot(earDx, earDy)
+            val earRollDeg = Math.toDegrees(atan2(earDy.toDouble(), earDx.toDouble())).toFloat()
+            val maxEarRollDiff = if (partialFaceMode) 58f else 50f
+            if (earSpan < eyeDist * 0.50f ||
+                ScreenOrientation.angularDistance(eyeRollDeg, earRollDeg) > maxEarRollDiff
+            ) {
+                return FaceRollEvaluation(
+                    verdict = RollVerdict.REJECTED_GEOMETRY,
+                    residualRollDeg = eyeRollDeg,
+                    geometryReason = "ear_polarity_mismatch"
+                )
+            }
+        }
 
         val bottomEdgeMargin = maxOf(6f, detection.height * 0.08f)
         val mouthEdgeMargin = maxOf(8f, eyeDist * 0.28f)
@@ -542,7 +619,44 @@ object CoordinateMapper {
         }
         val noseNotInverted = noseDy >= -eyeDist * 0.12f && mouthMidY >= detection.nose.y - eyeDist * 0.15f
 
-        if (standardVertOk && standardAxisOk && noseNotInverted) {
+        // Verify the nose lies reasonably near the eyeMid -> mouthMid symmetry axis rather than
+        // forming a sharp sideways lightning-bolt zig-zag (typical hallucination on 90°-rotated faces).
+        val noseCollinearOk = if (standardVertOk && noseNotInverted) {
+            val uDownX = downDx / faceVertDist
+            val uDownY = downDy / faceVertDist
+            val latOffset = abs(noseDx * uDownY - noseDy * uDownX)
+            val maxLatOffset = maxOf(
+                eyeDist * (if (partialFaceMode) 0.72f else 0.62f),
+                faceVertDist * (if (partialFaceMode) 0.48f else 0.42f)
+            )
+            val nmDx = mouthMidX - detection.nose.x
+            val nmDy = mouthMidY - detection.nose.y
+            val nmDist = hypot(nmDx, nmDy)
+            val kinkOk = if (noseDist >= eyeDist * 0.20f && nmDist >= eyeDist * 0.20f) {
+                val upperAngle = Math.toDegrees(atan2((-noseDx).toDouble(), noseDy.toDouble())).toFloat()
+                val lowerAngle = Math.toDegrees(atan2((-nmDx).toDouble(), nmDy.toDouble())).toFloat()
+                val maxKink = if (partialFaceMode) 62f else 55f
+                ScreenOrientation.angularDistance(upperAngle, lowerAngle) <= maxKink
+            } else {
+                true
+            }
+            latOffset <= maxLatOffset && kinkOk
+        } else {
+            false
+        }
+
+        val mouthDx = detection.leftMouth.x - detection.rightMouth.x
+        val mouthDy = detection.leftMouth.y - detection.rightMouth.y
+        val mouthDist = hypot(mouthDx, mouthDy)
+        val mouthRollOk = if (mouthDist >= eyeDist * 0.25f) {
+            val mouthRollDeg = Math.toDegrees(atan2(mouthDy.toDouble(), mouthDx.toDouble())).toFloat()
+            val maxMouthRollDiff = if (partialFaceMode) 68f else 60f
+            ScreenOrientation.angularDistance(eyeRollDeg, mouthRollDeg) <= maxMouthRollDiff
+        } else {
+            true
+        }
+
+        if (standardVertOk && standardAxisOk && noseNotInverted && noseCollinearOk && mouthRollOk) {
             // Standard full-face (or top-cropped missing-forehead) geometry passed cleanly.
         } else if (lowerFaceBottomClipped) {
             // Missing-chin / bottom-cropped face: mouth landmarks can compress near the bottom edge,
@@ -574,6 +688,18 @@ object CoordinateMapper {
                 verdict = RollVerdict.REJECTED_GEOMETRY,
                 residualRollDeg = 180f,
                 geometryReason = "nose_polarity_invalid"
+            )
+        } else if (!noseCollinearOk) {
+            return FaceRollEvaluation(
+                verdict = RollVerdict.REJECTED_GEOMETRY,
+                residualRollDeg = eyeRollDeg,
+                geometryReason = "nose_zigzag_mismatch"
+            )
+        } else if (!mouthRollOk) {
+            return FaceRollEvaluation(
+                verdict = RollVerdict.REJECTED_GEOMETRY,
+                residualRollDeg = eyeRollDeg,
+                geometryReason = "mouth_roll_mismatch"
             )
         } else {
             return FaceRollEvaluation(
@@ -658,7 +784,11 @@ object CoordinateMapper {
     }
 
     private const val ADJACENT_SWITCH_DIRECT_ROLL_DEG = 18f
-    private const val ADJACENT_SWITCH_MAX_ROLL_DEG = 25f
     private const val ADJACENT_SWITCH_MIN_ROLL_ADVANTAGE_DEG = 12f
     private const val ADJACENT_SWITCH_MIN_SCORE_MARGIN = 0.12f
+    private const val ADJACENT_SWITCH_ESCAPE_SCORE_MARGIN = 0.22f
+    private const val ADJACENT_SWITCH_ESCAPE_ROLL_ADVANTAGE_DEG = 10f
+    private const val ADJACENT_SWITCH_DECISIVE_MESH_LOGIT = 8.0f
+    private const val ADJACENT_SWITCH_DECISIVE_MESH_GAP = 5.0f
+    private const val GRAVITY_FAR_HOLE_MAX_SNAP_DEG = 65f
 }

@@ -279,10 +279,12 @@ std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
                 }
 
                 const float* bRow = bboxMat.row(idx);
+                if (!std::isfinite(bRow[0]) || !std::isfinite(bRow[1]) ||
+                    !std::isfinite(bRow[2]) || !std::isfinite(bRow[3])) continue;
                 const float cx = (static_cast<float>(c) + bRow[0]) * stride;
                 const float cy = (static_cast<float>(r) + bRow[1]) * stride;
-                const float w = std::exp(bRow[2]) * stride;
-                const float h = std::exp(bRow[3]) * stride;
+                const float w = std::exp(std::clamp(bRow[2], -10.0f, 10.0f)) * stride;
+                const float h = std::exp(std::clamp(bRow[3], -10.0f, 10.0f)) * stride;
 
                 if (!std::isfinite(cx) || !std::isfinite(cy) ||
                     !std::isfinite(w) || !std::isfinite(h) || w <= 0.f || h <= 0.f) continue;
@@ -293,6 +295,10 @@ std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
                 face.w = w;
                 face.h = h;
                 face.score = score;
+
+                // Discard phantom detections anchored completely inside the mod-32 zero-padding strip.
+                if (face.x >= static_cast<float>(width) || face.y >= static_cast<float>(height) ||
+                    face.x + face.w <= 0.0f || face.y + face.h <= 0.0f) continue;
 
                 const float* kRow = kpsMat.row(idx);
                 for (int n = 0; n < 5; ++n) {

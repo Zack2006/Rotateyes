@@ -202,7 +202,9 @@ class AppContainer(private val appContext: Context) {
 
     private fun changedPanel(geometry: DisplayGeometry): Boolean =
         geometry.foldProfile != controllerProfile ||
-            geometry.isNaturalLandscape != controllerDisplay.isNaturalLandscape
+            geometry.isNaturalLandscape != controllerDisplay.isNaturalLandscape ||
+            kotlin.math.abs(geometry.naturalWidthPx - controllerDisplay.naturalWidthPx) > 150 ||
+            kotlin.math.abs(geometry.naturalHeightPx - controllerDisplay.naturalHeightPx) > 150
 
     @Volatile
     private var hasObservedFoldTransition: Boolean = false
@@ -490,6 +492,7 @@ class AppContainer(private val appContext: Context) {
             if (changedPanel(geometry)) onFoldProfileChanged(geometry)
             else if (geometry.currentOrientation != lastStandaloneOrientation) {
                 lastStandaloneOrientation = geometry.currentOrientation
+                systemSettingsController.onDisplayObserved(geometry.currentOrientation)
                 if (standaloneSystemControl.value) {
                     applySystemControlRule(geometry.isNaturalLandscape)
                 } else {
@@ -1162,6 +1165,9 @@ class AppContainer(private val appContext: Context) {
         if (!samePackage) {
             previousCheck = null
             lastStandaloneOrientation = null
+            // Switching from a portrait-locked app (e.g. WeChat) to a rotatable app (e.g. Bilibili)
+            // must re-arm USER_ROTATION pulse so a previously blocked direction can immediately take effect.
+            overlayController.resetPulseForNewWindow()
         } else if (windowCategory == WindowCategory.NORMAL_APP && packageName.isNotEmpty()) {
             // Re-arm USER_ROTATION pulse when a configured app transitions to a new Activity (Splash -> Game).
             overlayController.resetPulseForNewWindow()
@@ -1364,13 +1370,20 @@ class AppContainer(private val appContext: Context) {
     fun readSystemRotationSnapshot(): SystemRotationSnapshot = systemSettingsController.readLiveSnapshot()
 
     fun applyDiagnosticOrientation(target: ScreenOrientation) {
+        val current = currentDisplayOrientation()
         val controller = activeController ?: standaloneController ?: diagnosticController
-            ?: getControllerForEngine(settings.value.outerRotationEngine).also { it.attach(currentDisplayOrientation()) }
+            ?: getControllerForEngine(settings.value.outerRotationEngine).also { it.attach(current) }
         // In rules-only standby the service exists but owns no direction on this page.
         val standby = !effectiveSettings.value.serviceDesiredEnabled &&
             stateMachine.activeForegroundOverride.value == EffectiveForegroundOverride.SystemNative
         if (standaloneController == null && (activeController == null || standby)) diagnosticController = controller
-        controller.applyOrientation(target)
+        overlayController.resetPulseForNewWindow()
+        stateMachine.onDiagnosticOrientationApplied(target)
+        if (current != target) {
+            controller.reapplyOrientation(current, target)
+        } else {
+            controller.applyOrientation(target)
+        }
     }
 
     fun yieldDiagnosticRotation() {

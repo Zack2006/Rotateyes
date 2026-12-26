@@ -164,13 +164,12 @@ class SystemSettingsRotationController internal constructor(
                 val live = settings.read()
                 if (!live.canWrite) return
                 // A missing live screen or changed panel revokes only this write, not the snapshot.
-                val actual = if (verificationDisplay != null) verificationDisplay.invoke() ?: return
-                    else displayOrientationProvider?.invoke()
+                if (verificationDisplay != null && verificationDisplay.invoke() == null) return
                 // Android can asynchronously freeze the old rotation after AUTO is disabled.
+                // Only rewrite if Settings were overwritten; never pulse at 120ms mid-animation
+                // (which flashes rotation animations and prematurely exhausts hasPulsedForTarget).
                 if (live.accelerometerRotation != 0 || live.userRotation != target.surfaceRotation) {
                     if (!settings.writeAuto(0) || !settings.writeRotation(target.surfaceRotation)) yieldToSystem()
-                } else {
-                    actual?.let { pulseOnce(it, target) }
                 }
             }
         }

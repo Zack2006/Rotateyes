@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.9.2-beta/Rotateyes-v0.9.2-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.9.3-beta/Rotateyes-v0.9.3-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#灵敏度档位">灵敏度档位</a> ·
     <a href="#核心特性">核心特性</a> ·
@@ -35,7 +35,7 @@
 - **按应用强行控屏（动态 & 固定全强控）**：未配置的应用默认走原生连贯通道，尊重应用自身布局；如果希望**强行让某个锁死竖屏/横屏的 App（如微信、视频软件、游戏）严格按实际情况旋转**，只需在「应用规则」中为其按需选择**动态强控**（`依据 Rotateyes` / `依据系统控制中心` / `依据重力传感器`）或**固定四向**（如游戏固定右横/左横/倒立），即可通过悬浮窗强力覆盖应用自身限制，离开应用或回桌面时自动撤除，且关闭全局智能旋转也能独立生效。
 
 > [!NOTE]
-> **[当前公开测试版 v0.9.2-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.9.2-beta)** · [更新日志](CHANGELOG.md)
+> **[当前公开测试版 v0.9.3-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.9.3-beta)** · [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
@@ -124,6 +124,7 @@ flowchart LR
 
 ## 版本演进
 
+- **0.9.3-beta**：全链路深度审计与底层加固——修复 FaceMesh 负 logit 规范模板误判与二维空间失配、重新平衡三模型权重（`0.38/0.30/0.32`）并加入负 logit 否决；消除生产模式正交 BlazeFace 盲区，补齐五官越界/耳位极性/折线防幻觉校验、BlazeFace NMS 多脸隔离与 `yunet_ncnn.cpp` 数值边界防护；解除未验证方向 90° 迟滞与 25° 死锁；修复重力反侧无解空洞、高俯仰噪声门禁、平放/卧姿迟滞防抖、幽灵峰值残留与「顶一下」中途放下误触发；自然竖屏宽折内屏 180°/高俯仰/卧姿禁止 `AUTO=1` 放行，移除 120 ms 过早脉冲耗尽并补齐跨应用重装与显示同步，Camera2 帧与元数据严格按时间戳对齐并同步回填补拍元数据。
 - **0.9.2-beta**：根治内外屏 30°–45° 歪头与侧躺反复横跳（切断 45° 静止重力桶零位移循环、同向放行 `< 20°` 倾角门禁、90° 相邻方向歪头迟滞保护、亮室复核/瞬时重试不闪横屏、同向死区主动锁控并停止静止连闪重试）；折叠屏 Camera2 显式禁用 `SCALER_ROTATE_AND_CROP` 并实读物理镜头角度与元数据防竞态补偿；Pass 3 升级为先中性平滑外扩（缺额头/缺下巴）后实画面校验镜像的两段式局部补全并加固防倒置校验；诊断页默认允许截屏反馈（改为可选「防截屏」开关）并补齐视角/HAL/物理镜头诊断指标。
 - **0.9.1-beta** 改善相机断连恢复、暗光补拍与连续转动时的停稳判断，减少画面拷贝和多帧融合内存占用，修复应用独立规则、锁屏与折叠屏状态恢复问题。
 - **0.9.0-beta**：里程碑收束升级版本，修复暗室屏幕照脸/台灯光晕下的暗部映射与噪点估计，新增高分辨率前置 2×2 降采样、无锁自擦除 ncnn 内存分配器、极黑遮挡首向短路、暗室记忆首帧放宽曝光与硬件时间戳陀螺仪窗口积分；动态规划半脸补全与多帧补拍预算，优化暗光多帧高置信度复核、「顶一下」手腕回弹滤波与自身相机切换宽限期；修复省电联动「切到能效档」退出恢复、折叠屏三路锁屏竞态与点击恢复通知锁屏边缘问题；主页暗光开关合并为三档「暗光识别增强」，全面打磨通知提示、诊断页刷新与应用规则列表（包名展示、拼音排序、限流解码），升级 Kotlin 配置与 GitHub Actions Node 24。
@@ -174,8 +175,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.9.2-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.2-beta/Rotateyes-v0.9.2-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.9.2-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.2-beta/Rotateyes-v0.9.2-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.9.3-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.3-beta/Rotateyes-v0.9.3-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.9.3-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.3-beta/Rotateyes-v0.9.3-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

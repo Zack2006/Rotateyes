@@ -71,12 +71,13 @@ private fun isCleanBlazeScore(score: Float) = score >= 0f && score < 0.30f
 
 private fun BlazeFaceDetection.isUsable(): Boolean {
     if (score !in 0f..1f) return false
-    val box = detection ?: return true
     fun Point2D.valid() = x.isFinite() && y.isFinite()
-    return box.score in 0f..1f && box.centerX.isFinite() && box.centerY.isFinite() &&
-        box.width > 0f && box.height > 0f &&
-        box.rightEye.valid() && box.leftEye.valid() && box.nose.valid() &&
-        box.rightMouth.valid() && box.leftMouth.valid()
+    fun FaceDetection.validBox() = score in 0f..1f && centerX.isFinite() && centerY.isFinite() &&
+        width > 0f && height > 0f &&
+        rightEye.valid() && leftEye.valid() && nose.valid() &&
+        rightMouth.valid() && leftMouth.valid()
+    if (detection != null && !detection.validBox()) return false
+    return detections.all { it.validBox() }
 }
 
 // Avoid treating two strong detections of different people as model agreement.
@@ -85,6 +86,20 @@ private fun boxesAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
     val dx = abs((a.x + a.width * 0.5f) - (b.x + b.width * 0.5f))
     val dy = abs((a.y + a.height * 0.5f) - (b.y + b.height * 0.5f))
     return dx < minOf(a.width, b.width) * 0.5f && dy < minOf(a.height, b.height) * 0.5f
+}
+
+private fun boxesAndLandmarksAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
+    if (!boxesAgree(a, b)) return false
+    val fa = a!!
+    val fb = b!!
+    val ref = minOf(fa.width, fb.width, fa.height, fb.height).coerceAtLeast(12f)
+    val eyeMidAx = (fa.rightEye.x + fa.leftEye.x) * 0.5f
+    val eyeMidAy = (fa.rightEye.y + fa.leftEye.y) * 0.5f
+    val eyeMidBx = (fb.rightEye.x + fb.leftEye.x) * 0.5f
+    val eyeMidBy = (fb.rightEye.y + fb.leftEye.y) * 0.5f
+    val eyeDist = kotlin.math.hypot(eyeMidAx - eyeMidBx, eyeMidAy - eyeMidBy)
+    val noseDist = kotlin.math.hypot(fa.nose.x - fb.nose.x, fa.nose.y - fb.nose.y)
+    return eyeDist <= ref * 0.45f && noseDist <= ref * 0.45f
 }
 
 /**
@@ -731,10 +746,12 @@ class OrientationProbePipeline private constructor(
                 // The common empty/single-face orientations need no candidate lists or pairs.
                 val primaryFace: FaceDetection?
                 val primaryEval: FaceRollEvaluation?
+                var rejectedYunetBox: FaceDetection? = null
                 if (yunetRes.detections.size <= 1) {
                     val only = yunetRes.detections.firstOrNull()
                     primaryEval = only?.let { validRoll(it) }
                     primaryFace = if (primaryEval == null) null else only
+                    if (only != null && primaryFace == null) rejectedYunetBox = only
                 } else {
                     val validFaces = yunetRes.detections.mapNotNull { det ->
                         validRoll(det)?.let { det to it }
@@ -745,6 +762,7 @@ class OrientationProbePipeline private constructor(
                         imageHeight = yunetRes.rotatedHeight
                     )
                     primaryEval = primaryFace?.let { pf -> validFaces.first { it.first === pf }.second }
+                    if (primaryFace == null) rejectedYunetBox = yunetRes.detections.firstOrNull()
                 }
 
                 return RawOrientationProbe(
@@ -755,7 +773,8 @@ class OrientationProbePipeline private constructor(
                     bgr = yunetRes.bgr,
                     primaryFace = primaryFace,
                     rollEval = primaryEval,
-                    detectionCount = yunetRes.detections.size
+                    detectionCount = yunetRes.detections.size,
+                    rejectedYunetBox = rejectedYunetBox
                 )
             }
 
@@ -768,9 +787,13 @@ class OrientationProbePipeline private constructor(
                 val rawBlaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
                 val sanitizedBlaze = when {
                     !rawBlaze.isUsable() -> INVALID_BLAZE
-                    isMirroredCanvas && rawBlaze.detection != null &&
-                        !CoordinateMapper.isGroundedInMirroredCanvas(rawBlaze.detection, probe.width, probe.height) ->
-                        BlazeFaceDetection(0f, null)
+                    isMirroredCanvas && rawBlaze.detections.isNotEmpty() -> {
+                        val grounded = rawBlaze.detections.filter {
+                            CoordinateMapper.isGroundedInMirroredCanvas(it, probe.width, probe.height)
+                        }
+                        if (grounded.isEmpty()) BlazeFaceDetection(0f, null, emptyList())
+                        else BlazeFaceDetection(grounded.first().score, grounded.first(), grounded)
+                    }
                     else -> rawBlaze
                 }
                 perOrientation[ori] = probe.copy(blaze = sanitizedBlaze)
@@ -781,14 +804,24 @@ class OrientationProbePipeline private constructor(
 
             fun pairAgrees(probe: RawOrientationProbe): Boolean {
                 val opposite = perOrientation[probe.orientation.opposite()] ?: return false
+                val matchedBlaze = probe.matchingBlazeBox(probe.primaryFace) ?: return false
+                val blazeRoll = CoordinateMapper.evaluateFaceRoll(
+                    detection = matchedBlaze,
+                    confirmMaxRollDeg = 24f,
+                    deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                    partialFaceMode = false,
+                    imageWidth = probe.width,
+                    imageHeight = probe.height
+                )
                 return probe.detectionCount == 1 && opposite.detectionCount == 0 &&
-                    boxesAgree(probe.primaryFace, probe.blazeBox) &&
+                    blazeRoll.verdict == RollVerdict.CONFIRMED_UPRIGHT &&
+                    boxesAndLandmarksAgree(probe.primaryFace, matchedBlaze) &&
                     canShortCircuitOppositePair(
                         orientation = probe.orientation,
                         primaryFace = probe.primaryFace,
                         rollEval = probe.rollEval,
                         imageWidth = probe.width,
-                        blazeScore = probe.blazeScore,
+                        blazeScore = matchedBlaze.score,
                         oppositeFace = opposite.primaryFace,
                         oppositeBlazeScore = opposite.blaze?.score ?: return false,
                         isDarkFrame = meanLuma < LOW_LIGHT_LUMA_THRESHOLD,
@@ -876,21 +909,12 @@ class OrientationProbePipeline private constructor(
                 perOrientation[orientation] = scanned
             }
 
-            // Step B: Keep the original orientation order, including opposite-pair verification.
+            // Step B: Always evaluate BlazeFace across all 4 orientations (reusing any already-run
+            // fast-path/side-screen results with zero duplicate work). Eliminates the production-only
+            // blind spot where a sideways YuNet false positive suppressed BlazeFace+FaceMesh on the
+            // true orthogonal upright orientation.
             if (verifierReady) {
-                val blazeTargets: Collection<ScreenOrientation> = if (request.includeDebugImage || isPartialMode || preEnhancedRescue || needsFullVerification) {
-                    orientations
-                } else {
-                    buildSet<ScreenOrientation> {
-                        for (ori in orientations) {
-                            val probe = perOrientation[ori] ?: continue
-                            if (probe.primaryFace == null) continue
-                            add(ori)
-                            add(ori.opposite())
-                        }
-                    }.ifEmpty { orientations }
-                }
-                for (ori in blazeTargets) {
+                for (ori in orientations) {
                     runBlazeIfNeeded(ori)
                 }
             }
@@ -902,15 +926,12 @@ class OrientationProbePipeline private constructor(
             val checkSides = allowShortcut && !needsFullVerification &&
                 onlyFace != null && pairAgrees(onlyFace) &&
                 perOrientation.values.none { it !== onlyFace && (it.detectionCount ?: 0) > 0 }
-            if (checkSides) {
-                for (ori in orientations) runBlazeIfNeeded(ori)
-            }
             val unanimousFastPath = checkSides && perOrientation.values.all { probe ->
                 probe === onlyFace || probe.blaze?.let { isCleanBlazeScore(it.score) } == true
             }
             val blazeActive = perOrientation.values.any { it.blazeScore >= 0.35f }
 
-            // Step C: verify ambiguous faces and their opposites with FaceMesh.
+            // Step C: verify all candidate faces and their 180° opposites with FaceMesh.
             val meshBoxes = HashMap<ScreenOrientation, FaceDetection>()
             if (verifierReady && !unanimousFastPath) {
                 for (ori in orientations) {
@@ -919,12 +940,16 @@ class OrientationProbePipeline private constructor(
                     meshBoxes[ori] = face
                     val opp = ori.opposite()
                     val oppProbe = perOrientation[opp]
-                    if (oppProbe != null &&
-                        oppProbe.primaryFace == null &&
-                        (oppProbe.blazeBox == null || oppProbe.blazeScore < 0.42f) &&
-                        !meshBoxes.containsKey(opp)
-                    ) {
-                        meshBoxes[opp] = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
+                    if (oppProbe != null && oppProbe.primaryFace == null) {
+                        val mirrored = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
+                        val oppBlaze = oppProbe.blazeBox?.takeIf { oppProbe.blazeScore >= 0.42f }
+                        // Always inspect the mirrored face box if opposite lacks an agreeing BlazeFace box
+                        // so a stray background poster on the opposite view cannot hijack anti-180° check.
+                        if (oppBlaze == null || !boxesAgree(mirrored, oppBlaze)) {
+                            meshBoxes[opp] = mirrored
+                        } else if (!meshBoxes.containsKey(opp)) {
+                            meshBoxes[opp] = oppBlaze
+                        }
                     }
                 }
             }
@@ -945,15 +970,29 @@ class OrientationProbePipeline private constructor(
                     NO_MESH
                 }
 
+                // Match BlazeFace spatially to primaryFace when BlazeFace returned decoded boxes,
+                // preventing a background poster/second face from crediting a different face's score.
+                val matchedBlazeBox = if (probe.primaryFace != null) {
+                    probe.matchingBlazeBox(probe.primaryFace)
+                } else {
+                    probe.blazeBox
+                }
+                val effectiveBlazeScore = when {
+                    !probe.blazeScore.isFinite() -> probe.blazeScore
+                    probe.primaryFace != null && probe.blaze?.detections?.isNotEmpty() == true ->
+                        matchedBlazeBox?.score ?: 0f
+                    else -> probe.blazeScore
+                }
+
                 val yunetScore = probe.primaryFace?.score ?: 0f
                 val fused = if (probe.detectionCount == null) {
                     0f // Side screening only, no YuNet score to fuse.
                 } else if (unanimousFastPath) {
-                    (0.55f * yunetScore + 0.45f * probe.blazeScore).coerceIn(0f, 1f)
+                    (0.55f * yunetScore + 0.45f * effectiveBlazeScore).coerceIn(0f, 1f)
                 } else {
                     CoordinateMapper.computeFusedUprightScore(
                         yunetScore = yunetScore,
-                        blazeScore = probe.blazeScore,
+                        blazeScore = effectiveBlazeScore,
                         meshLogit = meshRes.faceFlagLogit,
                         meshProb = meshRes.faceFlagProb,
                         anatomyOrderValid = meshRes.anatomyOrderValid,
@@ -962,10 +1001,11 @@ class OrientationProbePipeline private constructor(
                     )
                 }
 
-                val effectiveDet = probe.primaryFace ?: probe.blazeBox
-                // Preserve REJECTED_GEOMETRY from BlazeFace so arbitrateFourWay never falls back to
-                // canonical upright FaceMesh rollDeg on an inverted/sideways cropped face!
-                val effectiveRollEval = probe.rollEval ?: probe.blazeBox?.let { bBox ->
+                val effectiveDet = probe.primaryFace ?: matchedBlazeBox
+                // Preserve REJECTED_GEOMETRY from BlazeFace AND do not let BlazeFace resurrect a
+                // face on the exact spot where YuNet already rejected geometry unless FaceMesh
+                // itself strongly confirms a valid upright face (logit >= 8.0 & anatomyOrderValid).
+                val blazeRollEval = matchedBlazeBox?.let { bBox ->
                     CoordinateMapper.evaluateFaceRoll(
                         detection = bBox,
                         confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
@@ -974,6 +1014,20 @@ class OrientationProbePipeline private constructor(
                         imageWidth = probe.width,
                         imageHeight = probe.height
                     )
+                }
+                val suppressedByRejectedYunet = probe.primaryFace == null &&
+                    probe.rejectedYunetBox != null &&
+                    matchedBlazeBox != null &&
+                    boxesAgree(probe.rejectedYunetBox, matchedBlazeBox) &&
+                    !(meshRes.anatomyOrderValid && meshRes.faceFlagLogit >= 8.0f)
+                val effectiveRollEval = when {
+                    probe.rollEval != null -> probe.rollEval
+                    suppressedByRejectedYunet -> FaceRollEvaluation(
+                        verdict = RollVerdict.REJECTED_GEOMETRY,
+                        residualRollDeg = blazeRollEval?.residualRollDeg ?: 180f,
+                        geometryReason = "yunet_geometry_rejected"
+                    )
+                    else -> blazeRollEval
                 }
                 val cardRollDeg = when {
                     effectiveRollEval == null -> meshRes.meshRollDeg
@@ -986,7 +1040,7 @@ class OrientationProbePipeline private constructor(
                     orientation = ori,
                     cwRotateDeg = probe.cwRotateDeg,
                     yunetScore = yunetScore,
-                    blazeScore = probe.blazeScore,
+                    blazeScore = effectiveBlazeScore,
                     meshLogit = meshRes.faceFlagLogit,
                     meshProb = meshRes.faceFlagProb,
                     fusedScore = fused,
@@ -1012,7 +1066,8 @@ class OrientationProbePipeline private constructor(
                 hasAnatomyVerifier = verifierReady,
                 partialFaceMode = isPartialMode,
                 confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
-                deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg
+                deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                currentOrientationVerified = request.currentOrientationVerified
             )
 
             if (outcome is ProbeOutcome.Failed) {
@@ -1148,16 +1203,30 @@ class OrientationProbePipeline private constructor(
             // First try Pass 3A (NeutralBorder at 224px, zero mirroring, smooth 4-sided fade) for
             // missing-forehead / missing-chin vertical crops; only if 3A misses, fall back to
             // Pass 3B (MirrorSides at 176px with strict real-frame grounding) for side-cropped faces.
+            // Also allow Pass 3A (neutral border only) to upgrade a weak Pass-1 InRollDeadzone when
+            // the true edge-cropped upright face was missed on the tight frame.
+            val weakPass1Deadzone = (eval.outcome as? ProbeOutcome.InRollDeadzone)?.let { dz ->
+                eval.scoreCards.firstOrNull { it.orientation == dz.candidateOrientation }
+                    ?.let { it.fusedScore < 0.55f && it.meshLogit < 5.0f } == true
+            } == true
             if (!isPitchBlack &&
-                (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180)
+                (eval.outcome is ProbeOutcome.NoFaceFound ||
+                    eval.outcome is ProbeOutcome.Ambiguous180 ||
+                    weakPass1Deadzone)
             ) {
                 val needPartialBoost = request.settings.lowLightBoostEnabled && (eval.isDark || eval.meanLuma < 85f)
                 val partialEval = runTwoStagePartialPass(
                     enhanceLowLight = needPartialBoost,
                     preEnhancedRescue = false,
-                    forceDarkFrame = false
+                    forceDarkFrame = false,
+                    allowMirrorFallback = { !weakPass1Deadzone }
                 )
-                if (partialEval.outcome.sawDefiniteFace()) {
+                val shouldAcceptPartial = if (weakPass1Deadzone) {
+                    partialEval.outcome is ProbeOutcome.FaceMatched
+                } else {
+                    partialEval.outcome.sawDefiniteFace()
+                }
+                if (shouldAcceptPartial) {
                     images.discard(eval.debugBgr)
                     eval = partialEval
                     usedPartial = true
@@ -1212,10 +1281,17 @@ class OrientationProbePipeline private constructor(
         val primaryFace: FaceDetection?,
         val rollEval: FaceRollEvaluation?,
         val detectionCount: Int?, // null for a perpendicular BlazeFace-only view
-        val blaze: BlazeFaceDetection? = null
+        val blaze: BlazeFaceDetection? = null,
+        val rejectedYunetBox: FaceDetection? = null
     ) {
         val blazeScore get() = blaze?.score ?: 0f
         val blazeBox get() = blaze?.detection
+        fun matchingBlazeBox(target: FaceDetection?): FaceDetection? {
+            if (target == null) return blazeBox
+            val list = blaze?.detections
+            if (list.isNullOrEmpty()) return blazeBox?.takeIf { boxesAgree(target, it) }
+            return list.firstOrNull { boxesAgree(target, it) }
+        }
     }
 
     private data class PassEvaluation(

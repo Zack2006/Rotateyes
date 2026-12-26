@@ -320,64 +320,107 @@ class LiteRtAnatomyVerifier(
 
             val bestIdx = bestBlazeAnchor(scoreFloats, blazeNumAnchors)
             if (bestIdx < 0) return null
-            val score = CoordinateMapper.sigmoid(scoreFloats.get(bestIdx).coerceAtLeast(-80f))
-            if (score < 0.35f || blazeNumAnchors != 896) return BlazeFaceDetection(score, null)
+            val topScore = CoordinateMapper.sigmoid(scoreFloats.get(bestIdx).coerceAtLeast(-80f))
+            if (topScore < 0.35f || blazeNumAnchors != 896) return BlazeFaceDetection(topScore, null)
 
-            // Decode MediaPipe BlazeFace Short-Range 896 SSD anchor (512 stride-8 + 384 stride-16)
-            val anchorX: Float
-            val anchorY: Float
-            if (bestIdx < 512) {
-                val cell = bestIdx / 2
-                anchorX = ((cell % 16) + 0.5f) / 16f
-                anchorY = ((cell / 16) + 0.5f) / 16f
-            } else {
-                val rel = bestIdx - 512
-                val cell = rel / 6
-                anchorX = ((cell % 8) + 0.5f) / 8f
-                anchorY = ((cell / 8) + 0.5f) / 8f
-            }
-
-            val regBase = bestIdx * 16
-            // Reject non-finite box and landmark values before coerceIn can hide overflow.
-            for (i in regBase until regBase + 12) if (!regFloats.get(i).isFinite()) return null
             val invSize = 1f / BLAZE_SIZE.toFloat()
             fun toPxX(normX: Float): Float = normX * side - padX
             fun toPxY(normY: Float): Float = normY * side - padY
 
-            val cx = toPxX(anchorX + regFloats.get(regBase) * invSize)
-            val cy = toPxY(anchorY + regFloats.get(regBase + 1) * invSize)
-            val bw = (regFloats.get(regBase + 2) * invSize * side).coerceIn(12f, side * 1.4f)
-            val bh = (regFloats.get(regBase + 3) * invSize * side).coerceIn(12f, side * 1.4f)
+            fun decodeAnchor(idx: Int, score: Float): FaceDetection? {
+                val anchorX: Float
+                val anchorY: Float
+                if (idx < 512) {
+                    val cell = idx / 2
+                    anchorX = ((cell % 16) + 0.5f) / 16f
+                    anchorY = ((cell / 16) + 0.5f) / 16f
+                } else {
+                    val rel = idx - 512
+                    val cell = rel / 6
+                    anchorX = ((cell % 8) + 0.5f) / 8f
+                    anchorY = ((cell / 8) + 0.5f) / 8f
+                }
 
-            val rEye = Point2D(
-                toPxX(anchorX + regFloats.get(regBase + 4) * invSize),
-                toPxY(anchorY + regFloats.get(regBase + 5) * invSize)
-            )
-            val lEye = Point2D(
-                toPxX(anchorX + regFloats.get(regBase + 6) * invSize),
-                toPxY(anchorY + regFloats.get(regBase + 7) * invSize)
-            )
-            val nose = Point2D(
-                toPxX(anchorX + regFloats.get(regBase + 8) * invSize),
-                toPxY(anchorY + regFloats.get(regBase + 9) * invSize)
-            )
-            val mouthX = toPxX(anchorX + regFloats.get(regBase + 10) * invSize)
-            val mouthY = toPxY(anchorY + regFloats.get(regBase + 11) * invSize)
-            val mouthHalf = bw * 0.14f
+                val regBase = idx * 16
+                // Reject non-finite box and all 6 keypoint regressions before decoding.
+                for (i in regBase until regBase + 16) if (!regFloats.get(i).isFinite()) return null
+                val rawBw = regFloats.get(regBase + 2) * invSize * side
+                val rawBh = regFloats.get(regBase + 3) * invSize * side
+                if (rawBw < 4f || rawBh < 4f || rawBw > side * 1.6f || rawBh > side * 1.6f) return null
+                val cx = toPxX(anchorX + regFloats.get(regBase) * invSize)
+                val cy = toPxY(anchorY + regFloats.get(regBase + 1) * invSize)
+                val bw = rawBw.coerceAtLeast(12f)
+                val bh = rawBh.coerceAtLeast(12f)
 
-            val det = FaceDetection(
-                x = cx - bw * 0.5f,
-                y = cy - bh * 0.5f,
-                width = bw,
-                height = bh,
-                score = score,
-                rightEye = rEye,
-                leftEye = lEye,
-                nose = nose,
-                rightMouth = Point2D(mouthX - mouthHalf, mouthY),
-                leftMouth = Point2D(mouthX + mouthHalf, mouthY)
-            )
-            return BlazeFaceDetection(score, det)
+                val rEye = Point2D(
+                    toPxX(anchorX + regFloats.get(regBase + 4) * invSize),
+                    toPxY(anchorY + regFloats.get(regBase + 5) * invSize)
+                )
+                val lEye = Point2D(
+                    toPxX(anchorX + regFloats.get(regBase + 6) * invSize),
+                    toPxY(anchorY + regFloats.get(regBase + 7) * invSize)
+                )
+                val nose = Point2D(
+                    toPxX(anchorX + regFloats.get(regBase + 8) * invSize),
+                    toPxY(anchorY + regFloats.get(regBase + 9) * invSize)
+                )
+                val mouthX = toPxX(anchorX + regFloats.get(regBase + 10) * invSize)
+                val mouthY = toPxY(anchorY + regFloats.get(regBase + 11) * invSize)
+                val rEar = Point2D(
+                    toPxX(anchorX + regFloats.get(regBase + 12) * invSize),
+                    toPxY(anchorY + regFloats.get(regBase + 13) * invSize)
+                )
+                val lEar = Point2D(
+                    toPxX(anchorX + regFloats.get(regBase + 14) * invSize),
+                    toPxY(anchorY + regFloats.get(regBase + 15) * invSize)
+                )
+                val mouthHalf = bw * 0.14f
+
+                return FaceDetection(
+                    x = cx - bw * 0.5f,
+                    y = cy - bh * 0.5f,
+                    width = bw,
+                    height = bh,
+                    score = score,
+                    rightEye = rEye,
+                    leftEye = lEye,
+                    nose = nose,
+                    rightMouth = Point2D(mouthX - mouthHalf, mouthY),
+                    leftMouth = Point2D(mouthX + mouthHalf, mouthY),
+                    rightEar = rEar,
+                    leftEar = lEar
+                )
+            }
+
+            // Collect top anchors above 0.35f and run compact IoU NMS so multi-face/poster scenes
+            // can spatially match YuNet instead of mixing face A (YuNet) with poster B (BlazeFace).
+            val rawCandidates = ArrayList<FaceDetection>(8)
+            var foundCorruptTop = false
+            for (idx in 0 until blazeNumAnchors) {
+                val rawLogit = scoreFloats.get(idx)
+                if (rawLogit < BLAZE_MIN_CANDIDATE_LOGIT) continue
+                val s = CoordinateMapper.sigmoid(rawLogit)
+                if (s < 0.35f) continue
+                val decoded = decodeAnchor(idx, s)
+                if (decoded != null) {
+                    rawCandidates.add(decoded)
+                } else if (idx == bestIdx) {
+                    foundCorruptTop = true
+                }
+            }
+            if (rawCandidates.isEmpty()) {
+                return if (foundCorruptTop) null else BlazeFaceDetection(topScore, null)
+            }
+            rawCandidates.sortByDescending { it.score }
+            val kept = ArrayList<FaceDetection>(min(rawCandidates.size, BLAZE_NMS_MAX_DETECTIONS))
+            for (cand in rawCandidates) {
+                if (kept.size >= BLAZE_NMS_MAX_DETECTIONS) break
+                if (kept.none { computeBoxIoU(it, cand) > BLAZE_NMS_IOU_THRESHOLD }) {
+                    kept.add(cand)
+                }
+            }
+            val primary = kept.firstOrNull()
+            return BlazeFaceDetection(primary?.score ?: topScore, primary, kept)
         }
     }
 
@@ -448,7 +491,7 @@ class LiteRtAnatomyVerifier(
             )
             if (!isAnatomyFinite(anatomy)) return INVALID_MESH
 
-            val anatomyValid = evaluateMeshAnatomyValid(faceBox, anatomy)
+            val anatomyValid = evaluateMeshAnatomyValid(faceBox, anatomy, faceFlagLogit = logit)
 
             val eyeRoll = Math.toDegrees(
                 atan2(
@@ -522,23 +565,39 @@ class LiteRtAnatomyVerifier(
             return best
         }
 
+        private fun computeBoxIoU(a: FaceDetection, b: FaceDetection): Float {
+            val xx1 = max(a.x, b.x)
+            val yy1 = max(a.y, b.y)
+            val xx2 = min(a.x + a.width, b.x + b.width)
+            val yy2 = min(a.y + a.height, b.y + b.height)
+            val inter = max(0f, xx2 - xx1) * max(0f, yy2 - yy1)
+            val union = a.width * a.height + b.width * b.height - inter
+            return if (union > 1e-6f) inter / union else 0f
+        }
+
         /**
-         * Partial-face friendly yet anti-garble FaceMesh geometry check:
-         * - Keeps missing-forehead and missing-chin tolerance (`orderedPairs >= 3`),
-         * - Strictly enforces non-inverted horizontal eye order (`leftEyeOuter.x > rightEyeOuter.x`),
-         *   minimum eye span, `eyeMidY < noseTip.y`, and spatial grounding inside the face box
-         *   envelope so garbled upside-down/sideways canonical mesh fits cannot masquerade as upright.
+         * Anti-canonical-prior FaceMesh geometry & cross-model consistency check:
+         * - Rejects non-positive [faceFlagLogit] immediately (prevents canonical upright templates
+         *   emitted on upside-down/sideways crops with `-10.8` logit from receiving a bogus `✓`).
+         * - Keeps missing-forehead and missing-chin tolerance (`orderedPairs >= 3`).
+         * - Enforces non-inverted horizontal eye order (`leftEyeOuter.x > rightEyeOuter.x`),
+         *   minimum eye span, `eyeMidY < noseTip.y`, and spatial grounding inside the face box.
+         * - When [faceBox] is a real detector box (`score > 0`), verifies that FaceMesh's eyes,
+         *   nose, lips, and roll actually agree with the detector's landmarks in 2D space.
          */
         internal fun evaluateMeshAnatomyValid(
             faceBox: FaceDetection,
-            anatomy: AnatomyLandmarks
+            anatomy: AnatomyLandmarks,
+            faceFlagLogit: Float = 1f
         ): Boolean {
+            if (!faceFlagLogit.isFinite() || faceFlagLogit <= 0f) return false
             if (!isAnatomyFinite(anatomy)) return false
             val minBox = min(faceBox.width, faceBox.height)
             if (!minBox.isFinite() || minBox <= 0f) return false
 
             val eyeMidX = (anatomy.rightEyeOuter.x + anatomy.leftEyeOuter.x) * 0.5f
             val eyeMidY = (anatomy.rightEyeOuter.y + anatomy.leftEyeOuter.y) * 0.5f
+            val lipMidX = (anatomy.upperLip.x + anatomy.lowerLip.x) * 0.5f
             val lipMidY = (anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f
             val eyeDx = anatomy.leftEyeOuter.x - anatomy.rightEyeOuter.x
             val eyeDy = anatomy.leftEyeOuter.y - anatomy.rightEyeOuter.y
@@ -559,12 +618,43 @@ class LiteRtAnatomyVerifier(
             val eyesValid = eyeDx > 0f && eyeSpan >= minBox * 0.14f
             val corePolarityOk = (eyeMidY < anatomy.noseTip.y) &&
                 ((anatomy.forehead.y < anatomy.noseTip.y) || (eyeMidY < lipMidY))
-            return orderedPairs >= 3 &&
-                eyesValid &&
-                corePolarityOk &&
-                inFaceEnvelope(eyeMidX, eyeMidY) &&
-                inFaceEnvelope(anatomy.noseTip.x, anatomy.noseTip.y) &&
-                (anatomy.chin.y - anatomy.forehead.y) >= minBox * 0.32f
+            if (orderedPairs < 3 ||
+                !eyesValid ||
+                !corePolarityOk ||
+                !inFaceEnvelope(eyeMidX, eyeMidY) ||
+                !inFaceEnvelope(anatomy.noseTip.x, anatomy.noseTip.y) ||
+                (anatomy.chin.y - anatomy.forehead.y) < minBox * 0.32f
+            ) {
+                return false
+            }
+
+            // For real detector boxes (not synthetic 180°-rotated probes whose score == 0),
+            // verify FaceMesh is describing the SAME upright face as YuNet/BlazeFace rather than
+            // hallucinating a canonical upright mesh across a 90°-sideways crop.
+            if (faceBox.score > 0f) {
+                val detEyeDx = faceBox.leftEye.x - faceBox.rightEye.x
+                val detEyeDy = faceBox.leftEye.y - faceBox.rightEye.y
+                val detEyeDist = kotlin.math.hypot(detEyeDx, detEyeDy)
+                val detEyeMidX = (faceBox.rightEye.x + faceBox.leftEye.x) * 0.5f
+                val detEyeMidY = (faceBox.rightEye.y + faceBox.leftEye.y) * 0.5f
+                val detMouthMidX = (faceBox.rightMouth.x + faceBox.leftMouth.x) * 0.5f
+                val detMouthMidY = (faceBox.rightMouth.y + faceBox.leftMouth.y) * 0.5f
+                val refSpan = max(detEyeDist, minBox * 0.35f)
+                val eyeErr = kotlin.math.hypot(eyeMidX - detEyeMidX, eyeMidY - detEyeMidY)
+                val noseErr = kotlin.math.hypot(anatomy.noseTip.x - faceBox.nose.x, anatomy.noseTip.y - faceBox.nose.y)
+                val lipErr = kotlin.math.hypot(lipMidX - detMouthMidX, lipMidY - detMouthMidY)
+                if (eyeErr > refSpan * 0.55f || noseErr > refSpan * 0.55f || lipErr > refSpan * 0.68f) {
+                    return false
+                }
+                if (detEyeDist >= 3.5f) {
+                    val meshRoll = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
+                    val detRoll = Math.toDegrees(atan2(detEyeDy.toDouble(), detEyeDx.toDouble())).toFloat()
+                    if (dev.rotateyes.core.model.ScreenOrientation.angularDistance(meshRoll, detRoll) > 32f) {
+                        return false
+                    }
+                }
+            }
+            return true
         }
 
         private fun isPointFinite(p: Point2D): Boolean = p.x.isFinite() && p.y.isFinite()
@@ -582,6 +672,9 @@ class LiteRtAnatomyVerifier(
 
         private val INVALID_MESH = MeshVerificationResult(Float.NaN, Float.NaN, false, null, null)
         private const val BLAZE_SIZE = 128
+        private const val BLAZE_MIN_CANDIDATE_LOGIT = -0.62f // sigmoid(-0.62) ≈ 0.3498
+        private const val BLAZE_NMS_IOU_THRESHOLD = 0.35f
+        private const val BLAZE_NMS_MAX_DETECTIONS = 5
         private const val MESH_SIZE = 256
         private val ZERO_CHUNK = FloatArray(1024)
         private val BLAZE_NORM_LUT = FloatArray(256) { (it - 127.5f) / 127.5f }

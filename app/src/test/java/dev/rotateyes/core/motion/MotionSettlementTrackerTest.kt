@@ -845,4 +845,119 @@ class MotionSettlementTrackerTest {
         assertTrue(realSettled!!.gravityBucketChanged)
         assertEquals(ScreenOrientation.LANDSCAPE, realSettled.proposedGravity)
     }
+
+    @Test
+    fun v093_ghostPeakDoesNotLeakAndTapSpikeDoesNotWakeRest() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 150L) }
+        var t = 0L
+
+        // 1. Establish upright anchor
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // 2. Swing 22° and bounce back to 0° -> settles with peak ~22° (say filtered by policy, anchor NOT acked)
+        for (deg in listOf(10f, 22f, 12f, 0f)) {
+            t += 50L
+            tracker.onSample(sampleForTiltZ(t, rollDeg = deg, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+        var firstSettled: MotionEvent.Settled? = null
+        repeat(6) {
+            t += 50L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) firstSettled = ev
+        }
+        assertNotNull(firstSettled)
+        assertTrue("First bounce should report ~22° peak", firstSettled!!.peakExcursionDeg >= 18f)
+
+        // 3. Subsequent tiny 2° tremor MUST NOT inherit the stale 22° ghost peak!
+        var secondSettled: MotionEvent.Settled? = null
+        for (deg in listOf(3f, 2f, 2f, 2f, 2f, 2f)) {
+            t += 50L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = deg, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) secondSettled = ev
+        }
+        if (secondSettled != null) {
+            assertTrue(
+                "Ghost peakExcursionDeg leaked across settles: ${secondSettled!!.peakExcursionDeg}",
+                secondSettled!!.peakExcursionDeg < 10f
+            )
+        }
+
+        // 4. Single-tick screen-tap peak gyro spike (180°/s peak, 4°/s window avg) must NOT wake rest!
+        val degToRad = (PI / 180.0).toFloat()
+        t += 50L
+        val tapEv = tracker.onRawSample(
+            timestampMs = t, gx = 0f, gy = 9.81f, gz = 0f,
+            qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+            gyroXRadPerSec = 4f * degToRad, gyroYRadPerSec = 0f, gyroZRadPerSec = 0f,
+            hasGyroscope = true, proposedOrientation = ScreenOrientation.PORTRAIT,
+            peakGyroXRadPerSec = 180f * degToRad
+        )
+        assertFalse("Screen-tap peak spike must not wake rest into Moving", tapEv is MotionEvent.Moving)
+    }
+
+    @Test
+    fun v093_highPitchFlagsIsHighPitchAndFlatBedHysteresisSuppressesBoundaryJitter() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 150L) }
+        var t = 0L
+
+        // 1. High-pitch posture (~53°, unitZ = 0.80 >= 0.72) sets isHighPitch = true and requires >= 14°
+        //    physical 3D movement before reporting gravityBucketChanged.
+        tracker.onRawSample(
+            timestampMs = t, gx = 0f, gy = 9.81f * 0.60f, gz = 9.81f * 0.80f,
+            qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+            gyroXRadPerSec = 0f, gyroYRadPerSec = 0f, gyroZRadPerSec = 0f,
+            hasGyroscope = false, proposedOrientation = ScreenOrientation.PORTRAIT
+        )
+        tracker.acknowledgeAnchor()
+        // Move only ~9° in 3D while proposedOrientation flips due to 1/cosθ amplification
+        t += 50L
+        tracker.onRawSample(
+            timestampMs = t, gx = 9.81f * 0.16f, gy = 9.81f * 0.58f, gz = 9.81f * 0.80f,
+            qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+            gyroXRadPerSec = 0f, gyroYRadPerSec = 0f, gyroZRadPerSec = 0f,
+            hasGyroscope = false, proposedOrientation = ScreenOrientation.LANDSCAPE
+        )
+        var settledHighPitch: MotionEvent.Settled? = null
+        repeat(6) {
+            t += 50L
+            val ev = tracker.onRawSample(
+                timestampMs = t, gx = 9.81f * 0.16f, gy = 9.81f * 0.58f, gz = 9.81f * 0.80f,
+                qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+                gyroXRadPerSec = 0f, gyroYRadPerSec = 0f, gyroZRadPerSec = 0f,
+                hasGyroscope = false, proposedOrientation = ScreenOrientation.LANDSCAPE
+            )
+            if (ev is MotionEvent.Settled) settledHighPitch = ev
+        }
+        // Small 9° shift at high pitch should NOT even trigger a false bucket-change settlement!
+        if (settledHighPitch != null) {
+            assertTrue(settledHighPitch!!.isHighPitch)
+            assertFalse("High-pitch <14° wobble must not set gravityBucketChanged", settledHighPitch!!.gravityBucketChanged)
+        }
+
+        // 2. Bed boundary (-0.35) hysteresis: after entering bed at ugz = -0.40, small jitter to -0.30
+        //    (above -0.35 yet below -0.25 exit) MUST stay in bed without firing spurious bedTransition!
+        tracker.reset()
+        t = 1_000L
+        fun feedUgz(ugz: Float): MotionEvent? {
+            val ugy = kotlin.math.sqrt((1f - ugz * ugz).coerceAtLeast(0f))
+            t += 50L
+            return tracker.onRawSample(
+                timestampMs = t, gx = 0f, gy = 9.81f * ugy, gz = 9.81f * ugz,
+                qx = 0f, qy = 0f, qz = 0f, qw = 1f, hasQuaternion = false,
+                gyroXRadPerSec = 0f, gyroYRadPerSec = 0f, gyroZRadPerSec = 0f,
+                hasGyroscope = false, proposedOrientation = ScreenOrientation.PORTRAIT
+            )
+        }
+        feedUgz(-0.40f)
+        tracker.acknowledgeAnchor()
+        val jitterEvents = mutableListOf<MotionEvent>()
+        for (ugz in listOf(-0.30f, -0.36f, -0.31f, -0.37f, -0.32f, -0.32f, -0.32f, -0.32f)) {
+            feedUgz(ugz)?.let { jitterEvents += it }
+        }
+        assertTrue(
+            "Small ±0.03 jitter across -0.35 bed boundary must stay latched with zero events, got $jitterEvents",
+            jitterEvents.isEmpty()
+        )
+    }
 }

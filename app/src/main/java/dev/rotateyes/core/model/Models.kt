@@ -698,7 +698,9 @@ data class FaceDetection(
     val leftEye: Point2D,
     val nose: Point2D,
     val rightMouth: Point2D,
-    val leftMouth: Point2D
+    val leftMouth: Point2D,
+    val rightEar: Point2D? = null,
+    val leftEar: Point2D? = null
 ) {
     val area: Float get() = width * height
     val centerX: Float get() = x + width * 0.5f

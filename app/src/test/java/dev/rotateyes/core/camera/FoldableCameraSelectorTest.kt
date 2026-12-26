@@ -41,6 +41,17 @@ class FoldableCameraSelectorTest {
             DisplayFoldProfile.INNER_UNFOLDED,
             FoldableCameraSelector.classifyDisplayProfile(1500, 1800, 3.0f)
         )
+        // Portrait-natural wide foldable inner screen under enlarged display scaling:
+        // 1280x1809 @ density 2.5 (512dp, aspect 1.413) MUST remain INNER_UNFOLDED!
+        assertEquals(
+            DisplayFoldProfile.INNER_UNFOLDED,
+            FoldableCameraSelector.classifyDisplayProfile(1280, 1809, 2.5f)
+        )
+        // Wide cover screen 1168x1712 @ density 2.5 (467dp, aspect 1.466) MUST remain OUTER_OR_SLAB!
+        assertEquals(
+            DisplayFoldProfile.OUTER_OR_SLAB,
+            FoldableCameraSelector.classifyDisplayProfile(1168, 1712, 2.5f)
+        )
     }
 
     @Test

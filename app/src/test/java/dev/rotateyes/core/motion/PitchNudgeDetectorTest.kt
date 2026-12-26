@@ -396,4 +396,38 @@ class PitchNudgeDetectorTest {
         detector.reset()
         assertNotNull(feedImpulse(detector, cfg, 0f, 1f, nodSteps, startMs = 1_250L))
     }
+
+    @Test
+    fun v093_waitingSettleSustainedFastDropOrReverseSwing_abortsInsteadOfFiringMidDrop() {
+        val cfg = configFor(SensitivityProfile.RESPONSIVE)
+
+        // Case 1: Phone starts pitching fast and keeps tumbling/dropping past 240ms at 160°/s
+        // (off-axis / continuous motion entering WAITING_SETTLE): 240ms timeout MUST abort, NOT fire!
+        val det1 = PitchNudgeDetector()
+        val fastDrop = listOf(
+            Triple(100f, 0f, 0f), // +5°
+            Triple(130f, 0f, 0f), // +6.5° (11.5° -> enters WAITING_SETTLE if off-axis or decelerates)
+            Triple(110f, 0f, 0f), // +5.5° (17°)
+            Triple(20f, 65f, 0f), // primary drops below 30 -> WAITING_SETTLE, still spinning fast off-axis
+            Triple(0f, 160f, 0f),
+            Triple(0f, 160f, 0f),
+            Triple(0f, 160f, 0f),
+            Triple(0f, 160f, 0f),
+            Triple(0f, 160f, 0f),
+            Triple(0f, 160f, 0f)
+        )
+        assertNull("Mid-drop sustained 160°/s spin must NOT fire PitchNudge on 240ms timeout", feedImpulse(det1, cfg, 0f, 1f, fastDrop))
+
+        // Case 2: Violent reverse swing (-180°/s) during WAITING_SETTLE (back-and-forth shake / drop) must abort!
+        val det2 = PitchNudgeDetector()
+        val reverseShake = listOf(
+            Triple(100f, 0f, 0f),
+            Triple(130f, 0f, 0f),
+            Triple(110f, 0f, 0f),
+            Triple(10f, 45f, 0f), // enters WAITING_SETTLE (totalSpeed = 46.1 > 38 calm threshold)
+            Triple(-180f, 0f, 0f), // violent opposite pitch swing (> 135°/s) -> MUST abort!
+            Triple(0f, 0f, 0f)
+        )
+        assertNull("Violent opposite swing during WAITING_SETTLE must abort PitchNudge", feedImpulse(det2, cfg, 0f, 1f, reverseShake))
+    }
 }

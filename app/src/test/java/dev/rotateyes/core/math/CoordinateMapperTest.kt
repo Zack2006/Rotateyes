@@ -865,5 +865,223 @@ class CoordinateMapperTest {
             dippedOutcome is dev.rotateyes.core.model.ProbeOutcome.InRollDeadzone
         )
     }
+
+    @Test
+    fun v093_evaluateFaceRoll_rejectsOutOfFrameZigzagHallucinationsAndFlippedEars() {
+        // 1. Out-of-frame forehead/eye-above-top-edge + 85° zigzag nose hallucination on 256x192 frame
+        val edgeClippedZigzag = FaceDetection(
+            x = 95f, y = -8f, width = 72f, height = 74f, score = 0.88f,
+            rightEye = Point2D(125.0f, -3.5f),
+            leftEye = Point2D(156.1f, 5.2f),
+            nose = Point2D(109.9f, 19.1f),
+            rightMouth = Point2D(111.5f, 45.1f),
+            leftMouth = Point2D(139.0f, 54.3f)
+        )
+        val evalEdge = CoordinateMapper.evaluateFaceRoll(edgeClippedZigzag, imageWidth = 256, imageHeight = 192)
+        assertEquals(
+            "Out-of-frame & zigzag landmarks must be REJECTED_GEOMETRY",
+            RollVerdict.REJECTED_GEOMETRY,
+            evalEdge.verdict
+        )
+
+        // 2. Pure in-frame zigzag nose (all points inside [0,256]x[0,192], yet nose swings far laterally
+        //    creating > 70° kink between eyeMid->nose and nose->mouthMid) must still be rejected!
+        val inFrameZigzag = FaceDetection(
+            x = 95f, y = 20f, width = 72f, height = 74f, score = 0.86f,
+            rightEye = Point2D(125.0f, 30.0f),
+            leftEye = Point2D(156.1f, 38.7f),
+            nose = Point2D(109.9f, 52.6f),
+            rightMouth = Point2D(111.5f, 78.6f),
+            leftMouth = Point2D(139.0f, 87.8f)
+        )
+        assertEquals(
+            "In-frame zigzag nose hallucination must be REJECTED_GEOMETRY",
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(inFrameZigzag, imageWidth = 256, imageHeight = 192).verdict
+        )
+
+        // 3. Flipped BlazeFace ear polarity (rightEar on left side of leftEar) must be rejected
+        val flippedEars = FaceDetection(
+            x = 80f, y = 40f, width = 96f, height = 100f, score = 0.85f,
+            rightEye = Point2D(106f, 75f),
+            leftEye = Point2D(150f, 75f),
+            nose = Point2D(128f, 96f),
+            rightMouth = Point2D(114f, 118f),
+            leftMouth = Point2D(142f, 118f),
+            rightEar = Point2D(172f, 88f),
+            leftEar = Point2D(84f, 88f)
+        )
+        assertEquals(
+            "Inverted ear polarity must be REJECTED_GEOMETRY",
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(flippedEars, imageWidth = 256, imageHeight = 192).verdict
+        )
+    }
+
+    @Test
+    fun v093_negativeLogitVetoAndThreeModelFusion_crushesInvalidHypothesesAndWinsCleanly() {
+        val score0 = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0.88f, blazeScore = 0.48f, meshLogit = -10.8f,
+            meshProb = CoordinateMapper.meshLogitToProb(-10.8f),
+            anatomyOrderValid = false, hasAnatomyVerifier = true
+        )
+        val score90 = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0.77f, blazeScore = 0.68f, meshLogit = +3.9f,
+            meshProb = CoordinateMapper.meshLogitToProb(+3.9f),
+            anatomyOrderValid = true, hasAnatomyVerifier = true
+        )
+        val score180 = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0.92f, blazeScore = 0.90f, meshLogit = +14.5f,
+            meshProb = CoordinateMapper.meshLogitToProb(+14.5f),
+            anatomyOrderValid = true, hasAnatomyVerifier = true
+        )
+        val score270 = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0.52f, blazeScore = 0.78f, meshLogit = -10.2f,
+            meshProb = CoordinateMapper.meshLogitToProb(-10.2f),
+            anatomyOrderValid = false, hasAnatomyVerifier = true
+        )
+
+        assertTrue("Strong negative logit (-10.8) + invalid anatomy must be crushed < 0.35, got $score0", score0 < 0.35f)
+        assertTrue("Strong negative logit (-10.2) + invalid anatomy must be crushed < 0.35, got $score270", score270 < 0.35f)
+        assertTrue("True upright face (+14.5) must decisively beat 90° (+3.9) by > 0.15: $score180 vs $score90", score180 - score90 > 0.15f)
+        assertTrue("True upright face must decisively beat opposite 0° by > 0.55: $score180 vs $score0", score180 - score0 > 0.55f)
+    }
+
+    @Test
+    fun v093_rotateFaceBox180_preservesExactCenterOnEdgeClippedBoxesAndMirrorsEars() {
+        val edgeBox = FaceDetection(
+            x = -20f, y = -15f, width = 80f, height = 100f, score = 0.88f,
+            rightEye = Point2D(5f, 20f),
+            leftEye = Point2D(35f, 20f),
+            nose = Point2D(20f, 40f),
+            rightMouth = Point2D(10f, 65f),
+            leftMouth = Point2D(30f, 65f),
+            rightEar = Point2D(-10f, 35f),
+            leftEar = Point2D(50f, 35f)
+        )
+        val mirrored = CoordinateMapper.rotateFaceBox180(edgeBox, 256, 192)
+        val origCx = edgeBox.x + edgeBox.width * 0.5f
+        val origCy = edgeBox.y + edgeBox.height * 0.5f
+        val mirroredCx = mirrored.x + mirrored.width * 0.5f
+        val mirroredCy = mirrored.y + mirrored.height * 0.5f
+        assertEquals(256f - origCx, mirroredCx, 1e-4f)
+        assertEquals(192f - origCy, mirroredCy, 1e-4f)
+        assertEquals(256f - edgeBox.leftEar!!.x, mirrored.rightEar!!.x, 1e-4f)
+        assertEquals(192f - edgeBox.leftEar!!.y, mirrored.rightEar!!.y, 1e-4f)
+        assertEquals(256f - edgeBox.rightEar!!.x, mirrored.leftEar!!.x, 1e-4f)
+        assertEquals(192f - edgeBox.rightEar!!.y, mirrored.leftEar!!.y, 1e-4f)
+    }
+
+    @Test
+    fun v093_arbitrateFourWay_unverifiedCurrentOrientationAndDecisiveMeshEscapeWrongLandscape() {
+        fun makeCand(
+            orientation: ScreenOrientation,
+            yunet: Float,
+            blaze: Float,
+            meshLogit: Float,
+            rollDeg: Float,
+            anatomyValid: Boolean
+        ): FourWayCandidate {
+            val rad = Math.toRadians(rollDeg.toDouble())
+            val c = kotlin.math.cos(rad).toFloat()
+            val s = kotlin.math.sin(rad).toFloat()
+            fun pt(lx: Float, ly: Float) = Point2D(128f + lx * c - ly * s, 96f + lx * s + ly * c)
+            val det = FaceDetection(
+                x = 88f, y = 56f, width = 80f, height = 80f, score = yunet,
+                rightEye = pt(-20f, -12f), leftEye = pt(20f, -12f),
+                nose = pt(0f, 0f), rightMouth = pt(-12f, 20f), leftMouth = pt(12f, 20f)
+            )
+            val rollEval = CoordinateMapper.evaluateFaceRoll(det, imageWidth = 256, imageHeight = 192)
+            val meshProb = CoordinateMapper.meshLogitToProb(meshLogit)
+            val fused = CoordinateMapper.computeFusedUprightScore(
+                yunetScore = yunet, blazeScore = blaze, meshLogit = meshLogit,
+                meshProb = meshProb,
+                anatomyOrderValid = anatomyValid, hasAnatomyVerifier = true
+            )
+            return FourWayCandidate(
+                scoreCard = OrientationScoreCard(
+                    orientation = orientation,
+                    cwRotateDeg = CoordinateMapper.frontCameraCwRotationDeg(270, orientation),
+                    yunetScore = yunet,
+                    blazeScore = blaze,
+                    meshLogit = meshLogit,
+                    meshProb = meshProb,
+                    fusedScore = fused,
+                    rollDeg = rollEval.residualRollDeg,
+                    anatomyOrderValid = anatomyValid
+                ),
+                detection = det,
+                rollEvaluation = rollEval,
+                anatomy = null,
+                rotatedWidth = 256,
+                rotatedHeight = 192
+            )
+        }
+
+        // Case A: Unverified accidental OS LANDSCAPE (90°) while real face is tilted 28° at PORTRAIT (0°)
+        // -> must escape to PORTRAIT instead of locking LANDSCAPE via 90°-adjacent guard or 25° ceiling!
+        val unverifiedEscape = listOf(
+            makeCand(ScreenOrientation.PORTRAIT, yunet = 0.88f, blaze = 0.86f, meshLogit = +12.0f, rollDeg = 28f, anatomyValid = true),
+            makeCand(ScreenOrientation.LANDSCAPE, yunet = 0.72f, blaze = 0.62f, meshLogit = +2.5f, rollDeg = -36f, anatomyValid = true),
+            makeCand(ScreenOrientation.REVERSE_PORTRAIT, yunet = 0f, blaze = 0.10f, meshLogit = -12.0f, rollDeg = 0f, anatomyValid = false),
+            makeCand(ScreenOrientation.REVERSE_LANDSCAPE, yunet = 0f, blaze = 0.10f, meshLogit = -12.0f, rollDeg = 0f, anatomyValid = false)
+        )
+        val (_, unverifiedOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = unverifiedEscape,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = true,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            currentOrientationVerified = false
+        )
+        assertTrue("Unverified LANDSCAPE must escape to PORTRAIT, got $unverifiedOutcome", unverifiedOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.PORTRAIT, (unverifiedOutcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched).orientation)
+
+        // Case B: Verified LANDSCAPE (90°) when true face at REVERSE_PORTRAIT (180°) has decisive FaceMesh
+        // (+14.5 vs +3.9) and crisp upright roll (12°): MUST switch to 180° even when fused score dips slightly!
+        val decisive180 = listOf(
+            makeCand(ScreenOrientation.PORTRAIT, yunet = 0.88f, blaze = 0.48f, meshLogit = -10.8f, rollDeg = 10f, anatomyValid = false),
+            makeCand(ScreenOrientation.LANDSCAPE, yunet = 0.77f, blaze = 0.68f, meshLogit = +3.9f, rollDeg = -34f, anatomyValid = true),
+            makeCand(ScreenOrientation.REVERSE_PORTRAIT, yunet = 0.84f, blaze = 0.82f, meshLogit = +14.5f, rollDeg = 12f, anatomyValid = true),
+            makeCand(ScreenOrientation.REVERSE_LANDSCAPE, yunet = 0.52f, blaze = 0.78f, meshLogit = -10.2f, rollDeg = 20f, anatomyValid = false)
+        )
+        val (_, decisiveOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = decisive180,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = true,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            currentOrientationVerified = true
+        )
+        assertTrue("Decisive FaceMesh 180° must beat 90° residual, got $decisiveOutcome", decisiveOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, (decisiveOutcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched).orientation)
+    }
+
+    @Test
+    fun v093_gravityFarSideDeadHole_snapsToNearestAllowedOrientationInsteadOfTeleportingBack() {
+        // 216° CCW: 36° from REVERSE_PORTRAIT (180°), 54° from REVERSE_LANDSCAPE (270°), 126° from LANDSCAPE (90°).
+        // With currentOrientation = LANDSCAPE and allowReversePortrait = true, must snap to 180° (NOT stay 90°!).
+        val rad216 = Math.toRadians(216.0)
+        val gx = (9.81 * kotlin.math.sin(rad216)).toFloat()
+        val gy = (9.81 * kotlin.math.cos(rad216)).toFloat()
+        val readingAllow180 = CoordinateMapper.computeGravityOrientation(
+            gx = gx, gy = gy, gz = 0f,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = true,
+            switchThresholdDeg = 55f
+        )
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, readingAllow180.proposedOrientation)
+
+        // When allowReversePortrait = false, 216° is 54° from 270° (< 65° nearest allowed),
+        // snapping to REVERSE_LANDSCAPE (270°) instead of clinging to 126°-away LANDSCAPE (90°),
+        // while pure 180° (90° from both landscapes) still safely preserves LANDSCAPE.
+        val readingPure180 = CoordinateMapper.computeGravityOrientation(
+            gx = 0f, gy = -9.81f, gz = 0f,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = false,
+            switchThresholdDeg = 55f
+        )
+        assertEquals(ScreenOrientation.LANDSCAPE, readingPure180.proposedOrientation)
+    }
 }
 

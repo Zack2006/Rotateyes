@@ -558,6 +558,11 @@ fun DebugDiagnosticScreen(
                     }
                     Text(if (busy) "抓拍与三模型四向识别中..." else "立即单次抓拍并诊断")
                 }
+                Text(
+                    text = "注：此处仅作单次抓拍与算法诊断预览，不会改变当前屏幕方向；如需手动切屏请使用上方「直测方向通道」。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             val report = lastReport

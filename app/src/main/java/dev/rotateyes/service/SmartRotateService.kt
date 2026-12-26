@@ -92,7 +92,10 @@ class SmartRotateService : Service() {
             if (!checkForFoldTransition(forcedByHinge = false) &&
                 awakeUnlocked &&
                 displayGeometry.currentOrientation != previous
-            ) container.stateMachine.onDisplayChangeHint()
+            ) {
+                container.systemSettingsController.onDisplayObserved(displayGeometry.currentOrientation)
+                container.stateMachine.onDisplayChangeHint()
+            }
             if (awakeUnlocked) ensureActiveAndHealthy(knownAwakeUnlocked = true)
         }
     }
@@ -275,12 +278,13 @@ class SmartRotateService : Service() {
             lowPowerCadenceProvider = {
                 container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence
             },
-            onLiveGravitySample = { tiltDeg, isFlat, proposedGravity, continuousCcwDeg ->
+            onLiveGravitySample = { tiltDeg, isFlat, proposedGravity, continuousCcwDeg, unitZ ->
                 container.stateMachine.onLiveGravitySample(
                     tiltFromCurrentDeg = tiltDeg,
                     isFlat = isFlat,
                     proposedGravity = proposedGravity,
-                    continuousCcwDeg = continuousCcwDeg
+                    continuousCcwDeg = continuousCcwDeg,
+                    unitZ = unitZ
                 )
             },
             onRestart = container.stateMachine::onMotionStreamRestarted,
@@ -337,10 +341,10 @@ class SmartRotateService : Service() {
         // recalibration even if user's wrist posture doesn't rotate or DisplayListener lags behind.
         val hMon = HingeAngleMonitor(
             context = this,
-            onFoldPostureChanged = { _, _ ->
+            onFoldPostureChanged = { isUnfolded, _ ->
                 val awakeUnlocked = screenStateMonitor?.refresh() == true
                 if (!startedForeground) return@HingeAngleMonitor
-                checkForFoldTransition(forcedByHinge = true)
+                checkForFoldTransition(forcedByHinge = true, hingeUnfolded = isUnfolded)
                 if (awakeUnlocked) ensureActiveAndHealthy(knownAwakeUnlocked = true)
             }
         )
@@ -385,7 +389,10 @@ class SmartRotateService : Service() {
                     if (!checkForFoldTransition(forcedByHinge = false) &&
                         awakeUnlocked &&
                         displayGeometry.currentOrientation != previous
-                    ) container.stateMachine.onDisplayChangeHint()
+                    ) {
+                        container.systemSettingsController.onDisplayObserved(displayGeometry.currentOrientation)
+                        container.stateMachine.onDisplayChangeHint()
+                    }
                 }
             }
         }
@@ -527,7 +534,8 @@ class SmartRotateService : Service() {
     private fun checkForFoldTransition(
         forcedByHinge: Boolean,
         sample: DisplayGeometry? = null,
-        incoming: ForegroundWindow? = null
+        incoming: ForegroundWindow? = null,
+        hingeUnfolded: Boolean? = null
     ): Boolean {
         if (!startedForeground) return false
         val liveGeo = sample ?: container.currentDisplayGeometry()
@@ -548,24 +556,41 @@ class SmartRotateService : Service() {
         }
 
         val nowMs = SystemClock.elapsedRealtime()
+        // If DisplayListener already handled this exact fold posture within the last 2s, ignore
+        // the trailing hardware hinge-angle settle callback instead of double-resetting the FSM.
+        if (forcedByHinge && !profileChanged && !naturalPanelSwapped && hingeUnfolded != null) {
+            val displayAlreadyMatchesHinge =
+                (liveGeo.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) == hingeUnfolded
+            if (displayAlreadyMatchesHinge && lastFoldTriggerAtMs != 0L &&
+                (nowMs - lastFoldTriggerAtMs) < HINGE_POST_DISPLAY_DEDUP_MS
+            ) {
+                return true
+            }
+        }
+
         lastFoldProfile = liveGeo.foldProfile
         lastNaturalWidthPx = liveGeo.naturalWidthPx
         lastNaturalHeightPx = liveGeo.naturalHeightPx
 
         // Deduplicate rapid multi-signal bursts (Hinge sensor + DisplayListener + onConfigurationChanged
         // often fire within ~50-200ms of the same physical fold/unfold action).
-        if (lastFoldTriggerAtMs != 0L && (nowMs - lastFoldTriggerAtMs) < FOLD_TRIGGER_DEDUP_MS && !profileChanged) {
+        if (lastFoldTriggerAtMs != 0L && (nowMs - lastFoldTriggerAtMs) < FOLD_TRIGGER_DEDUP_MS &&
+            !profileChanged && !naturalPanelSwapped
+        ) {
             return true
         }
         lastFoldTriggerAtMs = nowMs
         gravityMonitor?.clearDeskEvidence()
 
-        // A hinge-only hint can arrive before the actual panel swap. Keep the original
-        // rotation snapshot until a different profile is truly active.
-        if (profileChanged) {
-            container.onFoldProfileChanged(liveGeo)
-            requestTileRefresh()
+        if (!profileChanged && !naturalPanelSwapped) {
+            // Hardware hinge moved before DisplayManager swapped panels: schedule a clean
+            // recalibration WITHOUT clearing controller ownership or leaking AUTO=1 pass-through.
+            container.stateMachine.requestFoldRecalibration(gravityMonitor?.latestProposedOrientation)
+            return true
         }
+
+        container.onFoldProfileChanged(liveGeo)
+        requestTileRefresh()
         container.stateMachine.onFoldProfileChanged(
             newProfile = liveGeo.foldProfile,
             liveOrientation = liveGeo.currentOrientation,
@@ -762,6 +787,7 @@ class SmartRotateService : Service() {
         private const val UNLOCK_SETTLE_CHECK_LOW_POWER_MS = 280L
         private const val PANEL_SWAP_DELTA_PX = 150
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
+        private const val HINGE_POST_DISPLAY_DEDUP_MS = 2_000L
         private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 5_000L
 
         @Volatile

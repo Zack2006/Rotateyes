@@ -866,12 +866,75 @@ class CameraCaptureTest {
         assertEquals(0, frame2.closes)
         assertTrue(selector.copies.isEmpty())
 
-        // The instant first TotalCaptureResult arrives (even with null aeState), flush Frame #2 immediately!
-        val copied = selector.onResult(sensorTimestampNs = 100L, aeState = null)
+        // Stale Frame #1 metadata (stamp=100L < pendingTimestamp=200L) must NOT prematurely flush Frame #2!
+        assertNull(selector.onResult(sensorTimestampNs = 100L, aeState = null))
+        assertTrue(selector.hasPending)
+        assertEquals(0, frame2.closes)
+
+        // Exact matching Frame #2 metadata (stamp=200L) flushes Frame #2 immediately!
+        val copied = selector.onResult(sensorTimestampNs = 200L, aeState = null)
         assertNotNull(copied)
         assertEquals(listOf(frame2), selector.copies)
         assertEquals(1, frame2.closes)
         assertFalse(selector.hasPending)
+        selector.close()
+
+        // Legacy HAL with null SENSOR_TIMESTAMP still flushes immediately once first metadata arrives.
+        val legacySelector = TestSelector(waitForMetadataBeforeEarlyStop = true)
+        val f1 = TestImage(stamp = 100L, luma = 120f)
+        val f2 = TestImage(stamp = 200L, luma = 120f)
+        assertNull(legacySelector.onImage(f1, elapsedMs = 20L))
+        assertNull(legacySelector.onImage(f2, elapsedMs = 55L))
+        assertNotNull(legacySelector.onResult(sensorTimestampNs = null, aeState = null))
+        legacySelector.close()
+    }
+
+    @Test
+    fun darkRescueBurstSelector_backfillsConsistentHalMetadataAcrossAllCollectedFrames() {
+        var resolvedSensorDeg = 270
+        var metadataSeen = false
+        val selector = object : DarkRescueBurstSelector<TestImage, Unit>(
+            targetFrames = 2,
+            maxFrames = 4,
+            totalBudgetMs = 850L
+        ) {
+            override fun timestamp(image: TestImage) = image.stamp
+            override fun readPlanes(image: TestImage) = Unit
+            override fun sampleStats(image: TestImage, planes: Unit) =
+                YPlaneGridStats(meanLuma = image.luma, medianLuma = image.luma, p95Luma = 40, maxLuma = 60)
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame): CapturedYuvFrame =
+                if (!metadataSeen || frame.sensorOrientationDeg == resolvedSensorDeg) frame
+                else frame.copy(sensorOrientationDeg = resolvedSensorDeg)
+            override fun copyFrame(image: TestImage, planes: Unit) = CapturedYuvFrame(
+                cameraId = "1",
+                width = 4,
+                height = 4,
+                sensorOrientationDeg = resolvedSensorDeg,
+                yPlane = ByteArray(16) { 20 },
+                uPlane = ByteArray(4) { 128.toByte() },
+                vPlane = ByteArray(4) { 128.toByte() },
+                yRowStride = 4,
+                uvRowStride = 2,
+                uvPixelStride = 1,
+                captureDurationMs = 10L
+            )
+        }
+        // Warm-up frame #1
+        assertNull(selector.onImage(TestImage(stamp = 100L, luma = 20f), 20L, 20L))
+        // Frame #2 arrives BEFORE TotalCaptureResult -> initially copied with base 270°
+        assertNull(selector.onImage(TestImage(stamp = 200L, luma = 20f), 60L, 60L))
+        // TotalCaptureResult arrives revealing HAL rotated output -> effective sensorOrientationDeg = 0°
+        resolvedSensorDeg = 0
+        metadataSeen = true
+        assertNull(selector.onResult(sensorTimestampNs = 200L, aeState = null, exposureTimeNs = 33_000_000L, iso = 800))
+        // Frame #3 completes the 2-frame burst; BOTH frames must carry consistent sensorOrientationDeg = 0°!
+        val burst = selector.onImage(TestImage(stamp = 300L, luma = 20f), 110L, 110L)
+        assertNotNull(burst)
+        assertEquals(2, burst!!.frames.size)
+        assertTrue(
+            "All burst frames must share consistent HAL-corrected sensorOrientationDeg=0°, got ${burst.frames.map { it.sensorOrientationDeg }}",
+            burst.frames.all { it.sensorOrientationDeg == 0 }
+        )
         selector.close()
     }
 }

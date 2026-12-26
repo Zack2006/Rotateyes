@@ -32,10 +32,13 @@ object FoldableCameraSelector {
         val maxPx = maxOf(widthPx, heightPx).toFloat()
         val smallestWidthDp = minPx / density
         val aspectRatio = maxPx / minPx
-        // Wide √2:1 cover screens (e.g. Xiaomi 18 Fold 5.38" 1168x1712, aspect ~1.466) can sit around
-        // 425-490dp even under custom DPI; unfolded book-style inner screens are either >=550dp
-        // (e.g. Xiaomi 18 Fold 7.58" 608dp, Z Fold 707dp, MIX Fold 741dp) or nearly square (aspect <= 1.32).
-        return if (smallestWidthDp >= 550f || (smallestWidthDp >= 490f && aspectRatio <= 1.32f)) {
+        // Wide √2:1 cover screens (e.g. Xiaomi 18 Fold 5.38" 1168x1712, aspect ~1.466) sit around
+        // 425-490dp even under custom DPI; unfolded book-style inner screens are either >=550dp,
+        // wide √2:1 >=500dp (e.g. 1280x1809 aspect 1.413 under enlarged scaling), or nearly square.
+        return if (smallestWidthDp >= 550f ||
+            (smallestWidthDp >= 500f && aspectRatio <= 1.43f) ||
+            (smallestWidthDp >= 490f && aspectRatio <= 1.32f)
+        ) {
             DisplayFoldProfile.INNER_UNFOLDED
         } else {
             DisplayFoldProfile.OUTER_OR_SLAB

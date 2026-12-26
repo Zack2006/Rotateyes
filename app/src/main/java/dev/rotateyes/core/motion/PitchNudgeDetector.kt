@@ -80,6 +80,7 @@ class PitchNudgeDetector {
 
     private var settleStartMs: Long = 0L
     private var settleOffAxisDeg: Float = 0f
+    private var settleReverseAngleDeg: Float = 0f
     private var lastTriggerMs: Long = Long.MIN_VALUE / 4
 
     fun reset() {
@@ -96,6 +97,7 @@ class PitchNudgeDetector {
         peakForwardSpeedDegPerSec = 0f
         settleStartMs = 0L
         settleOffAxisDeg = 0f
+        settleReverseAngleDeg = 0f
     }
 
     /**
@@ -209,6 +211,7 @@ class PitchNudgeDetector {
                     phase = Phase.WAITING_SETTLE
                     settleStartMs = timestampMs
                     settleOffAxisDeg = 0f
+                    settleReverseAngleDeg = 0f
                     return null
                 }
 
@@ -239,29 +242,48 @@ class PitchNudgeDetector {
                     phase = Phase.WAITING_SETTLE
                     settleStartMs = timestampMs
                     settleOffAxisDeg = 0f
+                    settleReverseAngleDeg = 0f
                 }
                 return null
             }
 
             Phase.WAITING_SETTLE -> {
                 val otherAbs = if (activeAxisIsX) absWy else absWx
+                val primarySigned = (if (activeAxisIsX) wxDegPerSec else wyDegPerSec) * activeSign
+                val primaryPeakSigned = (if (activeAxisIsX) peakWxDegPerSec else peakWyDegPerSec) * activeSign
+                if (primarySigned < -GYRO_NOISE_FLOOR_DEG_PER_SEC) {
+                    settleReverseAngleDeg += (-primarySigned) * dtSec
+                }
                 val settleStepOff = hypot(
                     if (otherAbs >= GYRO_NOISE_FLOOR_DEG_PER_SEC) otherAbs * dtSec else 0f,
                     if (absWz >= GYRO_NOISE_FLOOR_DEG_PER_SEC) absWz * dtSec else 0f
                 )
                 settleOffAxisDeg += settleStepOff
-                // Reject if the motion turned into a wild shake or 90° Z-axis spin
+                // Reject if the motion turned into a wild shake, 90° Z-axis spin, or rapid drop/put-down
+                val maxReverseSpeed = max(cfg.minPeakSpeedDegPerSec * 1.8f, ABORT_SETTLE_PRIMARY_SPEED_DEG_PER_SEC)
                 if (max(absWz, absPeakWz) > ABORT_SETTLE_Z_SPEED_DEG_PER_SEC ||
-                    settleOffAxisDeg > cfg.maxOffAxisDeg * 1.5f
+                    settleOffAxisDeg > cfg.maxOffAxisDeg * 1.5f ||
+                    (-primaryPeakSigned) > maxReverseSpeed ||
+                    settleReverseAngleDeg > forwardAngleDeg * 1.8f + 18f
                 ) {
                     resetImpulse()
                     return null
                 }
                 val settleElapsedMs = timestampMs - settleStartMs
-                if (isCalm() || settleElapsedMs >= MAX_SETTLE_WAIT_MS) {
+                if (isCalm()) {
                     val offAxis = hypot(offOtherDeg, offZDeg)
                     val purity = forwardAngleDeg / (forwardAngleDeg + offAxis).coerceAtLeast(1e-3f)
                     return emitDetection(timestampMs, offAxis, purity)
+                }
+                if (settleElapsedMs >= MAX_SETTLE_WAIT_MS) {
+                    val totalSpeed = sqrt(wxDegPerSec * wxDegPerSec + wyDegPerSec * wyDegPerSec + wzDegPerSec * wzDegPerSec)
+                    if (totalSpeed <= MAX_TIMEOUT_EMIT_SPEED_DEG_PER_SEC) {
+                        val offAxis = hypot(offOtherDeg, offZDeg)
+                        val purity = forwardAngleDeg / (forwardAngleDeg + offAxis).coerceAtLeast(1e-3f)
+                        return emitDetection(timestampMs, offAxis, purity)
+                    }
+                    // Still actively moving fast after 240ms (e.g. putting phone down) -> abort cleanly!
+                    resetImpulse()
                 }
                 return null
             }
@@ -300,7 +322,9 @@ class PitchNudgeDetector {
         internal const val GYRO_NOISE_FLOOR_DEG_PER_SEC = 3.0f
         private const val END_IMPULSE_SPEED_DEG_PER_SEC = 22f
         private const val SETTLE_CALM_SPEED_DEG_PER_SEC = 38f
+        private const val MAX_TIMEOUT_EMIT_SPEED_DEG_PER_SEC = 55f
         private const val ABORT_SETTLE_Z_SPEED_DEG_PER_SEC = 75f
+        private const val ABORT_SETTLE_PRIMARY_SPEED_DEG_PER_SEC = 135f
         private const val MAX_SETTLE_WAIT_MS = 240L
         private const val GRAVITY_AXIS_CERTAINTY_RATIO = 0.60f
 

@@ -2251,6 +2251,13 @@ class RotationStateMachineTest {
             )
         )
         fsm.start(ScreenOrientation.PORTRAIT)
+        // Complete initial face calibration first so Rotateyes has verified control before
+        // POWER_SAVER skips redundant upright pitch shifts (uncalibrated sessions always probe).
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        advanceTimeBy(600L)
+        runCurrent()
+        probes = 0
+        anchorAcks = 0
 
         // 1. Upright vertical pitch shift (still Portrait, gravity already matches Portrait) -> 0 camera wakes!
         fsm.onMotionEvent(
@@ -6729,6 +6736,240 @@ class RotationStateMachineTest {
         )
         assertFalse("Same-orientation InRollDeadzone must re-assert control instead of staying yielded", fsm.isYieldedToSystem.value)
         assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
+        fsm.stop()
+    }
+
+    @Test
+    fun v093_portraitNaturalInnerUnfolded180AndHighPitchBed_neverEnablePassThrough() = runTest {
+        val passThroughs = mutableListOf<ScreenOrientation>()
+        val locks = mutableListOf<ScreenOrientation>()
+        var faceOut = ScreenOrientation.REVERSE_PORTRAIT
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(faceOut) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughs += alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                allowReversePortrait = true,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        // Portrait-natural wide foldable inner screen (like 1280x1809, isNaturalLandscape = false):
+        // REVERSE_PORTRAIT (180°) MUST stay locked AUTO=0, NEVER AUTO=1 pass-through!
+        fsm.start(
+            initialOrientation = ScreenOrientation.PORTRAIT,
+            initialFoldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+            initialIsNaturalLandscape = false
+        )
+        fsm.onLiveGravitySample(0f, false, ScreenOrientation.REVERSE_PORTRAIT, continuousCcwDeg = 180f, unitZ = 0f)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.REVERSE_PORTRAIT)
+        runCurrent()
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, fsm.currentOrientation.value)
+        assertFalse("Portrait-natural INNER_UNFOLDED 180° must never enable AUTO=1", fsm.isGravityPassThroughActive.value)
+        assertTrue(passThroughs.isEmpty())
+
+        // High-pitch (unitZ = 0.76f) and bed posture (unitZ = -0.45f) in PORTRAIT must also block pass-through,
+        // and entering high-pitch/bed from upright pass-through must immediately pre-lock AUTO=0!
+        advanceTimeBy(600L)
+        faceOut = ScreenOrientation.PORTRAIT
+        fsm.onLiveGravitySample(2f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = 0.1f)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        assertTrue("Upright non-bed PORTRAIT should enable pass-through", fsm.isGravityPassThroughActive.value)
+
+        // Leaning back onto bed (unitZ = -0.42 <= -0.35) immediately pre-locks AUTO=0 even at 2° roll!
+        fsm.onLiveGravitySample(2f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = -0.42f)
+        assertFalse("Bed pitch unitZ=-0.42 must immediately pre-lock pass-through", fsm.isGravityPassThroughActive.value)
+
+        // Probing at high pitch (unitZ = 0.76 >= 0.68) must stay locked AUTO=0
+        advanceTimeBy(600L)
+        passThroughs.clear()
+        fsm.onLiveGravitySample(2f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = 0.76f)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        assertFalse("High-pitch unitZ=0.76 must never enable AUTO=1 pass-through", fsm.isGravityPassThroughActive.value)
+        assertTrue(passThroughs.isEmpty())
+        fsm.stop()
+    }
+
+    @Test
+    fun v093_deadzoneOnDifferentCandidateDropsPassThroughAndUnlockSyncsDriftedDisplay() = runTest {
+        val locks = mutableListOf<ScreenOrientation>()
+        val passThroughs = mutableListOf<ScreenOrientation>()
+        var liveDisplay = ScreenOrientation.PORTRAIT
+        var nextOutcome: ProbeOutcome = ProbeOutcome.FaceMatched(
+            orientation = ScreenOrientation.PORTRAIT,
+            detection = sampleFace(),
+            residualRollDeg = 2f,
+            probePassIndex = 0,
+            rotatedWidth = 180,
+            rotatedHeight = 240,
+            cwRotateDeg = 270
+        )
+        var lastVerifiedFlag = true
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                lastVerifiedFlag = req.currentOrientationVerified
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270,
+                    captureMs = 40L,
+                    inferMs = 20L,
+                    totalPasses = 4,
+                    meanLuma = 120f,
+                    usedLowLightBoost = false,
+                    outcome = nextOutcome
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    locks += orientation
+                    liveDisplay = orientation
+                }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughs += alignedOrientation
+                    liveDisplay = alignedOrientation
+                }
+            },
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = true,
+                recheckOnUnlock = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. Before first face lock, currentOrientationVerified MUST be false!
+        fsm.onLiveGravitySample(2f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = 0f)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        assertFalse("Before first lock, currentOrientationVerified must be false", lastVerifiedFlag)
+        assertTrue(fsm.isGravityPassThroughActive.value)
+
+        // 2. While in pass-through (AUTO=1), InRollDeadzone with candidateOrientation = LANDSCAPE (!= cur PORTRAIT)
+        //    must IMMEDIATELY drop pass-through and lock PORTRAIT so Android doesn't flip it sideways!
+        advanceTimeBy(600L)
+        locks.clear()
+        nextOutcome = ProbeOutcome.InRollDeadzone(
+            candidateOrientation = ScreenOrientation.LANDSCAPE,
+            detection = sampleFace(),
+            residualRollDeg = 36f,
+            rotatedWidth = 240,
+            rotatedHeight = 180,
+            cwRotateDeg = 0
+        )
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        assertFalse("InRollDeadzone must drop active AUTO=1 pass-through even for another candidate", fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), locks)
+
+        // 3. Re-enter pass-through, sleep, Android rotates display to LANDSCAPE on unlock ->
+        //    onScreenUnlocked() must sync _currentOrientation to LANDSCAPE and clear stale pass-through!
+        advanceTimeBy(600L)
+        nextOutcome = ProbeOutcome.FaceMatched(
+            orientation = ScreenOrientation.PORTRAIT,
+            detection = sampleFace(),
+            residualRollDeg = 2f,
+            probePassIndex = 0,
+            rotatedWidth = 180,
+            rotatedHeight = 240,
+            cwRotateDeg = 270
+        )
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        assertTrue(fsm.isGravityPassThroughActive.value)
+
+        pre.interactive = false
+        fsm.onScreenOff()
+        liveDisplay = ScreenOrientation.LANDSCAPE
+        pre.interactive = true
+        fsm.onScreenUnlocked()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertFalse("Drifted live display on unlock must clear stale pass-through", fsm.isGravityPassThroughActive.value)
+        fsm.stop()
+    }
+
+    @Test
+    fun v093_staleFoldProbeReArmsPendingFoldRecheckAndRefreshesPostFoldGravity() = runTest {
+        val observedRequests = mutableListOf<Pair<TriggerReason, ScreenOrientation?>>()
+        var attempt = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                observedRequests += (req.reason to req.proposedGravityOrientation)
+                attempt++
+                if (attempt == 1) {
+                    delay(200L)
+                    // First fold probe finishes with NoFaceFound after user started moving -> staleEvidence discards it!
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270, captureMs = 40L, inferMs = 20L,
+                        totalPasses = 4, meanLuma = 120f, usedLowLightBoost = false,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = false)
+                    )
+                } else {
+                    matched(ScreenOrientation.LANDSCAPE)
+                }
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 400L))
+        fsm.start(ScreenOrientation.PORTRAIT, DisplayFoldProfile.OUTER_OR_SLAB)
+
+        // Fold transitions with old outer gravity = PORTRAIT, then new panel delivers LANDSCAPE before 550ms fires!
+        fsm.onFoldProfileChanged(
+            newProfile = DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.PORTRAIT,
+            proposedGravity = ScreenOrientation.PORTRAIT
+        )
+        advanceTimeBy(200L)
+        fsm.onLiveGravitySample(2f, false, ScreenOrientation.LANDSCAPE, continuousCcwDeg = 92f, unitZ = 0f)
+        advanceTimeBy(400L) // t=600ms: fold probe launches and sees fresh LANDSCAPE gravity!
+        runCurrent()
+        assertEquals(1, observedRequests.size)
+        assertEquals(TriggerReason.FOLD_STATE_CHANGED to ScreenOrientation.LANDSCAPE, observedRequests[0])
+
+        // Mid-probe motion starts -> makes the NoFaceFound result stale; pendingFoldRecheck MUST stay armed!
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.LANDSCAPE, 30f, 30f))
+        advanceTimeBy(250L)
+        runCurrent()
+
+        // Motion settles with small delta -> sticky pendingFoldRecheck MUST fire FOLD_STATE_CHANGED!
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 5f,
+                peakExcursionDeg = 5f,
+                pitchDeltaDeg = 1f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals(2, observedRequests.size)
+        assertEquals(TriggerReason.FOLD_STATE_CHANGED, observedRequests[1].first)
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
         fsm.stop()
     }
 }

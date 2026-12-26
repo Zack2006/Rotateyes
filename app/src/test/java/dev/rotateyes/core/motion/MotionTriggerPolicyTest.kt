@@ -61,7 +61,8 @@ class MotionTriggerPolicyTest {
         isBedPosture: Boolean = false,
         wasFaceUpFlat: Boolean = false,
         wasBedPosture: Boolean = false,
-        yawDeltaDeg: Float = 0f
+        yawDeltaDeg: Float = 0f,
+        isHighPitch: Boolean = false
     ) = MotionEvent.Settled(
         proposedGravity = proposedGravity,
         delta3DDeg = delta3DDeg,
@@ -73,7 +74,8 @@ class MotionTriggerPolicyTest {
         isBedPosture = isBedPosture,
         wasFaceUpFlat = wasFaceUpFlat,
         wasBedPosture = wasBedPosture,
-        yawDeltaDeg = yawDeltaDeg
+        yawDeltaDeg = yawDeltaDeg,
+        isHighPitch = isHighPitch
     )
 
     @Test
@@ -805,5 +807,94 @@ class MotionTriggerPolicyTest {
             "暗光退避",
             MotionTriggerPolicy.sceneDiagnosticTag(ForegroundScene.FREE_ROTATE, SensitivityProfile.RESPONSIVE, true)
         )
+    }
+
+    @Test
+    fun v093_highPitchAndUncalibratedBypassUprightSkip_andBedMicroWobbleAndMatchingFlatPickupAreHandled() {
+        // 1. High-pitch shift must NOT be skipped by SKIP_UPRIGHT_SAME_GRAVITY or SKIP_PURE_UPRIGHT_PITCH
+        val highPitchShift = settled(
+            proposedGravity = ScreenOrientation.PORTRAIT,
+            delta3DDeg = 36f,
+            peakExcursionDeg = 36f,
+            pitchDeltaDeg = 35f,
+            gravityBucketChanged = false,
+            isHighPitch = true
+        )
+        for (tier in listOf(SensitivityProfile.POWER_SAVER, SensitivityProfile.BALANCED, SensitivityProfile.RESPONSIVE)) {
+            val d = MotionTriggerPolicy.evaluateSettled(
+                event = highPitchShift,
+                scene = ForegroundScene.FREE_ROTATE,
+                settings = AppSettings(sensitivityProfile = tier),
+                currentOrientation = ScreenOrientation.PORTRAIT,
+                liveDisplayOrientation = ScreenOrientation.PORTRAIT,
+                hasAppliedControl = true,
+                isYieldedToSystem = false,
+                inDarkBackoff = false
+            )
+            assertTrue("High-pitch 36° shift must trigger on $tier, got ${d.outcome}", d.shouldTrigger)
+        }
+
+        // 2. Uncalibrated session (hasAppliedControl = false) must NOT be skipped by uprightSameGravity
+        val uncalibrated = MotionTriggerPolicy.evaluateSettled(
+            event = settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 42f,
+                peakExcursionDeg = 42f,
+                pitchDeltaDeg = 42f,
+                gravityBucketChanged = false
+            ),
+            scene = ForegroundScene.FREE_ROTATE,
+            settings = AppSettings(sensitivityProfile = SensitivityProfile.POWER_SAVER),
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            liveDisplayOrientation = ScreenOrientation.PORTRAIT,
+            hasAppliedControl = false,
+            isYieldedToSystem = false,
+            inDarkBackoff = false
+        )
+        assertTrue("Uncalibrated session must trigger instead of silently skipping", uncalibrated.shouldTrigger)
+
+        // 3. Mild bed micro-wobble (< 8° net, < 34° peak) under verified control is absorbed as bounce-back
+        val bedWobble = MotionTriggerPolicy.evaluateSettled(
+            event = settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 5f,
+                peakExcursionDeg = 24f,
+                pitchDeltaDeg = 3f,
+                gravityBucketChanged = false,
+                isBedPosture = true,
+                wasBedPosture = true
+            ),
+            scene = ForegroundScene.FREE_ROTATE,
+            settings = AppSettings(sensitivityProfile = SensitivityProfile.RESPONSIVE),
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            liveDisplayOrientation = ScreenOrientation.PORTRAIT,
+            hasAppliedControl = true,
+            isYieldedToSystem = false,
+            inDarkBackoff = false
+        )
+        assertFalse("Mild bed micro-wobble must be absorbed", bedWobble.shouldTrigger)
+        assertEquals(MotionFilterOutcome.SKIP_BOUNCE_BACK, bedWobble.outcome)
+
+        // 4. Gentle pickup from flat desk directly into matching current==live display orientation
+        //    under verified control (gravityBucketChanged=true from null->LANDSCAPE) allows 0-camera resume!
+        val gentleFlatPickup = MotionTriggerPolicy.evaluateSettled(
+            event = settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 28f,
+                peakExcursionDeg = 28f,
+                pitchDeltaDeg = 28f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                wasFaceUpFlat = true
+            ),
+            scene = ForegroundScene.FREE_ROTATE,
+            settings = AppSettings(sensitivityProfile = SensitivityProfile.POWER_SAVER),
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            liveDisplayOrientation = ScreenOrientation.LANDSCAPE,
+            hasAppliedControl = true,
+            isYieldedToSystem = false,
+            inDarkBackoff = false
+        )
+        assertFalse("Gentle flat pickup into matching verified orientation must skip camera", gentleFlatPickup.shouldTrigger)
     }
 }

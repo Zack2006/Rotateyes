@@ -72,6 +72,10 @@ data class SettledDecision(
 object MotionTriggerPolicy {
 
     const val BOUNCE_MAX_NET_DELTA_DEG = 15f
+    const val BED_BOUNCE_MAX_NET_DELTA_DEG = 8f
+    const val BED_BOUNCE_MAX_PEAK_DEG = 34f
+    const val MIN_STRUCTURAL_TRANSITION_DEG = 8f
+    const val MIN_STRUCTURAL_PITCH_DEG = 7f
     const val PURE_PITCH_MAX_3D_DEG = 45f
     const val PURE_PITCH_MAX_NON_PITCH_DEG = 16f
     const val DARK_BACKOFF_FLAT_BREAKOUT_DEG = 60f
@@ -168,20 +172,34 @@ object MotionTriggerPolicy {
         }
 
         // Crossing a settled gravity bucket (including sitting up from side-lying back to
-        // currentOrientation) is always actionable so pass-through and dark backoff recover cleanly.
-        val bucketActionable = event.gravityBucketChanged && event.proposedGravity != null
+        // currentOrientation) is actionable, EXCEPT lifting gently off a flat desk directly into
+        // the already-active display orientation (where anchorGravityBucket was null while flat).
         val enteredFlatDesk = !event.wasFaceUpFlat && event.isFaceUpFlat
         val leftFlatDesk = event.wasFaceUpFlat && !event.isFaceUpFlat
+        val leftFlatToMatchingLive = leftFlatDesk &&
+            event.proposedGravity != null &&
+            event.proposedGravity == currentOrientation &&
+            event.proposedGravity == liveDisplayOrientation &&
+            hasAppliedControl &&
+            !inDarkBackoff &&
+            !isYieldedToSystem
+        val bucketActionable = event.gravityBucketChanged &&
+            event.proposedGravity != null &&
+            !leftFlatToMatchingLive
         val leftFlatToDifferentGravity = leftFlatDesk &&
-            event.proposedGravity != null && event.proposedGravity != currentOrientation
+            event.proposedGravity != null &&
+            (event.proposedGravity != currentOrientation || event.proposedGravity != liveDisplayOrientation)
+        val hasStructuralShift = effectiveShiftDeg >= MIN_STRUCTURAL_TRANSITION_DEG ||
+            event.pitchDeltaDeg >= MIN_STRUCTURAL_PITCH_DEG
         // In bright normal control, gentle pickup into matching gravity allows 0-camera AUTO=1 resume;
         // after a dark miss / yield, picking up the phone always breaks out to re-evaluate lighting.
-        val flatTransition = enteredFlatDesk || leftFlatToDifferentGravity ||
-            (leftFlatDesk && (inDarkBackoff || isYieldedToSystem))
-        val bedTransition = event.isBedPosture != event.wasBedPosture
+        val flatTransition = hasStructuralShift &&
+            (enteredFlatDesk || leftFlatToDifferentGravity ||
+                (leftFlatDesk && (inDarkBackoff || isYieldedToSystem)))
+        val bedTransition = hasStructuralShift && (event.isBedPosture != event.wasBedPosture)
         val isMustTriggerChannel = bucketActionable || flatTransition || bedTransition
-        val breaksDarkBackoff = event.gravityBucketChanged ||
-            (event.isFaceUpFlat != event.wasFaceUpFlat) ||
+        val breaksDarkBackoff = (event.gravityBucketChanged && !leftFlatToMatchingLive) ||
+            (hasStructuralShift && (event.isFaceUpFlat != event.wasFaceUpFlat)) ||
             bedTransition
 
         // Flat-desk horizontal spin uses dedicated anti-bump yaw threshold.
@@ -215,21 +233,30 @@ object MotionTriggerPolicy {
         }
 
         // Round-trip bounce filter: phone swung briefly and returned to the same pose.
+        // Also absorbs brief zero-net-displacement hand wobbles (< 8° net, < 34° peak) while lying in bed.
+        val isStandardBounce = !event.isBedPosture &&
+            effectiveShiftDeg < BOUNCE_MAX_NET_DELTA_DEG &&
+            event.peakExcursionDeg < profile.bounceIgnoreMaxPeakDeg
+        val isBedMicroWobble = event.isBedPosture &&
+            hasAppliedControl &&
+            effectiveShiftDeg < BED_BOUNCE_MAX_NET_DELTA_DEG &&
+            event.peakExcursionDeg < minOf(profile.bounceIgnoreMaxPeakDeg, BED_BOUNCE_MAX_PEAK_DEG)
         if (profile.bounceIgnoreMaxPeakDeg > 0f &&
             !isMustTriggerChannel &&
             !isYieldedToSystem &&
             !event.isFaceUpFlat &&
-            !event.isBedPosture &&
-            effectiveShiftDeg < BOUNCE_MAX_NET_DELTA_DEG &&
-            event.peakExcursionDeg < profile.bounceIgnoreMaxPeakDeg
+            (isStandardBounce || isBedMicroWobble)
         ) {
             return SettledDecision(false, false, false, MotionFilterOutcome.SKIP_BOUNCE_BACK)
         }
 
-        val uprightSameGravity = !event.gravityBucketChanged &&
+        val uprightSameGravity = hasAppliedControl &&
+            liveDisplayOrientation == currentOrientation &&
+            (!event.gravityBucketChanged || leftFlatToMatchingLive) &&
             !event.isFaceUpFlat &&
             !event.isFaceDownFlat &&
             !event.isBedPosture &&
+            !event.isHighPitch &&
             !flatTransition &&
             !bedTransition &&
             !isYieldedToSystem &&

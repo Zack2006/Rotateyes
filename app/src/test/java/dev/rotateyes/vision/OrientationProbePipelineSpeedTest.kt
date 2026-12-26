@@ -474,7 +474,10 @@ class OrientationProbePipelineSpeedTest {
         assertTrue(result.outcome is ProbeOutcome.FaceMatched)
         assertEquals(4, result.totalPasses)
         assertEquals(4, detector.scannedOrientations.toSet().size)
-        assertEquals(2, verifier.blazeCalls.size)
+        // Full 4-way fallback always screens all 4 orientations with BlazeFace (no orthogonal blind spot)
+        // while never duplicating work across already-checked orientations.
+        assertEquals(4, verifier.blazeCalls.size)
+        assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
         assertEquals(
             setOf(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT),
             verifier.meshCalls.toSet()
@@ -506,7 +509,8 @@ class OrientationProbePipelineSpeedTest {
         assertTrue(result.outcome is ProbeOutcome.FaceMatched)
         assertEquals(4, result.totalPasses)
         assertEquals(4, detector.scannedOrientations.toSet().size)
-        assertEquals(2, verifier.blazeCalls.size)
+        assertEquals(4, verifier.blazeCalls.size)
+        assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
         assertEquals(2, verifier.meshCalls.size)
     }
 
@@ -536,8 +540,10 @@ class OrientationProbePipelineSpeedTest {
         assertEquals(4, result.totalPasses)
         assertEquals(4, detector.scannedOrientations.size)
         assertEquals(4, detector.scannedOrientations.toSet().size)
-        // BlazeFace ran once on ori0 and opp0 during fast-path check and must NOT run a second time.
-        assertEquals(2, verifier.blazeCalls.size)
+        // BlazeFace runs once on ori0 and opp0 during fast-path check and fills only the remaining 2
+        // orthogonal orientations during full 4-way scan — strictly 4 unique calls, zero duplicates.
+        assertEquals(4, verifier.blazeCalls.size)
+        assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
         assertEquals(2, verifier.meshCalls.size)
     }
 
@@ -566,7 +572,8 @@ class OrientationProbePipelineSpeedTest {
         assertTrue(result.outcome is ProbeOutcome.FaceMatched)
         assertEquals(4, result.totalPasses)
         assertEquals(4, detector.scannedOrientations.size)
-        assertEquals(2, verifier.blazeCalls.size)
+        assertEquals(4, verifier.blazeCalls.size)
+        assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
         assertEquals(2, verifier.meshCalls.size)
     }
 
@@ -1073,6 +1080,122 @@ class OrientationProbePipelineSpeedTest {
                 box, upright.copy(noseTip = Point2D(250f, 108f))
             )
         )
+        // Negative FaceMesh faceFlagLogit (canonical-prior hallucination like -10.8) MUST be rejected
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright, faceFlagLogit = -10.8f
+            )
+        )
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box, upright, faceFlagLogit = 0f
+            )
+        )
+        // 26px FaceMesh-vs-YuNet spatial mismatch on a 72px box (> 32% box size) MUST be rejected
+        val shiftedAnatomy = AnatomyLandmarks(
+            forehead = Point2D(138f, 48f),
+            rightEyeOuter = Point2D(110f, 80f),
+            leftEyeOuter = Point2D(166f, 80f),
+            noseTip = Point2D(138f, 108f),
+            upperLip = Point2D(138f, 128f),
+            lowerLip = Point2D(138f, 136f),
+            chin = Point2D(138f, 158f),
+            rightEar = Point2D(90f, 95f),
+            leftEar = Point2D(186f, 95f)
+        )
+        val tightBox = box.copy(x = 74f, y = 44f, width = 72f, height = 72f)
+        assertFalse(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                tightBox, shiftedAnatomy, faceFlagLogit = 10f
+            )
+        )
+        // Synthetic fallback crop box (score == 0f) with positive faceFlagLogit still passes
+        assertTrue(
+            dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(
+                box.copy(score = 0f), upright, faceFlagLogit = 8f
+            )
+        )
+    }
+
+    @Test
+    fun v093_productionFullScan_recoversOrthogonalBlazeFaceWhenYunetOnlyFiresOnWrongOrientation() = runTest {
+        // Production includeDebugImage = false:
+        // YuNet ONLY detects a weak/tilted face on PORTRAIT (0°) and misses LANDSCAPE (90°),
+        // while BlazeFace + FaceMesh strongly detect the true upright face on LANDSCAPE (90°).
+        // Must evaluate BlazeFace on all 4 orientations and recover LANDSCAPE cleanly!
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.72f, rollDeg = 32f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.45f,
+                ScreenOrientation.LANDSCAPE to 0.92f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.05f,
+                ScreenOrientation.REVERSE_LANDSCAPE to 0.05f
+            ),
+            uprightOrientation = ScreenOrientation.LANDSCAPE
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(makeRequest(includeDebugImage = false))
+
+        assertTrue("Expected FaceMatched(LANDSCAPE) in production mode, got ${result.outcome}", result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.LANDSCAPE, (result.outcome as ProbeOutcome.FaceMatched).orientation)
+        assertEquals(ScreenOrientation.entries.toSet(), verifier.blazeCalls.toSet())
+    }
+
+    @Test
+    fun v093_rejectedYunetHallucination_isNotBlindlyResurrectedByWeakBlazeOverTrueFace() = runTest {
+        // YuNet detects an invalid/out-of-frame zigzag hallucination at PORTRAIT (0°), while
+        // REVERSE_PORTRAIT (180°) has the true upright face. Even if BlazeFace fires mildly at 0°,
+        // the rejected YuNet orientation must not override the genuine 180° face!
+        val badYunetAt0 = FaceDetection(
+            x = 95f, y = -8f, width = 72f, height = 74f, score = 0.88f,
+            rightEye = Point2D(125.0f, -3.5f),
+            leftEye = Point2D(156.1f, 5.2f),
+            nose = Point2D(109.9f, 19.1f),
+            rightMouth = Point2D(111.5f, 45.1f),
+            leftMouth = Point2D(139.0f, 54.3f)
+        )
+        val detector = FakeDetector(
+            meanLuma = 120f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(badYunetAt0),
+                ScreenOrientation.REVERSE_PORTRAIT to listOf(makeFace(score = 0.90f, rollDeg = 4f))
+            )
+        )
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.65f,
+                ScreenOrientation.LANDSCAPE to 0.10f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.90f,
+                ScreenOrientation.REVERSE_LANDSCAPE to 0.10f
+            ),
+            uprightOrientation = ScreenOrientation.REVERSE_PORTRAIT
+        )
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+
+        val result = pipeline.execute(
+            makeRequest(
+                current = ScreenOrientation.PORTRAIT,
+                proposed = ScreenOrientation.PORTRAIT,
+                allowReversePortrait = true
+            )
+        )
+
+        assertTrue("Expected FaceMatched(REVERSE_PORTRAIT), got ${result.outcome}", result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, (result.outcome as ProbeOutcome.FaceMatched).orientation)
     }
 }
 
