@@ -16,10 +16,10 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk">Direct APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk">Download 64-bit APK (arm64-v8a)</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk">32-bit (armeabi-v7a)</a> ·
     <a href="#download">Download</a> ·
     <a href="#sensitivity-tiers">Sensitivity Tiers</a> ·
-    <a href="#features">Features</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
     <a href="#build-from-source">Build from source</a>
   </p>
@@ -35,7 +35,7 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Force any app to rotate on your terms (Dynamic & Fixed)**: Unconfigured apps stay on the zero-overlay native channel to respect their own UI; whenever you want to **force a portrait-locked or landscape-locked app (such as WeChat, video players, or games)** to strictly obey your chosen rule, configure it under **App Rules** using either **Dynamic** (`Follow Rotateyes` / `Follow Control Center` / `Follow Gravity Sensor`) or **Fixed 4-way** directions — Rotateyes overrides the app's orientation lock via a 1×1 transparent overlay (withdrawn instantly on Home/Recents) and works even with global Smart Rotation off.
 
 > [!NOTE]
-> **[Public beta v0.9.7-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.9.7-beta)** · [Changelog](CHANGELOG.md)
+> **[Latest Stable Release v1.0.0](https://github.com/Zack2006/Rotateyes/releases/tag/v1.0.0)** (Dual-ABI Split APKs · Full Chinese & English UI) · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
@@ -53,15 +53,15 @@ flowchart LR
 
 ## Sensitivity Tiers
 
-Choose from **5 sensitivity tiers** on the main screen (default: **Tier 3 · Smart**). All 5 tiers share the fast capture/inference pipeline, automatic outer-screen landscape-only game coarse mode, and the toggleable "Pitch-Nudge" instant recalibration gesture. **System Battery Saver sync** is also built in (zero extra permissions): defaults to temporarily switching to **Tier 1 · Power Saver** while Android Battery Saver is active (or optionally pausing global rotation / keeping unchanged), always restoring your exact original settings after Battery Saver turns off, reboot, or deep sleep, while leaving per-app custom rules unaffected:
+Choose from **5 sensitivity tiers** on the main screen (default: **Tier 3 · Smart**). All 5 tiers share the fast capture/inference pipeline, automatic outer-screen landscape-only game coarse mode, and the toggleable "Pitch-Nudge" instant recalibration gesture. **System Battery Saver sync** is also built in (zero extra permissions): defaults to temporarily switching to **Tier 1 · Eco** while Android Battery Saver is active (or optionally pausing global rotation / keeping unchanged), always restoring your exact original settings after Battery Saver turns off, reboot, or deep sleep, while leaving per-app custom rules unaffected:
 
 | Tier | Name | Settle Window | Sensor Rate | Motion & Scene Filtering | Confirmation & Dark Backoff | Best For |
 | :---: | :--- | :---: | :---: | :--- | :--- | :--- |
-| **1** | **Power Saver** | `240 ms` | `12.5 Hz + L1 Sleep` | Upright same-gravity skip · Bounce filter · Portrait-app same-bucket filter · Flat yaw `50°` | Borderline only (`\|roll\| ≥ 18°`) · `30s` dark backoff | Maximum battery life & minimal camera wakes |
+| **1** | **Eco** | `240 ms` | `12.5 Hz + L1 Sleep` | Upright same-gravity skip · Bounce filter · Portrait-app same-bucket filter · Flat yaw `50°` | Borderline only (`\|roll\| ≥ 18°`) · `30s` dark backoff | Maximum battery life & minimal camera wakes |
 | **2** | **Balanced** | `210 ms` | `20 Hz + L1 Sleep` | Upright same-gravity skip · Bounce filter · Portrait-app same-bucket filter · Flat yaw `38°` | High-risk only (bed/side-lying/tilted) · `20s` dark backoff | Crisp daily turns with virtually zero false triggers |
 | **3** | **Smart (Default)** | `190 ms` | `20 Hz + L1 Sleep` | Pure upright pitch filter · Bounce filter · Portrait-app same-bucket filter · Flat yaw `30°` | High-risk only (0 redundant 2nd frame upright) · `15s` dark backoff | Recommended all-around default |
-| **4** | **Ultimate** | `160 ms` | `20 Hz + L1 Sleep` | Free-rotate bounce/pitch filters off · Keeps portrait same-bucket filter · Flat yaw `24°` | High-risk only · `10s` dark backoff | Snappiest smart response while keeping portrait & dark guards |
-| **5** | **Full Throttle** | `140 ms` | `20 Hz Always-Awake` | All motion & portrait filters off · Immediate unlock capture · Flat yaw `18°` | Full confirmation · Dark backoff off | Unconditional full-throttle triggers regardless of battery |
+| **4** | **Ultra** | `160 ms` | `20 Hz + L1 Sleep` | Free-rotate bounce/pitch filters off · Keeps portrait same-bucket filter · Flat yaw `24°` | High-risk only · `10s` dark backoff | Snappiest smart response while keeping portrait & dark guards |
+| **5** | **Max** | `140 ms` | `20 Hz Always-Awake` | All motion & portrait filters off · Immediate unlock capture · Flat yaw `18°` | Full confirmation · Dark backoff off | Unconditional full-throttle triggers regardless of battery |
 
 > [!TIP]
 > **Safety boundaries for manifest scene filtering**: Portrait same-bucket filtering and landscape-only coarse mode apply only on bar/cover displays under the native coherent engine when the foreground activity explicitly declares portrait (`0°` live) or landscape (`90°/270°` live). Unfolded inner screens, tablets, free-rotating pages (photo viewers, fullscreen video), and explicit `Follow Rotateyes` app rules bypass manifest filtering automatically.
@@ -77,7 +77,7 @@ Choose from **5 sensitivity tiers** on the main screen (default: **Tier 3 · Sma
 | **Coherent System & Video Fullscreen** | Defaults to the zero-overlay native `USER_ROTATION` channel so cover-screen launchers never overlap and recents animations stay seamless. Automatically enables native auto-rotate when face and gravity agree at `< 20°` tilt (smooth fullscreen in Bilibili/YouTube & landscape photos in WeChat/QQ), while pre-locking early at `≥ 26°` tilt or flat placement to prevent 45° side-lying flicker. |
 | **4-State Foldable Material 3 Adaptation** | Zero-permission form-factor detection (phone / foldable / tablet — foldable controls stay hidden on bar phones); dynamic multi-front-camera discovery, 3-layer fold recalibration (`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`), and full 4-state Material 3 layouts (tonal Left `NavigationRail` on BOTH unfolded landscape and outer cover landscape with compact `48 dp` landscape top bar, 2-column control dashboard, 1/2/3-column App Rules grid, and a zero-jitter 3×3 / 2-pane diagnostic cockpit). |
 | **Force-Enforced Per-App Rules** | Choose **Unconfigured**, **Dynamic**, or **Fixed**. Only unconfigured apps follow the global coherent channel; every configured **Dynamic** (`Follow Control Center`, `Follow Rotateyes`, `Follow Gravity Sensor`) and **Fixed** rule uses a 1×1 transparent overlay to strictly override app orientation locks (instantly withdrawn on Home, Recents, or screen off; non-Rotateyes rules also fully suspend posture sensors & face probes while foregrounded). Foldables support independent cover and inner screen rules. |
-| **System Integration, Battery Saver Sync & Auto-Recovery** | Zero-permission live Android Battery Saver sync (non-destructive runtime overlay: switch to Power Saver tier by default, pause global rotation, or keep unchanged — guaranteed restoration across reboots/kills, per-app rules preserved); passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, off-by-default notifications with strict alert gating and 1-tap system FGS channel hiding, hide-from-recents toggle, OEM auto-start shortcuts, and a live power-efficiency & 4-way model diagnostics cockpit. |
+| **System Integration, Battery Saver Sync & Auto-Recovery** | Zero-permission live Android Battery Saver sync (non-destructive runtime overlay: switch to Eco tier by default, pause global rotation, or keep unchanged — guaranteed restoration across reboots/kills, per-app rules preserved); passive real-time Android 13+ Quick Settings tile (never falsely lit after reboot/kill, **long-press opens the app directly**), 3-layer post-reboot & post-power-saver auto-recovery, off-by-default notifications with strict alert gating and 1-tap system FGS channel hiding, hide-from-recents toggle, OEM auto-start shortcuts, and a live power-efficiency & 4-way model diagnostics cockpit. |
 
 > [!TIP]
 > **Pitch-nudge recalibration.** In Smart Rotation, briefly flick the top of the screen toward your face to recalibrate. The gesture works on all five sensitivity tiers and has its own switch. It cannot override an active fixed, Control Center, or gravity-sensor rule.
@@ -138,8 +138,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **Direct APK Download** | [Rotateyes-v0.9.7-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · Signed release build |
-| **SHA-256 Checksum** | [Rotateyes-v0.9.7-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk.sha256) | Verify APK integrity |
+| **64-bit APK (Recommended)** | [Rotateyes-v1.0.0-arm64-v8a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk.sha256) | Modern 64-bit Android 10+ devices (slim single-ABI APK) |
+| **32-bit APK** | [Rotateyes-v1.0.0-armeabi-v7a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk.sha256) | Legacy 32-bit ARM devices |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
-> **Upgrade Note**: All public releases are signed with the same permanent release key and support seamless in-place upgrades.
+> **Upgrade Note**: Both split APKs share the same permanent RSA-4096 signing key and unified `versionCode` for seamless in-place upgrades over previous universal builds without uninstalling or losing rules.

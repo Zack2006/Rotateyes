@@ -676,6 +676,17 @@ enum class RuleScreenScope {
     }
 }
 
+enum class AppLanguage {
+    SYSTEM,
+    ZH_CN,
+    EN
+}
+
+enum class ResolvedLanguage {
+    ZH,
+    EN
+}
+
 data class AppSettings(
     val outerRotationEngine: OuterRotationEngine = OuterRotationEngine.SYSTEM_COHERENT,
     val outerLauncherPolicy: OuterLauncherRecentsPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
@@ -697,6 +708,7 @@ data class AppSettings(
     val serviceDesiredEnabled: Boolean = false,
     val preferredOuterCameraId: String = "",
     val preferredInnerCameraId: String = "",
+    val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val debounceMs: Long = sensitivityProfile.stillnessWindowMs,
     val cooldownMs: Long = sensitivityProfile.cooldownMs,
     val settleConfirmDelayMs: Long = sensitivityProfile.settleConfirmDelayMs,
@@ -959,6 +971,7 @@ data class ProbeReport(
     val decisionSummary: String,
     val cameraId: String = "",
     val displayProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB,
+    val isNaturalLandscape: Boolean = false,
     val yieldedToSystem: Boolean = false,
     val orientationScores: List<OrientationScoreCard> = emptyList(),
     val debugRgbaBytes: ByteArray? = null,
@@ -1004,6 +1017,7 @@ data class ProbeReport(
             decisionSummary == other.decisionSummary &&
             cameraId == other.cameraId &&
             displayProfile == other.displayProfile &&
+            isNaturalLandscape == other.isNaturalLandscape &&
             yieldedToSystem == other.yieldedToSystem &&
             orientationScores == other.orientationScores &&
             debugWidth == other.debugWidth &&

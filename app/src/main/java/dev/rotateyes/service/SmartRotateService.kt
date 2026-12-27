@@ -31,13 +31,20 @@ import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.ForegroundWindow
 import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.ProbeReport
+import dev.rotateyes.core.model.SensitivityProfile
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.core.model.TriggerReason
 import dev.rotateyes.core.motion.MotionConfigs
 import dev.rotateyes.sensor.GravityMonitor
 import dev.rotateyes.sensor.HingeAngleMonitor
 import dev.rotateyes.sensor.ScreenStateMonitor
+import dev.rotateyes.core.model.ResolvedLanguage
+import dev.rotateyes.ui.AppLocaleHelper
 import dev.rotateyes.ui.MainActivity
+import dev.rotateyes.ui.localizedControlLabel
+import dev.rotateyes.ui.localizedDecisionSummary
+import dev.rotateyes.ui.localizedLabel
+import dev.rotateyes.ui.localizedShortLabel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,7 +55,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 
 /**
  * Foreground camera service that stays idle on low-power 3D posture sensors (0 camera usage, no green dot)
@@ -86,11 +92,9 @@ class SmartRotateService : Service() {
             }
         }
     )
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var startedForeground = false
     private lateinit var displayGeometry: DisplayGeometry
-    private var lastFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
-    private var lastNaturalWidthPx: Int = 0
-    private var lastNaturalHeightPx: Int = 0
     private var lastFoldTriggerAtMs: Long = 0L
 
     override fun onCreate() {
@@ -250,9 +254,6 @@ class SmartRotateService : Service() {
         val initialGeometry = container.currentDisplayGeometry()
         displayGeometry = initialGeometry
         val initialOrientation = initialGeometry.currentOrientation
-        lastFoldProfile = initialGeometry.foldProfile
-        lastNaturalWidthPx = initialGeometry.naturalWidthPx
-        lastNaturalHeightPx = initialGeometry.naturalHeightPx
         lastFoldTriggerAtMs = 0L
         container.cameraAvailabilityTracker.settingsProvider = { container.settings.value }
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = { busy ->
@@ -324,19 +325,25 @@ class SmartRotateService : Service() {
                 checkForFoldTransition(forcedByHinge = false, sample = geometry, incoming = window)
             },
             onAppSwitched = {
-                if (shouldMonitorMotion()) {
-                    gravityMonitor?.wakeToActive(APP_SWITCH_L2_WARMUP_MS)
+                val eff = container.effectiveSettings.value
+                val profile = eff.sensitivityProfile
+                val ov = container.stateMachine.activeForegroundOverride.value
+                if (shouldMonitorMotion() && eff.pitchNudgeEnabled &&
+                    profile != SensitivityProfile.POWER_SAVER && !ov.isLauncherGuard()
+                ) {
+                    gravityMonitor?.wakeToActive(minOf(APP_SWITCH_L2_WARMUP_MS, profile.l2WakeHoldMs))
                 }
             },
             shutdown = ::shutdownService
         )
         container.liveSensorPowerProvider = { gravityMonitor?.powerSnapshot() }
-        container.liveSensorDiagnosticProvider = {
+        container.liveSensorDiagnosticProvider = { english ->
             if (!shouldMonitorMotion()) {
-                "应用规则/待命接管 · 姿态传感器已暂停"
+                if (english) "Per-app rule / standby · Posture sensors paused" else "应用规则/待命接管 · 姿态传感器已暂停"
             } else {
-                val base = gravityMonitor?.diagnosticSummary() ?: "服务未启动"
-                val sceneTag = container.stateMachine.currentSceneDiagnosticTag()
+                val base = gravityMonitor?.diagnosticSummary(english)
+                    ?: if (english) "Service not running" else "服务未启动"
+                val sceneTag = container.stateMachine.currentSceneDiagnosticTag(english)
                 if (sceneTag != null) "$base · $sceneTag" else base
             }
         }
@@ -441,14 +448,25 @@ class SmartRotateService : Service() {
             }
         }
 
-        // The passive tile subscribes while visible. No per-rotation SystemUI IPC here.
+        // Keep active ongoing notifications synced with both statusNotificationEnabled AND appLanguage
+        // while coalescing transient DEBOUNCING flips out of notification Binder IPC.
         val fsm = container.stateMachine
         serviceScope.launch {
             var detailed = container.settings.value.statusNotificationEnabled
+            var lastLang = container.settings.value.appLanguage
             container.settings
-                .map { it.statusNotificationEnabled }
+                .map { it.statusNotificationEnabled to it.appLanguage }
                 .distinctUntilChanged()
-                .collectLatest { enabled ->
+                .collectLatest { (enabled, appLanguage) ->
+                    val langChanged = appLanguage != lastLang
+                    lastLang = appLanguage
+                    if (langChanged) {
+                        val resolved = dev.rotateyes.ui.AppLocaleHelper.resolveLanguage(this@SmartRotateService, appLanguage)
+                        ensureNotificationChannels(
+                            dev.rotateyes.ui.AppLocaleHelper.localizedContext(this@SmartRotateService, resolved),
+                            force = true
+                        )
+                    }
                     if (!enabled) {
                         // Initial promotion already removed the other channel's notification.
                         // A successful service start clears the recovery notice exactly once.
@@ -457,17 +475,25 @@ class SmartRotateService : Service() {
                         ) {
                             detailed = false
                             runCatching { nm.cancel(NOTIF_ID_STATUS) }
+                        } else if (startedForeground && !detailed && langChanged) {
+                            runCatching { nm.notify(NOTIF_ID_SILENT, buildMinimalNotification()) }
                         }
                         return@collectLatest
                     }
                     var firstStatusFrame = !detailed
-                    // Coalesce simultaneous FSM changes. Only observe reports while opted in.
+                    // Suppress transient DEBOUNCING flips so micro-motion/walking never spams SystemUI IPC.
+                    val stableStateFlow = fsm.state.map { st ->
+                        if (st == ServiceState.DEBOUNCING) ServiceState.IDLE_MONITORING else st
+                    }.distinctUntilChanged()
                     combine(
-                        fsm.state, fsm.lastReport, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
+                        stableStateFlow, fsm.lastReport, fsm.isYieldedToSystem, fsm.isGravityPassThroughActive,
                         fsm.activeForegroundOverride, fsm.currentOrientation, container.effectivePowerSaveState
                     ) { Unit }.collect {
                         if (startedForeground) {
-                            val notif = buildStatusNotification(fsm.state.value, fsm.lastReport.value)
+                            val displayState = fsm.state.value.let {
+                                if (it == ServiceState.DEBOUNCING) ServiceState.IDLE_MONITORING else it
+                            }
+                            val notif = buildStatusNotification(displayState, fsm.lastReport.value)
                             if (firstStatusFrame) {
                                 if (rebindForegroundNotification(NOTIF_ID_STATUS, notif)) {
                                     firstStatusFrame = false
@@ -489,9 +515,13 @@ class SmartRotateService : Service() {
                 .distinctUntilChanged()
                 .collect { profile ->
                     gravityMonitor?.syncPowerProfile(profile)
+                    syncInteractiveWatchdogInterval(profile.interactiveWatchdogIntervalMs)
                 }
         }
     }
+
+    private var activeWatchdogIntervalMs: Long = 0L
+    private var lastHealthCheckAtMs: Long = 0L
 
     /**
      * Idempotent anti-freeze recovery called by ScreenStateMonitor (SCREEN_ON/USER_PRESENT/unlock
@@ -506,7 +536,7 @@ class SmartRotateService : Service() {
         if (displayListenerRegistered) return
         val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
         if (runCatching {
-                dm.registerDisplayListener(listener, android.os.Handler(android.os.Looper.getMainLooper()))
+                dm.registerDisplayListener(listener, mainHandler)
             }.isSuccess
         ) {
             displayListenerRegistered = true
@@ -524,12 +554,16 @@ class SmartRotateService : Service() {
     private fun ensureActiveAndHealthy(knownAwakeUnlocked: Boolean = false) {
         if (!startedForeground) return
         if (!knownAwakeUnlocked && screenStateMonitor?.refresh() != true) return
+        lastHealthCheckAtMs = SystemClock.elapsedRealtime()
         modelRelease.cancel()
         container.refreshSystemPowerSaveMode(reason = "service_health")
         if (!startedForeground) return
 
         val fsm = container.stateMachine
         if (fsm.state.value == ServiceState.PAUSED_SCREEN_OFF) {
+            // Sync live camera availability silently BEFORE onScreenUnlocked() so Face-Unlock HAL
+            // teardown or screen-off app exits cannot fire spurious busy/release transitions after unlock.
+            container.cameraAvailabilityTracker.setPaused(false, emitTransition = false)
             // Unlock and a panel swap can arrive in the same frame. Resolve the new
             // screen scope before letting the old cover-screen lock write anything.
             checkForFoldTransition(forcedByHinge = false)
@@ -576,23 +610,36 @@ class SmartRotateService : Service() {
      * Verifies at the active tier's watchdog interval while awake that sensor callbacks remain alive
      * and FSM isn't stalled, without waking L1 stationary sensor cruise.
      */
-    private fun startInteractiveWatchdog() {
+    private fun startInteractiveWatchdog(initialDelayMs: Long? = null) {
         if (interactiveWatchdogJob?.isActive == true) return
+        val intervalMs = container.effectiveSettings.value.sensitivityProfile.interactiveWatchdogIntervalMs
+        activeWatchdogIntervalMs = intervalMs
+        if (lastHealthCheckAtMs == 0L) lastHealthCheckAtMs = SystemClock.elapsedRealtime()
         interactiveWatchdogJob = serviceScope.launch {
+            var nextDelay = initialDelayMs ?: intervalMs
             while (startedForeground) {
-                kotlinx.coroutines.delay(
-                    container.effectiveSettings.value.sensitivityProfile.interactiveWatchdogIntervalMs
-                )
+                kotlinx.coroutines.delay(nextDelay.coerceAtLeast(1_000L))
                 // Pause on both a missed SCREEN_OFF and a lit keyguard. The screen
                 // monitor owns the bounded biometric watch and resumes the streams once.
                 ensureActiveAndHealthy()
+                nextDelay = container.effectiveSettings.value.sensitivityProfile.interactiveWatchdogIntervalMs
+                activeWatchdogIntervalMs = nextDelay
             }
         }
+    }
+
+    private fun syncInteractiveWatchdogInterval(newIntervalMs: Long) {
+        if (interactiveWatchdogJob?.isActive != true || activeWatchdogIntervalMs == newIntervalMs) return
+        val elapsed = (SystemClock.elapsedRealtime() - lastHealthCheckAtMs).coerceAtLeast(0L)
+        val remaining = (newIntervalMs - elapsed).coerceAtLeast(1_000L)
+        stopInteractiveWatchdog()
+        startInteractiveWatchdog(initialDelayMs = remaining)
     }
 
     private fun stopInteractiveWatchdog() {
         interactiveWatchdogJob?.cancel()
         interactiveWatchdogJob = null
+        activeWatchdogIntervalMs = 0L
     }
 
     private fun checkForFoldTransition(
@@ -602,18 +649,16 @@ class SmartRotateService : Service() {
         hingeUnfolded: Boolean? = null
     ): Boolean {
         if (!startedForeground) return false
-        val liveGeo = sample ?: container.currentDisplayGeometry()
-        val profileChanged = incoming != null || liveGeo.foldProfile != lastFoldProfile ||
-            liveGeo.isNaturalLandscape != displayGeometry.isNaturalLandscape
+        val liveGeo = sample ?: container.currentLiveDisplayGeometry() ?: return false
+        val panelChanged = incoming != null || displayGeometry.isPanelSwap(liveGeo)
         displayGeometry = liveGeo
-        val naturalPanelSwapped = lastNaturalWidthPx > 0 && lastNaturalHeightPx > 0 && (
-            abs(liveGeo.naturalWidthPx - lastNaturalWidthPx) > PANEL_SWAP_DELTA_PX ||
-                abs(liveGeo.naturalHeightPx - lastNaturalHeightPx) > PANEL_SWAP_DELTA_PX
-            )
-        if (!forcedByHinge && !profileChanged && !naturalPanelSwapped) {
+        if (!panelChanged) {
+            container.onSamePanelGeometryRefreshed(liveGeo)
+        }
+        if (!forcedByHinge && !panelChanged) {
             return false
         }
-        if (forcedByHinge && !profileChanged && !naturalPanelSwapped &&
+        if (forcedByHinge && !panelChanged &&
             container.stateMachine.activeForegroundOverride.value.suspendsFaceProbes()
         ) {
             return false
@@ -622,7 +667,7 @@ class SmartRotateService : Service() {
         val nowMs = SystemClock.elapsedRealtime()
         // If DisplayListener already handled this exact fold posture within the last 2s, ignore
         // the trailing hardware hinge-angle settle callback instead of double-resetting the FSM.
-        if (forcedByHinge && !profileChanged && !naturalPanelSwapped && hingeUnfolded != null) {
+        if (forcedByHinge && !panelChanged && hingeUnfolded != null) {
             val displayAlreadyMatchesHinge =
                 (liveGeo.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) == hingeUnfolded
             if (displayAlreadyMatchesHinge && lastFoldTriggerAtMs != 0L &&
@@ -632,14 +677,10 @@ class SmartRotateService : Service() {
             }
         }
 
-        lastFoldProfile = liveGeo.foldProfile
-        lastNaturalWidthPx = liveGeo.naturalWidthPx
-        lastNaturalHeightPx = liveGeo.naturalHeightPx
-
         // Deduplicate rapid multi-signal bursts (Hinge sensor + DisplayListener + onConfigurationChanged
         // often fire within ~50-200ms of the same physical fold/unfold action).
         if (lastFoldTriggerAtMs != 0L && (nowMs - lastFoldTriggerAtMs) < FOLD_TRIGGER_DEDUP_MS &&
-            !profileChanged && !naturalPanelSwapped
+            !panelChanged
         ) {
             return true
         }
@@ -647,7 +688,7 @@ class SmartRotateService : Service() {
         gravityMonitor?.clearDeskEvidence()
         gravityMonitor?.wakeToActive(FOLD_L2_WARMUP_MS)
 
-        if (!profileChanged && !naturalPanelSwapped) {
+        if (!panelChanged) {
             // Hardware hinge moved before DisplayManager swapped panels: schedule a clean
             // recalibration WITHOUT clearing controller ownership or leaking AUTO=1 pass-through.
             container.stateMachine.requestFoldRecalibration(gravityMonitor?.latestProposedOrientation)
@@ -733,10 +774,11 @@ class SmartRotateService : Service() {
     }
 
     private fun buildMinimalNotification(): Notification {
+        val strings = AppLocaleHelper.stringsFor(this, container.settings.value.appLanguage)
         return NotificationCompat.Builder(this, CHANNEL_SILENT_HIDDEN)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle("Rotateyes 运行中")
-            .setContentText("点按管理智能旋转和应用规则")
+            .setContentTitle(strings.notifMinimalTitle)
+            .setContentText(strings.notifMinimalText)
             .setOngoing(false)
             .setSilent(true)
             .setShowWhen(false)
@@ -750,62 +792,91 @@ class SmartRotateService : Service() {
     }
 
     private fun buildStatusNotification(state: ServiceState, lastReport: ProbeReport?): Notification {
+        val lang = AppLocaleHelper.resolveLanguage(this, container.settings.value.appLanguage)
+        val strings = AppLocaleHelper.stringsFor(lang)
+        val isZh = lang == ResolvedLanguage.ZH
         val yielded = container.stateMachine.isYieldedToSystem.value
         val passThrough = container.stateMachine.isGravityPassThroughActive.value
         val activeOverride = container.stateMachine.activeForegroundOverride.value
         val powerState = container.effectivePowerSaveState.value
         val liveGeo = if (::displayGeometry.isInitialized) displayGeometry else container.currentDisplayGeometry()
-        val modeTag = activeOverride.controlLabel(
-            container.stateMachine.currentOrientation.value, liveGeo.isNaturalLandscape, yielded, passThrough
+        val modeTag = activeOverride.localizedControlLabel(
+            container.stateMachine.currentOrientation.value,
+            liveGeo.isNaturalLandscape,
+            yielded,
+            passThrough,
+            lang
         )
+        val stateLabel = state.localizedLabel(lang)
         // A report from the previous app can show the exact opposite direction.
         val report = lastReport.takeUnless { activeOverride.suspendsFaceProbes() }
         val summaryLine = if (activeOverride.suspendsFaceProbes()) modeTag
-            else report?.decisionSummary ?: state.labelZh
+            else report?.localizedDecisionSummary(lang) ?: stateLabel
 
         val bigText = buildString {
-            append("状态：${state.labelZh}")
+            append(if (isZh) "状态：$stateLabel" else "State: $stateLabel")
             if (activeOverride != EffectiveForegroundOverride.None) {
-                append("（当前规则：${activeOverride.shortLabelZh(liveGeo.isNaturalLandscape)}）")
+                val ruleLbl = activeOverride.localizedShortLabel(liveGeo.isNaturalLandscape, lang)
+                append(if (isZh) "（当前规则：$ruleLbl）" else " (Rule: $ruleLbl)")
             } else if (yielded) {
-                append("（低置信/暗光，已交还系统原生决定）")
+                append(if (isZh) "（低置信/暗光，已交还系统原生决定）" else " (Low-light/uncertain, yielded to system)")
             } else if (passThrough) {
-                append("（人脸与重力同向，已放行原生自动旋转 AUTO=1）")
+                append(if (isZh) "（人脸与重力同向，已放行原生自动旋转 AUTO=1）" else " (Aligned with gravity, native AUTO=1)")
             }
             if (powerState.isDowngradedToEcoByPowerSave) {
-                append("\n省电：已临时切至 1档 · 极致能效（原设置：${container.settings.value.sensitivityProfile.labelZh}）")
+                val orig = container.settings.value.sensitivityProfile.localizedLabel(lang)
+                append(
+                    if (isZh) "\n省电：已临时切至 1档 · 极致能效（原设置：$orig）"
+                    else "\nBattery Saver: temporarily Tier 1 Eco (was $orig)"
+                )
             }
-            append("\n通道：${container.currentActiveBackendLabel()}")
+            append(
+                if (isZh) "\n通道：${container.currentActiveBackendLabel(english = false)}"
+                else "\nChannel: ${container.currentActiveBackendLabel(english = true)}"
+            )
             if (report != null) {
                 if (report.cameraId.isNotBlank()) {
-                    append("\n设备：${report.displayProfile.labelZh} · 前摄 #${report.cameraId} (${report.sensorOrientationDeg}°)")
+                    val profileLbl = report.displayProfile.localizedLabel(lang)
+                    append(
+                        if (isZh) "\n设备：$profileLbl · 前摄 #${report.cameraId} (${report.sensorOrientationDeg}°)"
+                        else "\nDevice: $profileLbl · Cam #${report.cameraId} (${report.sensorOrientationDeg}°)"
+                    )
                 }
-                append("\n触发：${report.triggerReason.labelZh}")
-                append("\n判定：${report.decisionSummary}")
+                val trigLbl = report.triggerReason.localizedLabel(lang)
+                val decLbl = report.localizedDecisionSummary(lang)
+                append(if (isZh) "\n触发：$trigLbl" else "\nTrigger: $trigLbl")
+                append(if (isZh) "\n判定：$decLbl" else "\nVerdict: $decLbl")
                 if (report.orientationScores.isNotEmpty()) {
                     val scoresStr = report.orientationScores.joinToString(" | ") {
                         "${it.orientation.degrees}°:${"%.2f".format(java.util.Locale.US, it.fusedScore)}"
                     }
-                    append("\n四向：$scoresStr")
+                    append(if (isZh) "\n四向：$scoresStr" else "\n4-Way: $scoresStr")
                 }
                 val darkRescueTag = when {
                     !report.usedDarkRescue -> ""
-                    report.darkRescueFrames > 0 -> " · 暗光兜底(${report.darkRescueFrames}帧)"
-                    report.darkBurstAttempted -> " · 暗光补拍(无可用帧)"
+                    report.darkRescueFrames > 0 -> if (isZh) " · 暗光兜底(${report.darkRescueFrames}帧)" else " · DarkRescue(${report.darkRescueFrames}f)"
+                    report.darkBurstAttempted -> if (isZh) " · 暗光补拍(无可用帧)" else " · DarkBurst(0f)"
                     else -> ""
                 }
                 append(
-                    "\n耗时：抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(java.util.Locale.US, report.meanLuma)}" +
-                        (if (report.usedLowLightBoost) " · 暗光增强" else "") +
-                        darkRescueTag +
-                        (if (report.usedPartialFaceExpansion) " · 半脸/局部补全" else "")
+                    if (isZh) {
+                        "\n耗时：抓拍 ${report.captureMs}ms · 推理 ${report.inferMs}ms · 亮度 ${"%.0f".format(java.util.Locale.US, report.meanLuma)}" +
+                            (if (report.usedLowLightBoost) " · 暗光增强" else "") +
+                            darkRescueTag +
+                            (if (report.usedPartialFaceExpansion) " · 半脸/局部补全" else "")
+                    } else {
+                        "\nTiming: Cap ${report.captureMs}ms · Infer ${report.inferMs}ms · Luma ${"%.0f".format(java.util.Locale.US, report.meanLuma)}" +
+                            (if (report.usedLowLightBoost) " · Low-Light" else "") +
+                            darkRescueTag +
+                            (if (report.usedPartialFaceExpansion) " · Partial-Face" else "")
+                    }
                 )
             }
         }
 
         return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_tile_rotateyes)
-            .setContentTitle("Rotateyes · $modeTag · ${state.labelZh}")
+            .setContentTitle("Rotateyes · $modeTag · $stateLabel")
             .setContentText(summaryLine)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setOngoing(true)
@@ -814,18 +885,19 @@ class SmartRotateService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openAppIntent)
             .apply {
-                if (activeOverride is EffectiveForegroundOverride.ForceFixed) addAction(0, "复核固定方向", probeIntent)
-                else if (!activeOverride.suspendsFaceProbes()) addAction(0, "立即校准", probeIntent)
+                if (activeOverride is EffectiveForegroundOverride.ForceFixed) addAction(0, strings.notifActionRecheckFixed, probeIntent)
+                else if (!activeOverride.suspendsFaceProbes()) addAction(0, strings.notifActionCalibrate, probeIntent)
             }
             .apply {
-                if (powerState.effectiveSettings.serviceDesiredEnabled) addAction(0, "关闭全局旋转", stopIntent)
-                else addAction(0, "管理应用规则", openAppIntent)
+                if (powerState.effectiveSettings.serviceDesiredEnabled) addAction(0, strings.notifActionStopGlobal, stopIntent)
+                else addAction(0, strings.notifActionManageRules, openAppIntent)
             }
             .build()
     }
 
     private fun ensureNotificationChannels() {
-        ensureNotificationChannels(this)
+        val lang = AppLocaleHelper.resolveLanguage(this, container.settings.value.appLanguage)
+        ensureNotificationChannels(AppLocaleHelper.localizedContext(this, lang))
     }
 
     private fun requestTileRefresh() {
@@ -847,7 +919,6 @@ class SmartRotateService : Service() {
         private const val NOTIF_ID_STATUS = 1003
         private const val NOTIF_ID_SILENT = 1004
         private const val STARTUP_CALIBRATION_DELAY_MS = 180L
-        private const val PANEL_SWAP_DELTA_PX = 150
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val HINGE_POST_DISPLAY_DEDUP_MS = 2_000L
         private const val FOLD_L2_WARMUP_MS = 4_000L
@@ -865,10 +936,6 @@ class SmartRotateService : Service() {
                     nm.deleteNotificationChannel(LEGACY_CHANNEL_MINIMAL)
                 }
             }
-            // Android's NotificationManagerService forcibly upgrades any non-user-blocked
-            // IMPORTANCE_NONE FGS channel to IMPORTANCE_LOW when startForeground() runs.
-            // Creating it at IMPORTANCE_MIN avoids false "hidden" UI readings before service start,
-            // while preserving user-disabled IMPORTANCE_NONE across upgrades.
             val minimalChannel = NotificationChannel(
                 CHANNEL_SILENT_HIDDEN,
                 context.getString(R.string.notif_channel_minimal_name),
@@ -911,7 +978,14 @@ class SmartRotateService : Service() {
             if (!nm.areNotificationsEnabled()) return true
             var ch = nm.getNotificationChannel(CHANNEL_SILENT_HIDDEN)
             if (ch == null || !channelsInitialized) {
-                ensureNotificationChannels(context, force = ch == null)
+                val app = context.applicationContext as? RotateyesApplication
+                val channelCtx = if (app != null) {
+                    val lang = dev.rotateyes.ui.AppLocaleHelper.resolveLanguage(context, app.container.settings.value.appLanguage)
+                    dev.rotateyes.ui.AppLocaleHelper.localizedContext(context, lang)
+                } else {
+                    context
+                }
+                ensureNotificationChannels(channelCtx, force = ch == null)
                 ch = nm.getNotificationChannel(CHANNEL_SILENT_HIDDEN)
             }
             return ch != null && ch.importance == NotificationManager.IMPORTANCE_NONE
@@ -943,7 +1017,10 @@ class SmartRotateService : Service() {
             ) {
                 return false
             }
-            ensureNotificationChannels(context)
+            val container = (context.applicationContext as RotateyesApplication).container
+            val lang = dev.rotateyes.ui.AppLocaleHelper.resolveLanguage(context, container.settings.value.appLanguage)
+            val strings = dev.rotateyes.ui.AppLocaleHelper.stringsFor(lang)
+            ensureNotificationChannels(dev.rotateyes.ui.AppLocaleHelper.localizedContext(context, lang))
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (!nm.areNotificationsEnabled() ||
                 nm.getNotificationChannel(CHANNEL_ALERT)?.importance == NotificationManager.IMPORTANCE_NONE
@@ -956,8 +1033,8 @@ class SmartRotateService : Service() {
             )
             val notif = NotificationCompat.Builder(context, CHANNEL_ALERT)
                 .setSmallIcon(R.drawable.ic_tile_rotateyes)
-                .setContentTitle("Rotateyes 服务已暂停")
-                .setContentText("重启或省电清理后等待恢复，轻点此处一键重启监听")
+                .setContentTitle(strings.notifRecoveryTitle)
+                .setContentText(strings.notifRecoveryText)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(resumeIntent)
@@ -985,9 +1062,10 @@ class SmartRotateService : Service() {
             restoreOnly: Boolean = false
         ): Boolean {
             val container = (context.applicationContext as RotateyesApplication).container
+            val strings = dev.rotateyes.ui.AppLocaleHelper.stringsFor(context, container.settings.value.appLanguage)
             if (!container.hasLoadedSettings) {
                 if (showToastOnFailure) {
-                    Toast.makeText(context, "设置尚未读取完成，请稍后重试", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, strings.toastServiceSettingsLoading, Toast.LENGTH_SHORT).show()
                 }
                 return false
             }
@@ -996,7 +1074,7 @@ class SmartRotateService : Service() {
                 else FaceServiceMode.GLOBAL
             if (!container.hasPermissionsToStartService(requestedMode)) {
                 if (showToastOnFailure) {
-                    Toast.makeText(context, "请先授予相机和当前模式所需的方向控制权限", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, strings.toastServiceMissingPerms, Toast.LENGTH_LONG).show()
                 }
                 return false
             }
@@ -1011,11 +1089,7 @@ class SmartRotateService : Service() {
                 if (willBePausedByPowerSave) {
                     container.setServiceDesiredEnabled(true)
                     if (showToastOnFailure) {
-                        Toast.makeText(
-                            context,
-                            "全局智能旋转已开启；系统省电模式下已暂停，退出省电后自动恢复",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        Toast.makeText(context, strings.toastServicePowerSavePaused, Toast.LENGTH_LONG).show()
                     }
                     requestTileRefresh(context)
                     return true
@@ -1023,8 +1097,6 @@ class SmartRotateService : Service() {
             }
             val intent = Intent(context, SmartRotateService::class.java).setAction(ACTION_START)
             return try {
-                // Both user entry points and service commands run on main. Publish intent
-                // once after acceptance. A delayed command only reads the latest setting.
                 if (!container.isServiceActive()) {
                     container.foregroundStart.dispatch { generation ->
                         context.startForegroundService(intent.putExtra(EXTRA_GENERATION, generation))
@@ -1034,7 +1106,7 @@ class SmartRotateService : Service() {
                 true
             } catch (_: RuntimeException) {
                 if (showToastOnFailure) {
-                    Toast.makeText(context, "系统限制了服务启动，请在前台重新开启", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, strings.toastServiceStartBlocked, Toast.LENGTH_LONG).show()
                 }
                 false
             }

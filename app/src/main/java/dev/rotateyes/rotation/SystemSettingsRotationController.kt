@@ -83,6 +83,10 @@ class SystemSettingsRotationController internal constructor(
     private var passThroughActive = false
     private var hasPulsedForTarget = false
     private var pendingVerify: Runnable? = null
+    private var pendingRestore: Runnable? = null
+    private var controlGeneration: Long = 0L
+    private var lastWrittenAuto: Int? = null
+    private var lastWrittenRotation: Int? = null
 
     override fun hasPermission() = settings.canWrite()
 
@@ -102,8 +106,26 @@ class SystemSettingsRotationController internal constructor(
     private fun acquire(): SystemRotationSnapshot? {
         val live = settings.read()
         if (!live.canWrite || live.accelerometerRotation == null || live.userRotation == null) return null
-        if (original == null) original = live
+        if (original == null) {
+            cancelPendingRestore()
+            controlGeneration++
+            original = live
+            lastWrittenAuto = live.accelerometerRotation
+            lastWrittenRotation = live.userRotation
+        }
         return live
+    }
+
+    private fun writeAutoTracked(value: Int): Boolean {
+        val ok = settings.writeAuto(value)
+        if (ok) lastWrittenAuto = value
+        return ok
+    }
+
+    private fun writeRotationTracked(value: Int): Boolean {
+        val ok = settings.writeRotation(value)
+        if (ok) lastWrittenRotation = value
+        return ok
     }
 
     override fun applyOrientation(orientation: ScreenOrientation) {
@@ -142,11 +164,11 @@ class SystemSettingsRotationController internal constructor(
         // Do not cancel the pending verification when a duplicate app event arrives, or
         // when another target supersedes the lock during the same AUTO 1 -> 0 transition.
         if (live.accelerometerRotation == 0) {
-            if (live.userRotation != target && !settings.writeRotation(target)) yieldToSystem()
+            if (live.userRotation != target && !writeRotationTracked(target)) yieldToSystem()
             return
         }
 
-        if (!settings.writeRotation(target) || !settings.writeAuto(0) || !settings.writeRotation(target)) {
+        if (!writeRotationTracked(target) || !writeAutoTracked(0) || !writeRotationTracked(target)) {
             yieldToSystem()
             return
         }
@@ -169,7 +191,12 @@ class SystemSettingsRotationController internal constructor(
                 // Only rewrite if Settings were overwritten; never pulse at 120ms mid-animation
                 // (which flashes rotation animations and prematurely exhausts hasPulsedForTarget).
                 if (live.accelerometerRotation != 0 || live.userRotation != target.surfaceRotation) {
-                    if (!settings.writeAuto(0) || !settings.writeRotation(target.surfaceRotation)) yieldToSystem()
+                    if (!writeRotationTracked(target.surfaceRotation) ||
+                        !writeAutoTracked(0) ||
+                        !writeRotationTracked(target.surfaceRotation)
+                    ) {
+                        yieldToSystem()
+                    }
                 }
             }
         }
@@ -196,8 +223,12 @@ class SystemSettingsRotationController internal constructor(
             return
         }
         if (hasPulsedForTarget) return
+        if (!writeRotationTracked(actual.surfaceRotation)) {
+            yieldToSystem()
+            return
+        }
         hasPulsedForTarget = true
-        if (settings.writeRotation(actual.surfaceRotation) && !settings.writeRotation(desired.surfaceRotation)) {
+        if (!writeRotationTracked(desired.surfaceRotation)) {
             yieldToSystem()
         }
     }
@@ -219,24 +250,39 @@ class SystemSettingsRotationController internal constructor(
         passThroughActive = aligned != null
         hasPulsedForTarget = false
         if (aligned != null && live.userRotation != aligned.surfaceRotation &&
-            !settings.writeRotation(aligned.surfaceRotation)
+            !writeRotationTracked(aligned.surfaceRotation)
         ) {
             yieldToSystem()
             return
         }
-        if (live.accelerometerRotation != 1 && !settings.writeAuto(1)) yieldToSystem()
+        if (live.accelerometerRotation != 1 && !writeAutoTracked(1)) yieldToSystem()
     }
 
     override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
         // Android maintains independent settings per posture. Never restore an outer snapshot
-        // onto the new inner screen or let the old delayed verification write to it.
+        // onto the new inner screen or let the old delayed verification/restore write to it.
+        controlGeneration++
+        cancelPendingRestore()
         clearControl()
     }
 
     /** A face lock can own its snapshot across sleep, never a delayed write to keyguard. */
     internal fun onScreenOff() {
+        controlGeneration++
+        cancelPendingRestore()
         cancelPendingVerify()
         hasPulsedForTarget = false
+    }
+
+    /** Cancels stale delayed verify on same-panel geometry changes while keeping [original]. */
+    internal fun cancelPendingVerify() {
+        pendingVerify?.let(settings::cancel)
+        pendingVerify = null
+    }
+
+    private fun cancelPendingRestore() {
+        pendingRestore?.let(settings::cancel)
+        pendingRestore = null
     }
 
     private fun clearControl() {
@@ -245,39 +291,101 @@ class SystemSettingsRotationController internal constructor(
         desiredOrientation = null
         passThroughActive = false
         hasPulsedForTarget = false
+        lastWrittenAuto = null
+        lastWrittenRotation = null
+    }
+
+    private fun attemptRestoreWrites(saved: SystemRotationSnapshot): Boolean {
+        // Restore both values, including when yielding to a whitelisted app or in dim light.
+        // When restoring a locked snapshot (AUTO=0), pre-write USER_ROTATION before disabling AUTO
+        // so WindowManager never briefly observes a stale direction, then re-confirm after AUTO=0.
+        return if (saved.accelerometerRotation == 0) {
+            val preRot = saved.userRotation?.let(settings::writeRotation) ?: true
+            val autoOk = settings.writeAuto(0)
+            val postRot = saved.userRotation?.let(settings::writeRotation) ?: true
+            preRot && autoOk && postRot
+        } else {
+            val autoOk = saved.accelerometerRotation?.let(settings::writeAuto) ?: true
+            val rotOk = saved.userRotation?.let(settings::writeRotation) ?: true
+            autoOk && rotOk
+        }
+    }
+
+    private fun scheduleRestoreRetry(
+        saved: SystemRotationSnapshot,
+        restoreGen: Long,
+        expectedAuto: Int?,
+        expectedRotation: Int?,
+        attempt: Int
+    ) {
+        if (attempt > MAX_RESTORE_RETRIES) return
+        cancelPendingRestore()
+        val delayMs = RESTORE_RETRY_BASE_MS * attempt
+        val task = object : Runnable {
+            override fun run() {
+                if (pendingRestore !== this) return
+                pendingRestore = null
+                if (controlGeneration != restoreGen || original != null) return
+                if (verificationDisplay != null && verificationDisplay.invoke() == null) return
+                val live = settings.read()
+                if (!live.canWrite) return
+                // Only retry if live Settings are still attributable to our last write (never
+                // overwrite an explicit manual user toggle made after we released control).
+                val autoAttributable = expectedAuto == null ||
+                    live.accelerometerRotation == expectedAuto ||
+                    live.accelerometerRotation == saved.accelerometerRotation
+                val rotAttributable = expectedRotation == null ||
+                    live.userRotation == expectedRotation ||
+                    live.userRotation == saved.userRotation
+                if (!autoAttributable || !rotAttributable) return
+                if (live.accelerometerRotation == saved.accelerometerRotation &&
+                    live.userRotation == saved.userRotation
+                ) {
+                    return
+                }
+                if (!attemptRestoreWrites(saved)) {
+                    scheduleRestoreRetry(saved, restoreGen, expectedAuto, expectedRotation, attempt + 1)
+                }
+            }
+        }
+        pendingRestore = task
+        settings.schedule(delayMs, task)
     }
 
     override fun yieldToSystem() {
         val saved = original
+        val expectedAuto = lastWrittenAuto
+        val expectedRotation = lastWrittenRotation
+        val restoreGen = ++controlGeneration
+        cancelPendingRestore()
         clearControl()
         if (saved == null || !settings.canWrite()) return
-        // Restore both values, including when yielding to a whitelisted app or in dim light.
-        // When restoring a locked snapshot (AUTO=0), pre-write USER_ROTATION before disabling AUTO
-        // so WindowManager never briefly observes a stale direction, then re-confirm after AUTO=0.
-        if (saved.accelerometerRotation == 0) {
-            saved.userRotation?.let(settings::writeRotation)
-            settings.writeAuto(0)
-            saved.userRotation?.let(settings::writeRotation)
-        } else {
-            saved.accelerometerRotation?.let(settings::writeAuto)
-            saved.userRotation?.let(settings::writeRotation)
+        if (!attemptRestoreWrites(saved)) {
+            scheduleRestoreRetry(saved, restoreGen, expectedAuto, expectedRotation, attempt = 1)
         }
     }
 
     override fun release() = yieldToSystem()
 
-    override fun activeBackendLabel(): String = if (passThroughActive) {
-        "系统原生自动旋转（同向放行中 · 视频自动全屏）"
-    } else {
-        "系统 USER_ROTATION（原生连贯通道）"
-    }
+    override fun activeBackendLabel(): String = activeBackendLabel(english = false)
 
-    private fun cancelPendingVerify() {
-        pendingVerify?.let(settings::cancel)
-        pendingVerify = null
+    override fun activeBackendLabel(english: Boolean): String = if (english) {
+        if (passThroughActive) {
+            "Native Auto-Rotate (aligned pass-through · video fullscreen)"
+        } else {
+            "System USER_ROTATION (native coherent channel)"
+        }
+    } else {
+        if (passThroughActive) {
+            "系统原生自动旋转（同向放行中 · 视频自动全屏）"
+        } else {
+            "系统 USER_ROTATION（原生连贯通道）"
+        }
     }
 
     companion object {
         private const val AUTO_ROTATE_TRANSITION_VERIFY_MS = 120L
+        private const val RESTORE_RETRY_BASE_MS = 120L
+        private const val MAX_RESTORE_RETRIES = 2
     }
 }

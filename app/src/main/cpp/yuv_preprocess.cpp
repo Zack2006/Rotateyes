@@ -95,6 +95,15 @@ void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressi
         : (darknessRef < 72) ? (64 + ((darknessRef - 44) * 192) / 28)
         : 256;
 
+    std::array<int, 256> chromaQ8Lut{};
+    TableScrubGuard<decltype(chromaQ8Lut)> chromaGuard{chromaQ8Lut};
+    for (int v = 0; v < 256; ++v) {
+        const int pixelChromaQ8 = (v <= 12) ? 0
+            : (v < 38) ? ((v - 12) * 256) / 26
+            : 256;
+        chromaQ8Lut[static_cast<size_t>(v)] = std::min(pixelChromaQ8, frameCapQ8);
+    }
+
     for (int y = 0; y < height; ++y) {
         auto* row = bgr + static_cast<size_t>(y) * stride;
         for (int x = 0; x < width * 3; x += 3) {
@@ -103,15 +112,33 @@ void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressi
             const int r = row[x + 2];
             const int luma = (b + (g << 1) + r) >> 2;
             const int yOut = lut[luma];
-            const int pixelChromaQ8 = (luma <= 12) ? 0
-                : (luma < 38) ? ((luma - 12) * 256) / 26
-                : 256;
-            const int chromaQ8 = std::min(pixelChromaQ8, frameCapQ8);
+            const int chromaQ8 = chromaQ8Lut[luma];
             row[x] = clampByte(yOut + (((b - luma) * chromaQ8) >> 8));
             row[x + 1] = clampByte(yOut + (((g - luma) * chromaQ8) >> 8));
             row[x + 2] = clampByte(yOut + (((r - luma) * chromaQ8) >> 8));
         }
     }
+}
+
+constexpr std::array<int, 42> makeDarkChromaQ8Lut() {
+    std::array<int, 42> lut{};
+    for (int y = 0; y < 42; ++y) {
+        lut[static_cast<size_t>(y)] = (y <= 12) ? 0 : ((y - 12) * 256) / 30;
+    }
+    return lut;
+}
+
+constexpr std::array<int, 42> kDarkChromaQ8 = makeDarkChromaQ8Lut();
+
+float computeVisibleMeanLuma(const uint8_t* yPlane, int width, int height, int yRowStride) {
+    uint64_t sum = 0;
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* row = yPlane + static_cast<size_t>(y) * yRowStride;
+        for (int x = 0; x < width; ++x) {
+            sum += row[x];
+        }
+    }
+    return static_cast<float>(sum) / static_cast<float>(static_cast<uint64_t>(width) * height);
 }
 
 inline int whenExpandPadX(CanvasExpandMode mode, int dstW) {
@@ -205,7 +232,6 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     out.bgr.resize(static_cast<size_t>(stride) * out.dstHeight);
     auto* center = out.bgr.data() + static_cast<size_t>(padY) * stride + 3 * padX;
 
-    uint64_t lumaSum = 0;
     const float scaleX = static_cast<float>(rotSrcW) / static_cast<float>(dstW);
     const float scaleY = static_cast<float>(rotSrcH) / static_cast<float>(dstH);
 
@@ -247,40 +273,65 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         attenuateDarkChroma = (gridSum < 48u * 64u);
     }
 
-    for (int dy = 0; dy < dstH; ++dy) {
-        const auto base = sample(dy, rotSrcH, scaleY, rot == 180 || rot == 270, !transposed);
-        uint8_t* dstRow = center + static_cast<size_t>(dy) * stride;
+    // Exact orientation-invariant visible-frame meanLuma: when no downsampling occurs,
+    // every visible Y sample is visited once in the conversion loop; when downsampling,
+    // compute exact mean across all visible source Y samples so even-ratio phase shifts
+    // (e.g. 640->320) can never alter dark-frame gating by scan order.
+    const bool visitAllVisible = (dstW == rotSrcW && dstH == rotSrcH);
+    uint64_t lumaSum = 0;
 
-        for (int dx = 0; dx < dstW; ++dx) {
-            const size_t yIdx = base.y + columns[dx].y;
-            const size_t uvIdx = base.uv + columns[dx].uv;
-            const int yVal = yPlane[yIdx];
-            int uVal = static_cast<int>(uPlane[uvIdx]) - 128;
-            int vVal = static_cast<int>(vPlane[uvIdx]) - 128;
+    auto convertRows = [&](auto attenuateTag, auto accumTag) {
+        constexpr bool kAttenuate = decltype(attenuateTag)::value;
+        constexpr bool kAccum = decltype(accumTag)::value;
+        for (int dy = 0; dy < dstH; ++dy) {
+            const auto base = sample(dy, rotSrcH, scaleY, rot == 180 || rot == 270, !transposed);
+            uint8_t* dstRow = center + static_cast<size_t>(dy) * stride;
 
-            lumaSum += static_cast<uint64_t>(yVal);
+            for (int dx = 0; dx < dstW; ++dx) {
+                const size_t yIdx = base.y + columns[dx].y;
+                const size_t uvIdx = base.uv + columns[dx].uv;
+                const int yVal = yPlane[yIdx];
+                int uVal = static_cast<int>(uPlane[uvIdx]) - 128;
+                int vVal = static_cast<int>(vPlane[uvIdx]) - 128;
 
-            if (attenuateDarkChroma && yVal < 42) {
-                const int chromaQ8 = (yVal <= 12) ? 0 : ((yVal - 12) * 256) / 30;
-                uVal = (uVal * chromaQ8) >> 8;
-                vVal = (vVal * chromaQ8) >> 8;
+                if constexpr (kAccum) {
+                    lumaSum += static_cast<uint64_t>(yVal);
+                }
+
+                if constexpr (kAttenuate) {
+                    if (yVal < 42) {
+                        const int chromaQ8 = kDarkChromaQ8[static_cast<size_t>(yVal)];
+                        uVal = (uVal * chromaQ8) >> 8;
+                        vVal = (vVal * chromaQ8) >> 8;
+                    }
+                }
+
+                // Standard BT.601 full-range YUV -> RGB integer approximation
+                const int r = yVal + ((359 * vVal) >> 8);
+                const int g = yVal - ((88 * uVal + 183 * vVal) >> 8);
+                const int b = yVal + ((454 * uVal) >> 8);
+
+                dstRow[dx * 3 + 0] = clampByte(b);
+                dstRow[dx * 3 + 1] = clampByte(g);
+                dstRow[dx * 3 + 2] = clampByte(r);
             }
-
-            // Standard BT.601 full-range YUV -> RGB integer approximation
-            const int r = yVal + ((359 * vVal) >> 8);
-            const int g = yVal - ((88 * uVal + 183 * vVal) >> 8);
-            const int b = yVal + ((454 * uVal) >> 8);
-
-            dstRow[dx * 3 + 0] = clampByte(b);
-            dstRow[dx * 3 + 1] = clampByte(g);
-            dstRow[dx * 3 + 2] = clampByte(r);
         }
+    };
+
+    if (attenuateDarkChroma) {
+        if (visitAllVisible) convertRows(std::true_type{}, std::true_type{});
+        else convertRows(std::true_type{}, std::false_type{});
+    } else {
+        if (visitAllVisible) convertRows(std::false_type{}, std::true_type{});
+        else convertRows(std::false_type{}, std::false_type{});
     }
 
-    out.meanLuma = static_cast<float>(lumaSum) / static_cast<float>(dstW * dstH);
+    out.meanLuma = visitAllVisible
+        ? static_cast<float>(lumaSum) / static_cast<float>(static_cast<uint64_t>(srcWidth) * srcHeight)
+        : computeVisibleMeanLuma(yPlane, srcWidth, srcHeight, yRowStride);
 
     if (enhanceLowLight) {
-        boostBgrRows(center, dstW, dstH, stride, expandMode != CanvasExpandMode::None);
+        boostBgrRows(center, dstW, dstH, stride, activeExpand != CanvasExpandMode::None);
     }
 
     if (activeExpand == CanvasExpandMode::MirrorSides) {
@@ -297,6 +348,24 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         // Smooth edge-clamped fade toward the frame's neutral perimeter mean on all 4 sides:
         // gives top-cropped (missing forehead) and bottom-cropped (missing chin) faces clean
         // detector anchor room with zero harsh black cliff and zero mirroring artifacts.
+        const int fadeLen = std::max(10, std::min(padX, padY));
+        constexpr int kStackAlphaLimit = 256;
+        int stackAlpha[kStackAlphaLimit];
+        std::vector<int> heapAlpha;
+        int* alphaLut = stackAlpha;
+        if (fadeLen + 1 > kStackAlphaLimit) {
+            try {
+                heapAlpha.resize(static_cast<size_t>(fadeLen + 1));
+            } catch (...) {
+                if (!out.bgr.empty()) secureZero(out.bgr.data(), out.bgr.size());
+                throw;
+            }
+            alphaLut = heapAlpha.data();
+        }
+        for (int d = 0; d <= fadeLen; ++d) {
+            alphaLut[d] = std::min(256, (d * 256) / fadeLen);
+        }
+
         uint64_t sumB = 0, sumG = 0, sumR = 0;
         uint64_t count = 0;
         const auto accum = [&](const uint8_t* px) {
@@ -319,56 +388,50 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         const int avgB = count ? static_cast<int>(sumB / count) : 64;
         const int avgG = count ? static_cast<int>(sumG / count) : 64;
         const int avgR = count ? static_cast<int>(sumR / count) : 64;
-        const int fadeLen = std::max(10, std::min(padX, padY));
 
-        for (int py = 0; py < out.dstHeight; ++py) {
-            const int ry = py - padY;
-            const int cy = std::clamp(ry, 0, dstH - 1);
-            const int distY = ry < 0 ? -ry : (ry >= dstH ? ry - (dstH - 1) : 0);
-            uint8_t* dstRow = out.bgr.data() + static_cast<size_t>(py) * stride;
+        const auto blendPixel = [&](uint8_t* dstPx, const uint8_t* edgePx, int dist) {
+            const int alpha = (dist >= fadeLen) ? 256 : alphaLut[dist];
+            const int inv = 256 - alpha;
+            dstPx[0] = static_cast<uint8_t>((edgePx[0] * inv + avgB * alpha + 128) >> 8);
+            dstPx[1] = static_cast<uint8_t>((edgePx[1] * inv + avgG * alpha + 128) >> 8);
+            dstPx[2] = static_cast<uint8_t>((edgePx[2] * inv + avgR * alpha + 128) >> 8);
+        };
+
+        // Top and bottom border bands (full width)
+        auto fillHorizontalBand = [&](int pyStart, int pyEnd, const uint8_t* srcRow, bool isTop) {
+            for (int py = pyStart; py < pyEnd; ++py) {
+                const int distY = isTop ? (padY - py) : (py - (padY + dstH - 1));
+                uint8_t* dstRow = out.bgr.data() + static_cast<size_t>(py) * stride;
+                for (int px = 0; px < padX; ++px) {
+                    blendPixel(dstRow + px * 3, srcRow, std::max(padX - px, distY));
+                }
+                for (int cx = 0; cx < dstW; ++cx) {
+                    blendPixel(dstRow + (padX + cx) * 3, srcRow + cx * 3, distY);
+                }
+                const uint8_t* rightEdge = srcRow + (dstW - 1) * 3;
+                for (int i = 1; i <= padX; ++i) {
+                    blendPixel(dstRow + (padX + dstW - 1 + i) * 3, rightEdge, std::max(i, distY));
+                }
+            }
+        };
+        fillHorizontalBand(0, padY, topRow, true);
+        fillHorizontalBand(padY + dstH, out.dstHeight, botRow, false);
+
+        // Middle band: fill only left and right border strips, skipping center pixels completely
+        for (int cy = 0; cy < dstH; ++cy) {
             const uint8_t* srcRow = center + static_cast<size_t>(cy) * stride;
-            for (int px = 0; px < out.dstWidth; ++px) {
-                const int rx = px - padX;
-                if (distY == 0 && rx >= 0 && rx < dstW) continue;
-                const int cx = std::clamp(rx, 0, dstW - 1);
-                const int distX = rx < 0 ? -rx : (rx >= dstW ? rx - (dstW - 1) : 0);
-                const int dist = std::max(distX, distY);
-                const int alpha = std::min(256, (dist * 256) / fadeLen);
-                const int inv = 256 - alpha;
-                const uint8_t* edgePx = srcRow + cx * 3;
-                dstRow[px * 3 + 0] = static_cast<uint8_t>((edgePx[0] * inv + avgB * alpha + 128) >> 8);
-                dstRow[px * 3 + 1] = static_cast<uint8_t>((edgePx[1] * inv + avgG * alpha + 128) >> 8);
-                dstRow[px * 3 + 2] = static_cast<uint8_t>((edgePx[2] * inv + avgR * alpha + 128) >> 8);
+            uint8_t* dstRow = out.bgr.data() + static_cast<size_t>(padY + cy) * stride;
+            for (int px = 0; px < padX; ++px) {
+                blendPixel(dstRow + px * 3, srcRow, padX - px);
+            }
+            const uint8_t* rightEdge = srcRow + (dstW - 1) * 3;
+            for (int i = 1; i <= padX; ++i) {
+                blendPixel(dstRow + (padX + dstW - 1 + i) * 3, rightEdge, i);
             }
         }
     }
 
     return out;
-}
-
-PreprocessedFrame preprocessYuvToRotatedBgr(
-    const uint8_t* yPlane,
-    size_t ySize,
-    const uint8_t* uPlane,
-    size_t uSize,
-    const uint8_t* vPlane,
-    size_t vSize,
-    int srcWidth,
-    int srcHeight,
-    int yRowStride,
-    int uvRowStride,
-    int uvPixelStride,
-    int cwRotateDeg,
-    int maxLongEdge,
-    bool enhanceLowLight,
-    bool expandPartialFaceCanvas
-) {
-    return preprocessYuvToRotatedBgr(
-        yPlane, ySize, uPlane, uSize, vPlane, vSize,
-        srcWidth, srcHeight, yRowStride, uvRowStride, uvPixelStride,
-        cwRotateDeg, maxLongEdge, enhanceLowLight,
-        expandPartialFaceCanvas ? CanvasExpandMode::MirrorSides : CanvasExpandMode::None
-    );
 }
 
 namespace {
@@ -397,14 +460,7 @@ bool isValidYuvView(const YuvFrameView& f, int width, int height) {
 }
 
 float computeMeanLuma(const YuvFrameView& f, int width, int height) {
-    uint64_t sum = 0;
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* row = f.yPlane + static_cast<size_t>(y) * f.yRowStride;
-        for (int x = 0; x < width; ++x) {
-            sum += row[x];
-        }
-    }
-    return static_cast<float>(sum) / static_cast<float>(static_cast<uint64_t>(width) * height);
+    return computeVisibleMeanLuma(f.yPlane, width, height, f.yRowStride);
 }
 
 void buildBoxThumbnail4x(const YuvFrameView& f, int width, int height, std::vector<uint16_t>& thumb, int& tw, int& th) {
@@ -434,6 +490,7 @@ struct RegistrationResult {
 RegistrationResult estimateTranslationShift(
     const YuvFrameView& ref,
     const std::vector<uint16_t>& refThumb,
+    const std::vector<uint16_t>& candThumbRaw,
     int tw,
     int th,
     const YuvFrameView& cand,
@@ -446,18 +503,17 @@ RegistrationResult estimateTranslationShift(
     int coarseDy = 0;
     int coarseDistance = 0;
     if (tw >= 12 && th >= 12) {
-        std::vector<uint16_t> candThumb;
-        VectorScrubGuard<uint16_t> candThumbGuard{candThumb};
-        int ctw = 0;
-        int cth = 0;
-        buildBoxThumbnail4x(cand, width, height, candThumb, ctw, cth);
-
+        std::vector<uint16_t> scaledThumb;
+        VectorScrubGuard<uint16_t> scaledGuard{scaledThumb};
+        const uint16_t* candThumbPtr = candThumbRaw.data();
         // Every offset uses the same exposure correction. Normalize each
         // sample once instead of recomputing it for all 25 candidate shifts.
         if (gainFixed != 256) {
-            for (auto& value : candThumb) {
-                value = static_cast<uint16_t>(std::min(4080, (value * gainFixed + 128) >> 8));
+            scaledThumb.resize(candThumbRaw.size());
+            for (size_t i = 0; i < candThumbRaw.size(); ++i) {
+                scaledThumb[i] = static_cast<uint16_t>(std::min(4080, (candThumbRaw[i] * gainFixed + 128) >> 8));
             }
+            candThumbPtr = scaledThumb.data();
         }
         // All three absolute-error sums fit even at the 4096x4096 input
         // limit. A 4x4 tile sums at most 16*255 and covers 16 pixels.
@@ -468,10 +524,12 @@ RegistrationResult estimateTranslationShift(
                 uint32_t err = 0;
                 for (int ty = 2; ty < th - 2; ++ty) {
                     const uint16_t* refRow = refThumb.data() + static_cast<size_t>(ty) * tw;
-                    const uint16_t* candRow = candThumb.data() + static_cast<size_t>(ty + tdy) * tw;
+                    const uint16_t* candRow = candThumbPtr + static_cast<size_t>(ty + tdy) * tw;
                     for (int tx = 2; tx < tw - 2; ++tx) {
                         err += std::abs(candRow[tx + tdx] - refRow[tx]);
                     }
+                    // Strictly greater pruning preserves exact distance tie-breaking.
+                    if (err > bestErr) break;
                 }
                 const int distance = tdx * tdx + tdy * tdy;
                 if (err < bestErr || (err == bestErr && distance < coarseDistance)) {
@@ -492,8 +550,8 @@ RegistrationResult estimateTranslationShift(
 
     // Compare small blocks rather than isolated pixels, which lock onto sensor
     // noise in very dim scenes. Include zero even when the coarse search missed it.
-    const auto blockError = [&](int dx, int dy) {
-        uint32_t err = 0;
+    const auto blockError = [&](int dx, int dy, uint64_t limit) -> uint64_t {
+        uint64_t err = 0;
         for (int y = maxShift; y + 1 < height - maxShift; y += 4) {
             const uint8_t* a = ref.yPlane + static_cast<size_t>(y) * ref.yRowStride;
             const uint8_t* b = cand.yPlane + static_cast<size_t>(y + dy) * cand.yRowStride;
@@ -503,18 +561,19 @@ RegistrationResult estimateTranslationShift(
                 const int u = x + dx;
                 const int s = a[x] + a[x + 1] + a1[x] + a1[x + 1];
                 const int t = b[u] + b[u + 1] + b1[u] + b1[u + 1];
-                err += std::abs(s - std::min(1020, (t * gainFixed + 128) >> 8));
+                err += static_cast<uint64_t>(std::abs(s - std::min(1020, (t * gainFixed + 128) >> 8)));
             }
+            if (err > limit) break;
         }
         return err;
     };
-    const uint64_t staticErr = blockError(0, 0);
+    const uint64_t staticErr = blockError(0, 0, UINT64_MAX);
     uint64_t bestErr = staticErr;
     RegistrationResult res;
     for (int dy = minDy; dy <= maxDy; ++dy) {
         for (int dx = minDx; dx <= maxDx; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            const uint64_t err = blockError(dx, dy);
+            const uint64_t err = blockError(dx, dy, bestErr);
             if (err < bestErr || (err == bestErr && dx * dx + dy * dy < res.dx * res.dx + res.dy * res.dy)) {
                 bestErr = err;
                 res.dx = dx;
@@ -1001,6 +1060,23 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
         std::array<bool, kMaxFrames> accepted{};
     };
 
+    std::array<std::vector<uint16_t>, kMaxFrames> thumbs;
+    struct ThumbsScrubGuard {
+        std::array<std::vector<uint16_t>, kMaxFrames>& arr;
+        ~ThumbsScrubGuard() {
+            for (auto& v : arr) {
+                if (!v.empty()) secureZero(v.data(), v.size() * sizeof(uint16_t));
+            }
+        }
+    } thumbsGuard{thumbs};
+    int thumbW = 0;
+    int thumbH = 0;
+    if (validCount >= 2 && width / 4 >= 12 && height / 4 >= 12) {
+        for (size_t i = 0; i < validCount; ++i) {
+            buildBoxThumbnail4x(workViews[i], width, height, thumbs[i], thumbW, thumbH);
+        }
+    }
+
     auto evaluateReference = [&](int candPos) -> RefPlan {
         RefPlan plan;
         plan.pos = candPos;
@@ -1008,11 +1084,7 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
 
         const YuvFrameView& candRef = workViews[static_cast<size_t>(candPos)];
         const float candRefMean = means[static_cast<size_t>(candPos)];
-        std::vector<uint16_t> thumb;
-        VectorScrubGuard<uint16_t> thumbGuard{thumb};
-        int tw = 0;
-        int th = 0;
-        buildBoxThumbnail4x(candRef, width, height, thumb, tw, th);
+        const auto& refThumb = thumbs[static_cast<size_t>(candPos)];
 
         const float shakeRejectMad = std::clamp(0.42f * candRefMean + 8.0f, 10.0f, 28.0f);
         for (size_t i = 0; i < validCount; ++i) {
@@ -1020,7 +1092,7 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
             const YuvFrameView& cand = workViews[i];
             const float gain = std::clamp((candRefMean + 2.0f) / (means[i] + 2.0f), 0.5f, 2.5f);
             const RegistrationResult reg = estimateTranslationShift(
-                candRef, thumb, tw, th, cand, width, height, gain
+                candRef, refThumb, thumbs[i], thumbW, thumbH, cand, width, height, gain
             );
             plan.regs[i] = reg;
             if (reg.normalizedMad <= shakeRejectMad) {

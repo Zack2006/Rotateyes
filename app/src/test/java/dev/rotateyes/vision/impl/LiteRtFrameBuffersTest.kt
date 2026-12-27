@@ -54,17 +54,32 @@ class LiteRtFrameBuffersTest {
             val scale = side / 128f
             val padX = (side - height) * 0.5f
             val padY = (side - width) * 0.5f
-            for (view in listOf(BlazeView.CLOCKWISE, BlazeView.COUNTERCLOCKWISE)) {
+            for (view in listOf(BlazeView.CLOCKWISE, BlazeView.UPSIDE_DOWN, BlazeView.COUNTERCLOCKWISE)) {
+                val turned = view == BlazeView.CLOCKWISE || view == BlazeView.COUNTERCLOCKWISE
+                val outW = if (turned) height else width
+                val outH = if (turned) width else height
+                val vPadX = (side - outW) * 0.5f
+                val vPadY = (side - outH) * 0.5f
                 // Forward-map every source pixel into a real rotated frame as the reference.
                 val rotated = ByteArray(source.size)
                 for (y in 0 until height) for (x in 0 until width) {
-                    val dx = if (view == BlazeView.CLOCKWISE) height - 1 - y else y
-                    val dy = if (view == BlazeView.CLOCKWISE) x else width - 1 - x
+                    val dx = when (view) {
+                        BlazeView.CLOCKWISE -> height - 1 - y
+                        BlazeView.UPSIDE_DOWN -> width - 1 - x
+                        BlazeView.COUNTERCLOCKWISE -> y
+                        BlazeView.DIRECT -> x
+                    }
+                    val dy = when (view) {
+                        BlazeView.CLOCKWISE -> x
+                        BlazeView.UPSIDE_DOWN -> height - 1 - y
+                        BlazeView.COUNTERCLOCKWISE -> width - 1 - x
+                        BlazeView.DIRECT -> y
+                    }
                     val start = (y * width + x) * 3
-                    source.copyInto(rotated, (dy * height + dx) * 3, start, start + 3)
+                    source.copyInto(rotated, (dy * outW + dx) * 3, start, start + 3)
                 }
-                val expected = reference.stageBlaze(rotated, height, width, scale, padX, padY)
-                val actual = input.stageBlaze(source, width, height, scale, padX, padY, view)
+                val expected = reference.stageBlaze(rotated, outW, outH, scale, vPadX, vPadY)
+                val actual = input.stageBlaze(source, width, height, scale, vPadX, vPadY, view)
                 assertEquals(0, actual.position())
                 assertArrayEquals("$view ${width}x$height", expected.toFloatArray(), actual.toFloatArray(), 0f)
                 previous?.let { assertSame(it, actual) }
@@ -72,6 +87,16 @@ class LiteRtFrameBuffersTest {
                 input.clearBlaze(null, null)
                 assertTrue(actual.allZero())
                 assertTrue(input.rowBuffer.all { it == 0f })
+
+                // Also verify stageMesh on the exact same rotated view (including clipped crop borders).
+                val meshCropX = -3.25f
+                val meshCropY = 1.75f
+                val meshStep = maxOf(outW, outH) / 96f
+                val expectedMesh = reference.stageMesh(rotated, outW, outH, meshStep, meshCropX, meshCropY)
+                val actualMesh = input.stageMesh(source, width, height, meshStep, meshCropX, meshCropY, view)
+                assertEquals(0, actualMesh.position())
+                assertArrayEquals("mesh-$view ${width}x$height", expectedMesh.toFloatArray(), actualMesh.toFloatArray(), 0f)
+                input.clearBlaze(null, null)
             }
             assertArrayEquals(original, source)
         }

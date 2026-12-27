@@ -548,4 +548,26 @@ class DisplayGeometryTest {
             )
         )
     }
+
+    @Test
+    fun v100_isPanelSwap_ignoresResolutionAndDensityChangesButDetectsFoldableSwap() {
+        // Same physical phone switching between WQHD+ (1440x3200 @ 4.0) and FHD+ (1080x2400 @ 3.0)
+        // keeps identical physical dp (360x800 dp) -> NOT a panel swap!
+        val wqhd = DisplayGeometry.fromMetrics(1440, 3200, 4.0f, surfaceRotation = 0)
+        val fhd = DisplayGeometry.fromMetrics(1080, 2400, 3.0f, surfaceRotation = 0)
+        assertFalse("WQHD+ <-> FHD+ must not be classified as panel swap", wqhd.isPanelSwap(fhd))
+        assertFalse("FHD+ <-> WQHD+ must not be classified as panel swap", fhd.isPanelSwap(wqhd))
+
+        // Pure Display Size / DPI scaling on the exact same physical panel (same raw pixels) -> NOT a panel swap!
+        val defaultDpi = DisplayGeometry.fromMetrics(1080, 2400, 2.75f, surfaceRotation = 0)
+        val smallerDpi = DisplayGeometry.fromMetrics(1080, 2400, 2.125f, surfaceRotation = 0)
+        assertFalse("Pure Display Size DPI change must not trigger panel swap", defaultDpi.isPanelSwap(smallerDpi))
+        assertFalse("Pure Display Size DPI change must not trigger panel swap", smallerDpi.isPanelSwap(defaultDpi))
+
+        // Genuine foldable cover -> inner screen swap -> MUST trigger panel swap!
+        val outer = DisplayGeometry.fromMetrics(1168, 1712, 2.75f, surfaceRotation = 0)
+        val inner = DisplayGeometry.fromMetrics(2364, 1672, 2.75f, surfaceRotation = 0)
+        assertTrue("Outer -> Inner must trigger panel swap", outer.isPanelSwap(inner))
+        assertTrue("Inner -> Outer must trigger panel swap", inner.isPanelSwap(outer))
+    }
 }

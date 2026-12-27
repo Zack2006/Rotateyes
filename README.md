@@ -16,10 +16,10 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk">下载 64 位 APK (arm64-v8a 推荐)</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk">32 位 (armeabi-v7a)</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#灵敏度档位">灵敏度档位</a> ·
-    <a href="#核心特性">核心特性</a> ·
     <a href="CHANGELOG.md">更新日志</a> ·
     <a href="#从源码构建">从源码构建</a>
   </p>
@@ -35,7 +35,7 @@
 - **按应用强行控屏（动态 & 固定全强控）**：未配置的应用默认走原生连贯通道，尊重应用自身布局；如果希望**强行让某个锁死竖屏/横屏的 App（如微信、视频软件、游戏）严格按实际情况旋转**，只需在「应用规则」中为其按需选择**动态强控**（`依据 Rotateyes` / `依据系统控制中心` / `依据重力传感器`）或**固定四向**（如游戏固定右横/左横/倒立），即可通过悬浮窗强力覆盖应用自身限制，离开应用或回桌面时自动撤除，且关闭全局智能旋转也能独立生效。
 
 > [!NOTE]
-> **[当前公开测试版 v0.9.7-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.9.7-beta)** · [更新日志](CHANGELOG.md)
+> **[最新正式版 v1.0.0](https://github.com/Zack2006/Rotateyes/releases/tag/v1.0.0)**（双 ABI 独立瘦身分包 · 支持中英双语）· [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
@@ -125,6 +125,7 @@ flowchart LR
 
 ## 版本演进
 
+- **1.0.0**：首个正式大版本——重构独立「光学瓷白 / 阳极曜石」双色质感设计体系、零重启中英双语切换（同步 Android 13+ 系统应用语言、通知与控制中心磁贴）与三页重组隔离架构；状态机与容器模块化拆解并修复静置高频传感、状态残留、冷启动静默重力回退、折叠屏同屏改分辨率与原子单应用规则保存等问题；C++ 视觉内核实现方向无关精确可见亮区统计、16×16 分块旋转与单 BGR 复用及严格顺序无关反 180° 仲裁；首次启用 `arm64-v8a` / `armeabi-v7a` 双 ABI 独立瘦身分包（统一 `versionCode = 38` 免卸载无缝覆盖升级）。
 - **0.9.7-beta**：根治 `0.9.6-beta` 主控页启动闪退（以零固有查询单槽位 `ResponsiveTwoColumnLayout` 与 `AdaptiveTrailingRow` 取代加权 `FlowRow` 与权限行子组合布局，同时保留折展/旋屏状态），恢复诊断页等宽分块 `Row` 零跳动网格与确定性操作栏，完善侧栏全高滚动、规则搜索焦点保持与回收图标防御并新增 `ComposeLayoutContractTest` 自动门禁；五档全栈贯通 L1 入眠/FIFO/抗微震唤醒门限、侧躺陀螺策略、同向超清免二次复拍、暗光融合帧数预算（3/4/5 帧）、模型息屏热保持与看门狗周期（5 档解放全 4 向三模型强制仲裁、原生 320 px 输入与前台优先级推理）；息屏同步注销折叠屏铰链角传感器与双路径 `DisplayListener` 实现零传感零 AoD 唤醒，并补齐策略拦截态零高频 IPC 空转、内存高压空闲模型释放、16 帧多镜头补拍元数据保真与双前摄 `Y=16` 黑帧识别。
 - **0.9.6-beta** 减少静置时的传感器反复切换，改善传感器交接和折叠屏多镜头取图，完善大字布局、页面状态保留和诊断冻结。
 - **0.9.5-beta**：系统内置级全天候能效架构与四态折叠屏 Material 3 自适应升级——新增 L0/L1/L2 三态 Sensor Hub 传感休眠驱动（静置 3 秒物理断电 MEMS 陀螺仪并切入 `12.5 Hz` 加速度计 + `160 ms` 硬件 FIFO 批处理，无缝 LPF 衔接与清零旧四元数航向纪元，倾角/脉冲/平放/折展/切应用零盲区秒醒）；无障碍动态事件门控（息屏/待机/默认常规应用退订 25 Hz 内容流并零分配快滤，完整保护澎湃 OS 多任务）；EAS 中核推理调优、分模型线程上限与 `openmp_blocktime=1`、25 秒低频活性看门狗及息屏 15 秒闲置模型自动释放；全四态折叠屏自适应（内外屏横屏均用左侧色调 `NavigationRail` + 短高紧凑顶栏，主页宽屏双栏仪表盘，应用规则 1/2/3 列自适应网格）；重构诊断页统一顶栏「防截屏」与零跳动 3×3 姿态/实时能效面板及横屏真双栏驾驶舱。
@@ -180,8 +181,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.9.7-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.9.7-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **64 位正式包（推荐）** | [Rotateyes-v1.0.0-arm64-v8a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk.sha256) | 绝大多数现代 64 位 Android 10+ 机型（独立瘦身包） |
+| **32 位正式包** | [Rotateyes-v1.0.0-armeabi-v7a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk.sha256) | 旧款 32 位 ARM 机型专用 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
-> **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。
+> **升级说明**：两套独立分包与历代公开版本均使用同一永久正式签名密钥与连贯版本码，从旧版通用包直接覆盖安装**无需卸载、完整保留全部设置与双屏规则**。

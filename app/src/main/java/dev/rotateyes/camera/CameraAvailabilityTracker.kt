@@ -191,10 +191,12 @@ internal class RescueCameraGate {
  * (selfie camera, face payment / KYC liveness, WeChat/Zoom video calls) while cleanly filtering
  * out Rotateyes's own brief one-shot captures.
  */
-class CameraAvailabilityTracker(context: Context) {
+class CameraAvailabilityTracker(
+    context: Context,
+    private val geometryReader: DisplayGeometryReader = DisplayGeometryReader(context)
+) {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val geometryReader = DisplayGeometryReader(context)
 
     private val inventory = FrontCameraInventory(
         enumerate = { cameraManager.cameraIdList },
@@ -203,6 +205,10 @@ class CameraAvailabilityTracker(context: Context) {
     private val learnedWinnerByProfile = ConcurrentHashMap<DisplayFoldProfile, String>()
     @Volatile
     private var registered = false
+    private var sessionGeneration = 0L
+
+    private val _availabilityVersion = kotlinx.coroutines.flow.MutableStateFlow(0)
+    val availabilityVersion: kotlinx.coroutines.flow.StateFlow<Int> = _availabilityVersion
 
     val isTrackingAvailability: Boolean get() = registered
     // Keep the cheap availability map current even while paused, but defer enumeration
@@ -211,14 +217,21 @@ class CameraAvailabilityTracker(context: Context) {
     private var pendingRefresh = false
     private val rescueGate = RescueCameraGate()
 
-    fun setPaused(value: Boolean) {
+    fun setPaused(value: Boolean, emitTransition: Boolean = true) {
         if (paused == value) return
         paused = value
         if (value) rescueGate.reset()
         if (value && releaseCheck.cancel()) pendingRefresh = true
-        if (!value && pendingRefresh && registered) {
+        if (!value && registered) {
+            val hadPending = pendingRefresh
             pendingRefresh = false
-            evaluateExternalBusyTransition()
+            if (!emitTransition) {
+                // Synchronize baseline availability silently before FSM unlock logic runs so
+                // Face-Unlock HAL teardown or screen-off app exits cannot fire spurious transitions.
+                externalBusyState.set(!isFrontCameraAvailable(settingsProvider()))
+            } else if (hadPending) {
+                evaluateExternalBusyTransition()
+            }
         }
     }
 
@@ -247,6 +260,7 @@ class CameraAvailabilityTracker(context: Context) {
             val changed = inventory.updateAvailability(cameraId, true)
             rescueGate.available(cameraId)
             if (!changed) return
+            _availabilityVersion.value = _availabilityVersion.value + 1
             // A new app may have seen our old capture as busy even though the tracker
             // correctly suppressed the "external" busy transition. Wake only a waiting FSM.
             if (!paused && !externalBusyState.get()) onCameraAvailableHint?.invoke()
@@ -259,23 +273,31 @@ class CameraAvailabilityTracker(context: Context) {
             // inventory still carries the previous shot's unavailable bit.
             val changed = inventory.updateAvailability(cameraId, false)
             rescueGate.unavailable(cameraId)
-            if (changed) evaluateExternalBusyTransition()
+            if (changed) {
+                _availabilityVersion.value = _availabilityVersion.value + 1
+                evaluateExternalBusyTransition()
+            }
         }
     }
 
     fun start() {
         if (registered) return
+        sessionGeneration++
         inventory.clear()
         externalBusyState.set(false)
         selfCaptureEndedAtMs.set(0L)
         cameraManager.registerAvailabilityCallback(callback, mainHandler)
         registered = true
+        _availabilityVersion.value = _availabilityVersion.value + 1
     }
 
     fun stop() {
+        sessionGeneration++
         rescueGate.reset()
         releaseCheck.cancel()
         settingsProvider = { AppSettings() }
+        onExternalCameraBusyChanged = null
+        onCameraAvailableHint = null
         paused = false
         pendingRefresh = false
         if (!registered) return
@@ -283,26 +305,28 @@ class CameraAvailabilityTracker(context: Context) {
         registered = false
         inventory.clear()
         externalBusyState.set(false)
+        _availabilityVersion.value = _availabilityVersion.value + 1
     }
 
     /** Called on main. The returned closer is safe from both the camera and probe dispatchers. */
     fun beginCapture(cameraId: String): () -> Unit {
         val serial = rescueGate.started(cameraId)
+        val gen = sessionGeneration
         releaseCheck.cancel()
         selfCaptureCount.incrementAndGet()
         val ended = AtomicBoolean()
         return {
-            if (ended.compareAndSet(false, true)) endCapture(cameraId, serial)
+            if (ended.compareAndSet(false, true)) endCapture(cameraId, serial, gen)
         }
     }
 
-    private fun endCapture(cameraId: String, serial: Long) {
+    private fun endCapture(cameraId: String, serial: Long, captureGen: Long) {
         val endedAt = SystemClock.elapsedRealtime()
         selfCaptureEndedAtMs.set(endedAt)
         selfCaptureCount.decrementAndGet()
         if (!registered) return
         mainHandler.post {
-            if (!registered) return@post
+            if (!registered || sessionGeneration != captureGen) return@post
             rescueGate.ended(cameraId, serial, endedAt)
             if (selfCaptureCount.get() != 0) return@post
             if (paused) {
@@ -444,8 +468,6 @@ class CameraAvailabilityTracker(context: Context) {
     fun isLearnedWinner(profile: DisplayFoldProfile, cameraId: String): Boolean {
         return learnedWinnerByProfile[profile] == cameraId
     }
-
-    fun getLearnedWinner(profile: DisplayFoldProfile): String? = learnedWinnerByProfile[profile]
 
     private fun pinnedIdFor(settings: AppSettings, profile: DisplayFoldProfile): String {
         return when (profile) {

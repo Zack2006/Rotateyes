@@ -217,7 +217,121 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
     );
 
     if (!faces) return nullptr;
+    struct FaceVecScrubGuard {
+        std::vector<rotateyes::YuNetFace>& vec;
+        ~FaceVecScrubGuard() {
+            if (!vec.empty()) rotateyes::secureZero(vec.data(), vec.size() * sizeof(rotateyes::YuNetFace));
+        }
+    } facesGuard{*faces};
     std::vector<float> flat;
+    struct FloatVecScrubGuard {
+        std::vector<float>& vec;
+        ~FloatVecScrubGuard() {
+            if (!vec.empty()) rotateyes::secureZero(vec.data(), vec.size() * sizeof(float));
+        }
+    } flatGuard{flat};
+    flat.reserve(faces->size() * 15);
+    for (const auto& f : *faces) {
+        flat.push_back(f.x);
+        flat.push_back(f.y);
+        flat.push_back(f.w);
+        flat.push_back(f.h);
+        for (int k = 0; k < 10; ++k) {
+            flat.push_back(f.landmarks[k]);
+        }
+        flat.push_back(f.score);
+    }
+
+    jfloatArray flatArr = env->NewFloatArray(static_cast<jsize>(flat.size()));
+    if (!flatArr) return nullptr;
+
+    jbyteArray bgrArr = nullptr;
+    if (returnBgr == JNI_TRUE && !pre.bgr.empty()) {
+        bgrArr = env->NewByteArray(static_cast<jsize>(pre.bgr.size()));
+        if (!bgrArr) return nullptr;
+    }
+
+    // Allocate every Java object before populating face coordinates or image buffers.
+    // A failed allocation or constructor must never leave an unowned copy on the Java heap.
+    jobject output = env->NewObject(
+        gOutputClass,
+        gOutputCtor,
+        flatArr,
+        static_cast<jint>(pre.dstWidth),
+        static_cast<jint>(pre.dstHeight),
+        static_cast<jfloat>(pre.meanLuma),
+        bgrArr
+    );
+    if (!output || env->ExceptionCheck()) return nullptr;
+    if (!flat.empty()) {
+        env->SetFloatArrayRegion(flatArr, 0, static_cast<jsize>(flat.size()), flat.data());
+        if (env->ExceptionCheck()) return nullptr;
+    }
+    if (bgrArr) {
+        env->SetByteArrayRegion(
+            bgrArr,
+            0,
+            static_cast<jsize>(pre.bgr.size()),
+            reinterpret_cast<const jbyte*>(pre.bgr.data())
+        );
+        if (env->ExceptionCheck()) return nullptr;
+    }
+
+    return output;
+} catch (...) {
+    return nullptr;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectBgrRotated(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jbyteArray bgrArr,
+    jint srcWidth,
+    jint srcHeight,
+    jint relCwRotateDeg,
+    jfloat scoreThreshold,
+    jfloat nmsThreshold
+) try {
+    if (handle == 0 || !bgrArr || srcWidth <= 0 || srcHeight <= 0 ||
+        srcWidth > 4096 || srcHeight > 4096) {
+        return nullptr;
+    }
+    auto* engine = reinterpret_cast<rotateyes::YuNetNcnnEngine*>(handle);
+    if (!engine->isLoaded()) return nullptr;
+
+    const uint64_t requiredBytes = static_cast<uint64_t>(srcWidth) * srcHeight * 3u;
+    std::optional<std::vector<rotateyes::YuNetFace>> faces;
+    {
+        Plane bgrPin;
+        const uint8_t* bgrPtr = nullptr;
+        size_t bgrSize = 0;
+        if (!bgrPin.pin(env, bgrArr, bgrPtr, bgrSize) || bgrSize < requiredBytes) return nullptr;
+        faces = engine->detectBgrRotated(
+            bgrPtr,
+            static_cast<int>(srcWidth),
+            static_cast<int>(srcHeight),
+            static_cast<int>(relCwRotateDeg),
+            static_cast<float>(scoreThreshold),
+            static_cast<float>(nmsThreshold)
+        );
+    }
+
+    if (!faces) return nullptr;
+    struct FaceVecScrubGuard {
+        std::vector<rotateyes::YuNetFace>& vec;
+        ~FaceVecScrubGuard() {
+            if (!vec.empty()) rotateyes::secureZero(vec.data(), vec.size() * sizeof(rotateyes::YuNetFace));
+        }
+    } facesGuard{*faces};
+    std::vector<float> flat;
+    struct FloatVecScrubGuard {
+        std::vector<float>& vec;
+        ~FloatVecScrubGuard() {
+            if (!vec.empty()) rotateyes::secureZero(vec.data(), vec.size() * sizeof(float));
+        }
+    } flatGuard{flat};
     flat.reserve(faces->size() * 15);
     for (const auto& f : *faces) {
         flat.push_back(f.x);
@@ -236,36 +350,7 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeDetectYuv(
         env->SetFloatArrayRegion(flatArr, 0, static_cast<jsize>(flat.size()), flat.data());
         if (env->ExceptionCheck()) return nullptr;
     }
-
-    jbyteArray bgrArr = nullptr;
-    if (returnBgr == JNI_TRUE && !pre.bgr.empty()) {
-        bgrArr = env->NewByteArray(static_cast<jsize>(pre.bgr.size()));
-        if (!bgrArr) return nullptr;
-    }
-
-    // Allocate every Java object before populating image buffers. A failed
-    // constructor must never leave an unreachable, unowned copy of the frame.
-    jobject output = env->NewObject(
-        gOutputClass,
-        gOutputCtor,
-        flatArr,
-        static_cast<jint>(pre.dstWidth),
-        static_cast<jint>(pre.dstHeight),
-        static_cast<jfloat>(pre.meanLuma),
-        bgrArr
-    );
-    if (!output || env->ExceptionCheck()) return nullptr;
-    if (bgrArr) {
-        env->SetByteArrayRegion(
-            bgrArr,
-            0,
-            static_cast<jsize>(pre.bgr.size()),
-            reinterpret_cast<const jbyte*>(pre.bgr.data())
-        );
-        if (env->ExceptionCheck()) return nullptr;
-    }
-
-    return output;
+    return flatArr;
 } catch (...) {
     return nullptr;
 }
@@ -306,6 +391,9 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
     if (env->ExceptionCheck() || env->EnsureLocalCapacity(3 * n + 4) < 0) return nullptr;
 
     rotateyes::FusedYuvFrame fused;
+    BgrScrubGuard yScrub{fused.yPlane};
+    BgrScrubGuard uScrub{fused.uPlane};
+    BgrScrubGuard vScrub{fused.vPlane};
     {
         std::array<Plane, 24> pins;
         std::array<rotateyes::YuvFrameView, 8> views;
@@ -323,10 +411,6 @@ Java_dev_rotateyes_vision_impl_NcnnYuNetNative_nativeFuseAndRestoreDarkBurst(
         }
         fused = rotateyes::fuseAndRestoreDarkBurst(views.data(), n, width, height);
     }
-
-    BgrScrubGuard yScrub{fused.yPlane};
-    BgrScrubGuard uScrub{fused.uPlane};
-    BgrScrubGuard vScrub{fused.vPlane};
 
     if (fused.width <= 0 || fused.height <= 0 ||
         fused.yPlane.empty() || fused.uPlane.empty() || fused.vPlane.empty()) {

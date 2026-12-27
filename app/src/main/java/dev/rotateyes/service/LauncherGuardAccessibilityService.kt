@@ -28,11 +28,13 @@ import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Runtime Binder IPC power tier for [LauncherGuardAccessibilityService].
@@ -63,13 +65,14 @@ internal object AccessibilityEventGatePolicy {
         hasAcceptedTransition: Boolean,
         currentCategory: WindowCategory?,
         isOwnPackageForeground: Boolean,
-        settings: AppSettings
+        settings: AppSettings,
+        isCurrentAppRuled: Boolean = false
     ): A11yPowerMode {
         if (!isScreenInteractive) return A11yPowerMode.SCREEN_OFF_SILENT
         if (!hasLoadedSettings) return A11yPowerMode.FULL_WATCH
         val hasAnyRules = settings.perAppRules.isNotEmpty()
         if (!settings.serviceDesiredEnabled && !hasAnyRules) return A11yPowerMode.IDLE_MINIMAL
-        val needsRecentsContentWatch = hasAnyRules ||
+        val needsRecentsContentWatch = isCurrentAppRuled ||
             settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
             settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS ||
             settings.innerLauncherPolicy == InnerLauncherPolicy.LOCK_NATURAL
@@ -106,7 +109,7 @@ internal object AccessibilityEventGatePolicy {
 class LauncherGuardAccessibilityService : AccessibilityService() {
 
     @Volatile
-    private var homePackages: Set<String> = emptySet()
+    private var homePackages: Set<String> = DEFAULT_HOME_PACKAGES
 
     private val activityOrientationCache = LruCache<String, Int>(ACTIVITY_ORIENTATION_CACHE_SIZE)
     private var activeNormalAppPkg: String = ""
@@ -117,17 +120,26 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private var tracker: ForegroundWindowTracker? = null
     private var connectionJob: Job? = null
     private var delayedContent: Job? = null
+    private var homeRefreshJob: Job? = null
     private var screenReceiver: BroadcastReceiver? = null
     private var lastAppliedEventTypes: Int = -1
     private var isScreenInteractive: Boolean = true
     private var rawEventCount: Long = 0L
     private var lastRawPkg: String = ""
     private var hasAcceptedTransition: Boolean = false
+    private var connectionGen: Long = 0L
+
+    private fun isCurrentConnection(gen: Long = connectionGen): Boolean =
+        gen > 0L && gen == activeConnectionGen && liveServiceRef?.get() === this
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         delayedContent?.cancel()
         delayedContent = null
+        homeRefreshJob?.cancel()
+        homeRefreshJob = null
+        val gen = ++activeConnectionGen
+        connectionGen = gen
         liveServiceRef = java.lang.ref.WeakReference(this)
         isScreenInteractive = queryScreenInteractive()
         lastAppliedEventTypes = -1
@@ -147,18 +159,26 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         hasAcceptedTransition = false
         _lastWindowDiagnostic.value = "尚未感知到窗口切换"
         _isRunning.value = true
-        registerScreenStateReceiver()
+        registerScreenStateReceiver(gen)
         syncEventSubscription()
         val app = application as? RotateyesApplication ?: return
+        // Invalidate any stale confirmed foreground window from a superseded connection before
+        // re-evaluating display config or auto-recovery (Issue #1 #10b).
+        app.container.onForegroundAppChanged(
+            packageName = "",
+            windowCategory = WindowCategory.NORMAL_APP,
+            confirmed = false,
+            manifestOrientation = ManifestOrientationClass.FLEXIBLE
+        )
         app.container.onDisplayConfigurationChanged()
         connectionJob?.cancel()
         connectionJob = app.container.appScope.launch {
             app.container.awaitInitialSettings()
-            if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return@launch
+            if (!isCurrentConnection(gen)) return@launch
             syncEventSubscription()
             app.container.attemptAutoRecovery(reason = "accessibility_connected")
             app.container.effectiveSettings.collect {
-                if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
+                if (isCurrentConnection(gen)) {
                     syncEventSubscription()
                 }
             }
@@ -169,11 +189,11 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
     }.getOrDefault(true)
 
-    private fun registerScreenStateReceiver() {
+    private fun registerScreenStateReceiver(gen: Long) {
         unregisterScreenStateReceiver()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return
+                if (!isCurrentConnection(gen)) return
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         isScreenInteractive = false
@@ -219,7 +239,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             hasAcceptedTransition = hasAcceptedTransition,
             currentCategory = currentWindowCategory,
             isOwnPackageForeground = currentForegroundPkg == packageName,
-            settings = activeSettings
+            settings = activeSettings,
+            isCurrentAppRuled = currentForegroundPkg.isNotEmpty() && currentForegroundPkg in activeSettings.perAppRules
         )
         val desiredEvents = AccessibilityEventGatePolicy.eventTypesFor(mode)
         if (lastAppliedEventTypes == desiredEvents) {
@@ -253,19 +274,30 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (liveServiceRef?.get() !== this) return
+        val gen = connectionGen
+        if (!isCurrentConnection(gen)) return
         val app = application as? RotateyesApplication ?: return
         app.container.onDisplayConfigurationChanged()
+        homeRefreshJob?.cancel()
+        homeRefreshJob = app.container.appScope.launch {
+            val queried = withContext(Dispatchers.IO) { queryHomePackages() }
+            if (isCurrentConnection(gen)) homePackages = queried
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || liveServiceRef?.get() !== this) return
+        val gen = connectionGen
+        if (event == null || !isCurrentConnection(gen)) return
         val signal = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> WindowSignal.STATE
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> WindowSignal.FOCUS
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> WindowSignal.CONTENT
             AccessibilityEvent.TYPE_ANNOUNCEMENT -> WindowSignal.ANNOUNCEMENT
             else -> return
+        }
+        if (signal == WindowSignal.STATE || signal == WindowSignal.FOCUS) {
+            delayedContent?.cancel()
+            delayedContent = null
         }
         // Self-heal if ACTION_SCREEN_ON was missed before the first awake window transition.
         if (!isScreenInteractive && signal == WindowSignal.STATE && queryScreenInteractive()) {
@@ -296,7 +328,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             delayedContent?.cancel()
             delayedContent = app.container.appScope.launch {
                 app.container.awaitInitialSettings()
-                if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return@launch
+                if (!isCurrentConnection(gen)) return@launch
                 dispatchWindow(app, signal, time, id, pkg, cls, null)
             }
             return
@@ -393,7 +425,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
         val cacheKey = "$pkg/$clsName"
         activityOrientationCache.get(cacheKey)?.let { return it }
-        val resolved = runCatching {
+        return try {
             val component = ComponentName.createRelative(pkg, clsName)
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 packageManager.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0L))
@@ -401,10 +433,13 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
                 @Suppress("DEPRECATION")
                 packageManager.getActivityInfo(component, 0)
             }
-            info.screenOrientation
-        }.getOrDefault(ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS)
-        activityOrientationCache.put(cacheKey, resolved)
-        return resolved
+            info.screenOrientation.also { activityOrientationCache.put(cacheKey, it) }
+        } catch (_: PackageManager.NameNotFoundException) {
+            ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS.also { activityOrientationCache.put(cacheKey, it) }
+        } catch (_: Exception) {
+            // Do not permanently cache transient IPC / Binder errors.
+            ActivityOrientationPolicy.ACTIVITY_LOOKUP_MISS
+        }
     }
 
     override fun onInterrupt() = Unit
@@ -420,11 +455,15 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun clearState() {
+        val gen = connectionGen
+        connectionGen = 0L
         unregisterScreenStateReceiver()
         connectionJob?.cancel()
         connectionJob = null
         delayedContent?.cancel()
         delayedContent = null
+        homeRefreshJob?.cancel()
+        homeRefreshJob = null
         tracker = null
         activeNormalAppPkg = ""
         activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
@@ -433,7 +472,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         lastAppliedEventTypes = -1
         activityOrientationCache.evictAll()
         // onDestroy may follow onUnbind, or arrive after a replacement has connected.
-        if (liveServiceRef?.get() !== this) return
+        if (gen == 0L || gen != activeConnectionGen || liveServiceRef?.get() !== this) return
         liveServiceRef = null
         _isRunning.value = false
         _powerMode.value = A11yPowerMode.OFF
@@ -449,6 +488,10 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun refreshHomePackages() {
+        homePackages = queryHomePackages()
+    }
+
+    private fun queryHomePackages(): Set<String> {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val resolved = runCatching {
             packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
@@ -462,16 +505,19 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
                 ?.let { resolved += it }
         }
         // Always include well-known Xiaomi HyperOS / MIUI launcher packages as safety net
-        resolved += "com.miui.home"
-        resolved += "com.mi.android.globallauncher"
+        resolved += DEFAULT_HOME_PACKAGES
         // The chooser returned when there is no default launcher is not a home.
         resolved.remove("android")
         resolved.remove("com.android.systemui")
-        homePackages = resolved
+        return resolved
     }
 
     companion object {
         private const val ACTIVITY_ORIENTATION_CACHE_SIZE = 64
+        private val DEFAULT_HOME_PACKAGES = setOf("com.miui.home", "com.mi.android.globallauncher")
+
+        @Volatile
+        private var activeConnectionGen: Long = 0L
 
         @Volatile
         private var liveServiceRef: java.lang.ref.WeakReference<LauncherGuardAccessibilityService>? = null

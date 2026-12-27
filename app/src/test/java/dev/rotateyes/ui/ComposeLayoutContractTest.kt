@@ -9,18 +9,23 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Automated UI layout safety contract guarding against fatal Compose runtime crashes and
- * regressions that JVM unit tests cannot catch without a live Compose renderer.
+ * Automated UI layout safety and polish contract guarding against Compose runtime crashes,
+ * IME navigation-bar lift, 450ms telemetry recomposition leaks, and capture-time geometry drift.
  */
 class ComposeLayoutContractTest {
 
-    private fun uiFile(name: String): String {
+    private fun uiDir(): File {
         val candidates = listOf(
-            File("src/main/java/dev/rotateyes/ui/$name"),
-            File("app/src/main/java/dev/rotateyes/ui/$name")
+            File("src/main/java/dev/rotateyes/ui"),
+            File("app/src/main/java/dev/rotateyes/ui")
         )
-        val file = candidates.firstOrNull { it.isFile }
-            ?: error("Could not locate UI source file $name from ${File(".").absolutePath}")
+        return candidates.firstOrNull { it.isDirectory }
+            ?: error("Could not locate UI source directory from ${File(".").absolutePath}")
+    }
+
+    private fun uiFile(name: String): String {
+        val file = File(uiDir(), name)
+        assertTrue("Missing UI source file $name", file.isFile)
         return file.readText()
     }
 
@@ -85,7 +90,7 @@ class ComposeLayoutContractTest {
     }
 
     @Test
-    fun navigationRail_scrollsInternallyWithoutDirectOuterVerticalScroll() {
+    fun navigationChrome_usesImeSafeWindowInsetsAndInternalRailScroll() {
         val mainScreen = uiFile("MainScreen.kt")
         val scaffoldBody = extractFunctionBody(mainScreen, "fun RotateyesAppScaffold(")
         val railStart = scaffoldBody.indexOf("NavigationRail(")
@@ -96,35 +101,52 @@ class ComposeLayoutContractTest {
             "NavigationRail(modifier = ...) must not apply verticalScroll directly to Surface modifier",
             railParams.contains("verticalScroll")
         )
+        assertTrue(
+            "NavigationRail must use NavigationRailDefaults.windowInsets so IME never shifts rail",
+            scaffoldBody.contains("NavigationRailDefaults.windowInsets")
+        )
+        assertTrue(
+            "NavigationBar must use NavigationBarDefaults.windowInsets so IME never lifts bottom nav",
+            scaffoldBody.contains("NavigationBarDefaults.windowInsets")
+        )
     }
 
     @Test
-    fun debugScreen_usesFixedChunkedRowHudAndDeterministicActionBarWithoutFlowRowJitter() {
+    fun debugScreen_isolates450msTelemetryUsesChunkedHudAndCaptureTimeGeometry() {
         val debugScreen = uiFile("DebugScreen.kt")
-        val hudStart = debugScreen.indexOf("val postureAndPowerHudCard")
-        val hudEnd = debugScreen.indexOf("val visualProbeCard", hudStart)
-        assertTrue("Missing postureAndPowerHudCard section", hudStart >= 0 && hudEnd > hudStart)
-        val hudBlock = debugScreen.substring(hudStart, hudEnd)
+        val hudBody = extractFunctionBody(debugScreen, "private fun PostureAndPowerHudCard(")
         assertFalse(
             "Debug HUD must never use FlowRow with weighted FixedHudCells (causes 450ms row-wrap jitter)",
-            hudBlock.contains("FlowRow(")
+            hudBody.contains("FlowRow(")
         )
         assertTrue(
             "Debug HUD must lay out FixedHudCells in deterministic chunked Row grid",
-            hudBlock.contains("hudCells.chunked(columns)")
+            hudBody.contains("hudCells.chunked(columns)")
         )
 
-        val actionStart = debugScreen.indexOf("val actionBarBlock")
-        assertTrue("Missing actionBarBlock section", actionStart >= 0 && hudStart > actionStart)
-        val actionBlock = debugScreen.substring(actionStart, hudStart)
+        val actionBody = extractFunctionBody(debugScreen, "private fun DebugActionDeck(")
         assertFalse(
-            "Debug actionBarBlock must use deterministic Column/Row instead of FlowRow to prevent mid-capture wrapping",
-            actionBlock.contains("FlowRow(")
+            "DebugActionDeck must use deterministic Column/Row instead of FlowRow to prevent mid-capture wrapping",
+            actionBody.contains("FlowRow(")
+        )
+
+        val probeBody = extractFunctionBody(debugScreen, "private fun VisualProbeCard(")
+        assertTrue(
+            "VisualProbeCard must interpret orientations using capture-time report.isNaturalLandscape",
+            probeBody.contains("report.isNaturalLandscape")
+        )
+        assertFalse(
+            "VisualProbeCard must not read 450ms liveTelemetryHolder.sample",
+            probeBody.contains("liveTelemetryHolder.sample")
+        )
+        assertTrue(
+            "Debug HUD must enable tabular numerals (tnum) to prevent live numeric jitter",
+            debugScreen.contains("""fontFeatureSettings = "tnum"""")
         )
     }
 
     @Test
-    fun appRulesScreen_guardsRecycledBitmapAndUsesFocusPreservingToolbar() {
+    fun appRulesScreen_guardsRecycledBitmapIsolatesRuleTraceAndUsesAtomicPatch() {
         val appRules = uiFile("AppRulesScreen.kt")
         val bitmapFn = extractFunctionBody(appRules, "private fun drawableToSmallBitmap(")
         assertTrue(
@@ -135,12 +157,23 @@ class ComposeLayoutContractTest {
             "AppRulesScreen must use single-slot ResponsiveToolbarLayout to preserve search focus across resizes",
             appRules.contains("ResponsiveToolbarLayout(")
         )
+        val screenBody = extractFunctionBody(appRules, "fun AppRulesScreen(")
+        assertFalse(
+            "AppRulesScreen must isolate container.ruleTrace collection inside RecentRuleBanner to avoid grid recomposition",
+            screenBody.contains("container.ruleTrace.collectAsState")
+        )
+        assertTrue(
+            "AppRulesScreen must save per-app rules atomically via patchPerAppRuleAndApply",
+            screenBody.contains("patchPerAppRuleAndApply(")
+        )
     }
 
     @Test
-    fun noFlowRowWithWeightedChildrenDirectlyContainsSubcomposeLayouts() {
-        for (fileName in listOf("MainScreen.kt", "AppRulesScreen.kt", "DebugScreen.kt")) {
-            val source = uiFile(fileName)
+    fun noFlowRowWithWeightedChildrenDirectlyContainsSubcomposeLayoutsAcrossAllUiFiles() {
+        val uiFiles = uiDir().walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        assertTrue("Expected UI Kotlin files", uiFiles.isNotEmpty())
+        for (file in uiFiles) {
+            val source = file.readText()
             var searchFrom = 0
             while (true) {
                 val idx = source.indexOf("FlowRow(", searchFrom)
@@ -181,15 +214,15 @@ class ComposeLayoutContractTest {
                 val body = source.substring(openBrace, closeBrace + 1)
                 if (body.contains(".weight(")) {
                     assertFalse(
-                        "$fileName has weighted FlowRow containing BoxWithConstraints",
+                        "${file.name} has weighted FlowRow containing BoxWithConstraints",
                         body.contains("BoxWithConstraints")
                     )
                     assertFalse(
-                        "$fileName has weighted FlowRow containing SubcomposeLayout",
+                        "${file.name} has weighted FlowRow containing SubcomposeLayout",
                         body.contains("SubcomposeLayout")
                     )
                     assertFalse(
-                        "$fileName has weighted FlowRow containing LazyVerticalGrid/LazyColumn",
+                        "${file.name} has weighted FlowRow containing LazyVerticalGrid/LazyColumn",
                         body.contains("LazyVerticalGrid") || body.contains("LazyColumn")
                     )
                 }

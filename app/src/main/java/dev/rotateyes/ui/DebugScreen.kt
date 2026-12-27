@@ -32,29 +32,32 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.RememberObserver
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,11 +76,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -85,26 +88,31 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import dev.rotateyes.BuildConfig
+import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.camera.formatHalRotateAndCropLabel
 import dev.rotateyes.core.display.AdaptiveContentPolicy
+import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.fsm.LivePostureTelemetry
 import dev.rotateyes.core.model.AnatomyLandmarks
 import dev.rotateyes.core.model.AppRotationRule
-import dev.rotateyes.core.model.DarkEnhancementMode
 import dev.rotateyes.core.model.DeviceFormFactor
 import dev.rotateyes.core.model.FaceDetection
-import dev.rotateyes.core.model.FallbackPolicy
+import dev.rotateyes.core.model.FrontCameraInfo
 import dev.rotateyes.core.model.OrientationScoreCard
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ProbeReport
+import dev.rotateyes.core.model.ResolvedLanguage
 import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.core.model.ServiceState
 import dev.rotateyes.rotation.SystemRotationSnapshot
+import dev.rotateyes.sensor.SensorPowerTier
+import dev.rotateyes.service.A11yPowerMode
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -112,20 +120,46 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.asin
+
+private val DEBUG_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+
+@Immutable
+private data class LiveDiagnosticSample(
+    val posture: LivePostureTelemetry,
+    val power: AppContainer.PowerEfficiencySnapshot,
+    val sensorDiag: String
+)
 
 /**
- * First-principles, zero-layout-shift diagnostic cockpit:
- * - Every live readout owns a fixed-slot, fixed-height, single-line tabular cell so streaming
- *   sensor/state changes never cause wrapping, popping chips, or vertical layout jitter.
- * - Deduplicates repeated orientation/sensor fields across cards: primary cockpit captures 100%
- *   of visual + posture + system-state evidence in one clean screenshot; verbose logs and channel
- *   tools sit cleanly below the fold.
+ * Holds 450ms-polled telemetry in an isolated state object so only the HUD and trace cards
+ * observe it — keeping [VisualProbeCard], [DirectChannelAndCameraCard], and [GitHubAttributionFooter]
+ * completely idle during live sensor streaming. Splits [sensorDiag] so [TracesAndPermissionsCard]
+ * skips recomposition whenever the formatted sensor summary string is unchanged.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@Stable
+private class LiveDiagnosticTelemetryHolder(initial: LiveDiagnosticSample) {
+    var sample by mutableStateOf(initial)
+    var sensorDiag by mutableStateOf(initial.sensorDiag)
+
+    fun update(next: LiveDiagnosticSample) {
+        sample = next
+        if (sensorDiag != next.sensorDiag) {
+            sensorDiag = next.sensorDiag
+        }
+    }
+}
+
+/**
+ * Zero-layout-shift optical & posture diagnostic cockpit:
+ * - Isolated 450ms telemetry scope prevents wasteful recomposition of preview bitmaps and controls.
+ * - Fixed-height tabular cells (`tnum`) eliminate wrapping and vertical jitter while streaming.
+ * - All probe labels interpret orientations with capture-time [ProbeReport.isNaturalLandscape].
+ */
 @Composable
 fun DebugDiagnosticScreen(
     modifier: Modifier,
@@ -134,6 +168,10 @@ fun DebugDiagnosticScreen(
     onRefreshPermissions: () -> Unit,
     onRequestCamera: () -> Unit
 ) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
+    val isEnglish = lang == ResolvedLanguage.EN
+    val context = LocalContext.current
     val frozenSnapshot = container.frozenDiagnostic.collectAsStateWithLifecycle().value
     val liveState by container.stateMachine.state.collectAsStateWithLifecycle()
     val settings by container.settings.collectAsStateWithLifecycle()
@@ -150,11 +188,15 @@ fun DebugDiagnosticScreen(
         ?: LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle().value
     val a11yPowerMode = frozenSnapshot?.powerEfficiency?.a11yMode
         ?: LauncherGuardAccessibilityService.powerMode.collectAsStateWithLifecycle().value
-    val lastWindowDiag = frozenSnapshot?.lastWindowDiag
+    val rawLastWindowDiag = frozenSnapshot?.lastWindowDiag
         ?: LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle().value
-    val recoveryTrace = frozenSnapshot?.recoveryTrace ?: container.recoveryTrace.collectAsStateWithLifecycle().value
-    val ruleTraceDetails = frozenSnapshot?.ruleTraceDetails
+    val rawRecoveryTrace = frozenSnapshot?.recoveryTrace
+        ?: container.recoveryTrace.collectAsStateWithLifecycle().value
+    val rawRuleTraceDetails = frozenSnapshot?.ruleTraceDetails
         ?: container.ruleTrace.collectAsStateWithLifecycle().value.details
+    val lastWindowDiag = remember(rawLastWindowDiag, lang) { localizeBackendDiagnosticText(rawLastWindowDiag, lang) }
+    val recoveryTrace = remember(rawRecoveryTrace, lang) { localizeBackendDiagnosticText(rawRecoveryTrace, lang) }
+    val ruleTraceDetails = remember(rawRuleTraceDetails, lang) { localizeBackendDiagnosticText(rawRuleTraceDetails, lang) }
     val capturingDebug by container.stateMachine.isDebugCaptureRunning.collectAsStateWithLifecycle()
     val busy = capturingDebug || liveState == ServiceState.CAPTURING || liveState == ServiceState.INFERRING
     val isFrozen = frozenSnapshot != null
@@ -172,36 +214,43 @@ fun DebugDiagnosticScreen(
     }
 
     val serviceState = frozenSnapshot?.serviceState ?: liveState
-    val frontCameras = frozenSnapshot?.frontCameras
-        ?: rememberFrontCameras(container, permissions, configuration to diagRefreshTick)
+    val camAvailVersion by container.cameraAvailabilityTracker.availabilityVersion.collectAsStateWithLifecycle()
+    val frontCameras: List<FrontCameraInfo>? = frozenSnapshot?.frontCameras
+        ?: rememberFrontCameras(container, permissions, Triple(configuration, diagRefreshTick, camAvailVersion))
     val displayGeo = frozenSnapshot?.displayGeometry ?: remember(
         configuration, currentOrientation, report?.timestampMs, diagRefreshTick
     ) { container.currentDisplayGeometry() }
     val formFactor = frozenSnapshot?.formFactor ?: remember(displayGeo, diagRefreshTick) {
         container.currentDeviceFormFactor(displayGeo)
     }
-    val isTrackingCameraAvailability = frozenSnapshot?.cameraTracking ?: remember(liveState, diagRefreshTick) {
+    val isTrackingCameraAvailability = frozenSnapshot?.cameraTracking ?: remember(liveState, diagRefreshTick, camAvailVersion) {
         container.cameraAvailabilityTracker.isTrackingAvailability
     }
 
-    // Only the HUD and sensor details read these states. Equal readings leave the entire
-    // composition idle. The observer stops when the page is frozen or not visible.
-    var livePosture by remember(container) { mutableStateOf(container.stateMachine.currentLivePostureTelemetry()) }
-    var livePower by remember(container) { mutableStateOf(container.currentPowerEfficiencySnapshot()) }
-    var liveSensorDiag by remember(container) { mutableStateOf(container.currentSensorDiagnosticSummary()) }
+    val liveTelemetryHolder = remember(container) {
+        LiveDiagnosticTelemetryHolder(
+            LiveDiagnosticSample(
+                posture = container.stateMachine.currentLivePostureTelemetry(),
+                power = container.currentPowerEfficiencySnapshot(),
+                sensorDiag = container.currentSensorDiagnosticSummary(english = isEnglish)
+            )
+        )
+    }
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(
         owner, isFrozen, serviceState, activeOverride, currentOrientation,
-        a11yPowerMode, report?.timestampMs, diagRefreshTick, capturingDebug
+        a11yPowerMode, report?.timestampMs, diagRefreshTick, capturingDebug, lang
     ) {
         if (isFrozen) return@LaunchedEffect
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                livePosture = container.stateMachine.currentLivePostureTelemetry()
-                livePower = container.currentPowerEfficiencySnapshot()
-                liveSensorDiag = container.currentSensorDiagnosticSummary()
-                // No time-varying readings remain once the stopped session releases its models.
-                if (serviceState == ServiceState.STOPPED && !capturingDebug && !livePower.modelsResident) {
+                val sample = LiveDiagnosticSample(
+                    posture = container.stateMachine.currentLivePostureTelemetry(),
+                    power = container.currentPowerEfficiencySnapshot(),
+                    sensorDiag = container.currentSensorDiagnosticSummary(english = isEnglish)
+                )
+                liveTelemetryHolder.update(sample)
+                if (serviceState == ServiceState.STOPPED && !capturingDebug && !sample.power.modelsResident) {
                     return@repeatOnLifecycle
                 }
                 delay(450L)
@@ -218,7 +267,7 @@ fun DebugDiagnosticScreen(
             )
         )
     }
-    var liveBackendLabel by remember { mutableStateOf("读取中...") }
+    var liveBackendLabel by remember { mutableStateOf("") }
     LaunchedEffect(
         isFrozen,
         configuration,
@@ -226,28 +275,30 @@ fun DebugDiagnosticScreen(
         activeOverride,
         report?.timestampMs,
         diagRefreshTick,
-        passThroughActive
+        passThroughActive,
+        lang
     ) {
         if (isFrozen) return@LaunchedEffect
         val (snap, backend) = withContext(Dispatchers.IO) {
-            container.readSystemRotationSnapshot() to container.currentActiveBackendLabel()
+            container.readSystemRotationSnapshot() to container.currentActiveBackendLabel(english = isEnglish)
         }
         liveSysRotSnapshot = snap
         liveBackendLabel = backend
     }
+
     val livePowerSummary = when {
         !powerState.isSystemPowerSaveMode ->
-            "未开启系统省电 · 策略：${settings.powerSaveModePolicy.shortLabel}"
+            strings.debugPowerSaveOff(settings.powerSaveModePolicy.localizedShortLabel(lang))
         powerState.isPausedByPowerSave ->
-            "系统省电生效中 · 已暂停全局（原：${settings.sensitivityProfile.shortLabel}）"
+            strings.debugPowerSavePaused(settings.sensitivityProfile.localizedShortLabel(lang))
         powerState.isDowngradedToEcoByPowerSave ->
-            "系统省电生效中 · 临时1档能效（原：${settings.sensitivityProfile.shortLabel}）"
+            strings.debugPowerSaveDowngraded(settings.sensitivityProfile.localizedShortLabel(lang))
         else ->
-            "系统省电生效中 · ${settings.powerSaveModePolicy.shortLabel}"
+            strings.debugPowerSaveActive(settings.powerSaveModePolicy.localizedShortLabel(lang))
     }
 
     val sysRotSnapshot = frozenSnapshot?.sysRotSnapshot ?: liveSysRotSnapshot
-    val backendLabel = frozenSnapshot?.backendLabel ?: liveBackendLabel
+    val backendLabel = (frozenSnapshot?.backendLabel ?: liveBackendLabel).ifEmpty { strings.debugReading }
     val powerSummary = frozenSnapshot?.powerSummary ?: livePowerSummary
     val isPowerSaveActive = frozenSnapshot?.isPowerSaveActive ?: powerState.isSystemPowerSaveMode
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
@@ -267,8 +318,13 @@ fun DebugDiagnosticScreen(
     }
 
     val captureFreezeSnapshot: () -> Unit = {
-        val nowLabel = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        val freshPosture = container.stateMachine.currentLivePostureTelemetry()
+        val nowLabel = LocalTime.now().format(DEBUG_TIME_FORMATTER)
+        val coherentSample = LiveDiagnosticSample(
+            posture = container.stateMachine.currentLivePostureTelemetry(),
+            power = container.currentPowerEfficiencySnapshot(),
+            sensorDiag = container.currentSensorDiagnosticSummary(english = isEnglish)
+        )
+        liveTelemetryHolder.update(coherentSample)
         val freshGeo = container.currentDisplayGeometry()
         container.freezeDiagnostics(
             AppContainer.FrozenDiagnosticSnapshot(
@@ -278,20 +334,20 @@ fun DebugDiagnosticScreen(
                 displayGeometry = freshGeo,
                 formFactor = container.currentDeviceFormFactor(freshGeo),
                 sysRotSnapshot = liveSysRotSnapshot,
-                backendLabel = liveBackendLabel,
+                backendLabel = liveBackendLabel.ifEmpty { strings.debugReading },
                 passThroughActive = passThroughActive,
                 activeOverride = activeOverride,
-                postureTelemetry = freshPosture,
-                sensorDiag = container.currentSensorDiagnosticSummary(),
-                sceneTag = classifyPostureShort(freshPosture, freshGeo.currentOrientation),
+                postureTelemetry = coherentSample.posture,
+                sensorDiag = coherentSample.sensorDiag,
+                sceneTag = null,
                 powerSummary = livePowerSummary,
                 isPowerSaveActive = powerState.isSystemPowerSaveMode,
                 accessibilityLive = accessibilityLive,
                 lastWindowDiag = lastWindowDiag,
                 ruleTraceDetails = ruleTraceDetails,
-                powerEfficiency = container.currentPowerEfficiencySnapshot(),
+                powerEfficiency = coherentSample.power,
                 recoveryTrace = recoveryTrace,
-                frontCameras = frontCameras,
+                frontCameras = frontCameras.orEmpty(),
                 cameraTracking = isTrackingCameraAvailability,
                 cameraPermission = cameraPermission,
                 overlayGranted = overlayGranted,
@@ -302,23 +358,204 @@ fun DebugDiagnosticScreen(
         )
     }
 
-    val cardShape = RoundedCornerShape(16.dp)
-    val cardColors = CardDefaults.cardColors(
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-    )
+    val copyDiagnosticSummary: () -> Unit = {
+        val sample = if (frozenSnapshot != null) {
+            LiveDiagnosticSample(
+                posture = frozenSnapshot.postureTelemetry,
+                power = frozenSnapshot.powerEfficiency,
+                sensorDiag = frozenSnapshot.sensorDiag
+            )
+        } else {
+            liveTelemetryHolder.sample
+        }
+        val text = buildDiagnosticTextSummary(
+            frozenAtLabel = frozenSnapshot?.frozenAtLabel,
+            serviceState = serviceState,
+            displayGeo = displayGeo,
+            formFactor = formFactor,
+            currentOrientation = currentOrientation,
+            sysRotSnapshot = sysRotSnapshot,
+            backendLabel = backendLabel,
+            sample = sample,
+            report = report
+        )
+        runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Rotateyes Diagnostics", text))
+            Toast.makeText(context, strings.debugCopiedSummaryToast, Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(context, strings.debugToastCopyFailed, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val actionBarBlock: @Composable () -> Unit = {
+        DebugActionDeck(
+            cameraGranted = permissions.cameraGranted,
+            busy = busy,
+            isFrozen = isFrozen,
+            frozenAtLabel = frozenSnapshot?.frozenAtLabel,
+            onRequestCamera = onRequestCamera,
+            onCapture = {
+                container.stateMachine.clearDebugPreview()
+                container.runDebugCapture()
+            },
+            onToggleFreeze = {
+                if (isFrozen) container.unfreezeDiagnostics() else captureFreezeSnapshot()
+            },
+            onCopySummary = copyDiagnosticSummary
+        )
+    }
+
+    val postureAndPowerHudCard: @Composable () -> Unit = {
+        PostureAndPowerHudCard(
+            liveTelemetryHolder = liveTelemetryHolder,
+            frozenSnapshot = frozenSnapshot,
+            serviceState = serviceState,
+            currentOrientation = currentOrientation,
+            displayGeo = displayGeo,
+            formFactor = formFactor,
+            sysRotSnapshot = sysRotSnapshot,
+            activeOverride = activeOverride,
+            passThroughActive = passThroughActive,
+            isPowerSaveActive = isPowerSaveActive,
+            onRefresh = {
+                onRefreshPermissions()
+                diagRefreshTick++
+            }
+        )
+    }
+
+    val visualProbeCard: @Composable () -> Unit = {
+        VisualProbeCard(
+            report = report,
+            onClearPreview = {
+                if (isFrozen) container.clearFrozenPreview()
+                container.stateMachine.clearDebugPreview()
+            }
+        )
+    }
+
+    val directChannelAndCameraCard: @Composable () -> Unit = {
+        DirectChannelAndCameraCard(
+            displayGeo = displayGeo,
+            isFoldable = isFoldable,
+            frontCameras = frontCameras,
+            cameraPermission = cameraPermission,
+            isTrackingCameraAvailability = isTrackingCameraAvailability,
+            onSelectOrientation = { target ->
+                container.applyDiagnosticOrientation(target)
+                if (!isFrozen) scheduleDiagRefresh(350L)
+            },
+            onYield = {
+                container.yieldDiagnosticRotation()
+                if (!isFrozen) scheduleDiagRefresh(250L)
+            }
+        )
+    }
+
+    val tracesAndPermissionsCard: @Composable () -> Unit = {
+        TracesAndPermissionsCard(
+            liveTelemetryHolder = liveTelemetryHolder,
+            frozenSensorDiag = frozenSnapshot?.sensorDiag,
+            backendLabel = backendLabel,
+            overlayGranted = overlayGranted,
+            overlayNeeded = overlayNeeded,
+            hyperOsPopup = hyperOsPopup,
+            accessibilityLive = accessibilityLive,
+            a11yPowerMode = a11yPowerMode,
+            lastWindowDiag = lastWindowDiag,
+            powerSummary = powerSummary,
+            isPowerSaveActive = isPowerSaveActive,
+            ruleTraceDetails = ruleTraceDetails,
+            recoveryTrace = recoveryTrace
+        )
+    }
+
+    val scroll = rememberScrollState()
+    val fontScale = LocalConfiguration.current.fontScale
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        val twoPaneCockpit = maxWidth >= 720.dp && maxWidth.value >= 560f * fontScale
+        if (twoPaneCockpit) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 1160.dp)
+                    .fillMaxSize()
+                    .verticalScroll(scroll)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(
+                        modifier = Modifier.weight(0.46f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        actionBarBlock()
+                        postureAndPowerHudCard()
+                        directChannelAndCameraCard()
+                    }
+                    Column(
+                        modifier = Modifier.weight(0.54f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        visualProbeCard()
+                        tracesAndPermissionsCard()
+                        GitHubAttributionFooter()
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxSize()
+                    .verticalScroll(scroll)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                actionBarBlock()
+                postureAndPowerHudCard()
+                visualProbeCard()
+                directChannelAndCameraCard()
+                tracesAndPermissionsCard()
+                GitHubAttributionFooter()
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DebugActionDeck(
+    cameraGranted: Boolean,
+    busy: Boolean,
+    isFrozen: Boolean,
+    frozenAtLabel: String?,
+    onRequestCamera: () -> Unit,
+    onCapture: () -> Unit,
+    onToggleFreeze: () -> Unit,
+    onCopySummary: () -> Unit
+) {
+    val strings = LocalStrings.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val stacked = maxWidth.value < 276f * LocalDensity.current.fontScale
+            val stacked = maxWidth.value < 310f * LocalDensity.current.fontScale
             val captureButton: @Composable (Modifier) -> Unit = { btnModifier ->
-                if (!permissions.cameraGranted) {
+                if (!cameraGranted) {
                     Button(
                         onClick = onRequestCamera,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         modifier = btnModifier.heightIn(min = 48.dp)
                     ) {
                         Text(
-                            text = "先授予相机权限",
+                            text = strings.debugGrantCameraFirst,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -326,23 +563,21 @@ fun DebugDiagnosticScreen(
                     }
                 } else {
                     Button(
-                        onClick = {
-                            container.stateMachine.clearDebugPreview()
-                            container.runDebugCapture()
-                        },
+                        onClick = onCapture,
                         enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         modifier = btnModifier.heightIn(min = 48.dp)
                     ) {
                         if (busy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(15.dp),
-                                strokeWidth = 2.dp
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                         }
                         Text(
-                            text = if (busy) "三模型识别中..." else "立即诊断抓拍",
+                            text = if (busy) strings.debugProbing else strings.debugCaptureNow,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -352,23 +587,24 @@ fun DebugDiagnosticScreen(
             }
             val freezeButton: @Composable (Modifier) -> Unit = { btnModifier ->
                 Surface(
-                    modifier = btnModifier.heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(22.dp),
+                    modifier = btnModifier
+                        .heightIn(min = 48.dp)
+                        .clip(RotateyesDesign.PillShape)
+                        .clickable(role = Role.Button, onClick = onToggleFreeze),
+                    shape = RotateyesDesign.PillShape,
                     color = if (isFrozen) {
                         MaterialTheme.colorScheme.tertiaryContainer
                     } else {
-                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                        RotateyesDesign.cardSurfaceColor()
                     },
-                    border = BorderStroke(
-                        1.dp,
-                        if (isFrozen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant
-                    )
+                    border = if (isFrozen) {
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f))
+                    } else {
+                        RotateyesDesign.hairlineBorder()
+                    }
                 ) {
                     Row(
                         modifier = Modifier
-                            .clickable(role = Role.Button) {
-                                if (isFrozen) container.unfreezeDiagnostics() else captureFreezeSnapshot()
-                            }
                             .heightIn(min = 48.dp)
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -380,19 +616,18 @@ fun DebugDiagnosticScreen(
                             tint = if (isFrozen) {
                                 MaterialTheme.colorScheme.onTertiaryContainer
                             } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
+                                MaterialTheme.colorScheme.onSurface
                             },
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = if (isFrozen) "解除冻结" else "冻结当前页",
+                            text = if (isFrozen) strings.debugUnfreeze else strings.debugFreeze,
                             style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
                             color = if (isFrozen) {
                                 MaterialTheme.colorScheme.onTertiaryContainer
                             } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
+                                MaterialTheme.colorScheme.onSurface
                             },
                             maxLines = 1,
                             softWrap = false,
@@ -401,14 +636,57 @@ fun DebugDiagnosticScreen(
                     }
                 }
             }
+            val copyButton: @Composable (Modifier) -> Unit = { btnModifier ->
+                Surface(
+                    modifier = btnModifier
+                        .heightIn(min = 48.dp)
+                        .clip(RotateyesDesign.PillShape)
+                        .clickable(role = Role.Button, onClick = onCopySummary),
+                    shape = RotateyesDesign.PillShape,
+                    color = RotateyesDesign.cardSurfaceColor(),
+                    border = RotateyesDesign.hairlineBorder()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_copy),
+                            contentDescription = strings.debugCopySummary,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        if (stacked) {
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = strings.debugCopySummary,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
 
             if (stacked) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     captureButton(Modifier.fillMaxWidth())
-                    freezeButton(Modifier.fillMaxWidth())
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        freezeButton(Modifier.weight(1f))
+                        copyButton(Modifier.weight(1f))
+                    }
                 }
             } else {
                 Row(
@@ -416,531 +694,564 @@ fun DebugDiagnosticScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    captureButton(Modifier.weight(1.25f))
-                    freezeButton(Modifier.weight(1f))
+                    captureButton(Modifier.weight(1.35f))
+                    freezeButton(Modifier.weight(0.95f))
+                    copyButton(Modifier.widthIn(min = 48.dp))
                 }
             }
         }
 
-        if (isFrozen) {
+        if (isFrozen && frozenAtLabel != null) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f))
+                shape = RotateyesDesign.OptionShape,
+                color = MaterialTheme.colorScheme.tertiaryContainer
             ) {
                 Text(
-                    text = "已冻结 ${frozenSnapshot!!.frozenAtLabel} 快照 · 旋转屏幕保留，切页 / 退后台 / 锁屏或重拍自动清空",
+                    text = strings.debugFrozenBanner(frozenAtLabel),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 )
             }
         }
     }
+}
 
-    val postureAndPowerHudCard: @Composable () -> Unit = {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = cardShape,
-            colors = cardColors
+@Composable
+private fun PostureAndPowerHudCard(
+    liveTelemetryHolder: LiveDiagnosticTelemetryHolder,
+    frozenSnapshot: AppContainer.FrozenDiagnosticSnapshot?,
+    serviceState: ServiceState,
+    currentOrientation: ScreenOrientation,
+    displayGeo: DisplayGeometry,
+    formFactor: DeviceFormFactor,
+    sysRotSnapshot: SystemRotationSnapshot,
+    activeOverride: EffectiveForegroundOverride,
+    passThroughActive: Boolean,
+    isPowerSaveActive: Boolean,
+    onRefresh: () -> Unit
+) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
+    val isFrozen = frozenSnapshot != null
+    val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
+    // Read 450ms telemetry ONLY inside this composable so sibling cards never recompose on tick.
+    val liveSample = if (isFrozen) null else liveTelemetryHolder.sample
+    val posture = frozenSnapshot?.postureTelemetry ?: liveSample!!.posture
+    val powerEff = frozenSnapshot?.powerEfficiency ?: liveSample!!.power
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RotateyesDesign.TelemetryCardShape,
+        color = RotateyesDesign.cardSurfaceColor(),
+        border = RotateyesDesign.hairlineBorder()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Keep refresh reachable when larger fonts compete with the section title.
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 36.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                Text(
+                    text = strings.debugHudTitle,
+                    modifier = Modifier.weight(1f),
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                StatusBadge(
+                    text = if (isFrozen) {
+                        strings.debugFrozenBadge(frozenSnapshot!!.frozenAtLabel)
+                    } else {
+                        serviceState.localizedLabel(lang)
+                    },
+                    monospace = isFrozen,
+                    containerColor = if (isFrozen) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    contentColor = if (isFrozen) {
+                        MaterialTheme.colorScheme.onTertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    }
+                )
+                if (!isFrozen) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RotateyesDesign.OptionShape)
+                            .clickable(role = Role.Button, onClick = onRefresh),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = RotateyesDesign.recessedSurfaceColor()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = strings.debugRefreshBtn,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                } else {
                     Text(
-                        text = "实时姿态与能效",
-                        modifier = Modifier.weight(1f),
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
+                        text = strings.debugReadOnlyTag,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
                         maxLines = 1,
                         softWrap = false
                     )
-                    StatusBadge(
-                        text = if (isFrozen) "冻结 ${frozenSnapshot!!.frozenAtLabel}" else serviceState.labelZh,
-                        monospace = isFrozen,
-                        containerColor = if (isFrozen) {
-                            MaterialTheme.colorScheme.tertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-                        },
-                        contentColor = if (isFrozen) {
-                            MaterialTheme.colorScheme.onTertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        }
-                    )
-                    if (!isFrozen) {
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clickable(role = Role.Button) {
-                                    onRefreshPermissions()
-                                    diagRefreshTick++
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Refresh,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "刷新",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        Text(
-                            text = "只读快照",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
                 }
+            }
 
-                val posture = frozenSnapshot?.postureTelemetry ?: livePosture
-                val powerEff = frozenSnapshot?.powerEfficiency ?: livePower
-                val screenShort = compactOriLabel(displayGeo.currentOrientation, displayGeo.isNaturalLandscape)
-                val gravityShort = if (posture.isFlat) {
-                    "平放"
-                } else {
-                    posture.proposedGravity?.let { compactOriLabel(it, displayGeo.isNaturalLandscape) } ?: "--"
-                }
-                val tiltHeadingText = if (posture.isFlat) {
-                    "平放桌面"
-                } else {
-                    val tilt = "%2.0f°".format(Locale.US, posture.tiltFromCurrentDeg)
-                    val ccw = if (posture.gravityCcwDeg.isFinite()) "%03d°".format(Locale.US, posture.gravityCcwDeg.toInt()) else "---°"
-                    "偏$tilt · $ccw"
-                }
-                val postureScene = frozenSnapshot?.sceneTag ?: classifyPostureShort(posture, displayGeo.currentOrientation)
-                val pitchShortText = "uZ${"%+.2f".format(Locale.US, posture.unitZ)} · $postureScene"
+            val screenShort = displayGeo.currentOrientation.localizedCompactLabel(displayGeo.isNaturalLandscape, lang)
+            val gravityShort = if (posture.isFlat) {
+                strings.debugFlatShort
+            } else {
+                posture.proposedGravity?.localizedCompactLabel(displayGeo.isNaturalLandscape, lang) ?: "--"
+            }
+            val tiltHeadingText = if (posture.isFlat) {
+                strings.debugFlatTable
+            } else {
+                val tilt = "%2.0f°".format(Locale.US, posture.tiltFromCurrentDeg)
+                val ccw = if (posture.gravityCcwDeg.isFinite()) "%03d°".format(Locale.US, posture.gravityCcwDeg.toInt()) else "---°"
+                strings.debugTiltFormat(tilt, ccw)
+            }
+            val postureScene = classifyPostureShort(posture, displayGeo.currentOrientation, strings)
+            val pitchShortText = "uZ${"%+.2f".format(Locale.US, posture.unitZ)} · $postureScene"
 
-                // Row 2 of Fixed 3x3 HUD: System Settings & Control/Guard Status
-                val controlSlot: Triple<String, Color, Color> = when {
-                    activeOverride != EffectiveForegroundOverride.None -> Triple(
-                        shortOverrideLabel(activeOverride, displayGeo.isNaturalLandscape),
-                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                    passThroughActive -> Triple(
-                        "同向放行",
-                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                    posture.hasAppliedControl -> Triple(
-                        "人脸护锁",
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                    serviceState == ServiceState.STOPPED -> Triple(
-                        "服务未开",
-                        MaterialTheme.colorScheme.surface,
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    else -> Triple(
-                        "系统托管",
-                        MaterialTheme.colorScheme.surface,
-                        MaterialTheme.colorScheme.onSurface
-                    )
-                }
+            val defaultBg = RotateyesDesign.recessedSurfaceColor()
+            val defaultFg = MaterialTheme.colorScheme.onSurface
 
-                val guardSlot: Triple<String, Color, Color> = when {
-                    posture.uprightRescueTarget != null -> Triple(
-                        "自救 ${"%.1f".format(Locale.US, posture.uprightRescueElapsedMs / 1000f)}s",
-                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
-                        MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    posture.inDarkBackoff -> Triple(
-                        "退避 ${"%.1f".format(Locale.US, posture.darkBackoffRemainingMs / 1000f)}s",
-                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
-                        MaterialTheme.colorScheme.onErrorContainer
-                    )
-                    posture.lowConfidenceRescueArmed -> Triple(
-                        "自救待命",
-                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.70f),
-                        MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    isPowerSaveActive -> Triple(
-                        "省电联动",
-                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.70f),
-                        MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    else -> Triple(
-                        "正常待机",
-                        MaterialTheme.colorScheme.surface,
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                val writeMark = if (sysRotSnapshot.canWrite) "写✓" else "写✗"
-                val sysRotValue = "A=${sysRotSnapshot.accelerometerRotation ?: "?"} · U=${sysRotSnapshot.userRotation ?: "?"}"
-
-                // Row 3 of Fixed 3x3 HUD: Live OEM Power Efficiency (Sensor Hub L1/L2, Camera Opens, A11y/ML)
-                val sensorTierValue = when (powerEff.sensorTier) {
-                    dev.rotateyes.sensor.SensorPowerTier.L1_ACCEL_CRUISE ->
-                        "L1休眠 ${powerEff.l1CruisePercent}%"
-                    dev.rotateyes.sensor.SensorPowerTier.L2_ACTIVE_6DOF ->
-                        "L2全速 ${powerEff.l1CruisePercent}%"
-                    dev.rotateyes.sensor.SensorPowerTier.OFF ->
-                        if (serviceState == ServiceState.STOPPED) "未启动" else "暂停断传"
-                }
-                val sensorTierBg = when (powerEff.sensorTier) {
-                    dev.rotateyes.sensor.SensorPowerTier.L1_ACCEL_CRUISE ->
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                    else -> MaterialTheme.colorScheme.surface
-                }
-                val sensorTierFg = when (powerEff.sensorTier) {
-                    dev.rotateyes.sensor.SensorPowerTier.L1_ACCEL_CRUISE ->
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    dev.rotateyes.sensor.SensorPowerTier.OFF ->
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    else -> MaterialTheme.colorScheme.onSurface
-                }
-                val camOpensValue = "${powerEff.sessionCameraOpens}次 · 补${powerEff.sessionDarkBursts}"
-                val a11yMlValue = "${powerEff.a11yMode.shortLabelZh} · ${if (powerEff.modelsResident) "热" else "释"}"
-
-                val defaultBg = MaterialTheme.colorScheme.surface
-                val defaultFg = MaterialTheme.colorScheme.onSurface
-                val hudCells = listOf(
-                    HudCellSpec(
-                        label = "屏幕 / 重力",
-                        value = "$screenShort / $gravityShort",
-                        containerColor = defaultBg,
-                        valueColor = if (!posture.isFlat && posture.proposedGravity != null && posture.proposedGravity != displayGeo.currentOrientation) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            defaultFg
-                        }
-                    ),
-                    HudCellSpec("偏角 / 航向", tiltHeadingText, defaultBg, defaultFg),
-                    HudCellSpec("俯仰 / 姿态", pitchShortText, defaultBg, defaultFg),
-                    HudCellSpec(
-                        label = "系统 ($writeMark)",
-                        value = sysRotValue,
-                        containerColor = defaultBg,
-                        valueColor = if (sysRotSnapshot.canWrite) defaultFg else MaterialTheme.colorScheme.error
-                    ),
-                    HudCellSpec("控制状态", controlSlot.first, controlSlot.second, controlSlot.third),
-                    HudCellSpec("护锁 / 兜底", guardSlot.first, guardSlot.second, guardSlot.third),
-                    HudCellSpec("传感 / 休眠占比", sensorTierValue, sensorTierBg, sensorTierFg),
-                    HudCellSpec("本次自动开镜", camOpensValue, defaultBg, defaultFg),
-                    HudCellSpec("无障碍 / 模型", a11yMlValue, defaultBg, defaultFg)
+            val controlSlot: Triple<String, Color, Color> = when {
+                activeOverride != EffectiveForegroundOverride.None -> Triple(
+                    activeOverride.localizedCompactHudLabel(displayGeo.isNaturalLandscape, lang),
+                    MaterialTheme.colorScheme.secondaryContainer,
+                    MaterialTheme.colorScheme.onSecondaryContainer
                 )
+                passThroughActive -> Triple(
+                    strings.debugCtrlPassThrough,
+                    MaterialTheme.colorScheme.secondaryContainer,
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                posture.hasAppliedControl -> Triple(
+                    strings.debugCtrlFaceGuard,
+                    MaterialTheme.colorScheme.primaryContainer,
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                serviceState == ServiceState.STOPPED -> Triple(
+                    strings.debugCtrlStopped,
+                    defaultBg,
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                else -> Triple(strings.debugCtrlSystem, defaultBg, defaultFg)
+            }
 
-                // Deterministic equal-width Row chunks guarantee zero row-wrap jitter as live telemetry
-                // strings change length (unlike FlowRow weighted items which wrap on untruncated intrinsics).
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val columns = AdaptiveContentPolicy.diagnosticColumns(maxWidth.value, LocalDensity.current.fontScale)
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(7.dp)
+            val guardSlot: Triple<String, Color, Color> = when {
+                posture.uprightRescueTarget != null -> Triple(
+                    strings.debugGuardRescue("%.1f".format(Locale.US, posture.uprightRescueElapsedMs / 1000f)),
+                    MaterialTheme.colorScheme.tertiaryContainer,
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                )
+                posture.inDarkBackoff -> Triple(
+                    strings.debugGuardBackoff("%.1f".format(Locale.US, posture.darkBackoffRemainingMs / 1000f)),
+                    MaterialTheme.colorScheme.errorContainer,
+                    MaterialTheme.colorScheme.onErrorContainer
+                )
+                posture.lowConfidenceRescueArmed -> Triple(
+                    strings.debugGuardArmed,
+                    MaterialTheme.colorScheme.tertiaryContainer,
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                )
+                isPowerSaveActive -> Triple(
+                    strings.debugGuardPowerSave,
+                    MaterialTheme.colorScheme.tertiaryContainer,
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                )
+                else -> Triple(strings.debugGuardStandby, defaultBg, MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+
+            val sysRotValue = "A=${sysRotSnapshot.accelerometerRotation ?: "?"} · U=${sysRotSnapshot.userRotation ?: "?"}"
+            val sensorTierValue = when (powerEff.sensorTier) {
+                SensorPowerTier.L1_ACCEL_CRUISE -> strings.debugSensorL1(powerEff.l1CruisePercent)
+                SensorPowerTier.L2_ACTIVE_6DOF -> strings.debugSensorL2(powerEff.l1CruisePercent)
+                SensorPowerTier.OFF -> if (serviceState == ServiceState.STOPPED) {
+                    strings.debugSensorStopped
+                } else {
+                    strings.debugSensorSuspended
+                }
+            }
+            val sensorTierBg = if (powerEff.sensorTier == SensorPowerTier.L1_ACCEL_CRUISE) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+            } else {
+                defaultBg
+            }
+            val sensorTierFg = when (powerEff.sensorTier) {
+                SensorPowerTier.L1_ACCEL_CRUISE -> MaterialTheme.colorScheme.onPrimaryContainer
+                SensorPowerTier.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> defaultFg
+            }
+            val camOpensValue = strings.debugCamOpensFormat(powerEff.sessionCameraOpens, powerEff.sessionDarkBursts)
+            val a11yMlValue = "${powerEff.a11yMode.localizedShortLabel(lang)} · " +
+                if (powerEff.modelsResident) strings.debugModelHot else strings.debugModelReleased
+
+            val hudCells = listOf(
+                HudCellSpec(
+                    label = strings.debugHudScreenGravity,
+                    value = "$screenShort / $gravityShort",
+                    containerColor = defaultBg,
+                    valueColor = if (!posture.isFlat && posture.proposedGravity != null &&
+                        posture.proposedGravity != displayGeo.currentOrientation
                     ) {
-                        hudCells.chunked(columns).forEach { rowCells ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                rowCells.forEach { cell ->
-                                    FixedHudCell(
-                                        label = cell.label,
-                                        value = cell.value,
-                                        containerColor = cell.containerColor,
-                                        valueColor = cell.valueColor,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                repeat(columns - rowCells.size) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        defaultFg
+                    }
+                ),
+                HudCellSpec(strings.debugHudTiltHeading, tiltHeadingText, defaultBg, defaultFg),
+                HudCellSpec(strings.debugHudPitchPosture, pitchShortText, defaultBg, defaultFg),
+                HudCellSpec(
+                    label = strings.debugHudSystem(sysRotSnapshot.canWrite),
+                    value = sysRotValue,
+                    containerColor = defaultBg,
+                    valueColor = if (sysRotSnapshot.canWrite) defaultFg else MaterialTheme.colorScheme.error
+                ),
+                HudCellSpec(strings.debugHudControl, controlSlot.first, controlSlot.second, controlSlot.third),
+                HudCellSpec(strings.debugHudGuard, guardSlot.first, guardSlot.second, guardSlot.third),
+                HudCellSpec(strings.debugHudSensorTier, sensorTierValue, sensorTierBg, sensorTierFg),
+                HudCellSpec(strings.debugHudCameraOpens, camOpensValue, defaultBg, defaultFg),
+                HudCellSpec(strings.debugHudA11yModels, a11yMlValue, defaultBg, defaultFg)
+            )
+
+            // Deterministic equal-width Row chunks guarantee zero row-wrap jitter during streaming.
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val columns = AdaptiveContentPolicy.diagnosticColumns(maxWidth.value, LocalDensity.current.fontScale)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    hudCells.chunked(columns).forEach { rowCells ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            rowCells.forEach { cell ->
+                                FixedHudCell(
+                                    label = cell.label,
+                                    value = cell.value,
+                                    containerColor = cell.containerColor,
+                                    valueColor = cell.valueColor,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            repeat(columns - rowCells.size) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
                 }
+            }
 
-                // Row 4: Fixed single-line static device & policy summary (never wraps)
-                val staticSummary = buildString {
-                    append(formFactor.labelZh)
-                    if (isFoldable) append(displayGeo.foldProfile.labelZh)
-                    append(if (displayGeo.isNaturalLandscape) "(自然横)" else "(自然竖)")
-                    append(" ${displayGeo.widthPx}×${displayGeo.heightPx}")
-                    append(" · ${posture.sensitivityProfile.level}档${posture.sensitivityProfile.shortLabel}")
-                    append(" · ${shortFallbackLabel(posture.fallbackPolicy)}")
-                    append(" · ${shortDarkModeLabel(posture.darkEnhancementMode)}")
-                    if (currentOrientation != displayGeo.currentOrientation) {
-                        append(" · FSM=${compactOriLabel(currentOrientation, displayGeo.isNaturalLandscape)}")
-                    }
+            val staticSummary = buildString {
+                append(formFactor.localizedLabel(lang))
+                if (isFoldable) {
+                    append(" ")
+                    append(displayGeo.foldProfile.localizedLabel(lang))
                 }
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
-                ) {
-                    Text(
-                        text = staticSummary,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                append(" (")
+                append(if (displayGeo.isNaturalLandscape) strings.debugNaturalLandscapeTag else strings.debugNaturalPortraitTag)
+                append(") ${displayGeo.widthPx}×${displayGeo.heightPx}")
+                append(" · ${posture.sensitivityProfile.localizedLabel(lang)}")
+                append(" · ${posture.fallbackPolicy.localizedShortLabel(lang)}")
+                append(" · ${posture.darkEnhancementMode.localizedShortLabel(lang)}")
+                if (currentOrientation != displayGeo.currentOrientation) {
+                    append(" · FSM=${currentOrientation.localizedCompactLabel(displayGeo.isNaturalLandscape, lang)}")
                 }
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = RotateyesDesign.recessedSurfaceColor()
+            ) {
+                Text(
+                    text = staticSummary,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.5.sp,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
             }
         }
     }
+}
 
-    val visualProbeCard: @Composable () -> Unit = {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = cardShape,
-            colors = cardColors
+@Composable
+private fun VisualProbeCard(
+    report: ProbeReport?,
+    onClearPreview: () -> Unit
+) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RotateyesDesign.TelemetryCardShape,
+        color = RotateyesDesign.cardSurfaceColor(),
+        border = RotateyesDesign.hairlineBorder()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "最近识别与四向仲裁",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (report != null) {
-                        val timeStr = remember(report.timestampMs) {
-                            SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(report.timestampMs))
-                        }
-                        val latencyStr = buildString {
-                            append(timeStr)
-                            append(" · ")
+                Text(
+                    text = strings.debugProbeTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (report != null) {
+                    val timeStr = remember(report.timestampMs) {
+                        Instant.ofEpochMilli(report.timestampMs)
+                            .atZone(ZoneId.systemDefault())
+                            .toLocalTime()
+                            .format(DEBUG_TIME_FORMATTER)
+                    }
+                    val latencyStr = buildString {
+                        append(timeStr)
+                        append(" · ")
+                        if (lang == ResolvedLanguage.ZH) {
                             report.probeElapsedMs?.let { append("总${it}/") }
                             append("拍${report.captureMs}/推${report.inferMs}ms")
+                        } else {
+                            report.probeElapsedMs?.let { append("${it}/") }
+                            append("C${report.captureMs}/I${report.inferMs}ms")
                         }
+                    }
+                    Text(
+                        text = latencyStr,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            if (report == null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RotateyesDesign.InnerCardShape,
+                    color = RotateyesDesign.recessedSurfaceColor()
+                ) {
+                    Text(
+                        text = strings.debugProbeEmptyHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            } else {
+                // Strictly use capture-time isNaturalLandscape (Issue #1 Item #12).
+                val captureNatLand = report.isNaturalLandscape
+                val isFailedOutcome = report.outcome is ProbeOutcome.Failed
+                val isMatchedOutcome = report.outcome is ProbeOutcome.FaceMatched
+                val bannerBg = when {
+                    isFailedOutcome -> MaterialTheme.colorScheme.errorContainer
+                    isMatchedOutcome -> MaterialTheme.colorScheme.primaryContainer
+                    else -> RotateyesDesign.recessedSurfaceColor()
+                }
+                val bannerAccent = when {
+                    isFailedOutcome -> MaterialTheme.colorScheme.onErrorContainer
+                    isMatchedOutcome -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+
+                val verdictSubline = buildString {
+                    append(report.triggerReason.localizedLabel(lang))
+                    append(" · ")
+                    append(report.previousOrientation.localizedCompactLabel(captureNatLand, lang))
+                    append("→")
+                    append(report.appliedOrientation.localizedCompactLabel(captureNatLand, lang))
+                    if (report.yieldedToSystem) append(strings.debugProbeYieldedTag)
+                    append(" · Y=${"%.1f".format(Locale.US, report.meanLuma)}")
+                    append(" · ${strings.debugProbePassesFormat(report.totalPasses)}")
+                    if (report.usedPartialFaceExpansion) append(" · Pass3")
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RotateyesDesign.OptionShape,
+                    color = bannerBg
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Text(
-                            text = latencyStr,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = report.localizedDecisionSummary(lang),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isFailedOutcome) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            minLines = 2,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = verdictSubline,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = bannerAccent.copy(alpha = 0.88f),
                             maxLines = 1,
-                            softWrap = false
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                if (report == null) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surface
-                    ) {
-                        Text(
-                            text = "尚无抓拍记录。点击「立即诊断抓拍」（只读预览，不改变屏幕方向）或转动手机触发一次识别，此处将显示画面、参数与四向三模型得分。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                } else {
-                    val isFailedOutcome = report.outcome is ProbeOutcome.Failed
-                    val isMatchedOutcome = report.outcome is ProbeOutcome.FaceMatched
-                    val bannerBg = when {
-                        isFailedOutcome -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
-                        isMatchedOutcome -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.58f)
-                        else -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.58f)
-                    }
-                    val bannerAccent = when {
-                        isFailedOutcome -> MaterialTheme.colorScheme.error
-                        isMatchedOutcome -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSecondaryContainer
-                    }
+                val winningOrientation: ScreenOrientation? = when (val o = report.outcome) {
+                    is ProbeOutcome.FaceMatched -> o.orientation
+                    is ProbeOutcome.InRollDeadzone -> o.candidateOrientation
+                    is ProbeOutcome.Ambiguous180 -> o.bestOrientation
+                    is ProbeOutcome.DisallowedOrientation -> o.detectedOrientation
+                    else -> null
+                }
+                val hasPreview = hasPreviewPixels(report.debugRgbaBytes, report.debugWidth, report.debugHeight)
 
-                    val verdictSubline = buildString {
-                        append(report.triggerReason.labelZh)
-                        append(" · ")
-                        append(compactOriLabel(report.previousOrientation, displayGeo.isNaturalLandscape))
-                        append("→")
-                        append(compactOriLabel(report.appliedOrientation, displayGeo.isNaturalLandscape))
-                        if (report.yieldedToSystem) append("(交还)")
-                        append(" · Y=${"%.1f".format(Locale.US, report.meanLuma)}")
-                        append(" · ${report.totalPasses}轮")
-                        if (report.usedPartialFaceExpansion) append(" · Pass3")
-                    }
-
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = bannerBg
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                val fontScale = LocalConfiguration.current.fontScale
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val availableWidth = maxWidth
+                    val wideCardLayout = availableWidth >= 540.dp && availableWidth.value >= 540f * fontScale
+                    if (wideCardLayout) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
                         ) {
-                            Text(
-                                text = report.decisionSummary,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isFailedOutcome) {
-                                    MaterialTheme.colorScheme.onErrorContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                                minLines = 2,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = verdictSubline,
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                                fontFamily = FontFamily.Monospace,
-                                color = bannerAccent.copy(alpha = 0.92f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    val winningOrientation: ScreenOrientation? = when (val o = report.outcome) {
-                        is ProbeOutcome.FaceMatched -> o.orientation
-                        is ProbeOutcome.InRollDeadzone -> o.candidateOrientation
-                        is ProbeOutcome.Ambiguous180 -> o.bestOrientation
-                        is ProbeOutcome.DisallowedOrientation -> o.detectedOrientation
-                        else -> null
-                    }
-                    val hasPreview = hasPreviewPixels(report.debugRgbaBytes, report.debugWidth, report.debugHeight)
-
-                    val onClearPreview: () -> Unit = {
-                        if (isFrozen) container.clearFrozenPreview()
-                        container.stateMachine.clearDebugPreview()
-                    }
-
-                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                        val availableWidth = maxWidth
-                        val wideCardLayout = availableWidth >= 540.dp
-                        if (wideCardLayout) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                if (hasPreview) {
-                                    Column(
-                                        modifier = Modifier.weight(0.42f),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        FixedPreviewBox(
-                                            report = report,
-                                            boxHeight = 224.dp,
-                                            onClearPreview = onClearPreview,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        LandmarkLegendLine()
-                                    }
-                                }
+                            if (hasPreview) {
                                 Column(
-                                    modifier = Modifier.weight(0.58f),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    modifier = Modifier.weight(0.42f),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    if (report.orientationScores.isNotEmpty()) {
-                                        FourWayScoreboardTable(
-                                            scores = report.orientationScores,
-                                            winningOrientation = winningOrientation,
-                                            isNaturalLandscape = displayGeo.isNaturalLandscape
-                                        )
-                                    }
-                                    SwissSpecTable(
+                                    FixedPreviewBox(
                                         report = report,
-                                        isNaturalLandscape = displayGeo.isNaturalLandscape
+                                        boxHeight = 224.dp,
+                                        onClearPreview = onClearPreview,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
+                                    LandmarkLegendLine()
                                 }
                             }
-                        } else {
                             Column(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.weight(0.58f),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                if (hasPreview && availableWidth >= 300.dp) {
-                                    // Flush 168dp preview + 5x33dp Swiss spec table: pixel-exact alignment, zero jitter!
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.Top
-                                    ) {
-                                        FixedPreviewBox(
-                                            report = report,
-                                            boxHeight = 168.dp,
-                                            onClearPreview = onClearPreview,
-                                            modifier = Modifier.weight(0.42f)
-                                        )
-                                        SwissSpecTable(
-                                            report = report,
-                                            isNaturalLandscape = displayGeo.isNaturalLandscape,
-                                            rowHeight = 33.dp,
-                                            modifier = Modifier.weight(0.58f)
-                                        )
-                                    }
-                                    LandmarkLegendLine()
-                                } else {
-                                    if (hasPreview) {
-                                        FixedPreviewBox(
-                                            report = report,
-                                            boxHeight = 180.dp,
-                                            onClearPreview = onClearPreview,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        LandmarkLegendLine()
-                                    }
-                                    SwissSpecTable(
-                                        report = report,
-                                        isNaturalLandscape = displayGeo.isNaturalLandscape
-                                    )
-                                }
-
                                 if (report.orientationScores.isNotEmpty()) {
                                     FourWayScoreboardTable(
                                         scores = report.orientationScores,
                                         winningOrientation = winningOrientation,
-                                        isNaturalLandscape = displayGeo.isNaturalLandscape
+                                        isNaturalLandscape = captureNatLand
                                     )
                                 }
+                                SwissSpecTable(
+                                    report = report,
+                                    isNaturalLandscape = captureNatLand
+                                )
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (hasPreview && availableWidth >= 300.dp && availableWidth.value >= 300f * fontScale) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    FixedPreviewBox(
+                                        report = report,
+                                        boxHeight = 168.dp,
+                                        onClearPreview = onClearPreview,
+                                        modifier = Modifier.weight(0.42f)
+                                    )
+                                    SwissSpecTable(
+                                        report = report,
+                                        isNaturalLandscape = captureNatLand,
+                                        rowHeight = 33.dp,
+                                        modifier = Modifier.weight(0.58f)
+                                    )
+                                }
+                                LandmarkLegendLine()
+                            } else {
+                                if (hasPreview) {
+                                    FixedPreviewBox(
+                                        report = report,
+                                        boxHeight = 180.dp,
+                                        onClearPreview = onClearPreview,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    LandmarkLegendLine()
+                                }
+                                SwissSpecTable(
+                                    report = report,
+                                    isNaturalLandscape = captureNatLand
+                                )
+                            }
+
+                            if (report.orientationScores.isNotEmpty()) {
+                                FourWayScoreboardTable(
+                                    scores = report.orientationScores,
+                                    winningOrientation = winningOrientation,
+                                    isNaturalLandscape = captureNatLand
+                                )
                             }
                         }
                     }
@@ -948,73 +1259,95 @@ fun DebugDiagnosticScreen(
             }
         }
     }
+}
 
-    val directChannelAndCameraCard: @Composable () -> Unit = {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = cardShape,
-            colors = cardColors
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DirectChannelAndCameraCard(
+    displayGeo: DisplayGeometry,
+    isFoldable: Boolean,
+    frontCameras: List<FrontCameraInfo>?,
+    cameraPermission: Boolean?,
+    isTrackingCameraAvailability: Boolean,
+    onSelectOrientation: (ScreenOrientation) -> Unit,
+    onYield: () -> Unit
+) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RotateyesDesign.TelemetryCardShape,
+        color = RotateyesDesign.cardSurfaceColor(),
+        border = RotateyesDesign.hairlineBorder()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "直测方向通道与前摄硬件",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (isFoldable) {
-                        StatusBadge(text = "当前：${displayGeo.foldProfile.labelZh}")
-                    }
-                }
-
-                DirectOrientationControls(
-                    currentOrientation = displayGeo.currentOrientation,
-                    onSelectOrientation = { target ->
-                        container.applyDiagnosticOrientation(target)
-                        if (!isFrozen) scheduleDiagRefresh(350L)
-                    },
-                    onYield = {
-                        container.yieldDiagnosticRotation()
-                        if (!isFrozen) scheduleDiagRefresh(250L)
-                    }
+                Text(
+                    text = strings.debugChannelCardTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
                 )
+                if (isFoldable) {
+                    StatusBadge(
+                        text = strings.debugCurrentPanel(displayGeo.foldProfile.localizedLabel(lang))
+                    )
+                }
+            }
 
-                SubtleDivider()
+            DirectOrientationControls(
+                currentOrientation = displayGeo.currentOrientation,
+                onSelectOrientation = onSelectOrientation,
+                onYield = onYield
+            )
 
-                if (frontCameras.isEmpty()) {
+            SubtleDivider()
+
+            when {
+                cameraPermission == null || (cameraPermission && frontCameras == null) -> {
                     Text(
-                        text = when {
-                            cameraPermission == null -> "正在读取前摄权限..."
-                            !cameraPermission -> "请先允许相机权限以检测前置摄像头"
-                            else -> "未发现可用前置摄像头"
-                        },
+                        text = strings.debugCamPermLoading,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                !cameraPermission -> {
+                    Text(
+                        text = strings.debugCamPermMissing,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
-                } else {
+                }
+                frontCameras.isNullOrEmpty() -> {
+                    Text(
+                        text = strings.debugCamNoneFound,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                else -> {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         frontCameras.forEach { cam ->
                             val statusLabel = when {
-                                !isTrackingCameraAvailability -> "未监听"
-                                cam.isAvailable -> "空闲"
-                                else -> "占用"
+                                !isTrackingCameraAvailability -> strings.debugCamUntracked
+                                cam.isAvailable -> strings.debugCamIdle
+                                else -> strings.debugCamBusy
                             }
                             val badgeBg = when {
                                 !isTrackingCameraAvailability -> MaterialTheme.colorScheme.surfaceVariant
-                                cam.isAvailable -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                                else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                                cam.isAvailable -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.errorContainer
                             }
                             val badgeFg = when {
                                 !isTrackingCameraAvailability -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -1022,19 +1355,19 @@ fun DebugDiagnosticScreen(
                                 else -> MaterialTheme.colorScheme.onErrorContainer
                             }
                             Surface(
-                                shape = RoundedCornerShape(9.dp),
-                                color = MaterialTheme.colorScheme.surface
+                                shape = RoundedCornerShape(10.dp),
+                                color = RotateyesDesign.recessedSurfaceColor()
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = "前摄 #${cam.id} · ${cam.sensorOrientationDeg}°",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Medium
+                                        text = strings.debugCamChipPrefix(cam.id, cam.sensorOrientationDeg),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                     StatusBadge(
                                         text = statusLabel,
@@ -1049,195 +1382,121 @@ fun DebugDiagnosticScreen(
             }
         }
     }
-
-    val tracesAndPermissionsCard: @Composable () -> Unit = {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = cardShape,
-            colors = cardColors
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                Text(
-                    text = "通道、权限与原始追踪",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surface
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
-                        FlatKeyValueRow("接管通道", backendLabel)
-                        SubtleDivider()
-                        FlatKeyValueRow(
-                            label = "悬浮窗权限",
-                            value = when {
-                                overlayGranted -> "已允许"
-                                overlayNeeded -> "未允许（规则/强锁必需）"
-                                else -> "未允许（原生通道无需）"
-                            },
-                            valueColor = when {
-                                overlayGranted -> MaterialTheme.colorScheme.onSurface
-                                overlayNeeded -> MaterialTheme.colorScheme.error
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                        if (hyperOsPopup != null) {
-                            SubtleDivider()
-                            FlatKeyValueRow(
-                                label = "澎湃后台弹出",
-                                value = if (hyperOsPopup) "已允许" else "未允许（重启无法静默拉起）",
-                                valueColor = if (hyperOsPopup) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                }
-                            )
-                        }
-                        SubtleDivider()
-                        FlatKeyValueRow(
-                            label = "无障碍窗口",
-                            value = if (accessibilityLive) "${a11yPowerMode.shortLabelZh} · $lastWindowDiag" else "未开启"
-                        )
-                        SubtleDivider()
-                        FlatKeyValueRow(
-                            label = "省电联动",
-                            value = powerSummary,
-                            valueColor = if (isPowerSaveActive) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            }
-                        )
-                    }
-                }
-
-                DiagnosticBlock(label = "传感流与休眠明细", value = frozenSnapshot?.sensorDiag ?: liveSensorDiag)
-                DiagnosticBlock(label = "最近应用规则", value = ruleTraceDetails)
-                DiagnosticBlock(label = "自启与恢复诊断", value = recoveryTrace, monospace = false)
-            }
-        }
-    }
-
-    val scroll = rememberScrollState()
-    BoxWithConstraints(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.TopCenter
-    ) {
-        val twoPaneCockpit = maxWidth >= 680.dp
-        if (twoPaneCockpit) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 1160.dp)
-                    .fillMaxSize()
-                    .verticalScroll(scroll)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Column(
-                        modifier = Modifier.weight(0.46f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        actionBarBlock()
-                        postureAndPowerHudCard()
-                        directChannelAndCameraCard()
-                    }
-                    Column(
-                        modifier = Modifier.weight(0.54f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        visualProbeCard()
-                        tracesAndPermissionsCard()
-                        GitHubAttributionFooter()
-                    }
-                }
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 720.dp)
-                    .fillMaxSize()
-                    .verticalScroll(scroll)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                actionBarBlock()
-                postureAndPowerHudCard()
-                visualProbeCard()
-                directChannelAndCameraCard()
-                tracesAndPermissionsCard()
-                GitHubAttributionFooter()
-            }
-        }
-    }
 }
 
-private fun compactOriLabel(ori: ScreenOrientation, isNaturalLandscape: Boolean): String = if (!isNaturalLandscape) {
-    when (ori) {
-        ScreenOrientation.PORTRAIT -> "竖0°"
-        ScreenOrientation.LANDSCAPE -> "左横90°"
-        ScreenOrientation.REVERSE_PORTRAIT -> "倒180°"
-        ScreenOrientation.REVERSE_LANDSCAPE -> "右横270°"
-    }
-} else {
-    when (ori) {
-        ScreenOrientation.PORTRAIT -> "横0°"
-        ScreenOrientation.LANDSCAPE -> "竖90°"
-        ScreenOrientation.REVERSE_PORTRAIT -> "反横180°"
-        ScreenOrientation.REVERSE_LANDSCAPE -> "竖270°"
+@Composable
+private fun TracesAndPermissionsCard(
+    liveTelemetryHolder: LiveDiagnosticTelemetryHolder,
+    frozenSensorDiag: String?,
+    backendLabel: String,
+    overlayGranted: Boolean,
+    overlayNeeded: Boolean,
+    hyperOsPopup: Boolean?,
+    accessibilityLive: Boolean,
+    a11yPowerMode: A11yPowerMode,
+    lastWindowDiag: String,
+    powerSummary: String,
+    isPowerSaveActive: Boolean,
+    ruleTraceDetails: String,
+    recoveryTrace: String
+) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
+    val sensorDiag = frozenSensorDiag ?: liveTelemetryHolder.sensorDiag
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RotateyesDesign.TelemetryCardShape,
+        color = RotateyesDesign.cardSurfaceColor(),
+        border = RotateyesDesign.hairlineBorder()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = strings.debugTracesTitle,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RotateyesDesign.InnerCardShape,
+                color = RotateyesDesign.recessedSurfaceColor()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                    FlatKeyValueRow(strings.debugTraceBackend, backendLabel)
+                    SubtleDivider()
+                    FlatKeyValueRow(
+                        label = strings.debugTraceOverlay,
+                        value = when {
+                            overlayGranted -> strings.debugTraceOverlayGranted
+                            overlayNeeded -> strings.debugTraceOverlayMissingNeeded
+                            else -> strings.debugTraceOverlayMissingOptional
+                        },
+                        valueColor = when {
+                            overlayGranted -> MaterialTheme.colorScheme.onSurface
+                            overlayNeeded -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    if (hyperOsPopup != null) {
+                        SubtleDivider()
+                        FlatKeyValueRow(
+                            label = strings.debugTraceHyperOsPopup,
+                            value = if (hyperOsPopup) strings.debugTraceHyperOsAllowed else strings.debugTraceHyperOsDenied,
+                            valueColor = if (hyperOsPopup) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+                    SubtleDivider()
+                    FlatKeyValueRow(
+                        label = strings.debugTraceA11yWindow,
+                        value = if (accessibilityLive) {
+                            "${a11yPowerMode.localizedShortLabel(lang)} · $lastWindowDiag"
+                        } else {
+                            strings.debugTraceA11yOff
+                        }
+                    )
+                    SubtleDivider()
+                    FlatKeyValueRow(
+                        label = strings.debugTracePowerSave,
+                        value = powerSummary,
+                        valueColor = if (isPowerSaveActive) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+            }
+
+            DiagnosticBlock(label = strings.debugTraceSensorStream, value = sensorDiag)
+            DiagnosticBlock(label = strings.debugTraceRecentRule, value = ruleTraceDetails)
+            DiagnosticBlock(label = strings.debugTraceRecovery, value = recoveryTrace, monospace = false)
+        }
     }
 }
 
 private fun classifyPostureShort(
     posture: LivePostureTelemetry,
-    displayOrientation: ScreenOrientation
+    displayOrientation: ScreenOrientation,
+    strings: UiStrings
 ): String = when {
-    posture.isFlat -> "平放"
-    posture.unitZ.isFinite() && posture.unitZ < -0.28f -> "卧床"
+    posture.isFlat -> strings.debugFlatShort
+    posture.unitZ.isFinite() && posture.unitZ < -0.28f -> strings.debugPostureLying
     posture.proposedGravity != null &&
         posture.proposedGravity != displayOrientation &&
-        posture.hasAppliedControl -> "侧躺"
+        posture.hasAppliedControl -> strings.debugPostureSideLying
     posture.proposedGravity != null &&
         posture.proposedGravity == displayOrientation &&
-        posture.tiltFromCurrentDeg <= 18f -> "直立"
-    posture.isMoving -> "移动"
-    else -> "倾斜"
-}
-
-private fun shortOverrideLabel(
-    override: EffectiveForegroundOverride,
-    isNaturalLandscape: Boolean
-): String = when (override) {
-    EffectiveForegroundOverride.None -> ""
-    EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> "桌面连贯"
-    EffectiveForegroundOverride.LauncherNaturalLock -> "桌面锁0°"
-    EffectiveForegroundOverride.SystemNative -> "按应用待命"
-    EffectiveForegroundOverride.ForceSystemControl -> "依系统控制"
-    EffectiveForegroundOverride.ForceSystemAutoRotate -> "依重力传感"
-    EffectiveForegroundOverride.LockCurrent -> "规则锁当前"
-    is EffectiveForegroundOverride.ForceFixed -> "固定${compactOriLabel(override.orientation, isNaturalLandscape)}"
-}
-
-private fun shortFallbackLabel(policy: FallbackPolicy): String = when (policy) {
-    FallbackPolicy.YIELD_TO_SYSTEM -> "交还系统"
-    FallbackPolicy.KEEP_CURRENT -> "保持原向"
-    FallbackPolicy.FALLBACK_TO_GRAVITY -> "跟随重力"
-}
-
-private fun shortDarkModeLabel(mode: DarkEnhancementMode): String = when (mode) {
-    DarkEnhancementMode.DEEP_RESCUE -> "暗光深度"
-    DarkEnhancementMode.LIGHT_BOOST_ONLY -> "暗光轻量"
-    DarkEnhancementMode.OFF -> "暗光关闭"
+        posture.tiltFromCurrentDeg <= 18f -> strings.debugPostureUpright
+    posture.isMoving -> strings.debugPostureMoving
+    else -> strings.debugPostureTilted
 }
 
 private data class HudCellSpec(
@@ -1252,21 +1511,20 @@ private fun FixedHudCell(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surface,
+    containerColor: Color = RotateyesDesign.recessedSurfaceColor(),
     valueColor: Color = MaterialTheme.colorScheme.onSurface
 ) {
-    // Convert the actual line height through Density (non-linear on Android 14+).
     val lineHeight = MaterialTheme.typography.labelSmall.lineHeight
-    val slotHeight = with(LocalDensity.current) { maxOf(44.dp, lineHeight.toDp() * 2 + 10.dp) }
+    val slotHeight = with(LocalDensity.current) { maxOf(46.dp, lineHeight.toDp() * 2 + 12.dp) }
     Surface(
         modifier = modifier.height(slotHeight),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(11.dp),
         color = containerColor
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 7.dp, vertical = 4.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.Center
         ) {
             Text(
@@ -1279,8 +1537,10 @@ private fun FixedHudCell(
             )
             Text(
                 text = value,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.5.sp,
+                    fontFeatureSettings = "tnum"
+                ),
                 fontWeight = FontWeight.SemiBold,
                 color = valueColor,
                 maxLines = 1,
@@ -1324,6 +1584,7 @@ private fun FixedPreviewBox(
     onClearPreview: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalStrings.current
     val rgba = report.debugRgbaBytes ?: return
     val imgW = report.debugWidth
     val imgH = report.debugHeight
@@ -1348,8 +1609,8 @@ private fun FixedPreviewBox(
     Box(
         modifier = modifier
             .height(boxHeight)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color.Black),
+            .clip(RoundedCornerShape(13.dp))
+            .background(Color(0xFF090B0E)),
         contentAlignment = Alignment.Center
     ) {
         Box(
@@ -1364,7 +1625,7 @@ private fun FixedPreviewBox(
             ) {
                 Image(
                     bitmap = pixels.image,
-                    contentDescription = "抓拍调试帧",
+                    contentDescription = strings.debugPreviewContentDesc,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.FillBounds
                 )
@@ -1372,12 +1633,28 @@ private fun FixedPreviewBox(
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val sx = size.width / imgW.toFloat()
                         val sy = size.height / imgH.toFloat()
+                        val haloColor = Color.Black.copy(alpha = 0.72f)
+                        val haloPad = 1.1.dp.toPx()
+
+                        fun drawHaloDot(center: Offset, radiusDp: Float, fill: Color) {
+                            val r = radiusDp.dp.toPx()
+                            drawCircle(color = haloColor, radius = r + haloPad, center = center)
+                            drawCircle(color = fill, radius = r, center = center)
+                        }
 
                         if (detection != null) {
+                            val topLeft = Offset(detection.x * sx, detection.y * sy)
+                            val boxSize = Size(detection.width * sx, detection.height * sy)
+                            drawRect(
+                                color = haloColor,
+                                topLeft = topLeft,
+                                size = boxSize,
+                                style = Stroke(width = 2.8.dp.toPx())
+                            )
                             drawRect(
                                 color = Color(0xFF22C55E),
-                                topLeft = Offset(detection.x * sx, detection.y * sy),
-                                size = Size(detection.width * sx, detection.height * sy),
+                                topLeft = topLeft,
+                                size = boxSize,
                                 style = Stroke(width = 1.5.dp.toPx())
                             )
 
@@ -1387,17 +1664,13 @@ private fun FixedPreviewBox(
                             val rm = Offset(detection.rightMouth.x * sx, detection.rightMouth.y * sy)
                             val lm = Offset(detection.leftMouth.x * sx, detection.leftMouth.y * sy)
 
-                            drawLine(
-                                color = Color(0xFF38BDF8),
-                                start = re,
-                                end = le,
-                                strokeWidth = 1.8.dp.toPx()
-                            )
-                            drawCircle(color = Color(0xFFEF4444), radius = 2.5.dp.toPx(), center = re)
-                            drawCircle(color = Color(0xFF3B82F6), radius = 2.5.dp.toPx(), center = le)
-                            drawCircle(color = Color(0xFFFACC15), radius = 2.1.dp.toPx(), center = nose)
-                            drawCircle(color = Color(0xFFE879F9), radius = 2.1.dp.toPx(), center = rm)
-                            drawCircle(color = Color(0xFFE879F9), radius = 2.1.dp.toPx(), center = lm)
+                            drawLine(color = haloColor, start = re, end = le, strokeWidth = 3.2.dp.toPx())
+                            drawLine(color = Color(0xFF60A5FA), start = re, end = le, strokeWidth = 1.7.dp.toPx())
+                            drawHaloDot(re, 2.5f, Color(0xFFEF4444))
+                            drawHaloDot(le, 2.5f, Color(0xFF3B82F6))
+                            drawHaloDot(nose, 2.1f, Color(0xFFFACC15))
+                            drawHaloDot(rm, 2.1f, Color(0xFFE879F9))
+                            drawHaloDot(lm, 2.1f, Color(0xFFE879F9))
                         }
 
                         if (anatomy != null) {
@@ -1410,61 +1683,64 @@ private fun FixedPreviewBox(
                                 ((anatomy.upperLip.y + anatomy.lowerLip.y) * 0.5f) * sy
                             )
 
-                            drawLine(
-                                color = Color(0xFF10B981),
-                                start = ch,
-                                end = fh,
-                                strokeWidth = 1.6.dp.toPx()
-                            )
-                            drawCircle(color = Color(0xFF10B981), radius = 3.0.dp.toPx(), center = fh)
-                            drawCircle(color = Color(0xFFF97316), radius = 3.0.dp.toPx(), center = ch)
-                            drawCircle(color = Color(0xFF14B8A6), radius = 2.4.dp.toPx(), center = rEar)
-                            drawCircle(color = Color(0xFF14B8A6), radius = 2.4.dp.toPx(), center = lEar)
-                            drawCircle(color = Color(0xFFF43F5E), radius = 2.1.dp.toPx(), center = lip)
+                            drawLine(color = haloColor, start = ch, end = fh, strokeWidth = 3.0.dp.toPx())
+                            drawLine(color = Color(0xFF22C55E), start = ch, end = fh, strokeWidth = 1.6.dp.toPx())
+                            drawHaloDot(fh, 3.0f, Color(0xFF22C55E))
+                            drawHaloDot(ch, 3.0f, Color(0xFFF97316))
+                            drawHaloDot(rEar, 2.4f, Color(0xFF38BDF8))
+                            drawHaloDot(lEar, 2.4f, Color(0xFF38BDF8))
+                            drawHaloDot(lip, 2.1f, Color(0xFFF43F5E))
                         }
                     }
                 }
             }
         }
 
-        // Top-right translucent delete pill (clean tap target, never shifts layout)
-        Surface(
+        // Full 48dp accessible hit target wrapping the compact translucent wipe pill.
+        Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(5.dp),
-            shape = RoundedCornerShape(7.dp),
-            color = Color.Black.copy(alpha = 0.62f)
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = strings.debugPreviewDestroyA11y,
+                    onClick = onClearPreview
+                )
+                .padding(6.dp),
+            contentAlignment = Alignment.TopEnd
         ) {
-            Row(
-                modifier = Modifier
-                    .clickable(role = Role.Button, onClick = onClearPreview)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = Color.Black.copy(alpha = 0.68f)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "销毁预览帧",
-                    tint = Color(0xFFFCA5A5),
-                    modifier = Modifier.size(12.dp)
-                )
-                Text(
-                    text = "销毁",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = Color.White,
-                    maxLines = 1,
-                    softWrap = false
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = strings.debugPreviewDestroyA11y,
+                        tint = Color(0xFFFCA5A5),
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = strings.debugPreviewDestroyBtn,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
 
-        // Bottom-left compact frame dimension badge
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(5.dp),
+                .padding(6.dp),
             shape = RoundedCornerShape(6.dp),
-            color = Color.Black.copy(alpha = 0.62f)
+            color = Color.Black.copy(alpha = 0.68f)
         ) {
             val badgeText = buildString {
                 append("${imgW}×${imgH}")
@@ -1472,12 +1748,15 @@ private fun FixedPreviewBox(
             }
             Text(
                 text = badgeText,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFeatureSettings = "tnum"
+                ),
                 fontFamily = FontFamily.Monospace,
                 color = Color.White.copy(alpha = 0.92f),
                 maxLines = 1,
                 softWrap = false,
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
             )
         }
     }
@@ -1486,7 +1765,7 @@ private fun FixedPreviewBox(
 @Composable
 private fun LandmarkLegendLine() {
     Text(
-        text = "图例：绿框=人脸 · 绿轴=额→下巴 · 红/蓝=双眼 · 青=耳 · 粉=唇",
+        text = LocalStrings.current.debugLegend,
         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1,
@@ -1501,22 +1780,24 @@ private fun SwissSpecTable(
     modifier: Modifier = Modifier,
     rowHeight: Dp = 31.dp
 ) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
     val viewStr = buildString {
         val ori = report.debugOrientation
         if (ori != null) {
-            append(compactOriLabel(ori, isNaturalLandscape))
-            report.debugCwRotateDeg?.let { append(" (旋${it}°)") }
+            append(ori.localizedCompactLabel(isNaturalLandscape, lang))
+            report.debugCwRotateDeg?.let { append(" (${strings.debugSpecRotateTag(it)})") }
         } else {
             append("--")
         }
     }
     val camStr = buildString {
-        append(report.displayProfile.labelZh)
-        append("#")
+        append(report.displayProfile.localizedLabel(lang))
+        append(" #")
         append(report.cameraId.ifBlank { "?" })
         append(" ")
         if (report.rawSensorOrientationDeg != report.sensorOrientationDeg) {
-            append("${report.sensorOrientationDeg}°(原${report.rawSensorOrientationDeg}°)")
+            append("${report.sensorOrientationDeg}°(${strings.debugSpecRawDegTag(report.rawSensorOrientationDeg)})")
         } else {
             append("${report.sensorOrientationDeg}°")
         }
@@ -1528,53 +1809,69 @@ private fun SwissSpecTable(
         }
         if (halLabel != null) add("HAL=$halLabel")
         if (!report.activePhysicalCameraId.isNullOrBlank() && report.activePhysicalCameraId != report.cameraId) {
-            add("物#${report.activePhysicalCameraId}")
+            add(strings.debugSpecPhysicalTag(report.activePhysicalCameraId))
         }
     }.joinToString(" ").ifEmpty { "--" }
 
     val darkStageStr = when {
         report.usedDarkRescue -> {
-            val hit = if (report.outcome is ProbeOutcome.FaceMatched) "深度命中" else "深度未中(初扫)"
             when {
-                !report.darkBurstAttempted -> if (report.darkRescueFrames > 0) "$hit·单帧" else "$hit·中断"
-                report.darkRescueFrames == 0 -> "$hit·0帧"
-                else -> buildString {
-                    append("$hit·${report.darkRescueFrames}帧")
-                    report.darkRescueIso?.let { append(" ISO$it") }
+                !report.darkBurstAttempted && report.darkRescueFrames > 0 -> strings.debugDark4A
+                !report.darkBurstAttempted -> strings.debugDarkAborted
+                report.darkRescueFrames <= 0 -> strings.debugDark4B(0, "")
+                else -> {
+                    val meta = buildString {
+                        report.darkRescueExposureMs?.takeIf { it > 0f }?.let {
+                            append(" ${"%.0f".format(Locale.US, it)}ms")
+                        }
+                        report.darkRescueIso?.takeIf { it > 0 }?.let {
+                            append(" ISO$it")
+                        }
+                    }
+                    strings.debugDark4B(report.darkRescueFrames, meta)
                 }
             }
         }
-        report.usedLowLightBoost -> "轻量提亮"
-        report.outcome is ProbeOutcome.FaceMatched -> "常规直出"
-        else -> "未触发"
+        report.usedLowLightBoost -> strings.debugDarkLightBoost
+        report.outcome is ProbeOutcome.FaceMatched -> strings.debugDarkNormal
+        else -> strings.debugDarkNone
     }
 
     val outcomeStr = when (val o = report.outcome) {
-        is ProbeOutcome.FaceMatched ->
-            "综${"%.2f".format(Locale.US, o.fusedScore)} Δ+${"%.2f".format(Locale.US, o.marginVsOpposite)} R${"%+.0f".format(Locale.US, o.residualRollDeg)}°"
-        is ProbeOutcome.InRollDeadzone ->
-            "死区 ${compactOriLabel(o.candidateOrientation, isNaturalLandscape)} R${"%+.0f".format(Locale.US, o.residualRollDeg)}°"
-        is ProbeOutcome.Ambiguous180 ->
-            "冲突 ${"%.2f".format(Locale.US, o.bestFusedScore)}/${"%.2f".format(Locale.US, o.oppositeFusedScore)}"
-        is ProbeOutcome.DisallowedOrientation ->
-            "禁 ${compactOriLabel(o.detectedOrientation, isNaturalLandscape)} (${"%.2f".format(Locale.US, o.fusedScore)})"
-        is ProbeOutcome.NoFaceFound -> if (o.isDark) "暗光无人脸" else "未检出人脸"
-        is ProbeOutcome.Skipped -> "跳过"
-        is ProbeOutcome.Failed -> "抓拍失败"
+        is ProbeOutcome.FaceMatched -> strings.debugOutcomeMatched(
+            "%.2f".format(Locale.US, o.fusedScore),
+            "%.2f".format(Locale.US, o.marginVsOpposite),
+            "%+.0f".format(Locale.US, o.residualRollDeg)
+        )
+        is ProbeOutcome.InRollDeadzone -> strings.debugOutcomeDeadzone(
+            o.candidateOrientation.localizedCompactLabel(isNaturalLandscape, lang),
+            "%+.0f".format(Locale.US, o.residualRollDeg)
+        )
+        is ProbeOutcome.Ambiguous180 -> strings.debugOutcomeConflict(
+            "%.2f".format(Locale.US, o.bestFusedScore),
+            "%.2f".format(Locale.US, o.oppositeFusedScore)
+        )
+        is ProbeOutcome.DisallowedOrientation -> strings.debugOutcomeDisallowed(
+            o.detectedOrientation.localizedCompactLabel(isNaturalLandscape, lang),
+            "%.2f".format(Locale.US, o.fusedScore)
+        )
+        is ProbeOutcome.NoFaceFound -> if (o.isDark) strings.debugOutcomeNoFaceDark else strings.debugOutcomeNoFace
+        is ProbeOutcome.Skipped -> strings.debugOutcomeSkipped
+        is ProbeOutcome.Failed -> strings.debugOutcomeFailed
     }
 
     val rows = listOf(
-        "视角" to viewStr,
-        "镜头" to camStr,
-        "画幅" to frameHalStr,
-        "增强" to darkStageStr,
-        "结果" to outcomeStr
+        strings.debugSpecView to viewStr,
+        strings.debugSpecLens to camStr,
+        strings.debugSpecFrame to frameHalStr,
+        strings.debugSpecEnhance to darkStageStr,
+        strings.debugSpecResult to outcomeStr
     )
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+        shape = RoundedCornerShape(12.dp),
+        color = RotateyesDesign.recessedSurfaceColor()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             rows.forEachIndexed { idx, (label, value) ->
@@ -1582,7 +1879,7 @@ private fun SwissSpecTable(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = rowHeight)
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1595,7 +1892,10 @@ private fun SwissSpecTable(
                     )
                     Text(
                         text = value,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontFeatureSettings = "tnum"
+                        ),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -1609,7 +1909,7 @@ private fun SwissSpecTable(
                 if (idx < rows.lastIndex) {
                     HorizontalDivider(
                         thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
                 }
             }
@@ -1617,43 +1917,47 @@ private fun SwissSpecTable(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FourWayScoreboardTable(
     scores: List<OrientationScoreCard>,
     winningOrientation: ScreenOrientation?,
     isNaturalLandscape: Boolean
 ) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+        shape = RoundedCornerShape(12.dp),
+        color = RotateyesDesign.recessedSurfaceColor()
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "四向三模型得分",
+                    text = strings.debugScoreboardTitle,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "含歪头角 Roll° · 防 180° 倒置",
+                    text = strings.debugScoreboardSubtitle,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                // 276dp fits all 6 columns cleanly without horizontal scroll on 360dp cover screens.
-                val minTableWidth = (276f * fontScale).dp
+                val minTableWidth = (280f * fontScale).dp
                 val needsScroll = maxWidth < minTableWidth
 
                 val tableContent: @Composable (Modifier) -> Unit = { tableModifier ->
@@ -1664,12 +1968,12 @@ private fun FourWayScoreboardTable(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 3.dp, vertical = 2.dp),
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "方向",
+                                text = strings.debugScoreColDir,
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1677,13 +1981,13 @@ private fun FourWayScoreboardTable(
                                 softWrap = false,
                                 modifier = Modifier
                                     .weight(1.36f)
-                                    .padding(start = 13.dp)
+                                    .padding(start = 15.dp)
                             )
                             ScoreHeaderCell("YuNet", Modifier.weight(0.76f))
                             ScoreHeaderCell("Blaze", Modifier.weight(0.76f))
-                            ScoreHeaderCell("Mesh", Modifier.weight(0.96f))
+                            ScoreHeaderCell("Mesh", Modifier.weight(0.98f))
                             ScoreHeaderCell("Roll", Modifier.weight(0.74f))
-                            ScoreHeaderCell("综合", Modifier.weight(0.72f))
+                            ScoreHeaderCell(strings.debugScoreColFused, Modifier.weight(0.72f))
                         }
                         SubtleDivider()
                         scores.forEach { card ->
@@ -1695,6 +1999,7 @@ private fun FourWayScoreboardTable(
                             }
                             val weight = if (isWin) FontWeight.Bold else FontWeight.Normal
                             val meshMissing = card.meshLogit <= -40f
+                            val meshInvalid = !meshMissing && !card.anatomyOrderValid
                             val meshStr = if (meshMissing) {
                                 "--"
                             } else {
@@ -1707,10 +2012,10 @@ private fun FourWayScoreboardTable(
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 27.dp),
-                                shape = RoundedCornerShape(6.dp),
+                                    .heightIn(min = 28.dp),
+                                shape = RoundedCornerShape(7.dp),
                                 color = if (isWin) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
                                 } else {
                                     Color.Transparent
                                 }
@@ -1718,31 +2023,34 @@ private fun FourWayScoreboardTable(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(horizontal = 3.dp),
+                                        .padding(horizontal = 4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Row(
                                         modifier = Modifier.weight(1.36f),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
                                         Box(
-                                            modifier = Modifier.width(11.dp),
+                                            modifier = Modifier.width(12.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (isWin) {
                                                 Icon(
-                                                    imageVector = Icons.Default.Star,
-                                                    contentDescription = "胜出方向",
+                                                    imageVector = Icons.Default.CheckCircle,
+                                                    contentDescription = strings.debugScoreWinnerA11y,
                                                     tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(11.dp)
+                                                    modifier = Modifier.size(12.dp)
                                                 )
                                             }
                                         }
                                         Text(
-                                            text = card.orientation.shortLabelForDisplay(isNaturalLandscape),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                            text = card.orientation.localizedCompactLabel(isNaturalLandscape, lang),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 11.sp,
+                                                fontFeatureSettings = "tnum"
+                                            ),
                                             color = rowColor,
                                             fontWeight = weight,
                                             maxLines = 1,
@@ -1764,13 +2072,13 @@ private fun FourWayScoreboardTable(
                                     )
                                     ScoreValueCell(
                                         text = meshStr,
-                                        color = if (meshMissing && !isWin) {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        } else {
-                                            rowColor
+                                        color = when {
+                                            meshInvalid -> MaterialTheme.colorScheme.error
+                                            meshMissing && !isWin -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            else -> rowColor
                                         },
                                         fontWeight = weight,
-                                        modifier = Modifier.weight(0.96f)
+                                        modifier = Modifier.weight(0.98f)
                                     )
                                     ScoreValueCell(
                                         text = rollStr,
@@ -1815,24 +2123,27 @@ private fun StatusBadge(
     text: String,
     modifier: Modifier = Modifier,
     monospace: Boolean = false,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    containerColor: Color = RotateyesDesign.recessedSurfaceColor(),
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(7.dp),
         color = containerColor
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.5.sp,
+                fontFeatureSettings = "tnum"
+            ),
             fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
             fontWeight = FontWeight.Medium,
             color = contentColor,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
         )
     }
 }
@@ -1846,7 +2157,7 @@ private fun FlatKeyValueRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
+            .padding(vertical = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top
     ) {
@@ -1859,8 +2170,7 @@ private fun FlatKeyValueRow(
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
             fontWeight = FontWeight.Medium,
             color = valueColor,
             textAlign = TextAlign.End,
@@ -1871,8 +2181,10 @@ private fun FlatKeyValueRow(
 
 private const val GITHUB_REPO_URL = "https://github.com/Zack2006/Rotateyes"
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GitHubAttributionFooter() {
+    val strings = LocalStrings.current
     val context = LocalContext.current
     val openRepo: () -> Unit = {
         runCatching {
@@ -1881,86 +2193,93 @@ private fun GitHubAttributionFooter() {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         }.onFailure {
-            Toast.makeText(context, "未找到可用浏览器，请复制链接后访问", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, strings.debugToastNoBrowser, Toast.LENGTH_SHORT).show()
         }
     }
     val copyRepo: () -> Unit = {
         runCatching {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             clipboard?.setPrimaryClip(ClipData.newPlainText("Rotateyes GitHub", GITHUB_REPO_URL))
-            Toast.makeText(context, "已复制 GitHub 仓库链接", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, strings.debugToastCopiedRepo, Toast.LENGTH_SHORT).show()
         }.onFailure {
-            Toast.makeText(context, "复制失败，请手动查看链接", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, strings.debugToastCopyFailed, Toast.LENGTH_SHORT).show()
         }
     }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 2.dp, bottom = 10.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+            .padding(top = 2.dp),
+        shape = RotateyesDesign.TelemetryCardShape,
+        color = RotateyesDesign.cardSurfaceColor(),
+        border = RotateyesDesign.hairlineBorder()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = "Rotateyes · 作者：Zack",
+                    text = strings.debugFooterAuthor,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                StatusBadge(text = "GPL-3.0", monospace = true)
+                StatusBadge(
+                    text = strings.debugFooterTrustBadge,
+                    modifier = Modifier.align(Alignment.CenterVertically)
+                )
             }
 
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .clickable(role = Role.Button, onClick = openRepo),
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                shape = RoundedCornerShape(10.dp),
+                color = RotateyesDesign.recessedSurfaceColor()
             ) {
-                Text(
-                    text = GITHUB_REPO_URL,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.primary,
-                    textDecoration = TextDecoration.Underline,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Text(
+                        text = GITHUB_REPO_URL,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                DirectionChannelButton(
-                    label = "复制链接",
-                    active = false,
-                    isSecondaryAction = true,
-                    monospace = false,
+                OutlinedButton(
                     onClick = copyRepo,
+                    border = RotateyesDesign.hairlineBorder(),
                     modifier = Modifier.weight(1f)
-                )
-                DirectionChannelButton(
-                    label = "打开仓库",
-                    active = true,
-                    monospace = false,
+                ) {
+                    Text(strings.debugFooterCopyUrl, maxLines = 1, softWrap = false)
+                }
+                FilledTonalButton(
                     onClick = openRepo,
                     modifier = Modifier.weight(1f)
-                )
+                ) {
+                    Text(strings.debugFooterOpenRepo, maxLines = 1, softWrap = false)
+                }
             }
         }
     }
@@ -1989,7 +2308,10 @@ private fun ScoreValueCell(
 ) {
     Text(
         text = text,
-        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 11.sp,
+            fontFeatureSettings = "tnum"
+        ),
         fontFamily = FontFamily.Monospace,
         color = color,
         fontWeight = fontWeight,
@@ -2007,6 +2329,7 @@ private fun DirectOrientationControls(
     onSelectOrientation: (ScreenOrientation) -> Unit,
     onYield: () -> Unit
 ) {
+    val strings = LocalStrings.current
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         val effectiveWidthDp = maxWidth.value / fontScale
@@ -2026,7 +2349,7 @@ private fun DirectOrientationControls(
                         )
                     }
                     DirectionChannelButton(
-                        label = "交还",
+                        label = strings.debugYieldBtn,
                         active = false,
                         isSecondaryAction = true,
                         monospace = false,
@@ -2052,7 +2375,7 @@ private fun DirectOrientationControls(
                         }
                     }
                     DirectionChannelButton(
-                        label = "交还",
+                        label = strings.debugYieldBtn,
                         active = false,
                         isSecondaryAction = true,
                         monospace = false,
@@ -2077,7 +2400,7 @@ private fun DirectOrientationControls(
                         )
                     }
                     DirectionChannelButton(
-                        label = "交还",
+                        label = strings.debugYieldBtn,
                         active = false,
                         isSecondaryAction = true,
                         monospace = false,
@@ -2101,35 +2424,31 @@ private fun DirectionChannelButton(
 ) {
     val containerColor = when {
         active -> MaterialTheme.colorScheme.primaryContainer
-        isSecondaryAction -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f)
-        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+        isSecondaryAction -> MaterialTheme.colorScheme.secondaryContainer
+        else -> RotateyesDesign.recessedSurfaceColor()
     }
     val contentColor = when {
         active -> MaterialTheme.colorScheme.onPrimaryContainer
         isSecondaryAction -> MaterialTheme.colorScheme.onSecondaryContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    val borderColor = when {
-        active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-        isSecondaryAction -> MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-        else -> MaterialTheme.colorScheme.outlineVariant
-    }
     Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(9.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
         color = containerColor,
-        border = BorderStroke(1.dp, borderColor)
+        border = if (active) RotateyesDesign.hairlineBorder(accent = true) else null
     ) {
         Box(
             modifier = Modifier
-                .clickable(role = Role.Button, onClick = onClick)
                 .heightIn(min = 48.dp)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                 fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
                 fontWeight = if (active || isSecondaryAction) FontWeight.SemiBold else FontWeight.Medium,
                 color = contentColor,
@@ -2143,7 +2462,8 @@ private fun DirectionChannelButton(
 @Composable
 private fun SubtleDivider() {
     HorizontalDivider(
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+        thickness = 0.5.dp,
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
     )
 }
 
@@ -2152,18 +2472,18 @@ private fun DiagnosticBlock(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+    containerColor: Color = RotateyesDesign.recessedSurfaceColor(),
     labelColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     valueColor: Color = MaterialTheme.colorScheme.onSurface,
     monospace: Boolean = true
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(9.dp),
+        shape = RoundedCornerShape(11.dp),
         color = containerColor
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
@@ -2173,7 +2493,7 @@ private fun DiagnosticBlock(
             )
             Text(
                 text = value,
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
                 fontWeight = FontWeight.Medium,
                 color = valueColor
@@ -2181,3 +2501,71 @@ private fun DiagnosticBlock(
         }
     }
 }
+
+/** R8-safe stable outcome token for clipboard bug-report summaries (never relies on obfuscated simpleName). */
+internal fun diagnosticOutcomeToken(outcome: ProbeOutcome): String = when (outcome) {
+    is ProbeOutcome.FaceMatched -> "FaceMatched"
+    is ProbeOutcome.InRollDeadzone -> "InRollDeadzone"
+    is ProbeOutcome.Ambiguous180 -> "Ambiguous180"
+    is ProbeOutcome.DisallowedOrientation -> "DisallowedOrientation"
+    is ProbeOutcome.NoFaceFound -> if (outcome.isDark) "NoFaceFound(dark)" else "NoFaceFound"
+    is ProbeOutcome.Skipped -> "Skipped"
+    is ProbeOutcome.Failed -> "Failed"
+}
+
+/** Formats a text-only telemetry summary (zero pixels, zero PII) for clipboard bug reporting. */
+private fun buildDiagnosticTextSummary(
+    frozenAtLabel: String?,
+    serviceState: ServiceState,
+    displayGeo: DisplayGeometry,
+    formFactor: DeviceFormFactor,
+    currentOrientation: ScreenOrientation,
+    sysRotSnapshot: SystemRotationSnapshot,
+    backendLabel: String,
+    sample: LiveDiagnosticSample,
+    report: ProbeReport?
+): String = buildString {
+    appendLine("Rotateyes v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) Diagnostics")
+    if (frozenAtLabel != null) appendLine("Snapshot: Frozen @ $frozenAtLabel")
+    appendLine(
+        "Device: ${formFactor.name} ${displayGeo.foldProfile.name} " +
+            "${displayGeo.widthPx}x${displayGeo.heightPx} natLand=${displayGeo.isNaturalLandscape}"
+    )
+    appendLine(
+        "State: ${serviceState.name} display=${displayGeo.currentOrientation.degrees}deg " +
+            "fsm=${currentOrientation.degrees}deg sysA=${sysRotSnapshot.accelerometerRotation} " +
+            "sysU=${sysRotSnapshot.userRotation} canWrite=${sysRotSnapshot.canWrite}"
+    )
+    appendLine("Channel: $backendLabel")
+    appendLine(
+        "Posture: flat=${sample.posture.isFlat} grav=${sample.posture.proposedGravity?.degrees} " +
+            "tilt=${"%.1f".format(Locale.US, sample.posture.tiltFromCurrentDeg)}deg " +
+            "uZ=${"%+.2f".format(Locale.US, sample.posture.unitZ)} " +
+            "tier=${sample.posture.sensitivityProfile.name}"
+    )
+    appendLine(
+        "Power: sensor=${sample.power.sensorTier.name} l1=${sample.power.l1CruisePercent}% " +
+            "opens=${sample.power.sessionCameraOpens} darkBursts=${sample.power.sessionDarkBursts} " +
+            "a11y=${sample.power.a11yMode.name} modelsHot=${sample.power.modelsResident}"
+    )
+    if (report != null) {
+        appendLine(
+            "LastProbe: trigger=${report.triggerReason.name} cam=#${report.cameraId} " +
+                "sensor=${report.sensorOrientationDeg}deg(raw=${report.rawSensorOrientationDeg}) " +
+                "natLand=${report.isNaturalLandscape} frame=${report.captureWidth}x${report.captureHeight} " +
+                "hal=${formatHalRotateAndCropLabel(report.halRotateAndCropMode) ?: "none"} " +
+                "luma=${"%.1f".format(Locale.US, report.meanLuma)} " +
+                "cap=${report.captureMs}ms infer=${report.inferMs}ms total=${report.probeElapsedMs}ms"
+        )
+        appendLine("Verdict: ${diagnosticOutcomeToken(report.outcome)} prev=${report.previousOrientation.degrees} applied=${report.appliedOrientation.degrees}")
+        if (report.orientationScores.isNotEmpty()) {
+            val matrix = report.orientationScores.joinToString(" | ") { c ->
+                "${c.orientation.degrees}deg:Y=${"%.2f".format(Locale.US, c.yunetScore)}" +
+                    ",B=${"%.2f".format(Locale.US, c.blazeScore)}" +
+                    ",M=${if (c.meshLogit <= -40f) "--" else "${"%+.1f".format(Locale.US, c.meshLogit)}${if (c.anatomyOrderValid) "ok" else "bad"}"}" +
+                    ",F=${"%.2f".format(Locale.US, c.fusedScore)}"
+            }
+            appendLine("Matrix: $matrix")
+        }
+    }
+}.trimEnd()

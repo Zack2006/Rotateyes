@@ -92,7 +92,24 @@ data class DisplayGeometry(
             foldProfile == DisplayFoldProfile.INNER_UNFOLDED
     }
 
+    val naturalWidthDp: Float get() = naturalWidthPx / density
+    val naturalHeightDp: Float get() = naturalHeightPx / density
+
+    /**
+     * Canonical panel-swap detector shared across [dev.rotateyes.app.AppContainer] and
+     * [dev.rotateyes.service.SmartRotateService]. Distinguishes real physical panel swaps
+     * (foldable cover <-> inner screen) from same-panel resolution changes (e.g. WQHD+ 1440x3200
+     * <-> FHD+ 1080x2400) where raw pixels shift by >150px while dp geometry stays identical.
+     */
+    fun isPanelSwap(other: DisplayGeometry, deltaDp: Float = PANEL_SWAP_DELTA_DP): Boolean {
+        if (foldProfile != other.foldProfile || isNaturalLandscape != other.isNaturalLandscape) return true
+        if (naturalWidthPx == other.naturalWidthPx && naturalHeightPx == other.naturalHeightPx) return false
+        return kotlin.math.abs(naturalWidthDp - other.naturalWidthDp) >= deltaDp ||
+            kotlin.math.abs(naturalHeightDp - other.naturalHeightDp) >= deltaDp
+    }
+
     companion object {
+        const val PANEL_SWAP_DELTA_DP = 80f
         const val ACTIVITY_ORIENTATION_LANDSCAPE = 0
         const val ACTIVITY_ORIENTATION_PORTRAIT = 1
         const val ACTIVITY_ORIENTATION_REVERSE_LANDSCAPE = 8

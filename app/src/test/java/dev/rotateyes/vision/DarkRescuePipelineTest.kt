@@ -221,7 +221,7 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ) = DetectorFrameResult(emptyList(), 256, 192, meanLuma = 120f, bgr = ByteArray(256 * 192 * 3))
             override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? {
                 fuseCalls++
@@ -262,7 +262,7 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult {
                 // Only detect on Stage 4A restored frame (marked by yValue == 99) at LANDSCAPE (cwRotateDeg == 0)
                 val isRestored = (frame.yPlane[0].toInt() and 0xFF) == 99
@@ -314,7 +314,7 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult {
                 // Stage 4A takes 60 ms across scans; only Stage 4B fused frame (yValue == 77) detects face
                 val v = frame.yPlane[0].toInt() and 0xFF
@@ -376,7 +376,7 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ) = DetectorFrameResult(emptyList(), 256, 192, meanLuma = 6f)
             override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>) = FusedDarkFrameResult(
                 frame = solidYuvFrame(yValue = 40), rawMeanLuma = 6f, alignedFrames = frames.size, droppedFrames = 0
@@ -469,7 +469,7 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ) = DetectorFrameResult(emptyList(), 256, 192, meanLuma = 9f)
             override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult {
                 fuseCalls++
@@ -532,7 +532,7 @@ class DarkRescuePipelineTest {
         override fun detectFromYuv(
             frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
             scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-            returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+            returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
         ): DetectorFrameResult {
             val tag = frame.yPlane[0].toInt() and 255
             onScan(tag)
@@ -985,14 +985,14 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult {
                 val tag = frame.yPlane[0].toInt() and 0xFF
                 if (tag == 71) {
                     now += 42L
                     scans++
                 }
-                val boxes = if (tag == 71 && expandPartialFaceCanvas && cwRotateDeg == 0) {
+                val boxes = if (tag == 71 && canvasExpandMode != CanvasExpandMode.NONE && cwRotateDeg == 0) {
                     listOf(uprightFace(0.86f))
                 } else {
                     emptyList()
@@ -1038,7 +1038,7 @@ class DarkRescuePipelineTest {
                 override fun detectFromYuv(
                     frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                     scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                    returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                    returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
                 ): DetectorFrameResult {
                     yunetCalls++
                     val bgr = if (returnBgr) ByteArray(256 * 192 * 3) { 7 }.also(emittedBgrs::add) else null
@@ -1244,7 +1244,7 @@ class DarkRescuePipelineTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult {
                 val bgr = if (returnBgr) ByteArray(256 * 192 * 3).also { it[0] = (cwRotateDeg / 90).toByte() } else null
                 return DetectorFrameResult(emptyList(), 256, 192, meanLuma = 120f, bgr = bgr)

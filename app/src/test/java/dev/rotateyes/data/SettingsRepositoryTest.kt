@@ -340,4 +340,44 @@ class SettingsRepositoryTest {
         assertEquals(rules.size, backing.writes)
         assertEquals(rules, SettingsRepository(store).settingsFlow.first().perAppRules)
     }
+
+    @Test
+    fun v100_patchPerAppRule_mergesSingleScreenWithoutClobberingOtherScreen() = runTest {
+        val backing = Store()
+        val lock = Mutex()
+        val store = object : DataStore<Preferences> by backing {
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                lock.withLock {
+                    yield()
+                    backing.updateData(transform)
+                }
+        }
+        val repo = SettingsRepository(store)
+        val j1 = launch { repo.setPerAppScreenRule("com.example.fold", DisplayFoldProfile.OUTER_OR_SLAB, AppRotationRule.FORCE_PORTRAIT) }
+        val j2 = launch { repo.setPerAppScreenRule("com.example.fold", DisplayFoldProfile.INNER_UNFOLDED, AppRotationRule.FORCE_LANDSCAPE_LEFT) }
+        listOf(j1, j2).joinAll()
+
+        assertEquals(
+            AppScreenRules(outer = AppRotationRule.FORCE_PORTRAIT, inner = AppRotationRule.FORCE_LANDSCAPE_LEFT),
+            SettingsRepository(store).settingsFlow.first().perAppRules["com.example.fold"]
+        )
+
+        // Resetting only outer back to DEFAULT preserves inner!
+        repo.setPerAppScreenRule("com.example.fold", DisplayFoldProfile.OUTER_OR_SLAB, AppRotationRule.DEFAULT)
+        assertEquals(
+            AppScreenRules(outer = AppRotationRule.DEFAULT, inner = AppRotationRule.FORCE_LANDSCAPE_LEFT),
+            SettingsRepository(store).settingsFlow.first().perAppRules["com.example.fold"]
+        )
+    }
+
+    @Test
+    fun v100_appLanguageDefaultsToSystemAndPersistsCleanly() = runTest {
+        val store = Store()
+        val repo = SettingsRepository(store)
+        assertEquals(dev.rotateyes.core.model.AppLanguage.SYSTEM, repo.settingsFlow.first().appLanguage)
+        for (lang in dev.rotateyes.core.model.AppLanguage.entries) {
+            repo.setAppLanguage(lang)
+            assertEquals(lang, SettingsRepository(store).settingsFlow.first().appLanguage)
+        }
+    }
 }

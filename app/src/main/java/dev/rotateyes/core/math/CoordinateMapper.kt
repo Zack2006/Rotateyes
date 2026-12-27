@@ -42,7 +42,8 @@ data class FourWayCandidate(
     val rollEvaluation: FaceRollEvaluation?,
     val anatomy: AnatomyLandmarks?,
     val rotatedWidth: Int,
-    val rotatedHeight: Int
+    val rotatedHeight: Int,
+    val anti180OppositeFusedScore: Float? = null
 )
 
 /**
@@ -230,7 +231,8 @@ object CoordinateMapper {
             val sc = c.scoreCard
             // Opposite evidence matters even if the candidate itself is ineligible.
             if (!sc.fusedScore.isFinite() || !sc.yunetScore.isFinite() || !sc.blazeScore.isFinite() ||
-                !sc.meshLogit.isFinite() || !sc.meshProb.isFinite()
+                !sc.meshLogit.isFinite() || !sc.meshProb.isFinite() ||
+                (c.anti180OppositeFusedScore != null && !c.anti180OppositeFusedScore.isFinite())
             ) return null to ProbeOutcome.Failed("离线视觉模型输出无效")
             if (isCandidateEligible(c) && (best == null || sc.fusedScore > best.scoreCard.fusedScore)) {
                 best = c
@@ -242,7 +244,8 @@ object CoordinateMapper {
         val winCard = winner.scoreCard
         val oppositeOrientation = winCard.orientation.opposite()
         val opposite = candidates.lastOrNull { it.scoreCard.orientation == oppositeOrientation }
-        val oppositeFused = opposite?.scoreCard?.fusedScore ?: 0f
+        val directOppositeFused = opposite?.scoreCard?.fusedScore ?: 0f
+        val oppositeFused = maxOf(directOppositeFused, winner.anti180OppositeFusedScore ?: 0f)
         val marginVsOpposite = winCard.fusedScore - oppositeFused
 
         if (marginVsOpposite < effectiveMinMargin) {

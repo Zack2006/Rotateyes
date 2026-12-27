@@ -50,6 +50,25 @@ interface AnatomicalOrientationVerifier : Closeable {
         clockwise: Boolean
     ): BlazeFaceDetection? = null
 
+    /** True when [detectBlazeFaceRotated] and [verifyFaceMeshRotated] support all 4 cardinal angles. */
+    val supportsRotatedViews: Boolean get() = false
+
+    /**
+     * Evaluates a rotated view (`relCwRotateDeg` in {0, 90, 180, 270}) of [bgr] without allocating
+     * an intermediate rotated buffer. Coordinates are in the rotated view's dimensions.
+     */
+    fun detectBlazeFaceRotated(
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int
+    ): BlazeFaceDetection? = when (((relCwRotateDeg % 360) + 360) % 360) {
+        0 -> detectBlazeFace(bgr, srcWidth, srcHeight)
+        90 -> detectQuarterTurnBlazeFace(bgr, srcWidth, srcHeight, clockwise = true)
+        270 -> detectQuarterTurnBlazeFace(bgr, srcWidth, srcHeight, clockwise = false)
+        else -> null
+    }
+
     /**
      * Crops a 1.45x padded square around [faceBox] (capturing forehead, hair, ears, and chin),
      * runs 478-pt FaceMesh, and verifies anatomical top-to-bottom polarity (including partial faces).
@@ -60,4 +79,20 @@ interface AnatomicalOrientationVerifier : Closeable {
         height: Int,
         faceBox: FaceDetection
     ): MeshVerificationResult
+
+    /**
+     * Runs FaceMesh directly on a rotated view (`relCwRotateDeg` in {0, 90, 180, 270}) of [bgr],
+     * where [faceBox] is in the rotated view's coordinate frame. Returns null if unsupported.
+     */
+    fun verifyFaceMeshRotated(
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int,
+        faceBox: FaceDetection
+    ): MeshVerificationResult? = if (((relCwRotateDeg % 360) + 360) % 360 == 0) {
+        verifyFaceMesh(bgr, srcWidth, srcHeight, faceBox)
+    } else {
+        null
+    }
 }

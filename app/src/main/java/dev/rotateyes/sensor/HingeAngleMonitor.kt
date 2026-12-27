@@ -37,6 +37,7 @@ class HingeAngleMonitor(
     private var lastCommittedOpen: Boolean? = null
     private var pendingTargetOpen: Boolean? = null
     private var pendingAngleDeg: Float = 0f
+    private var pendingFirstCrossingAtMs: Long = 0L
     private var pendingRunnable: Runnable? = null
 
     fun start() {
@@ -87,20 +88,31 @@ class HingeAngleMonitor(
             return
         }
 
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (pendingTargetOpen != nextOpen || pendingFirstCrossingAtMs == 0L) {
+            pendingFirstCrossingAtMs = nowMs
+        }
         pendingTargetOpen = nextOpen
         pendingAngleDeg = angle
         pendingRunnable?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable {
-            pendingRunnable = null
-            val target = pendingTargetOpen ?: return@Runnable
-            pendingTargetOpen = null
-            if (target != lastCommittedOpen) {
-                lastCommittedOpen = target
-                onFoldPostureChanged(target, pendingAngleDeg)
+        val elapsedSinceFirst = (nowMs - pendingFirstCrossingAtMs).coerceAtLeast(0L)
+        val remainingCapMs = (MAX_HINGE_DEBOUNCE_WINDOW_MS - elapsedSinceFirst).coerceAtLeast(0L)
+        val delayMs = minOf(HINGE_SETTLE_DEBOUNCE_MS, remainingCapMs)
+        val task = object : Runnable {
+            override fun run() {
+                if (!registered || pendingRunnable !== this) return
+                pendingRunnable = null
+                pendingFirstCrossingAtMs = 0L
+                val target = pendingTargetOpen ?: return
+                pendingTargetOpen = null
+                if (target != lastCommittedOpen) {
+                    lastCommittedOpen = target
+                    onFoldPostureChanged(target, pendingAngleDeg)
+                }
             }
         }
         pendingRunnable = task
-        mainHandler.postDelayed(task, HINGE_SETTLE_DEBOUNCE_MS)
+        mainHandler.postDelayed(task, delayMs)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -109,6 +121,7 @@ class HingeAngleMonitor(
         pendingRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingRunnable = null
         pendingTargetOpen = null
+        pendingFirstCrossingAtMs = 0L
     }
 
     companion object {
@@ -116,5 +129,6 @@ class HingeAngleMonitor(
         private const val FOLD_CLOSED_THRESHOLD_DEG = 20f
         private const val UNFOLD_OPEN_THRESHOLD_DEG = 35f
         private const val HINGE_SETTLE_DEBOUNCE_MS = 220L
+        private const val MAX_HINGE_DEBOUNCE_WINDOW_MS = 350L
     }
 }

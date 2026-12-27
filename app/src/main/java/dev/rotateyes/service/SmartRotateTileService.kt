@@ -8,11 +8,12 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.core.service.quicksettings.PendingIntentActivityWrapper
 import androidx.core.service.quicksettings.TileServiceCompat
-import dev.rotateyes.R
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.display.FaceServiceMode
 import dev.rotateyes.core.recovery.AutoRecoveryPolicy
 import dev.rotateyes.core.recovery.TileDisplayMode
+import dev.rotateyes.ui.AppLocaleHelper
+import dev.rotateyes.ui.localizedControlLabel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -52,8 +53,9 @@ class SmartRotateTileService : TileService() {
             combine(
                 control,
                 fsm.state.map { container.isServiceActive() }.distinctUntilChanged(),
-                container.effectivePowerSaveState
-            ) { _, _, _ -> Unit }.collect {
+                container.effectivePowerSaveState,
+                container.settings.map { it.appLanguage }.distinctUntilChanged()
+            ) { _, _, _, _ -> Unit }.collect {
                 if (listening) refreshTile()
             }
         }
@@ -78,19 +80,22 @@ class SmartRotateTileService : TileService() {
         container.refreshSystemPowerSaveMode(reason = "tile_click")
         val powerState = container.effectivePowerSaveState.value
         val effectiveGlobal = powerState.effectiveSettings.serviceDesiredEnabled
+        val strings = AppLocaleHelper.stringsFor(this, container.settings.value.appLanguage)
         if (powerState.isPausedByPowerSave || (container.isServiceActive() && effectiveGlobal)) {
             SmartRotateService.stopByUser(this)
             qsTile?.let { tile ->
                 tile.state = Tile.STATE_INACTIVE
-                tile.subtitle = if (container.wantsFaceService()) "仅应用规则" else "已关闭"
+                tile.subtitle = if (container.isServiceActive()) {
+                    strings.tileSubtitleRulesOnly
+                } else {
+                    strings.tileSubtitleOff
+                }
                 tile.updateTile()
             }
             return
         }
 
         val launchStart = Runnable {
-            // unlockAndRun can resume long after the tap. Read the live policy again
-            // and use the same permission checks as the main switch.
             val saving = container.refreshSystemPowerSaveMode("tile_unlocked", allowBackgroundRecovery = false)
             val pausedByPowerSave = saving && container.settings.value.powerSaveModePolicy ==
                 dev.rotateyes.core.model.PowerSaveModePolicy.PAUSE_GLOBAL
@@ -103,10 +108,12 @@ class SmartRotateTileService : TileService() {
                 return@Runnable
             }
             val trampoline = ForegroundTrampolineActivity.createStartIntent(this)
-            TileServiceCompat.startActivityAndCollapse(
-                this,
-                PendingIntentActivityWrapper(this, 100, trampoline, PendingIntent.FLAG_UPDATE_CURRENT, false)
-            )
+            runCatching {
+                TileServiceCompat.startActivityAndCollapse(
+                    this,
+                    PendingIntentActivityWrapper(this, 100, trampoline, PendingIntent.FLAG_UPDATE_CURRENT, false)
+                )
+            }
         }
 
         if (isLocked) {
@@ -128,22 +135,29 @@ class SmartRotateTileService : TileService() {
             serviceDesiredEnabled = effectiveGlobal,
             isPausedByPowerSave = powerState.isPausedByPowerSave
         )
-        val label = getString(R.string.tile_label)
+        val lang = AppLocaleHelper.resolveLanguage(this, container.settings.value.appLanguage)
+        val strings = AppLocaleHelper.stringsFor(lang)
+        val label = strings.tileLabel
         val state = if (mode == TileDisplayMode.ACTIVE) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         val fsm = container.stateMachine
         val subtitle = when (mode) {
             TileDisplayMode.ACTIVE -> {
-                val base = fsm.activeForegroundOverride.value.controlLabel(
+                val base = fsm.activeForegroundOverride.value.localizedControlLabel(
                     fsm.currentOrientation.value,
                     container.currentDisplayGeometry().isNaturalLandscape,
                     fsm.isYieldedToSystem.value,
-                    fsm.isGravityPassThroughActive.value
+                    fsm.isGravityPassThroughActive.value,
+                    lang
                 )
-                if (powerState.isDowngradedToEcoByPowerSave) "省电能效 · $base" else base
+                if (powerState.isDowngradedToEcoByPowerSave) strings.tileSubtitleEcoPrefix(base) else base
             }
-            TileDisplayMode.PAUSED_POWER_SAVE -> "省电已暂停"
-            TileDisplayMode.PAUSED_TAP_TO_RESUME -> "已暂停 · 点此恢复"
-            TileDisplayMode.STOPPED -> if (container.isServiceActive()) "仅应用规则" else "已关闭"
+            TileDisplayMode.PAUSED_POWER_SAVE -> strings.tileSubtitlePowerSavePaused
+            TileDisplayMode.PAUSED_TAP_TO_RESUME -> strings.tileSubtitlePausedTap
+            TileDisplayMode.STOPPED -> if (container.isServiceActive()) {
+                strings.tileSubtitleRulesOnly
+            } else {
+                strings.tileSubtitleOff
+            }
         }
         if (tile.state == state && tile.label == label && tile.subtitle == subtitle) return
         tile.label = label

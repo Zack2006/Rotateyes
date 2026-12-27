@@ -89,4 +89,7 @@ interface RotationController {
 
     /** Human-readable backend status for live diagnostics. */
     fun activeBackendLabel(): String
+
+    /** Localized backend status for live diagnostics & notifications. */
+    fun activeBackendLabel(english: Boolean): String = activeBackendLabel()
 }

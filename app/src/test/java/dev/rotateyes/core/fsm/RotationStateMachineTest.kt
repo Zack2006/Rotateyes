@@ -7397,5 +7397,230 @@ class RotationStateMachineTest {
         assertTrue(fsm.isYieldedToSystem.value)
         fsm.stop()
     }
+
+    @Test
+    fun v100_passThroughDisabledOrOverlayEngine_neverHoldsHighRateSensorsAwake() = runTest {
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.PORTRAIT) },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        // Case 1: gravityAlignedPassThroughEnabled = false
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        advanceTimeBy(1_000L)
+        fsm.onLiveGravitySample(3f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 3f, unitZ = 0.2f)
+        assertFalse(
+            "Disabled pass-through must never arm PassThroughGuard and block L1 sensor sleep",
+            fsm.shouldKeepHighRateSensorsAwake()
+        )
+
+        // Case 2: OVERLAY_APP_ONLY on small screen -> pass-through ineligible, must not hold L1 awake
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                outerRotationEngine = dev.rotateyes.core.model.OuterRotationEngine.OVERLAY_APP_ONLY,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.onLiveGravitySample(3f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 3f, unitZ = 0.2f)
+        assertFalse(
+            "OVERLAY_APP_ONLY on small screen must never arm PassThroughGuard and block L1 sensor sleep",
+            fsm.shouldKeepHighRateSensorsAwake()
+        )
+        fsm.stop()
+    }
+
+    @Test
+    fun v100_staleUnlockOrFoldPendingFlag_neverHoldsHighRateSensorsAwakeAfterTransition() = runTest {
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.PORTRAIT) },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                recheckOnUnlock = true,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onScreenOff()
+        fsm.onScreenUnlocked(deferIfMovingDelayMs = 200L)
+        // Simulate moving while unlocking so pendingUnlockRecheck gets armed, then switch to Launcher lock
+        fsm.onMotionEvent(MotionEvent.Moving(ScreenOrientation.PORTRAIT, 60f, 15f))
+        advanceTimeBy(300L)
+        runCurrent()
+        fsm.onForegroundAppChanged("com.miui.home", dev.rotateyes.core.display.WindowCategory.HOME_DESKTOP)
+        fsm.onForegroundAppChanged("com.example.app", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 5f, peakExcursionDeg = 5f, pitchDeltaDeg = 2f,
+                gravityBucketChanged = false, isFaceUpFlat = false, isFaceDownFlat = false, isBedPosture = false
+            )
+        )
+        runCurrent()
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertFalse(
+            "After settled app transition, stale unlock flag must not keep L2 6DoF awake",
+            fsm.shouldKeepHighRateSensorsAwake()
+        )
+        fsm.stop()
+    }
+
+    @Test
+    fun v100_screenOffAfterForceFixedClearsControlAndDiagnosticYieldCancelsReapplyWatchdog() = runTest {
+        var reapplyCalls = 0
+        var liveDisplay = ScreenOrientation.PORTRAIT
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) = Unit
+                override fun reapplyOrientation(actualCurrent: ScreenOrientation, desired: ScreenOrientation) {
+                    reapplyCalls++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                postSettleRecheckEnabled = false,
+                perAppRules = mapOf("com.game.fixed" to dev.rotateyes.core.model.AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_LEFT))
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. Trigger a match whose live display doesn't immediately flip -> arms pendingReapplyWatchdog
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.LANDSCAPE, bypassCooldown = true)
+        runCurrent()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // User yields via Debug screen -> MUST cancel pending reapply watchdog immediately!
+        fsm.onDiagnosticYieldedToSystem()
+        val beforeAdvance = reapplyCalls
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals("Diagnostic yield must cancel pending reapply watchdog", beforeAdvance, reapplyCalls)
+        assertTrue(fsm.isYieldedToSystem.value)
+
+        // 2. Enter ForceFixed app, then turn screen off -> must clear hasAppliedControl cleanly!
+        fsm.onForegroundAppChanged("com.game.fixed", dev.rotateyes.core.display.WindowCategory.NORMAL_APP)
+        runCurrent()
+        fsm.onScreenOff()
+        assertFalse(
+            "Screen off after ForceFixed must leave hasAppliedControl cleared",
+            fsm.currentLivePostureTelemetry().hasAppliedControl
+        )
+        fsm.stop()
+    }
+
+    @Test
+    fun v100_debugProbeTimeout_scrubsInFlightDebugPreviewBytes() = runTest {
+        val leakedPreview = ByteArray(16) { 0x7F.toByte() }
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { req ->
+                req.onDebugPreviewCreated?.invoke(leakedPreview)
+                kotlinx.coroutines.delay(20_000L) // exceed probe timeout
+                matched(ScreenOrientation.PORTRAIT)
+            },
+            rotationApplier = applier(),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(
+            reason = TriggerReason.MANUAL_DEBUG,
+            includeDebugImage = true,
+            bypassCooldown = true
+        )
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(
+            "Timed-out debug probe must zero out transferred preview buffer",
+            leakedPreview.all { it == 0.toByte() }
+        )
+        fsm.stop()
+    }
+
+    @Test
+    fun v100_preLockedPassThroughDoesNotBlockL1SensorSleep() = runTest {
+        var appliedLockCalls = 0
+        var passThroughCalls = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.PORTRAIT) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    appliedLockCalls++
+                }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughCalls++
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        advanceTimeBy(1_000L)
+
+        // First enter ACTIVE pass-through at 5° aligned tilt.
+        fsm.onLiveGravitySample(
+            tiltFromCurrentDeg = 5f,
+            isFlat = false,
+            proposedGravity = ScreenOrientation.PORTRAIT,
+            continuousCcwDeg = 5f,
+            unitZ = 0.2f
+        )
+        assertTrue("Expected ACTIVE pass-through at 5° aligned tilt", fsm.isGravityPassThroughActive.value)
+        assertTrue(passThroughCalls > 0)
+        val locksBeforePreLock = appliedLockCalls
+
+        // Now tilt to 35° (exits ACTIVE into PRE_LOCKED pass-through state and pre-locks Portrait).
+        fsm.onLiveGravitySample(
+            tiltFromCurrentDeg = 35f,
+            isFlat = false,
+            proposedGravity = ScreenOrientation.PORTRAIT,
+            continuousCcwDeg = 35f,
+            unitZ = 0.2f
+        )
+        assertFalse("Expected PRE_LOCKED exit from ACTIVE pass-through at 35° tilt", fsm.isGravityPassThroughActive.value)
+        assertTrue("Expected PRE_LOCKED to apply pre-lock orientation", appliedLockCalls > locksBeforePreLock)
+        assertFalse(
+            "Steady PRE_LOCKED posture must allow L1 gyroscope sleep instead of holding L2 awake",
+            fsm.shouldKeepHighRateSensorsAwake()
+        )
+        fsm.stop()
+    }
 }
+
 

@@ -27,7 +27,7 @@
         </aapt:attr>
     </path>
 
-    <!-- Soft ambient cyan radial aura behind center motif -->
+    <!-- Soft ambient glacier-sapphire radial aura behind center motif -->
     <path android:pathData="M54,0 A44,44 0 1,1 53.99,0 Z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -36,10 +36,10 @@
                 android:gradientRadius="44"
                 android:type="radial">
                 <item
-                    android:color="#4238BDF8"
+                    android:color="#426CA6FF"
                     android:offset="0.0" />
                 <item
-                    android:color="#0038BDF8"
+                    android:color="#006CA6FF"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>

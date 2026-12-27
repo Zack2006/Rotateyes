@@ -400,13 +400,25 @@ object MotionTriggerPolicy {
     fun sceneDiagnosticTag(
         scene: ForegroundScene,
         profile: SensitivityProfile,
-        inDarkBackoff: Boolean
-    ): String? = when {
-        scene == ForegroundScene.LANDSCAPE_ONLY_GAME -> "横屏降敏"
-        (scene == ForegroundScene.PORTRAIT_DECLARED_APP || scene == ForegroundScene.OUTER_LAUNCHER) &&
-            profile.portraitSameBucketMaxDeg > 0f ->
-            if (inDarkBackoff) "竖屏降噪 · 暗光退避" else "竖屏降噪"
-        inDarkBackoff -> "暗光退避"
-        else -> null
+        inDarkBackoff: Boolean,
+        english: Boolean = false
+    ): String? = if (english) {
+        when {
+            scene == ForegroundScene.LANDSCAPE_ONLY_GAME -> "Landscape Coarse"
+            (scene == ForegroundScene.PORTRAIT_DECLARED_APP || scene == ForegroundScene.OUTER_LAUNCHER) &&
+                profile.portraitSameBucketMaxDeg > 0f ->
+                if (inDarkBackoff) "Portrait Filter · Dark Backoff" else "Portrait Filter"
+            inDarkBackoff -> "Dark Backoff"
+            else -> null
+        }
+    } else {
+        when {
+            scene == ForegroundScene.LANDSCAPE_ONLY_GAME -> "横屏降敏"
+            (scene == ForegroundScene.PORTRAIT_DECLARED_APP || scene == ForegroundScene.OUTER_LAUNCHER) &&
+                profile.portraitSameBucketMaxDeg > 0f ->
+                if (inDarkBackoff) "竖屏降噪 · 暗光退避" else "竖屏降噪"
+            inDarkBackoff -> "暗光退避"
+            else -> null
+        }
     }
 }

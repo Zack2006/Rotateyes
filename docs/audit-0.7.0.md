@@ -19,7 +19,7 @@
 
 ## 构建和回归
 
-在 Linux x86_64 上使用 JDK 17、Gradle 8.10.2、SDK 35、NDK 27.3.13750724、CMake 3.22.1。按 [README](../README.md#构建与验证) 配置后，从项目根目录执行 `./scripts/verify.sh`。首次构建需要下载依赖，应用运行时无需网络。
+在 Linux x86_64 上使用 JDK 17、Gradle 8.10.2、SDK 35、NDK 27.3.13750724、CMake 3.22.1。按 [README](../README.md#从源码构建) 配置后，从项目根目录执行 `./scripts/verify.sh`。首次构建需要下载依赖，应用运行时无需网络。
 
 | 检查 | 0.6.3 | 0.7.0 |
 | --- | --- | --- |

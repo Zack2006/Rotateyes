@@ -60,6 +60,16 @@ internal object NcnnYuNetNative {
         canvasExpandMode: Int = 0
     ): NativeProbeOutput?
 
+    external fun nativeDetectBgrRotated(
+        handle: Long,
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int,
+        scoreThreshold: Float,
+        nmsThreshold: Float
+    ): FloatArray?
+
     external fun nativeFuseAndRestoreDarkBurst(
         yPlanes: Array<ByteArray>,
         uPlanes: Array<ByteArray>,

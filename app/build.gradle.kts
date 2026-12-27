@@ -36,16 +36,12 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 37
-        versionName = "0.9.7-beta"
+        versionCode = 38
+        versionName = "1.0.0"
 
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
 
         externalNativeBuild {
             cmake {
@@ -56,6 +52,26 @@ android {
                 )
             }
         }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     androidResources {
@@ -80,6 +96,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            vcsInfo {
+                include = false
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -123,7 +142,7 @@ android {
             excludes += listOf(
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "DebugProbesKt.bin",
-                "kotlin/**/*.kotlin_builtins",
+                "**/*.kotlin_builtins",
                 "kotlin-tooling-metadata.json",
                 "META-INF/*.version"
             )

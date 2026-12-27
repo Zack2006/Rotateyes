@@ -9,6 +9,8 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.util.LruCache
 import android.widget.Toast
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
@@ -35,12 +37,17 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -49,21 +56,19 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -86,9 +91,11 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -127,10 +134,12 @@ fun AppRulesScreen(
     onRequestOverlay: () -> Unit,
     onOpenAppDetails: () -> Unit
 ) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
     val appContext = LocalContext.current.applicationContext
+    val keyboardController = LocalSoftwareKeyboardController.current
     val settings by container.settings.collectAsStateWithLifecycle()
     val accessibilityLive by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
-    val ruleTrace by container.ruleTrace.collectAsStateWithLifecycle()
     val catalog by container.catalog.collectAsStateWithLifecycle()
     val installedApps = catalog.apps
     val loadingApps by container.launchableAppsLoading.collectAsStateWithLifecycle()
@@ -140,18 +149,26 @@ fun AppRulesScreen(
     val hasRotationPerm = permissions.writeSettingsGranted || permissions.overlayGranted
     val formFactor = remember(geometry) { container.currentDeviceFormFactor(geometry) }
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
-    val iconPx = with(LocalDensity.current) { 38.dp.roundToPx().coerceIn(72, 160) }
+    val iconPx = with(LocalDensity.current) { 40.dp.roundToPx().coerceIn(72, 160) }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var onlyConfigured by rememberSaveable { mutableStateOf(false) }
     var editingPackage by rememberSaveable { mutableStateOf<String?>(null) }
     var editingLabel by rememberSaveable { mutableStateOf("") }
     var editingLaunchable by rememberSaveable { mutableStateOf(true) }
+    var savingRule by remember { mutableStateOf(false) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     val iconCache = catalog.icons
+    val gridState = rememberLazyGridState()
 
     LifecycleEventEffect(Lifecycle.Event.ON_START) {
         container.ensureLaunchableAppsLoaded()
+    }
+
+    LaunchedEffect(gridState.isScrollInProgress) {
+        if (gridState.isScrollInProgress) {
+            keyboardController?.hide()
+        }
     }
 
     val rules = settings.perAppRules
@@ -173,16 +190,24 @@ fun AppRulesScreen(
     }
     val showPermissions = permissions.loaded && (!accessibilityLive || !hasRotationPerm ||
         needsOverlayForRules || needsGravityPermission || needsCameraPermission)
-    val latest = remember(ruleTrace.packageName, ruleTrace.status, installedApps) {
-        RecentRuleResult.from(ruleTrace, installedApps)
+    val summaries = remember(rules, geometry.foldProfile, isFoldable, lang) {
+        rules.mapValues { (_, entry) -> entry.localizedSummary(isFoldable, geometry.foldProfile, lang) }
     }
-    val summaries = remember(rules, geometry.foldProfile, isFoldable) {
-        rules.mapValues { (_, entry) -> entry.summary(isFoldable, geometry.foldProfile) }
+    val index = remember(installedApps, summaries, strings.rulesUnlaunchableLabel) {
+        RuleAppIndex(installedApps, summaries.keys, summaries, strings.rulesUnlaunchableLabel)
     }
-    val index = remember(installedApps, summaries) { RuleAppIndex(installedApps, summaries.keys, summaries) }
     val filteredApps = remember(index, searchQuery, onlyConfigured) {
         index.filter(searchQuery, onlyConfigured)
     }
+    // Only surface raw package names for ambiguous duplicate app names, unlaunchable entries, or package queries.
+    val duplicateLabels = remember(installedApps) {
+        val counts = HashMap<String, Int>(installedApps.size)
+        for (app in installedApps) {
+            counts[app.normalizedLabel] = (counts[app.normalizedLabel] ?: 0) + 1
+        }
+        counts.filterValues { it > 1 }.keys
+    }
+    val trimmedQuery = searchQuery.trim().lowercase()
 
     BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
@@ -194,24 +219,62 @@ fun AppRulesScreen(
         val maxContentWidth = if (columns >= 3) 1140.dp else 960.dp
 
         val searchField: @Composable (Modifier) -> Unit = { fieldModifier ->
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
+            Surface(
                 modifier = fieldModifier,
-                shape = RoundedCornerShape(14.dp),
-                singleLine = true,
-                placeholder = { Text("搜索应用、包名或规则", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "清除搜索")
+                shape = RotateyesDesign.PillShape,
+                color = RotateyesDesign.cardSurfaceColor(),
+                border = RotateyesDesign.hairlineBorder()
+            ) {
+                TextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    ),
+                    placeholder = {
+                        Text(
+                            text = strings.rulesSearchPlaceholder,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = strings.rulesClearSearchA11y
+                                )
+                            }
                         }
-                    }
-                }
-            )
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { keyboardController?.hide() })
+                )
+            }
         }
 
+        val chipColors = FilterChipDefaults.filterChipColors(
+            containerColor = RotateyesDesign.cardSurfaceColor(),
+            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+        )
         val filterChips: @Composable () -> Unit = {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -220,81 +283,133 @@ fun AppRulesScreen(
                 FilterChip(
                     selected = !onlyConfigured,
                     onClick = { onlyConfigured = false },
-                    label = { Text("全部 (${index.size})", maxLines = 1, softWrap = false) }
+                    colors = chipColors,
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = !onlyConfigured,
+                        borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        selectedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                    ),
+                    label = {
+                        Text(
+                            text = strings.rulesFilterAll(index.size),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 )
                 FilterChip(
                     selected = onlyConfigured,
                     onClick = { onlyConfigured = true },
-                    label = { Text("已配置 ($configuredCount)", maxLines = 1, softWrap = false) }
+                    colors = chipColors,
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = onlyConfigured,
+                        borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        selectedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                    ),
+                    label = {
+                        Text(
+                            text = strings.rulesFilterConfigured(configuredCount),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 )
                 if (configuredCount > 0) {
                     TextButton(
-                        onClick = { confirmClear = true }
+                        onClick = { confirmClear = true },
+                        enabled = container.hasLoadedSettings
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("清空", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                        Text(
+                            text = strings.rulesClearAllBtn,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }
         }
 
-        // Keep package keys and indices valid when the grid changes columns.
         LazyVerticalGrid(
+            state = gridState,
             columns = GridCells.Fixed(columns),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
                 .widthIn(max = maxContentWidth)
                 .fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (latest != null || showPermissions) {
-                item(key = "header_status", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (latest != null) RecentRuleRow(latest, onOpenDiagnostics)
-                        if (showPermissions) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+            if (showPermissions) {
+                item(key = "header_permissions", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        RecentRuleBanner(
+                            container = container,
+                            installedApps = installedApps,
+                            onOpenDiagnostics = onOpenDiagnostics,
+                            bottomSpacing = 10.dp
+                        )
+                        Surface(
+                            shape = RotateyesDesign.CardShape,
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                            border = RotateyesDesign.hairlineBorder(error = true)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                Text(
+                                    text = when {
+                                        !accessibilityLive && permissions.accessibilityGuardEnabled ->
+                                            strings.rulesPermA11yDisconnected
+                                        !accessibilityLive -> strings.rulesPermA11yOff
+                                        !hasRotationPerm -> strings.rulesPermNoRotation
+                                        needsOverlayForRules -> strings.rulesPermNeedsOverlay
+                                        needsGravityPermission -> strings.rulesPermNeedsGravity
+                                        else -> strings.rulesPermNeedsCamera
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text(
-                                        text = when {
-                                            !accessibilityLive && permissions.accessibilityGuardEnabled ->
-                                                "无障碍服务已断开，请在系统设置中重新开关"
-                                            !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
-                                            !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
-                                            needsOverlayForRules -> "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略规则"
-                                            needsGravityPermission -> "大屏/内屏依据重力传感器建议允许修改系统设置"
-                                            else -> "「依据 Rotateyes」需要相机权限"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer
-                                    )
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (!accessibilityLive) {
-                                            FilledTonalButton(onClick = onRequestAccessibilityGuard) {
-                                                Text(if (permissions.accessibilityGuardEnabled) "重新连接" else "开启无障碍")
-                                            }
-                                            if (!permissions.accessibilityGuardEnabled) {
-                                                OutlinedButton(onClick = onOpenAppDetails) { Text("受限设置") }
-                                            }
-                                        } else {
-                                            if (needsOverlayForRules || (!hasRotationPerm && !needsGravityPermission)) {
-                                                FilledTonalButton(onClick = onRequestOverlay) { Text("授予悬浮窗权限") }
-                                            }
-                                            if (!hasRotationPerm || needsGravityPermission) {
-                                                FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
+                                    if (!accessibilityLive) {
+                                        FilledTonalButton(onClick = onRequestAccessibilityGuard) {
+                                            Text(
+                                                if (permissions.accessibilityGuardEnabled) strings.permReconnectBtn
+                                                else strings.rulesBtnEnableA11y
+                                            )
+                                        }
+                                        if (!permissions.accessibilityGuardEnabled) {
+                                            OutlinedButton(onClick = onOpenAppDetails) {
+                                                Text(strings.rulesBtnRestrictedSettings)
                                             }
                                         }
-                                        if (needsCameraPermission) {
-                                            FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
+                                    } else {
+                                        if (needsOverlayForRules || (!hasRotationPerm && !needsGravityPermission)) {
+                                            FilledTonalButton(onClick = onRequestOverlay) {
+                                                Text(strings.rulesBtnGrantOverlay)
+                                            }
+                                        }
+                                        if (!hasRotationPerm || needsGravityPermission) {
+                                            FilledTonalButton(onClick = onRequestWriteSettings) {
+                                                Text(strings.rulesBtnWriteSettings)
+                                            }
+                                        }
+                                    }
+                                    if (needsCameraPermission) {
+                                        FilledTonalButton(onClick = onRequestCamera) {
+                                            Text(strings.rulesBtnGrantCamera)
                                         }
                                     }
                                 }
@@ -305,20 +420,34 @@ fun AppRulesScreen(
             }
 
             item(key = "header_toolbar", span = { GridItemSpan(maxLineSpan) }) {
-                ResponsiveToolbarLayout(
-                    sideBySide = wideToolbar,
-                    horizontalGap = 12.dp,
-                    verticalGap = 8.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                    search = { searchField(Modifier.fillMaxWidth()) },
-                    chips = { filterChips() }
-                )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (!showPermissions) {
+                        RecentRuleBanner(
+                            container = container,
+                            installedApps = installedApps,
+                            onOpenDiagnostics = onOpenDiagnostics,
+                            bottomSpacing = 10.dp
+                        )
+                    }
+                    ResponsiveToolbarLayout(
+                        sideBySide = wideToolbar,
+                        horizontalGap = 12.dp,
+                        verticalGap = 10.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                        search = { searchField(Modifier.fillMaxWidth()) },
+                        chips = { filterChips() }
+                    )
+                }
             }
 
             if (loadFailed && !loadingApps) {
                 item(key = "state_failure", span = { GridItemSpan(maxLineSpan) }) {
-                    OutlinedButton(onClick = { container.reloadLaunchableApps() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("读取应用列表失败，点击重试")
+                    OutlinedButton(
+                        onClick = { container.reloadLaunchableApps() },
+                        border = RotateyesDesign.hairlineBorder(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(strings.rulesLoadFailedRetry)
                     }
                 }
             }
@@ -327,25 +456,57 @@ fun AppRulesScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 48.dp),
+                            .padding(vertical = 56.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator()
+                        CircularProgressIndicator(strokeWidth = 2.5.dp)
                     }
                 }
             } else if (filteredApps.isEmpty()) {
                 item(key = "state_empty", span = { GridItemSpan(maxLineSpan) }) {
-                    Box(
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        contentAlignment = Alignment.Center
+                            .padding(vertical = 24.dp),
+                        shape = RotateyesDesign.CardShape,
+                        color = RotateyesDesign.cardSurfaceColor(),
+                        border = RotateyesDesign.hairlineBorder()
                     ) {
-                        Text(
-                            text = if (onlyConfigured && configuredCount == 0) "暂无自定义规则" else "未找到匹配应用",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = if (onlyConfigured && configuredCount == 0) {
+                                    strings.rulesEmptyNoneConfigured
+                                } else {
+                                    strings.rulesEmptyNoMatches
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (searchQuery.isNotBlank()) {
+                                    FilledTonalButton(onClick = { searchQuery = "" }) {
+                                        Text(strings.rulesEmptyClearSearchBtn)
+                                    }
+                                }
+                                if (onlyConfigured) {
+                                    OutlinedButton(
+                                        onClick = { onlyConfigured = false },
+                                        border = RotateyesDesign.hairlineBorder()
+                                    ) {
+                                        Text(strings.rulesEmptyShowAllBtn)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -354,20 +515,30 @@ fun AppRulesScreen(
                     key = { it.packageName },
                     contentType = { "app_rule_row" }
                 ) { app ->
+                    val showPackageName = !app.launchable ||
+                        app.normalizedLabel in duplicateLabels ||
+                        (trimmedQuery.isNotEmpty() && !app.normalizedLabel.contains(trimmedQuery))
                     AppRuleRow(
                         app = app,
                         iconCache = iconCache,
                         iconPx = iconPx,
                         summary = summaries[app.packageName],
+                        showPackageName = showPackageName,
                         onClick = {
+                            if (!container.hasLoadedSettings) {
+                                Toast.makeText(appContext, strings.rulesNotLoadedToast, Toast.LENGTH_SHORT).show()
+                                return@AppRuleRow
+                            }
+                            keyboardController?.hide()
                             editingPackage = app.packageName
                             editingLabel = app.label
                             editingLaunchable = app.launchable
+                            savingRule = false
                         }
                     )
                 }
                 item(key = "footer_spacer", span = { GridItemSpan(maxLineSpan) }) {
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                 }
             }
         }
@@ -376,17 +547,19 @@ fun AppRulesScreen(
     if (confirmClear && configuredCount > 0) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
-            title = { Text("清空全部应用规则？") },
-            text = { Text("将删除全部 ${configuredCount} 条规则，包括搜索结果以外的规则。此操作无法撤销。") },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
+            shape = RotateyesDesign.DialogShape,
+            containerColor = RotateyesDesign.cardSurfaceColor(),
+            title = { Text(strings.rulesClearDialogTitle, style = MaterialTheme.typography.titleLarge) },
+            text = { Text(strings.rulesClearDialogBody(configuredCount), style = MaterialTheme.typography.bodyMedium) },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text(strings.rulesCancelBtn) } },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
                     container.clearAllPerAppRulesAndApply {
-                        Toast.makeText(appContext, "已清空应用规则", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appContext, strings.rulesClearedToast, Toast.LENGTH_SHORT).show()
                     }
                 }) {
-                    Text("全部清空", color = MaterialTheme.colorScheme.error)
+                    Text(strings.rulesClearDialogConfirm, color = MaterialTheme.colorScheme.error)
                 }
             }
         )
@@ -394,11 +567,13 @@ fun AppRulesScreen(
 
     editingPackage?.let { packageName ->
         val targetApp = RuleApp(packageName, editingLabel, launchable = editingLaunchable)
+        val initialRules = rules[packageName] ?: AppScreenRules()
         AppRulePickerDialog(
             app = targetApp,
-            initialRules = rules[packageName] ?: AppScreenRules(),
+            initialRules = initialRules,
             isFoldable = isFoldable,
             geometry = geometry,
+            saving = savingRule,
             suggestOverlay = !permissions.overlayGranted,
             writeSettingsGranted = permissions.writeSettingsGranted,
             cameraGranted = permissions.cameraGranted,
@@ -406,59 +581,115 @@ fun AppRulesScreen(
             onRequestWriteSettings = onRequestWriteSettings,
             onRequestOverlay = onRequestOverlay,
             onSaveRule = { selected ->
-                editingPackage = null
-                container.savePerAppRuleAndApply(
+                if (savingRule) return@AppRulePickerDialog
+                savingRule = true
+                // Atomic per-screen patch so editing one screen never clobbers a concurrent change on the other.
+                val outerPatch = selected.outer.takeIf { it != initialRules.outer }
+                val innerPatch = selected.inner.takeIf { it != initialRules.inner }
+                if (outerPatch == null && innerPatch == null) {
+                    savingRule = false
+                    editingPackage = null
+                    return@AppRulePickerDialog
+                }
+                container.patchPerAppRuleAndApply(
                     packageName = packageName,
-                    rules = selected,
+                    outer = outerPatch,
+                    inner = innerPatch,
                     onCommitted = {
+                        savingRule = false
+                        editingPackage = null
                         val message = if (selected.configured) {
-                            "已保存 · ${selected.summary(isFoldable, geometry.foldProfile)}"
+                            strings.rulesSavedToast(
+                                targetApp.label,
+                                selected.localizedSummary(isFoldable, geometry.foldProfile, lang)
+                            )
                         } else {
-                            "已删除规则"
+                            strings.rulesDeletedToast(targetApp.label)
                         }
-                        Toast.makeText(appContext, "${targetApp.label}  $message", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+                    },
+                    onFailure = {
+                        savingRule = false
                     }
                 )
             },
-            onDismiss = { editingPackage = null }
+            onDismiss = {
+                if (!savingRule) editingPackage = null
+            }
         )
     }
 }
 
+/** Isolates live [AppContainer.ruleTrace] emissions so background window events never recompose the grid. */
 @Composable
-private fun RecentRuleRow(result: RecentRuleResult, onOpenDiagnostics: () -> Unit) {
-    val action = if (result.showDiagnostics) {
-        Modifier.clickable(role = Role.Button, onClick = onOpenDiagnostics).heightIn(min = 48.dp)
+private fun RecentRuleBanner(
+    container: AppContainer,
+    installedApps: List<RuleApp>,
+    onOpenDiagnostics: () -> Unit,
+    bottomSpacing: androidx.compose.ui.unit.Dp = 0.dp
+) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
+    val ruleTrace by container.ruleTrace.collectAsStateWithLifecycle()
+    val latest = remember(ruleTrace.packageName, ruleTrace.status, installedApps, lang) {
+        RecentRuleResult.fromLocalized(ruleTrace, installedApps, lang)
+    } ?: return
+
+    val isIssue = latest.showDiagnostics
+    val actionMod = if (isIssue) {
+        Modifier
+            .clip(RotateyesDesign.InnerCardShape)
+            .clickable(role = Role.Button, onClick = onOpenDiagnostics)
     } else {
         Modifier
     }
-    Row(
-        modifier = Modifier.fillMaxWidth().then(action).padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        if (result.showDiagnostics || result.status == RuleStatus.MATCHED) {
-            Icon(
-                if (result.showDiagnostics) Icons.Default.Warning else Icons.Default.CheckCircle,
-                contentDescription = null,
-                tint = if (result.showDiagnostics) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp)
-            )
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().then(actionMod),
+            shape = RotateyesDesign.InnerCardShape,
+            color = if (isIssue) {
+                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+            } else {
+                RotateyesDesign.cardSurfaceColor()
+            },
+            border = RotateyesDesign.hairlineBorder(error = isIssue)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isIssue || latest.status == RuleStatus.MATCHED) {
+                    Icon(
+                        imageVector = if (isIssue) Icons.Default.Warning else Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = if (isIssue) MaterialTheme.colorScheme.error else RotateyesDesign.activeIndicatorColor(),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Text(
+                    text = latest.app,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (isIssue) "${latest.outcome}${strings.rulesRecentGoDiagSuffix}" else latest.outcome,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isIssue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
-        Text(
-            text = result.app,
-            modifier = Modifier.weight(1f, fill = false),
-            style = MaterialTheme.typography.labelLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Text(
-            text = if (result.showDiagnostics) "${result.outcome} · 去诊断" else result.outcome,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (result.showDiagnostics) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        if (bottomSpacing > 0.dp) {
+            Spacer(modifier = Modifier.height(bottomSpacing))
+        }
     }
 }
 
@@ -468,10 +699,10 @@ private fun AppRuleRow(
     iconCache: LruCache<String, ImageBitmap>,
     iconPx: Int,
     summary: String?,
+    showPackageName: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    // Decode only visible rows with bounded parallelism; scrolling back reuses the shared cache.
     val appContext = LocalContext.current.applicationContext
     val iconKey = remember(app.packageName, iconPx) { "${app.packageName}:$iconPx" }
     var icon by remember(iconKey, iconCache, app.launchable) {
@@ -484,7 +715,6 @@ private fun AppRuleRow(
             val drawable = runCatching {
                 appContext.packageManager.getApplicationIcon(app.packageName)
             }.getOrNull() ?: return@withContext null
-            // A binder call can outlive a fast fling. Skip rasterization for stale cells.
             ensureActive()
             runCatching { drawableToSmallBitmap(drawable, iconPx).asImageBitmap() }.getOrNull()
         }
@@ -494,85 +724,89 @@ private fun AppRuleRow(
         }
     }
     val isCustom = summary != null
-    Card(
+    Surface(
         onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 66.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isCustom) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
-            }
-        )
+            .heightIn(min = 64.dp),
+        shape = RotateyesDesign.AppRowShape,
+        color = RotateyesDesign.cardSurfaceColor(),
+        border = RotateyesDesign.hairlineBorder(accent = isCustom)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 66.dp)
+                .heightIn(min = 64.dp)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val bitmap = icon
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap,
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    )
-                } else if (!app.launchable) {
-                    Surface(
-                        modifier = Modifier.size(38.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+            val bitmap = icon
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                )
+            } else if (!app.launchable) {
+                Surface(
+                    modifier = Modifier.size(40.dp),
+                    shape = RoundedCornerShape(11.dp),
+                    color = RotateyesDesign.recessedSurfaceColor()
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-                } else {
-                    Surface(
-                        modifier = Modifier.size(38.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer
-                    ) {}
                 }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = app.label,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+            } else {
+                Surface(
+                    modifier = Modifier.size(40.dp),
+                    shape = RoundedCornerShape(11.dp),
+                    color = RotateyesDesign.recessedSurfaceColor()
+                ) {}
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = app.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (showPackageName) {
                     Text(
                         text = app.packageName,
                         style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (summary != null) {
+                }
+                if (summary != null) {
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
                         Text(
                             text = summary,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
                 }
@@ -604,19 +838,13 @@ private val screenDraftSaver = listSaver<ScreenRuleDraft, String>(
     }
 )
 
-private val fixedChoices = listOf(
-    AppRotationRule.FORCE_PORTRAIT to "竖屏",
-    AppRotationRule.FORCE_REVERSE_PORTRAIT to "倒置",
-    AppRotationRule.FORCE_LANDSCAPE_LEFT to "左横",
-    AppRotationRule.FORCE_LANDSCAPE_RIGHT to "右横"
-)
-
 @Composable
 private fun AppRulePickerDialog(
     app: RuleApp,
     initialRules: AppScreenRules,
     isFoldable: Boolean,
     geometry: DisplayGeometry,
+    saving: Boolean,
     suggestOverlay: Boolean,
     writeSettingsGranted: Boolean,
     cameraGranted: Boolean,
@@ -626,6 +854,8 @@ private fun AppRulePickerDialog(
     onSaveRule: (AppScreenRules) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val strings = LocalStrings.current
+    val lang = LocalAppLanguage.current
     var draft by rememberSaveable(app.packageName, initialRules, stateSaver = screenDraftSaver) {
         mutableStateOf(ScreenRuleDraft.fromStored(initialRules, geometry.foldProfile))
     }
@@ -634,59 +864,66 @@ private fun AppRulePickerDialog(
     val deleting = confirmed != null && !confirmed.configured
     val removedScreen = when {
         confirmed == null || deleting || !isFoldable -> null
-        initialRules.outer != AppRotationRule.DEFAULT && confirmed.outer == AppRotationRule.DEFAULT -> "外屏"
-        initialRules.inner != AppRotationRule.DEFAULT && confirmed.inner == AppRotationRule.DEFAULT -> "内屏"
+        initialRules.outer != AppRotationRule.DEFAULT && confirmed.outer == AppRotationRule.DEFAULT -> strings.rulesOuterShort
+        initialRules.inner != AppRotationRule.DEFAULT && confirmed.inner == AppRotationRule.DEFAULT -> strings.rulesInnerShort
         else -> null
     }
+    val outerHasRule = draft.outer.rule != null && draft.outer.rule != AppRotationRule.DEFAULT
+    val innerHasRule = draft.inner.rule != null && draft.inner.rule != AppRotationRule.DEFAULT
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RotateyesDesign.DialogShape,
+        containerColor = RotateyesDesign.cardSurfaceColor(),
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    app.label,
+                    text = app.label,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!app.launchable) {
-                    Text(
-                        text = app.packageName,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Text(
+                    text = app.packageName,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         },
         text = {
-            // Keep the save action visible while the entire editor scrolls on short displays.
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (isFoldable) {
-                    RuleSegments(
-                        options = listOf(DisplayFoldProfile.OUTER_OR_SLAB, DisplayFoldProfile.INNER_UNFOLDED),
+                    FoldScreenTabs(
                         current = draft.editing,
-                        label = { if (it == DisplayFoldProfile.OUTER_OR_SLAB) "外屏设置" else "内屏设置" },
-                        prominent = false
-                    ) { draft = draft.copy(editing = it) }
+                        outerConfigured = outerHasRule,
+                        innerConfigured = innerHasRule,
+                        onChange = { draft = draft.copy(editing = it) }
+                    )
                 }
-                RuleSegments(
+                RuleModeSegments(
                     options = RuleMode.entries,
                     current = selection.mode,
-                    label = { it.label },
-                    prominent = true
-                ) { draft = draft.update(selection.copy(mode = it)) }
+                    label = { it.localizedLabel(lang) },
+                    onChange = { draft = draft.update(selection.copy(mode = it)) }
+                )
 
                 when (selection.mode) {
-                    RuleMode.DYNAMIC -> Column(modifier = Modifier.selectableGroup()) {
+                    RuleMode.DYNAMIC -> Column(
+                        modifier = Modifier.selectableGroup(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         RuleSelection.dynamicChoices.forEach { rule ->
-                            RuleRadioOption(rule.shortLabel, selection.dynamic == rule) {
+                            RuleRadioOption(
+                                label = rule.localizedShortLabel(lang),
+                                selected = selection.dynamic == rule
+                            ) {
                                 draft = draft.update(selection.copy(dynamic = rule))
                             }
                         }
@@ -699,9 +936,13 @@ private fun AppRulePickerDialog(
 
                 val message = if (deleting) {
                     if (isFoldable || initialRules.outer != initialRules.inner) {
-                        "确认后将删除此应用的全部规则。"
-                    } else "确认后将删除这条规则。"
-                } else selection.preview(if (isFoldable) draft.editing else null)
+                        strings.rulesDeleteAllConfirmHint
+                    } else {
+                        strings.rulesDeleteSingleConfirmHint
+                    }
+                } else {
+                    selection.localizedPreview(if (isFoldable) draft.editing else null, lang)
+                }
                 if (message.isNotBlank()) {
                     Text(
                         text = message,
@@ -711,13 +952,17 @@ private fun AppRulePickerDialog(
                 }
                 if (isFoldable && draft.other.rule == null) {
                     Text(
-                        if (draft.editingInner) "请补全外屏设置或选无配置。" else "请补全内屏设置或选无配置。",
+                        text = if (draft.editingInner) strings.rulesCompleteOuterHint else strings.rulesCompleteInnerHint,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
                 if (removedScreen != null) {
-                    Text("保存后将删除${removedScreen}规则。", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = strings.rulesScreenRemoveHint(removedScreen),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 val needsInnerGravityPerm = selection.rule == AppRotationRule.SYSTEM_AUTO_ROTATE &&
                     !writeSettingsGranted && (
@@ -728,82 +973,172 @@ private fun AppRulePickerDialog(
                     selection.rule != AppRotationRule.DEFAULT &&
                     suggestOverlay
                 if (selection.needsCamera && !cameraGranted) {
-                    FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
+                    FilledTonalButton(onClick = onRequestCamera) { Text(strings.rulesBtnGrantCamera) }
                 }
                 if (needsRuleOverlay) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏或横屏的应用和游戏会忽略规则。",
+                            text = strings.rulesOverlayRequiredDialogHint,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
                         FilledTonalButton(onClick = onRequestOverlay) {
-                            Text("授予悬浮窗权限")
+                            Text(strings.rulesBtnGrantOverlay)
                         }
                     }
                 } else if (needsInnerGravityPerm) {
                     FilledTonalButton(onClick = onRequestWriteSettings) {
-                        Text("授予修改系统设置（大屏/内屏建议）")
+                        Text(strings.rulesWriteSettingsRecommendedBtn)
                     }
                 }
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) {
+                Text(strings.rulesCancelBtn)
+            }
+        },
         confirmButton = {
             if (confirmed != null && deleting) {
-                TextButton(onClick = { onSaveRule(confirmed) }) {
-                    Text("删除规则", color = MaterialTheme.colorScheme.error)
+                TextButton(
+                    onClick = { onSaveRule(confirmed) },
+                    enabled = !saving
+                ) {
+                    Text(
+                        text = if (saving) strings.rulesSavingBtn else strings.rulesDeleteRuleBtn,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             } else {
                 Button(
                     onClick = { confirmed?.let(onSaveRule) },
-                    enabled = confirmed != null
-                ) { Text("保存") }
+                    enabled = confirmed != null && !saving
+                ) {
+                    Text(if (saving) strings.rulesSavingBtn else strings.rulesSaveBtn)
+                }
             }
         }
     )
 }
 
 @Composable
-private fun <T> RuleSegments(
-    options: List<T>,
-    current: T?,
-    label: (T) -> String,
-    prominent: Boolean,
-    onChange: (T) -> Unit
+private fun FoldScreenTabs(
+    current: DisplayFoldProfile,
+    outerConfigured: Boolean,
+    innerConfigured: Boolean,
+    onChange: (DisplayFoldProfile) -> Unit
 ) {
-    val background = if (prominent) {
-        Modifier.clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceVariant).padding(3.dp)
-    } else Modifier
-    Row(modifier = Modifier.fillMaxWidth().selectableGroup().then(background)) {
-        options.forEach { option ->
-            val selected = option == current
+    val strings = LocalStrings.current
+    val tabs = listOf(
+        Triple(DisplayFoldProfile.OUTER_OR_SLAB, strings.rulesOuterTab, outerConfigured),
+        Triple(DisplayFoldProfile.INNER_UNFOLDED, strings.rulesInnerTab, innerConfigured)
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectableGroup()
+    ) {
+        tabs.forEach { (profile, title, configured) ->
+            val selected = profile == current
             Box(
-                modifier = Modifier.weight(1f)
-                    .clip(if (prominent) MaterialTheme.shapes.small else RoundedCornerShape(0.dp))
-                    .background(if (prominent && selected) MaterialTheme.colorScheme.primary else Color.Transparent)
-                    .selectable(selected, role = if (prominent) Role.RadioButton else Role.Tab) { onChange(option) }
+                modifier = Modifier
+                    .weight(1f)
+                    .selectable(selected, role = Role.Tab) { onChange(profile) }
                     .heightIn(min = 48.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = label(option),
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    color = when {
-                        !selected -> MaterialTheme.colorScheme.onSurfaceVariant
-                        prominent -> MaterialTheme.colorScheme.onPrimary
-                        else -> MaterialTheme.colorScheme.primary
-                    }
-                )
-                if (!prominent) {
-                    HorizontalDivider(
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                        thickness = if (selected) 3.dp else 1.dp,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    if (configured) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(if (selected) 2.5.dp else 1.dp)
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> RuleModeSegments(
+    options: List<T>,
+    current: T?,
+    label: (T) -> String,
+    onChange: (T) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RotateyesDesign.InnerCardShape,
+        color = RotateyesDesign.segmentedTrackColor()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { option ->
+                val selected = option == current
+                val bg by animateColorAsState(
+                    targetValue = if (selected) RotateyesDesign.segmentedThumbColor() else Color.Transparent,
+                    animationSpec = tween(160),
+                    label = "rule_seg_bg"
+                )
+                val fg by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    animationSpec = tween(160),
+                    label = "rule_seg_fg"
+                )
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RotateyesDesign.OptionShape)
+                        .selectable(selected, role = Role.RadioButton) { onChange(option) },
+                    shape = RotateyesDesign.OptionShape,
+                    color = bg,
+                    border = if (selected) RotateyesDesign.hairlineBorder(accent = true, alpha = 0.35f) else null
+                ) {
+                    Box(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label(option),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = fg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -812,15 +1147,24 @@ private fun <T> RuleSegments(
 
 @Composable
 private fun FixedDirectionChoices(rule: AppRotationRule?, onSelect: (AppRotationRule) -> Unit) {
+    val strings = LocalStrings.current
+    val fixedChoices = remember(strings) {
+        listOf(
+            AppRotationRule.FORCE_PORTRAIT to strings.rulesFixedPortrait,
+            AppRotationRule.FORCE_REVERSE_PORTRAIT to strings.rulesFixedReversePortrait,
+            AppRotationRule.FORCE_LANDSCAPE_LEFT to strings.rulesFixedLandscapeLeft,
+            AppRotationRule.FORCE_LANDSCAPE_RIGHT to strings.rulesFixedLandscapeRight
+        )
+    }
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val minCardWidth = maxOf(48.dp, (30 * LocalConfiguration.current.fontScale).dp)
+        val minCardWidth = maxOf(60.dp, (46 * LocalConfiguration.current.fontScale).dp)
         val columns = if (maxWidth >= minCardWidth * 4 + 18.dp) 4 else 2
         Column(
             modifier = Modifier.selectableGroup(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             fixedChoices.chunked(columns).forEach { choices ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     choices.forEach { (direction, title) ->
                         FixedDirectionVisualCard(
                             orientation = requireNotNull(DisplayGeometry.resolveSemanticFixedOrientation(direction, false)),
@@ -838,14 +1182,57 @@ private fun FixedDirectionChoices(rule: AppRotationRule?, onSelect: (AppRotation
 
 @Composable
 private fun RuleRadioOption(label: String, selected: Boolean, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick)
-            .heightIn(min = 48.dp).padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    val bg by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.58f) else Color.Transparent,
+        animationSpec = tween(160),
+        label = "rule_radio_bg"
+    )
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RotateyesDesign.OptionShape)
+            .selectable(selected, role = Role.RadioButton, onClick = onClick),
+        shape = RotateyesDesign.OptionShape,
+        color = bg
     ) {
-        RadioButton(selected = selected, onClick = null)
-        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent),
+                contentAlignment = Alignment.Center
+            ) {
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                } else {
+                    Surface(
+                        modifier = Modifier.size(18.dp),
+                        shape = CircleShape,
+                        color = Color.Transparent,
+                        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.outline)
+                    ) {}
+                }
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
     }
 }
 
@@ -857,16 +1244,11 @@ private fun FixedDirectionVisualCard(
     modifier: Modifier,
     onClick: () -> Unit
 ) {
-    val containerColor = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.surface
-    }
-    val borderColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant
-    }
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer else RotateyesDesign.recessedSurfaceColor(),
+        animationSpec = tween(160),
+        label = "fixed_dir_bg"
+    )
     val contentColor = if (selected) {
         MaterialTheme.colorScheme.onPrimaryContainer
     } else {
@@ -880,16 +1262,16 @@ private fun FixedDirectionVisualCard(
 
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RotateyesDesign.OptionShape)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
+        shape = RotateyesDesign.OptionShape,
         color = containerColor,
-        border = BorderStroke(if (selected) 1.8.dp else 1.dp, borderColor)
+        border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 2.dp, vertical = 10.dp),
+                .padding(horizontal = 4.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -903,7 +1285,9 @@ private fun FixedDirectionVisualCard(
                 text = title,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = contentColor
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -911,11 +1295,7 @@ private fun FixedDirectionVisualCard(
 
 /**
  * Clean vector schematic of a modern punch-hole slab smartphone rotated to one of the 4
- * Android [ScreenOrientation] states:
- * - [ScreenOrientation.PORTRAIT] (0°): vertical phone, circular camera punch-hole at TOP
- * - [ScreenOrientation.REVERSE_PORTRAIT] (180°): vertical phone, circular camera punch-hole at BOTTOM
- * - [ScreenOrientation.LANDSCAPE] (90° CCW): horizontal phone, circular camera punch-hole at LEFT
- * - [ScreenOrientation.REVERSE_LANDSCAPE] (270° CCW): horizontal phone, circular camera punch-hole at RIGHT
+ * Android [ScreenOrientation] states.
  */
 @Composable
 private fun PhoneOrientationDiagram(
@@ -934,7 +1314,6 @@ private fun PhoneOrientationDiagram(
         val top = (size.height - bodyH) / 2f
         val corner = CornerRadius(6.dp.toPx(), 6.dp.toPx())
 
-        // Inner screen fill
         val inset = 2.5.dp.toPx()
         drawRoundRect(
             color = screenFillColor,
@@ -943,7 +1322,6 @@ private fun PhoneOrientationDiagram(
             cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
         )
 
-        // Outer phone body outline
         drawRoundRect(
             color = frameColor,
             topLeft = Offset(left, top),
@@ -952,7 +1330,6 @@ private fun PhoneOrientationDiagram(
             style = Stroke(width = 1.8.dp.toPx())
         )
 
-        // Prominent circular front-camera punch-hole marking the physical top edge of the phone
         val holeRadius = 2.6.dp.toPx()
         val holeEdgeOffset = 6.dp.toPx()
         val holeCenter = when (orientation) {
@@ -971,7 +1348,6 @@ private fun PhoneOrientationDiagram(
             center = holeCenter
         )
 
-        // Subtle opposite-edge bottom pill/chin bar so phone top vs bottom reads instantly at a glance
         val barThick = 1.6.dp.toPx()
         val barLen = 8.dp.toPx()
         val barOffset = 4.5.dp.toPx()

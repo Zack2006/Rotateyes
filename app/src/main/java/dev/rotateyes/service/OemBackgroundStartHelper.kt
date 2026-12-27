@@ -30,6 +30,19 @@ object OemBackgroundStartHelper {
             b.equals("blackshark", ignoreCase = true)
     }
 
+    private val checkOpNoThrowMethod: java.lang.reflect.Method? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        try {
+            AppOpsManager::class.java.getMethod(
+                "checkOpNoThrow",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /**
      * Returns true/false on Xiaomi HyperOS/MIUI when detectable via AppOpsManager, or null on
      * non-Xiaomi devices or if the ROM restricts reflection.
@@ -37,14 +50,9 @@ object OemBackgroundStartHelper {
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
     fun isHyperOsBackgroundPopupAllowed(context: Context): Boolean? {
         if (!isXiaomiOrHyperOs()) return null
+        val method = checkOpNoThrowMethod ?: return null
         return try {
             val ops = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return null
-            val method = AppOpsManager::class.java.getMethod(
-                "checkOpNoThrow",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                String::class.java
-            )
             val mode = method.invoke(
                 ops,
                 MIUI_OP_BACKGROUND_START_ACTIVITY,

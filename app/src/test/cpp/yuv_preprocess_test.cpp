@@ -10,6 +10,7 @@
 #include <limits>
 #include <vector>
 
+using rotateyes::CanvasExpandMode;
 using rotateyes::preprocessYuvToRotatedBgr;
 
 int main() {
@@ -18,7 +19,7 @@ int main() {
     auto fromGray = [&](int width, int height, int yStride, int uvStride, int step) {
         return preprocessYuvToRotatedBgr(
             gray.data(), gray.size(), gray.data(), gray.size(), gray.data(), gray.size(),
-            width, height, yStride, uvStride, step, 90, 256, false, true
+            width, height, yStride, uvStride, step, 90, 256, false, CanvasExpandMode::MirrorSides
         );
     };
     assert(fromGray(4, 4, 3, 4, 2).bgr.empty());
@@ -36,6 +37,14 @@ int main() {
     constexpr int width = 89, height = 53, yStride = 96;
     std::vector<uint8_t> y((height - 1) * yStride + width);
     for (size_t i = 0; i < y.size(); ++i) y[i] = i * 7;
+    uint64_t visibleYTotal = 0;
+    for (int row = 0; row < height; ++row) {
+        for (int col = 0; col < width; ++col) {
+            visibleYTotal += y[static_cast<size_t>(row) * yStride + col];
+        }
+    }
+    const float expectedVisibleMeanLuma =
+        static_cast<float>(visibleYTotal) / static_cast<float>(width * height);
     for (int stride : {1, 2}) {
         const int uvStride = 48 * stride;
         const size_t uvSize = (height / 2) * uvStride + (width / 2) * stride + 1;
@@ -47,7 +56,8 @@ int main() {
         auto convert = [&](int rotation, int edge, bool enhance, bool partial) {
             return preprocessYuvToRotatedBgr(
                 y.data(), y.size(), u.data(), u.size(), v.data(), v.size(),
-                width, height, yStride, uvStride, stride, rotation, edge, enhance, partial
+                width, height, yStride, uvStride, stride, rotation, edge, enhance,
+                partial ? CanvasExpandMode::MirrorSides : CanvasExpandMode::None
             );
         };
         for (int rotation : {0, 90, 180, 270}) {
@@ -61,7 +71,6 @@ int main() {
                 assert(frame.bgr.size() == size_t(frame.dstWidth) * frame.dstHeight * 3);
                 const float sx = float(swapped ? height : width) / frame.dstWidth;
                 const float sy = float(swapped ? width : height) / frame.dstHeight;
-                unsigned luma = 0;
                 for (int row = 0; row < frame.dstHeight; ++row) {
                     for (int col = 0; col < frame.dstWidth; ++col) {
                         const int rx = int((col + 0.5f) * sx), ry = int((row + 0.5f) * sy);
@@ -72,14 +81,13 @@ int main() {
                         const int Y = y[z * yStride + x];
                         const int c = (z / 2) * uvStride + (x / 2) * stride;
                         const int U = u[c] - 128, V = v[c] - 128;
-                        luma += Y;
                         const int i = row * frame.dstWidth + col;
                         assert(frame.bgr[i*3] == std::clamp(Y + ((454 * U) >> 8), 0, 255));
                         assert(frame.bgr[i*3+1] == std::clamp(Y - ((88 * U + 183 * V) >> 8), 0, 255));
                         assert(frame.bgr[i*3+2] == std::clamp(Y + ((359 * V) >> 8), 0, 255));
                     }
                 }
-                assert(frame.meanLuma == float(luma) / (frame.dstWidth * frame.dstHeight));
+                assert(frame.meanLuma == expectedVisibleMeanLuma);
                 const auto partial = convert(rotation, edge, true, true);
                 assert(partial.dstWidth > frame.dstWidth && partial.dstHeight > frame.dstHeight);
                 assert(partial.bgr.size() == size_t(partial.dstWidth) * partial.dstHeight * 3);
@@ -111,9 +119,78 @@ int main() {
         u.pop_back();
         assert(convert(90, 64, false, true).bgr.empty());
         u.push_back(0);
+        const uint8_t savedY = y.back();
         y.pop_back();
         assert(convert(270, 256, true, false).bgr.empty());
-        y.push_back(0);
+        y.push_back(savedY);
+    }
+
+    // Issue #1 Item #6: Even-ratio downsampling (640x480 -> 320x240) with alternating columns
+    // (even=56, odd=54) must report the exact orientation-invariant visible meanLuma = 55.0f
+    // across all 4 rotations so scan order never flips the 55.0f low-light gate!
+    {
+        constexpr int w = 640, h = 480, yS = 656;
+        std::vector<uint8_t> yp(static_cast<size_t>(h - 1) * yS + w, 255); // padded bytes = 255 must be excluded!
+        std::vector<uint8_t> uv(static_cast<size_t>(w / 2) * (h / 2), 128);
+        for (int r = 0; r < h; ++r) {
+            for (int c = 0; c < w; ++c) {
+                yp[static_cast<size_t>(r) * yS + c] = (c & 1) ? 54 : 56;
+            }
+        }
+        for (int rot : {0, 90, 180, 270}) {
+            const auto out = preprocessYuvToRotatedBgr(
+                yp.data(), yp.size(), uv.data(), uv.size(), uv.data(), uv.size(),
+                w, h, yS, w / 2, 1, rot, 320, false, CanvasExpandMode::None
+            );
+            assert(!out.bgr.empty());
+            assert(out.meanLuma == 55.0f);
+        }
+    }
+
+    // Exact 4-way BGR rotation symmetry proof for 320x240 -> 256x192 & 320x240 -> 320x240
+    // (both unboosted and boosted): rotating rot=0 BGR clockwise by {90, 180, 270} MUST be
+    // 100% bit-for-bit identical to running preprocessYuvToRotatedBgr directly at {90, 180, 270}.
+    {
+        constexpr int sw = 320, sh = 240, ys = 336;
+        std::vector<uint8_t> yp(static_cast<size_t>(sh - 1) * ys + sw);
+        std::vector<uint8_t> up(static_cast<size_t>(sw / 2) * (sh / 2));
+        std::vector<uint8_t> vp(static_cast<size_t>(sw / 2) * (sh / 2));
+        for (size_t i = 0; i < yp.size(); ++i) yp[i] = static_cast<uint8_t>((i * 37 + 5) % 60);
+        for (size_t i = 0; i < up.size(); ++i) {
+            up[i] = static_cast<uint8_t>(110 + (i * 19) % 45);
+            vp[i] = static_cast<uint8_t>(105 + (i * 23) % 50);
+        }
+        for (int maxEdge : {256, 320}) {
+            for (bool boost : {false, true}) {
+                const auto base = preprocessYuvToRotatedBgr(
+                    yp.data(), yp.size(), up.data(), up.size(), vp.data(), vp.size(),
+                    sw, sh, ys, sw / 2, 1, 0, maxEdge, boost, CanvasExpandMode::None
+                );
+                for (int rot : {90, 180, 270}) {
+                    const auto direct = preprocessYuvToRotatedBgr(
+                        yp.data(), yp.size(), up.data(), up.size(), vp.data(), vp.size(),
+                        sw, sh, ys, sw / 2, 1, rot, maxEdge, boost, CanvasExpandMode::None
+                    );
+                    assert(direct.meanLuma == base.meanLuma);
+                    const int expW = (rot == 90 || rot == 270) ? base.dstHeight : base.dstWidth;
+                    const int expH = (rot == 90 || rot == 270) ? base.dstWidth : base.dstHeight;
+                    assert(direct.dstWidth == expW && direct.dstHeight == expH);
+                    for (int dy = 0; dy < expH; ++dy) {
+                        for (int dx = 0; dx < expW; ++dx) {
+                            int sx = dx, sy = dy;
+                            if (rot == 90) { sx = dy; sy = base.dstHeight - 1 - dx; }
+                            else if (rot == 180) { sx = base.dstWidth - 1 - dx; sy = base.dstHeight - 1 - dy; }
+                            else if (rot == 270) { sx = base.dstWidth - 1 - dy; sy = dx; }
+                            const size_t dIdx = (static_cast<size_t>(dy) * expW + dx) * 3;
+                            const size_t sIdx = (static_cast<size_t>(sy) * base.dstWidth + sx) * 3;
+                            assert(direct.bgr[dIdx + 0] == base.bgr[sIdx + 0]);
+                            assert(direct.bgr[dIdx + 1] == base.bgr[sIdx + 1]);
+                            assert(direct.bgr[dIdx + 2] == base.bgr[sIdx + 2]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ---- Dark-rescue multi-frame fusion & restoration tests ----
@@ -315,7 +392,7 @@ int main() {
                 oddFused.vPlane.data(), oddFused.vPlane.size(),
                 oddFused.width, oddFused.height,
                 oddFused.width, oddFused.uvWidth, 1,
-                rot, 256, false, false
+                rot, 256, false, CanvasExpandMode::None
             );
             assert(!bgr.bgr.empty());
         }
@@ -548,7 +625,7 @@ int main() {
                 hiOut.uPlane.data(), hiOut.uPlane.size(),
                 hiOut.vPlane.data(), hiOut.vPlane.size(),
                 hiOut.width, hiOut.height, hiOut.width, hiOut.uvWidth, 1,
-                270, 256, false, false
+                270, 256, false, CanvasExpandMode::None
             );
             assert(!hiBgr.bgr.empty());
         }

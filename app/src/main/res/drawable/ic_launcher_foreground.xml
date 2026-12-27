@@ -19,13 +19,13 @@
                 android:startY="35"
                 android:type="linear">
                 <item
-                    android:color="#8238BDF8"
+                    android:color="#826CA6FF"
                     android:offset="0.0" />
                 <item
-                    android:color="#FF38BDF8"
+                    android:color="#FF6CA6FF"
                     android:offset="0.45" />
                 <item
-                    android:color="#FFBAE6FD"
+                    android:color="#FFDBEAFE"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
@@ -33,7 +33,7 @@
     <path
         android:fillColor="@android:color/transparent"
         android:pathData="M78.00,42.16 L76.88,47.44 L72.30,44.58"
-        android:strokeColor="#FFBAE6FD"
+        android:strokeColor="#FFDBEAFE"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
         android:strokeWidth="3.1" />
@@ -52,13 +52,13 @@
                 android:startY="73"
                 android:type="linear">
                 <item
-                    android:color="#8238BDF8"
+                    android:color="#826CA6FF"
                     android:offset="0.0" />
                 <item
-                    android:color="#FF38BDF8"
+                    android:color="#FF6CA6FF"
                     android:offset="0.45" />
                 <item
-                    android:color="#FFBAE6FD"
+                    android:color="#FFDBEAFE"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
@@ -66,7 +66,7 @@
     <path
         android:fillColor="@android:color/transparent"
         android:pathData="M30.00,65.84 L31.12,60.56 L35.70,63.42"
-        android:strokeColor="#FFBAE6FD"
+        android:strokeColor="#FFDBEAFE"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
         android:strokeWidth="3.1" />
@@ -82,11 +82,11 @@
             android:strokeColor="#FFF8FAFC"
             android:strokeLineJoin="round"
             android:strokeWidth="2.7" />
-        <!-- Top earpiece capsule indicator (cyan accent) -->
+        <!-- Top earpiece capsule indicator (glacier sapphire accent) -->
         <path
             android:fillColor="@android:color/transparent"
             android:pathData="M51.8,44.0 H56.2"
-            android:strokeColor="#FF38BDF8"
+            android:strokeColor="#FF6CA6FF"
             android:strokeLineCap="round"
             android:strokeWidth="2.0" />
         <!-- Bottom gesture bar -->

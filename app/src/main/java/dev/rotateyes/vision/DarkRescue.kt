@@ -83,17 +83,79 @@ internal fun CapturedYuvFrame.isBlackPedestal(): Boolean {
     return true
 }
 
-/** Never fuse exposures from distinct fields of view, even if two physical
- * sensors report the same orientation. Keep the original list on a stable HAL. */
+private data class BurstViewKey(
+    val activePhysicalCameraId: String?,
+    val sensorOrientationDeg: Int,
+    val width: Int,
+    val height: Int
+)
+
+/**
+ * Never fuse exposures from distinct fields of view or inherited physical lens guesses.
+ * On dual-lens logical cameras that switch to a low-light physical sensor for Stage 4B,
+ * select the largest exact-ID view group (preferring [raw]'s exact view on ties, or the
+ * latest settled group when lenses switch mid-burst). Keep the original list on a stable HAL.
+ */
 internal fun List<CapturedYuvFrame>.sameViewAs(raw: CapturedYuvFrame): List<CapturedYuvFrame> {
-    fun compatible(frame: CapturedYuvFrame) =
-        frame.cameraId == raw.cameraId && frame.sensorOrientationDeg == raw.sensorOrientationDeg &&
-            frame.width == raw.width && frame.height == raw.height
-    val lens = raw.activePhysicalCameraId
-        ?: firstOrNull { compatible(it) && it.activePhysicalCameraId != null }?.activePhysicalCameraId
-    val identified = lens != null && any { it.activePhysicalCameraId != null }
-    fun usable(frame: CapturedYuvFrame) = compatible(frame) && (!identified || frame.activePhysicalCameraId == lens)
-    return if (all { usable(it) }) this else filter { usable(it) }
+    if (isEmpty()) return this
+    val anyPhysicalReported = raw.activePhysicalCameraId != null ||
+        any { it.activePhysicalCameraId != null }
+    val groups = LinkedHashMap<BurstViewKey, MutableList<CapturedYuvFrame>>()
+    val latestIndexByKey = HashMap<BurstViewKey, Int>()
+    for ((index, frame) in withIndex()) {
+        if (frame.cameraId != raw.cameraId) continue
+        if (anyPhysicalReported) {
+            if (frame.activePhysicalCameraId == null ||
+                frame.physicalCameraIdSource == dev.rotateyes.camera.PhysicalCameraIdSource.INHERITED
+            ) {
+                continue
+            }
+        }
+        val key = BurstViewKey(
+            activePhysicalCameraId = if (anyPhysicalReported) frame.activePhysicalCameraId else null,
+            sensorOrientationDeg = frame.sensorOrientationDeg,
+            width = frame.width,
+            height = frame.height
+        )
+        groups.getOrPut(key) { ArrayList(size) }.add(frame)
+        latestIndexByKey[key] = index
+    }
+    if (groups.isEmpty()) return emptyList()
+    if (groups.size == 1 && groups.values.first().size == size) return this
+
+    val rawExactKey = if (!anyPhysicalReported ||
+        (raw.activePhysicalCameraId != null &&
+            raw.physicalCameraIdSource != dev.rotateyes.camera.PhysicalCameraIdSource.INHERITED)
+    ) {
+        BurstViewKey(
+            activePhysicalCameraId = if (anyPhysicalReported) raw.activePhysicalCameraId else null,
+            sensorOrientationDeg = raw.sensorOrientationDeg,
+            width = raw.width,
+            height = raw.height
+        )
+    } else {
+        null
+    }
+
+    var bestKey: BurstViewKey? = null
+    var bestList: List<CapturedYuvFrame> = emptyList()
+    var bestLatestIndex = -1
+    for ((key, list) in groups) {
+        val latestIdx = latestIndexByKey[key] ?: -1
+        val better = when {
+            bestKey == null -> true
+            list.size != bestList.size -> list.size > bestList.size
+            key == rawExactKey -> true
+            bestKey == rawExactKey -> false
+            else -> latestIdx > bestLatestIndex
+        }
+        if (better) {
+            bestKey = key
+            bestList = list
+            bestLatestIndex = latestIdx
+        }
+    }
+    return bestList
 }
 
 /** Local deadline, including dispatch, camera teardown, fusion and model calls. */
@@ -153,11 +215,17 @@ internal class RescueAttempt(
             darkRescueFrames = aligned,
             darkRescueExposureMs = exposureMs,
             darkRescueIso = iso,
-            rawSensorOrientationDeg = original.rawSensorOrientationDeg,
+            rawSensorOrientationDeg = if (match != null && chosen.rawSensorOrientationDeg >= 0) {
+                chosen.rawSensorOrientationDeg
+            } else {
+                original.rawSensorOrientationDeg
+            },
             activePhysicalCameraId = chosen.activePhysicalCameraId ?: original.activePhysicalCameraId,
             halRotateAndCropMode = chosen.halRotateAndCropMode ?: original.halRotateAndCropMode,
-            captureWidth = if (original.captureWidth > 0) original.captureWidth else chosen.captureWidth,
-            captureHeight = if (original.captureHeight > 0) original.captureHeight else chosen.captureHeight
+            captureWidth = if (match != null && chosen.captureWidth > 0) chosen.captureWidth
+                else if (original.captureWidth > 0) original.captureWidth else chosen.captureWidth,
+            captureHeight = if (match != null && chosen.captureHeight > 0) chosen.captureHeight
+                else if (original.captureHeight > 0) original.captureHeight else chosen.captureHeight
         )
     }
 }

@@ -4,6 +4,7 @@
 package dev.rotateyes.camera
 
 import android.hardware.camera2.CaptureResult
+import dev.rotateyes.vision.sameViewAs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -524,6 +525,145 @@ class DarkRescueCaptureTest {
                     c.copies.forEach(::assertWiped)
                 }
             }
+        }
+    }
+
+    @Test
+    fun v100_logicalCameraBurstWaitsForTailMetadataAndExcludesInheritedFramesOnTimeout() {
+        val history = ExposureGeometryHistory(baseDegrees = 270) { phys, fallback ->
+            if (phys == "3") 90 else fallback
+        }
+        history.record(timestamp = 100L, physicalId = "2", crop = HAL_ROTATE_AND_CROP_NONE)
+        history.record(timestamp = 200L, physicalId = "2", crop = HAL_ROTATE_AND_CROP_NONE)
+        assertEquals(PhysicalCameraIdSource.EXACT, history.at(200L).physicalIdSource)
+        assertEquals("2", history.at(200L).physicalId)
+
+        // Unmatched tail timestamp 300L falls back to preceding geometry tagged as INHERITED!
+        val fallback = history.at(300L)
+        assertEquals("2", fallback.physicalId)
+        assertEquals(PhysicalCameraIdSource.INHERITED, fallback.physicalIdSource)
+
+        // With waitForLastFrameMetadata=true, hitting targetFrames before tail TotalCaptureResult waits,
+        // then finishes immediately once the tail result arrives with exact physical lens metadata.
+        val selector = object : DarkRescueBurstSelector<Input, Unit>(
+            targetFrames = 2,
+            maxFrames = 3,
+            totalBudgetMs = 850L,
+            waitForLastFrameMetadata = true
+        ) {
+            override fun timestamp(image: Input) = image.stamp
+            override fun readPlanes(image: Input) = Unit
+            override fun sampleStats(image: Input, planes: Unit) = image.stats
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long): CapturedYuvFrame =
+                history.at(stamp).annotate(frame)
+            override fun copyFrame(image: Input, planes: Unit): CapturedYuvFrame =
+                history.at(image.stamp).annotate(frame())
+        }
+        selector.use { s ->
+            val dim = YPlaneGridStats(10f, 10f, 10, 10)
+            assertNull(s.onImage(Input(50L, dim, false), 50L, 40L)) // warmup frame #1
+            assertNull(s.onImage(Input(100L, dim, false), 150L, 140L)) // frame #2 (exact "2")
+            // Frame #3 (ts=300L) hits targetFrames=2 before its TotalCaptureResult arrives -> must wait!
+            assertNull(s.onImage(Input(300L, dim, false), 250L, 240L))
+            // Now ts=300L switches to physical lens "3" (90°)
+            history.record(timestamp = 300L, physicalId = "3", crop = HAL_ROTATE_AND_CROP_NONE)
+            val burst = checkNotNull(s.onResult(300L, searching, 50_000_000L, 1200, totalElapsedMs = 260L))
+            assertEquals(2, burst.frames.size)
+            assertEquals("2", burst.frames[0].activePhysicalCameraId)
+            assertEquals(PhysicalCameraIdSource.EXACT, burst.frames[0].physicalCameraIdSource)
+            assertEquals("3", burst.frames[1].activePhysicalCameraId)
+            assertEquals(PhysicalCameraIdSource.EXACT, burst.frames[1].physicalCameraIdSource)
+            burst.clear()
+        }
+
+        // If a burst flushes at budget expiry before tail metadata arrives, sameViewAs excludes the INHERITED tail!
+        val raw = frame().copy(activePhysicalCameraId = "2", physicalCameraIdSource = PhysicalCameraIdSource.EXACT)
+        val f1 = frame().copy(activePhysicalCameraId = "2", physicalCameraIdSource = PhysicalCameraIdSource.EXACT)
+        val f2Inherited = frame().copy(activePhysicalCameraId = "2", physicalCameraIdSource = PhysicalCameraIdSource.INHERITED)
+        val kept = listOf(f1, f2Inherited).sameViewAs(raw)
+        assertEquals(1, kept.size)
+        assertSame(f1, kept[0])
+
+        // Single-sensor HALs that never report activePhysicalCameraId (UNKNOWN) keep all frames unchanged.
+        val rawSingle = frame()
+        val s1 = frame()
+        val s2 = frame()
+        val keptSingle = listOf(s1, s2).sameViewAs(rawSingle)
+        assertEquals(2, keptSingle.size)
+
+        // Dual-lens logical camera switching from lens "2" (single-shot) to low-light lens "3" (all burst frames):
+        // Stage 4B evaluates burst frames independently, so sameViewAs must select the 4 exact lens-"3" frames!
+        val b1 = frame().copy(activePhysicalCameraId = "3", physicalCameraIdSource = PhysicalCameraIdSource.EXACT)
+        val b2 = frame().copy(activePhysicalCameraId = "3", physicalCameraIdSource = PhysicalCameraIdSource.EXACT)
+        val b3 = frame().copy(activePhysicalCameraId = "3", physicalCameraIdSource = PhysicalCameraIdSource.EXACT)
+        val b4 = frame().copy(activePhysicalCameraId = "3", physicalCameraIdSource = PhysicalCameraIdSource.EXACT)
+        val switchedBurst = listOf(b1, b2, b3, b4).sameViewAs(raw)
+        assertEquals(4, switchedBurst.size)
+        assertEquals("3", switchedBurst.first().activePhysicalCameraId)
+
+        // When raw has INHERITED/UNKNOWN lens and burst transitions [2, 3, 3, 3], select the larger settled group ["3" x 3].
+        val rawInherited = frame().copy(activePhysicalCameraId = "2", physicalCameraIdSource = PhysicalCameraIdSource.INHERITED)
+        val midSwitch = listOf(f1, b1, b2, b3).sameViewAs(rawInherited)
+        assertEquals(3, midSwitch.size)
+        assertEquals("3", midSwitch.first().activePhysicalCameraId)
+    }
+
+    @Test
+    fun burstSelectorWaitsThroughExtraTwoStageIspImagesForTailMetadataAndFlushesIfTailResultSkipped() {
+        val history = ExposureGeometryHistory(baseDegrees = 270) { _, fallback -> fallback }
+        history.record(timestamp = 100L, physicalId = "2", crop = HAL_ROTATE_AND_CROP_NONE)
+
+        val selector = object : DarkRescueBurstSelector<Input, Unit>(
+            targetFrames = 2,
+            maxFrames = 3,
+            totalBudgetMs = 850L,
+            waitForLastFrameMetadata = true
+        ) {
+            override fun timestamp(image: Input) = image.stamp
+            override fun readPlanes(image: Input) = Unit
+            override fun sampleStats(image: Input, planes: Unit) = image.stats
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long): CapturedYuvFrame =
+                history.at(stamp).annotate(frame)
+            override fun copyFrame(image: Input, planes: Unit): CapturedYuvFrame =
+                history.at(image.stamp).annotate(frame())
+        }
+        selector.use { s ->
+            val dim = YPlaneGridStats(10f, 10f, 10, 10)
+            assertNull(s.onImage(Input(50L, dim, false), 50L, 40L))
+            assertNull(s.onImage(Input(100L, dim, false), 150L, 140L))
+            assertNull(s.onImage(Input(200L, dim, false), 220L, 210L)) // reaches targetFrames=2; awaits ts=200L result
+            // 2-stage ISP delivers extra repeating-request image #4 before ts=200L TotalCaptureResult arrives -> must wait!
+            assertNull(s.onImage(Input(250L, dim, false), 255L, 245L))
+            history.record(timestamp = 200L, physicalId = "2", crop = HAL_ROTATE_AND_CROP_NONE)
+            val burst = checkNotNull(s.onResult(200L, searching, 50_000_000L, 1200, totalElapsedMs = 270L))
+            assertEquals(2, burst.frames.size)
+            assertEquals(PhysicalCameraIdSource.EXACT, burst.frames[1].physicalCameraIdSource)
+            burst.clear()
+        }
+
+        // If the HAL drops ts=200L's result and delivers ts=250L instead, onResult must flush immediately.
+        val dropSelector = object : DarkRescueBurstSelector<Input, Unit>(
+            targetFrames = 2,
+            maxFrames = 3,
+            totalBudgetMs = 850L,
+            waitForLastFrameMetadata = true
+        ) {
+            override fun timestamp(image: Input) = image.stamp
+            override fun readPlanes(image: Input) = Unit
+            override fun sampleStats(image: Input, planes: Unit) = image.stats
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long): CapturedYuvFrame =
+                history.at(stamp).annotate(frame)
+            override fun copyFrame(image: Input, planes: Unit): CapturedYuvFrame =
+                history.at(image.stamp).annotate(frame())
+        }
+        dropSelector.use { s ->
+            val dim = YPlaneGridStats(10f, 10f, 10, 10)
+            assertNull(s.onImage(Input(50L, dim, false), 50L, 40L))
+            assertNull(s.onImage(Input(100L, dim, false), 150L, 140L))
+            assertNull(s.onImage(Input(200L, dim, false), 220L, 210L))
+            val burst = checkNotNull(s.onResult(250L, searching, 50_000_000L, 1200, totalElapsedMs = 260L))
+            assertEquals(2, burst.frames.size)
+            burst.clear()
         }
     }
 }

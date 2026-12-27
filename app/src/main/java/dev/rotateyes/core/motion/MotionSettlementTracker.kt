@@ -313,10 +313,12 @@ class MotionSettlementTracker(
         if (!hasSmoothedPose || !hasAnchorPose || !hasQuietStartPose) return false
         if (inMotionEpisode || lastObservedIsFlat || pitchNudgeDetector.isTrackingActive()) return false
         if ((nowSampleMs - quietStartMs) < minQuietMs) return false
-        val cfg = configProvider()
-        if (lastObservedDelta3DDeg >= cfg.settleTrigger3DDeg) return false
-        if (peakExcursionDeg >= cfg.peakExcursionTriggerDeg) return false
-        if (latestGravityBucket != null && latestGravityBucket != anchorGravityBucket) return false
+        if (!settledEmittedForCurrentRest) {
+            val cfg = configProvider()
+            if (lastObservedDelta3DDeg >= cfg.settleTrigger3DDeg) return false
+            if (peakExcursionDeg >= cfg.peakExcursionTriggerDeg) return false
+            if (latestGravityBucket != null && latestGravityBucket != anchorGravityBucket) return false
+        }
         return true
     }
 

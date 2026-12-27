@@ -8,6 +8,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.model.ScreenOrientation
@@ -24,10 +26,10 @@ import kotlin.math.sqrt
 /**
  * Hardware power tier for the Sensor Hub posture driver.
  */
-enum class SensorPowerTier(val labelZh: String, val shortLabelZh: String) {
-    OFF("休眠断传", "息屏断传"),
-    L1_ACCEL_CRUISE("L1 陀螺断电巡航", "L1陀螺休眠"),
-    L2_ACTIVE_6DOF("L2 6DoF 全速感知", "L2全速感知")
+enum class SensorPowerTier(val labelZh: String, val shortLabelZh: String, val shortLabelEn: String) {
+    OFF("休眠断传", "息屏断传", "Off"),
+    L1_ACCEL_CRUISE("L1 陀螺断电巡航", "L1陀螺休眠", "L1 Gyro Off"),
+    L2_ACTIVE_6DOF("L2 6DoF 全速感知", "L2全速感知", "L2 6DoF")
 }
 
 /**
@@ -233,8 +235,12 @@ class GravityMonitor(
     var lastSensorEventAtMs: Long = 0L
         private set
 
+    private val mainHandler: Handler? = Looper.getMainLooper()?.let { Handler(it) }
     private var usingRawAccel = false
     private var gravityHalSilentForSession = false
+    private var startGeneration = 0L
+    private var coldGravityFallback: Runnable? = null
+    private var lastL1FifoAccepted = true
     // Separate listener identities make handovers transactional even on accelerometer-only
     // devices. A queued callback from a retired registration cannot enter a new session.
     private var activeFeed: Feed? = null
@@ -297,8 +303,15 @@ class GravityMonitor(
     var latestProposedOrientation: ScreenOrientation? = null
         private set
 
+    private fun cancelColdGravityFallback() {
+        coldGravityFallback?.let { mainHandler?.removeCallbacks(it) }
+        coldGravityFallback = null
+    }
+
     fun start() {
         if (isRegistered) return
+        val gen = ++startGeneration
+        cancelColdGravityFallback()
         val lowPower = lowPowerCadenceProvider()
         activeLowPowerCadence = lowPower
         val gravityPeriodUs = if (lowPower) LOW_POWER_GRAVITY_SAMPLE_PERIOD_US else GRAVITY_SAMPLE_PERIOD_US
@@ -307,6 +320,7 @@ class GravityMonitor(
 
         hasFilterInit = false
         gravityHalSilentForSession = false
+        lastL1FifoAccepted = true
         retryWakeAtMs = 0L
         hasQuat = false
         hasGyro = false
@@ -338,6 +352,23 @@ class GravityMonitor(
         hasRotationSensorRegistered = feed.register(gameRotationSensor, rotationPeriodUs) ||
             feed.register(rotationSensor, rotationPeriodUs)
         feed.register(gyroSensor, gyroPeriodUs)
+
+        // Issue #1 Item #9: If TYPE_GRAVITY registered successfully on cold start but the OEM HAL
+        // never delivers a single gravity sample within HANDOVER_TIMEOUT_MS (500ms), fall back to
+        // raw accelerometer instead of stalling until the 25-45s interactive watchdog restarts.
+        if (!usingRawAccel && accelSensor != null) {
+            val fallback = Runnable {
+                coldGravityFallback = null
+                if (!isRegistered || startGeneration != gen || usingRawAccel ||
+                    activePowerTier != SensorPowerTier.L2_ACTIVE_6DOF || lastSensorEventAtMs != 0L
+                ) {
+                    return@Runnable
+                }
+                recoverMissingGravity(SystemClock.elapsedRealtime())
+            }
+            coldGravityFallback = fallback
+            mainHandler?.postDelayed(fallback, HANDOVER_TIMEOUT_MS)
+        }
     }
 
     private inner class Feed : SensorEventListener {
@@ -382,10 +413,13 @@ class GravityMonitor(
     }
 
     fun stop() {
+        startGeneration++
+        cancelColdGravityFallback()
         if (!isRegistered) return
         accumulatePowerDuration(SystemClock.elapsedRealtime())
         isRegistered = false
         gravityHalSilentForSession = false
+        lastL1FifoAccepted = true
         activePowerTier = SensorPowerTier.OFF
         activeBatchLatencyMs = 0L
         finishBridge()
@@ -423,9 +457,11 @@ class GravityMonitor(
     }
 
     fun forceRestart() {
+        val wasSilent = gravityHalSilentForSession
         deskEvidence.reset()
         onRestart()
         stop()
+        gravityHalSilentForSession = wasSilent
         start()
     }
 
@@ -433,12 +469,6 @@ class GravityMonitor(
      * Re-registers or adjusts L1/L2 parameters seamlessly when the user switches sensitivity tiers
      * (or Battery Saver overlays Tier 1 POWER_SAVER) while monitoring is active.
      */
-    fun syncSensorCadence(lowPower: Boolean) {
-        if (isRegistered && activeLowPowerCadence != lowPower) {
-            forceRestart()
-        }
-    }
-
     fun syncPowerProfile(profile: SensitivityProfile) {
         if (!isRegistered) return
         if (activeLowPowerCadence != profile.lowPowerSensorCadence) {
@@ -455,7 +485,8 @@ class GravityMonitor(
             } else {
                 0L
             }
-            if (activeBatchLatencyMs != expectedLatencyMs) {
+            val halRefusedFifo = activeBatchLatencyMs == 0L && expectedLatencyMs > 0L && !lastL1FifoAccepted
+            if (activeBatchLatencyMs != expectedLatencyMs && !halRefusedFifo) {
                 wakeToActive(warmupMs = profile.l2WakeHoldMs)
             }
         }
@@ -524,12 +555,14 @@ class GravityMonitor(
             l2WarmupUntilWallMs = wallNowMs + profile.l2WakeHoldMs.coerceAtLeast(1_500L)
             return
         }
+        cancelColdGravityFallback()
         val old = activeFeed
         activeFeed = next
         old?.close()
         accumulatePowerDuration(wallNowMs)
         activePowerTier = SensorPowerTier.L1_ACCEL_CRUISE
         activeBatchLatencyMs = next.latencyMs
+        lastL1FifoAccepted = profile.l1FifoMaxLatencyUs <= 0 || next.latencyMs > 0L
         hasRotationSensorRegistered = false
         sleepOrientation = orientation
         sleepProposal = latestProposedOrientation
@@ -610,9 +643,22 @@ class GravityMonitor(
         }
     }
 
-    fun diagnosticSummary(): String {
-        if (!isRegistered) return "传感器已暂停（息屏休眠）"
+    fun diagnosticSummary(english: Boolean = false): String {
+        if (!isRegistered) return if (english) "Sensors paused (screen-off sleep)" else "传感器已暂停（息屏休眠）"
         val snap = powerSnapshot()
+        if (english) {
+            val liveTag = if (isSensorStreamStale()) "⚠No callbacks" else snap.tier.shortLabelEn
+            val rateTag = when {
+                activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE ->
+                    if (snap.activeFifoLatencyMs > 0L) "FIFO ${snap.activeFifoLatencyMs}ms" else "12Hz Accel"
+                activeLowPowerCadence -> "12Hz Eco"
+                else -> "20Hz"
+            }
+            val qTag = if (hasQuat) "Quat✓" else "Quat✗"
+            val gTag = if (hasGyro) "Gyro✓" else "Gyro Off"
+            val flatTag = if (tracker.lastObservedIsFlat) "Flat" else "Upright"
+            return "$liveTag ($rateTag · L1 ${snap.l1CruisePercent}%) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(java.util.Locale.US, tracker.lastObservedDelta3DDeg)}° · Yaw=${"%.0f".format(java.util.Locale.US, tracker.lastObservedYawDeg)}°"
+        }
         val liveTag = if (isSensorStreamStale()) "⚠无回调" else snap.tier.shortLabelZh
         val rateTag = when {
             activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE ->
@@ -657,6 +703,7 @@ class GravityMonitor(
                     return
                 }
                 if (!gravityClock.advance(event.timestamp, wallNowMs, source = type)) return
+                cancelColdGravityFallback()
                 if (bridgeFeed != null) finishBridge()
                 lastGx = gx
                 lastGy = gy

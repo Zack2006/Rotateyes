@@ -39,7 +39,7 @@ class OrientationProbeLifecycleTest {
             nmsThreshold: Float,
             enhanceLowLight: Boolean,
             returnBgr: Boolean,
-            expandPartialFaceCanvas: Boolean
+            canvasExpandMode: CanvasExpandMode
         ): DetectorFrameResult = error("Capture should be cancelled")
 
         override fun close() {

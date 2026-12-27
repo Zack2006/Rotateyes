@@ -35,7 +35,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         container.appScope.launch {
             try {
                 withTimeoutOrNull(4_500L) {
-                    container.awaitSettings() ?: return@withTimeoutOrNull
+                    container.awaitInitialSettings()
                     if (container.attemptAutoRecovery(reason = action)) {
                         // Retain process priority during promotion without waking every 200 ms.
                         withTimeoutOrNull(3_200L) {

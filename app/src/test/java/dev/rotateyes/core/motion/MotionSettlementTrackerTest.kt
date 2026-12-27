@@ -960,4 +960,40 @@ class MotionSettlementTrackerTest {
             jitterEvents.isEmpty()
         )
     }
+
+    @Test
+    fun v100_isReadyForSensorSleepReturnsTrueAfterFilteredSettlementWithoutAcknowledgeAnchor() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 200L) }
+        var t = 0L
+
+        // Establish upright portrait anchor.
+        tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = 0f), ScreenOrientation.PORTRAIT, false, 55f)
+        tracker.acknowledgeAnchor()
+
+        // Tilt 40° in pitch within same portrait bucket -> settles and emits Settled.
+        // Caller (e.g. policy-filtered skip or dark backoff) intentionally does NOT call acknowledgeAnchor()!
+        for (step in 1..4) {
+            t += 50L
+            tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -10f * step), ScreenOrientation.PORTRAIT, false, 55f)
+        }
+        var settled: MotionEvent.Settled? = null
+        repeat(8) {
+            t += 50L
+            val ev = tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -40f), ScreenOrientation.PORTRAIT, false, 55f)
+            if (ev is MotionEvent.Settled) settled = ev
+        }
+        assertNotNull("Expected 40° pitch shift to emit Settled", settled)
+
+        // Remain still for 6 seconds without acknowledgeAnchor(). Because settledEmittedForCurrentRest
+        // is already true, the L1 sensor sleep gate MUST allow sleeping instead of pinning the 6-DoF gyro awake!
+        repeat(60) {
+            t += 100L
+            assertNull(tracker.onSample(sampleForTiltZ(t, rollDeg = 0f, pitchDeg = -40f), ScreenOrientation.PORTRAIT, false, 55f))
+        }
+        assertTrue(
+            "Settled rest without acknowledgeAnchor must still allow L1 gyroscope sleep",
+            tracker.isReadyForSensorSleep(nowSampleMs = t, minQuietMs = 3_000L)
+        )
+    }
 }
+

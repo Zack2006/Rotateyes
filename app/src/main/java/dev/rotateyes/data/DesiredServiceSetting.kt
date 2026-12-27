@@ -3,9 +3,11 @@
 
 package dev.rotateyes.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -54,15 +56,20 @@ internal class DesiredServiceSetting(
                 } catch (_: IOException) {
                     ensureActive()
                     if (attempt == RETRIES) {
-                        writer = null
-                        onFailure()
+                        if (writer === currentCoroutineContext()[Job]) {
+                            writer = null
+                            onFailure()
+                        }
                         return@launch
                     }
                     delay(250L shl attempt)
                 } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    writer = null
-                    onFailure()
+                    if (e is CancellationException) throw e
+                    ensureActive()
+                    if (writer === currentCoroutineContext()[Job]) {
+                        writer = null
+                        onFailure()
+                    }
                     return@launch
                 }
             }

@@ -31,12 +31,16 @@ class ForegroundTrampolineActivity : ComponentActivity() {
     private var launchedAttempt = false
     private var escalatedToInteractive = false
     private var escalatedToUserStart = false
+    private var escalationFailed = false
     private var awaitingPromotion = false
     private var recoveryNoticeTapped = false
     private var serviceStartConfirmed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        }
         if (savedInstanceState == null) acknowledgeRecoveryTap(intent)
     }
 
@@ -59,7 +63,9 @@ class ForegroundTrampolineActivity : ComponentActivity() {
         if (!restoreOnly) {
             escalatedToUserStart = true
             // Commit the new tap now. A later OFF must win even if promotion is delayed.
-            if (awaitingPromotion) SmartRotateService.startFromForeground(this)
+            if (awaitingPromotion && !SmartRotateService.startFromForeground(this)) {
+                escalationFailed = true
+            }
         }
     }
 
@@ -89,7 +95,9 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 val restoreOnly = initialRestoreOnly && !escalatedToUserStart
                 if (container.isServiceActive()) {
                     serviceStartConfirmed = true
-                    if (!restoreOnly) SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)
+                    if (!restoreOnly && !SmartRotateService.startFromForeground(this@ForegroundTrampolineActivity)) {
+                        openMainActivity()
+                    }
                     finishSilently()
                     return@launch
                 }
@@ -120,11 +128,13 @@ class ForegroundTrampolineActivity : ComponentActivity() {
                 awaitingPromotion = false
                 val finalSilent = initialSilent && !escalatedToInteractive
 
-                if (promoted) {
+                if (promoted && !escalationFailed) {
                     serviceStartConfirmed = true
                     if (finalSilent) {
                         container.recordRecoveryTrace("自启成功：核心服务已在前台就绪")
                     }
+                } else if (escalationFailed) {
+                    openMainActivity()
                 } else if (finalSilent) {
                     if (!container.wantsFaceService()) {
                         finishSilently()
@@ -178,8 +188,12 @@ class ForegroundTrampolineActivity : ComponentActivity() {
         if (!isFinishing) {
             finish()
         }
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     companion object {

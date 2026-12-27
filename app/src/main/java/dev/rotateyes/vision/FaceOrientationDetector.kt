@@ -48,28 +48,22 @@ interface FaceOrientationDetector : Closeable {
         nmsThreshold: Float = 0.30f,
         enhanceLowLight: Boolean = false,
         returnBgr: Boolean = false,
-        expandPartialFaceCanvas: Boolean = false
+        canvasExpandMode: CanvasExpandMode = CanvasExpandMode.NONE
     ): DetectorFrameResult
 
-    fun detectFromYuv(
-        frame: CapturedYuvFrame,
-        cwRotateDeg: Int,
-        maxLongEdge: Int,
-        scoreThreshold: Float,
-        nmsThreshold: Float,
-        enhanceLowLight: Boolean,
-        returnBgr: Boolean,
-        canvasExpandMode: CanvasExpandMode
-    ): DetectorFrameResult = detectFromYuv(
-        frame = frame,
-        cwRotateDeg = cwRotateDeg,
-        maxLongEdge = maxLongEdge,
-        scoreThreshold = scoreThreshold,
-        nmsThreshold = nmsThreshold,
-        enhanceLowLight = enhanceLowLight,
-        returnBgr = returnBgr,
-        expandPartialFaceCanvas = canvasExpandMode != CanvasExpandMode.NONE
-    )
+    /**
+     * Runs face detection directly on an already-preprocessed packed BGR frame rotated clockwise
+     * by [relCwRotateDeg] in {0, 90, 180, 270}, avoiding redundant YUV->BGR conversions and
+     * intermediate rotated buffers. Returns null when unsupported so callers fall back to [detectFromYuv].
+     */
+    fun detectFromBgrRotated(
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int,
+        scoreThreshold: Float = 0.62f,
+        nmsThreshold: Float = 0.30f
+    ): List<FaceDetection>? = null
 
     /**
      * Fuses 1..8 same-size dark YUV_420_888 frames with motion-gated alignment, sliding-window

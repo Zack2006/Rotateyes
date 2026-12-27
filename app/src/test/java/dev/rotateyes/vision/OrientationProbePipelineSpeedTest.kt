@@ -142,7 +142,7 @@ class OrientationProbePipelineSpeedTest {
             nmsThreshold: Float,
             enhanceLowLight: Boolean,
             returnBgr: Boolean,
-            expandPartialFaceCanvas: Boolean
+            canvasExpandMode: CanvasExpandMode
         ): DetectorFrameResult {
             val ori = orientationForCw(cwRotateDeg)
             scannedOrientations.add(ori)
@@ -919,12 +919,6 @@ class OrientationProbePipelineSpeedTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
-            ): DetectorFrameResult = error("Should call CanvasExpandMode overload")
-
-            override fun detectFromYuv(
-                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
-                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
                 returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult {
                 observedModes += canvasExpandMode to maxLongEdge
@@ -960,12 +954,6 @@ class OrientationProbePipelineSpeedTest {
             override suspend fun initialize() = true
             override fun isInitialized() = true
             override fun close() = Unit
-            override fun detectFromYuv(
-                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
-                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
-            ): DetectorFrameResult = error("Should call CanvasExpandMode overload")
-
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
@@ -1294,12 +1282,6 @@ class OrientationProbePipelineSpeedTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
-            ): DetectorFrameResult = error("Should call CanvasExpandMode overload")
-
-            override fun detectFromYuv(
-                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
-                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
                 returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult {
                 observedLongEdges += maxLongEdge
@@ -1365,12 +1347,6 @@ class OrientationProbePipelineSpeedTest {
             override fun detectFromYuv(
                 frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
                 scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
-                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
-            ): DetectorFrameResult = error("unused")
-
-            override fun detectFromYuv(
-                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
-                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
                 returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
             ): DetectorFrameResult = DetectorFrameResult(emptyList(), 256, 192, meanLuma = 12f)
 
@@ -1397,6 +1373,191 @@ class OrientationProbePipelineSpeedTest {
             )
         }
         assertEquals(listOf(3 to 4, 4 to 5, 5 to 6), burstPlans)
+    }
+
+    @Test
+    fun v100_canReuseRotatedBgr_acceptsSymmetricRatiosAndRejectsPhaseShiftedEvenRatios() {
+        // Exact mirror-symmetric ratios: bit-identical across all 4 rotations
+        assertTrue(canReuseRotatedBgr(320, 240, 256))
+        assertTrue(canReuseRotatedBgr(320, 240, 320))
+        assertTrue(canReuseRotatedBgr(640, 480, 256))
+        // Even integer 2:1 downsampling ratios have 1px sampling phase asymmetry -> must NOT reuse
+        assertFalse(canReuseRotatedBgr(640, 480, 320))
+        assertFalse(canReuseRotatedBgr(512, 384, 256))
+        assertFalse(canReuseRotatedBgr(0, 240, 256))
+    }
+
+    @Test
+    fun v100_anti180MeshIsTraversalOrderInvariantWithDisjointOppositeBlazeFaceBox() = runTest {
+        // Issue #1 Item #5 counterexample:
+        // PORTRAIT (A) has YuNet face F on the left half (center x=64, y=96).
+        // REVERSE_PORTRAIT (B) has NO YuNet face, only a valid disjoint BlazeFace box G on the left half
+        // (center x=64, y=96 in B, whereas mirrored(F) in B sits at center x=192, y=96 -> disjoint!).
+        // Swapping traversal order ([A, B, ...] vs [B, A, ...]) MUST produce identical scoreCards and outcome:
+        // G must ONLY receive G's own FaceMesh score, and F's anti-180° check must NEVER be dropped!
+        fun makeBoxAt(cx: Float, cy: Float, score: Float): FaceDetection {
+            val w = 64f
+            val h = 76f
+            return FaceDetection(
+                x = cx - w / 2f,
+                y = cy - h / 2f,
+                width = w,
+                height = h,
+                score = score,
+                rightEye = Point2D(cx - 14f, cy - 12f),
+                leftEye = Point2D(cx + 14f, cy - 12f),
+                nose = Point2D(cx, cy + 2f),
+                rightMouth = Point2D(cx - 11f, cy + 18f),
+                leftMouth = Point2D(cx + 11f, cy + 18f)
+            )
+        }
+
+        val faceF = makeBoxAt(cx = 64f, cy = 96f, score = 0.58f)
+        val faceG = makeBoxAt(cx = 64f, cy = 96f, score = 0.72f) // primary BlazeFace box in B, disjoint from mirrored(F) at (192, 96)
+        val mirroredFBlaze = makeBoxAt(cx = 192f, cy = 96f, score = 0.58f) // secondary BlazeFace box at mirrored(F)
+
+        fun runOrder(proposed: ScreenOrientation, current: ScreenOrientation): dev.rotateyes.core.fsm.ProbeExecutionResult {
+            val meshQueries = mutableListOf<Pair<ScreenOrientation, Float>>()
+            val detector = FakeDetector(
+                meanLuma = 120f,
+                detectionsByOrientation = mapOf(ScreenOrientation.PORTRAIT to listOf(faceF))
+            )
+            val verifier = object : AnatomicalOrientationVerifier {
+                override suspend fun initialize() = true
+                override fun isInitialized() = true
+                override fun close() = Unit
+                private fun oriFrom(bgr: ByteArray) = ScreenOrientation.entries[bgr[0].toInt() - 1]
+                override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection = when (oriFrom(bgr)) {
+                    ScreenOrientation.PORTRAIT -> BlazeFaceDetection(0.52f, faceF.copy(score = 0.52f), listOf(faceF.copy(score = 0.52f)))
+                    ScreenOrientation.REVERSE_PORTRAIT -> BlazeFaceDetection(0.72f, faceG, listOf(faceG, mirroredFBlaze))
+                    else -> BlazeFaceDetection(0.05f, null, emptyList())
+                }
+                override fun verifyFaceMesh(bgr: ByteArray, width: Int, height: Int, faceBox: FaceDetection): MeshVerificationResult {
+                    val ori = oriFrom(bgr)
+                    meshQueries += ori to faceBox.centerX
+                    return when {
+                        // Direct face F at PORTRAIT: fused ≈ 0.552 (Pass-1 eligible)
+                        ori == ScreenOrientation.PORTRAIT && faceBox.centerX < 128f ->
+                            MeshVerificationResult(1.0f, CoordinateMapper.meshLogitToProb(1.0f), true, 0f, null)
+                        // Direct disjoint face G at REVERSE_PORTRAIT: non-face poster (negative logit)
+                        ori == ScreenOrientation.REVERSE_PORTRAIT && faceBox.centerX < 128f ->
+                            MeshVerificationResult(-9f, CoordinateMapper.meshLogitToProb(-9f), false, 0f, null)
+                        // Mirrored(F) at REVERSE_PORTRAIT (x=192): strong upside-down contradiction (anti-180 fused ≈ 0.482 -> margin ~0.07 < 0.08)!
+                        ori == ScreenOrientation.REVERSE_PORTRAIT && faceBox.centerX >= 128f ->
+                            MeshVerificationResult(16f, CoordinateMapper.meshLogitToProb(16f), true, 0f, null)
+                        else -> MeshVerificationResult(-12f, CoordinateMapper.meshLogitToProb(-12f), false, 0f, null)
+                    }
+                }
+            }
+            val pipeline = OrientationProbePipeline.createForTest(
+                captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+                detector = detector,
+                anatomyVerifier = verifier
+            )
+            var out: dev.rotateyes.core.fsm.ProbeExecutionResult? = null
+            kotlinx.coroutines.runBlocking {
+                out = pipeline.execute(
+                    makeRequest(current = current, proposed = proposed, includeDebugImage = true)
+                )
+            }
+            // Both G direct (x=64) AND mirrored(F) anti-180 (x=192) must be queried on REVERSE_PORTRAIT!
+            assertTrue("Expected direct Mesh on G", meshQueries.any { it.first == ScreenOrientation.REVERSE_PORTRAIT && it.second < 128f })
+            assertTrue("Expected anti-180 Mesh on mirrored(F)", meshQueries.any { it.first == ScreenOrientation.REVERSE_PORTRAIT && it.second >= 128f })
+            return out!!
+        }
+
+        val orderAB = runOrder(proposed = ScreenOrientation.PORTRAIT, current = ScreenOrientation.REVERSE_PORTRAIT)
+        val orderBA = runOrder(proposed = ScreenOrientation.REVERSE_PORTRAIT, current = ScreenOrientation.PORTRAIT)
+
+        // Outcome MUST be Ambiguous180 in BOTH orders because mirrored(F) returned strong positive Mesh,
+        // while REVERSE_PORTRAIT's own scoreCard MUST retain G's negative Mesh (-9f), never overwritten by mirrored(F)!
+        assertTrue("Order A->B must catch Ambiguous180, got ${orderAB.outcome}", orderAB.outcome is ProbeOutcome.Ambiguous180)
+        assertTrue("Order B->A must catch Ambiguous180, got ${orderBA.outcome}", orderBA.outcome is ProbeOutcome.Ambiguous180)
+        val revAB = orderAB.orientationScores.first { it.orientation == ScreenOrientation.REVERSE_PORTRAIT }
+        val revBA = orderBA.orientationScores.first { it.orientation == ScreenOrientation.REVERSE_PORTRAIT }
+        assertEquals(-9f, revAB.meshLogit, 1e-4f)
+        assertEquals(-9f, revBA.meshLogit, 1e-4f)
+        assertEquals(
+            orderAB.orientationScores.associateBy { it.orientation },
+            orderBA.orientationScores.associateBy { it.orientation }
+        )
+    }
+
+    @Test
+    fun v100_singleBgrReuse_runsDetectFromYuvOnceAndReusesSharedBgrAcrossAllFourOrientations() = runTest {
+        var yuvCalls = 0
+        val rotatedBgrCalls = mutableListOf<Int>()
+        val rotatedBlazeCalls = mutableListOf<Int>()
+        val rotatedMeshCalls = mutableListOf<Int>()
+        val emitted = mutableListOf<ByteArray>()
+
+        val detector = object : FaceOrientationDetector {
+            override val engineName = "shared-bgr"
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
+            ): DetectorFrameResult {
+                yuvCalls++
+                val bgr = ByteArray(256 * 192 * 3) { 33 }.also { emitted += it }
+                return DetectorFrameResult(emptyList(), 256, 192, meanLuma = 120f, bgr = bgr)
+            }
+            override fun detectFromBgrRotated(
+                bgr: ByteArray, srcWidth: Int, srcHeight: Int, relCwRotateDeg: Int,
+                scoreThreshold: Float, nmsThreshold: Float
+            ): List<FaceDetection> {
+                rotatedBgrCalls += relCwRotateDeg
+                return if (relCwRotateDeg == 90) listOf(makeFace(score = 0.90f, rollDeg = 0f)) else emptyList()
+            }
+        }
+        val verifier = object : AnatomicalOrientationVerifier {
+            override val supportsRotatedViews = true
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection =
+                BlazeFaceDetection(0.05f, null, emptyList())
+            override fun detectBlazeFaceRotated(bgr: ByteArray, srcWidth: Int, srcHeight: Int, relCwRotateDeg: Int): BlazeFaceDetection {
+                rotatedBlazeCalls += relCwRotateDeg
+                return if (relCwRotateDeg == 90) {
+                    BlazeFaceDetection(0.91f, makeFace(score = 0.91f, rollDeg = 0f), listOf(makeFace(score = 0.91f, rollDeg = 0f)))
+                } else {
+                    BlazeFaceDetection(0.05f, null, emptyList())
+                }
+            }
+            override fun verifyFaceMesh(bgr: ByteArray, width: Int, height: Int, faceBox: FaceDetection): MeshVerificationResult =
+                MeshVerificationResult(-10f, 0.01f, false, null, null)
+            override fun verifyFaceMeshRotated(bgr: ByteArray, srcWidth: Int, srcHeight: Int, relCwRotateDeg: Int, faceBox: FaceDetection): MeshVerificationResult {
+                rotatedMeshCalls += relCwRotateDeg
+                return if (relCwRotateDeg == 90) {
+                    MeshVerificationResult(14f, CoordinateMapper.meshLogitToProb(14f), true, 0f, null)
+                } else {
+                    MeshVerificationResult(-10f, CoordinateMapper.meshLogitToProb(-10f), false, 180f, null)
+                }
+            }
+        }
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier
+        )
+        val result = pipeline.execute(
+            makeRequest(current = ScreenOrientation.PORTRAIT, proposed = ScreenOrientation.PORTRAIT, includeDebugImage = true)
+        )
+        assertEquals(1, yuvCalls)
+        assertEquals(3, rotatedBgrCalls.size)
+        assertTrue(rotatedBlazeCalls.contains(90))
+        assertTrue(rotatedMeshCalls.contains(90))
+        assertTrue(rotatedMeshCalls.contains(270))
+        assertTrue("Expected FaceMatched, got ${result.outcome}", result.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(192, result.debugWidth)
+        assertEquals(256, result.debugHeight)
+        assertEquals(192 * 256 * 4, result.debugRgbaBytes?.size)
+        assertEquals(1, emitted.size)
+        assertTrue("Shared base BGR must be scrubbed after preview render", emitted.single().all { it == 0.toByte() })
     }
 }
 

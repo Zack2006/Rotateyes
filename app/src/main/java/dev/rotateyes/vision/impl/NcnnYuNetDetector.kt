@@ -71,27 +71,6 @@ class NcnnYuNetDetector(
         nmsThreshold: Float,
         enhanceLowLight: Boolean,
         returnBgr: Boolean,
-        expandPartialFaceCanvas: Boolean
-    ): DetectorFrameResult = detectFromYuv(
-        frame = frame,
-        cwRotateDeg = cwRotateDeg,
-        maxLongEdge = maxLongEdge,
-        scoreThreshold = scoreThreshold,
-        nmsThreshold = nmsThreshold,
-        enhanceLowLight = enhanceLowLight,
-        returnBgr = returnBgr,
-        canvasExpandMode = if (expandPartialFaceCanvas) CanvasExpandMode.MIRROR_SIDES else CanvasExpandMode.NONE
-    )
-
-    @Synchronized
-    override fun detectFromYuv(
-        frame: CapturedYuvFrame,
-        cwRotateDeg: Int,
-        maxLongEdge: Int,
-        scoreThreshold: Float,
-        nmsThreshold: Float,
-        enhanceLowLight: Boolean,
-        returnBgr: Boolean,
         canvasExpandMode: CanvasExpandMode
     ): DetectorFrameResult {
         val handle = nativeHandle
@@ -125,7 +104,53 @@ class NcnnYuNetDetector(
         ) ?: throw IllegalStateException("前摄图像无效或离线视觉处理失败")
 
         val flat = raw.detectionsFlat
+        return try {
+            val detections = decodeFlatDetections(flat)
+            DetectorFrameResult(
+                detections = detections,
+                rotatedWidth = raw.rotatedWidth,
+                rotatedHeight = raw.rotatedHeight,
+                meanLuma = raw.meanLuma,
+                bgr = raw.bgr
+            )
+        } catch (t: Throwable) {
+            raw.bgr?.fill(0)
+            throw t
+        } finally {
+            flat.fill(0f)
+        }
+    }
+
+    @Synchronized
+    override fun detectFromBgrRotated(
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int,
+        scoreThreshold: Float,
+        nmsThreshold: Float
+    ): List<FaceDetection>? {
+        val handle = nativeHandle
+        if (handle == 0L) return emptyList()
+        val flat = NcnnYuNetNative.nativeDetectBgrRotated(
+            handle = handle,
+            bgr = bgr,
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            relCwRotateDeg = relCwRotateDeg,
+            scoreThreshold = scoreThreshold,
+            nmsThreshold = nmsThreshold
+        ) ?: throw IllegalStateException("离线视觉旋转推理失败")
+        return try {
+            decodeFlatDetections(flat)
+        } finally {
+            flat.fill(0f)
+        }
+    }
+
+    private fun decodeFlatDetections(flat: FloatArray): List<FaceDetection> {
         val count = flat.size / 15
+        if (count == 0) return emptyList()
         val detections = ArrayList<FaceDetection>(count)
         for (i in 0 until count) {
             val o = i * 15
@@ -144,14 +169,7 @@ class NcnnYuNetDetector(
                 )
             )
         }
-
-        return DetectorFrameResult(
-            detections = detections,
-            rotatedWidth = raw.rotatedWidth,
-            rotatedHeight = raw.rotatedHeight,
-            meanLuma = raw.meanLuma,
-            bgr = raw.bgr
-        )
+        return detections
     }
 
     override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? {
@@ -176,29 +194,37 @@ class NcnnYuNetDetector(
             null
         } ?: return null
 
-        val uvWidth = (out.width + 1) / 2
-        val restored = CapturedYuvFrame(
-            cameraId = first.cameraId,
-            width = out.width,
-            height = out.height,
-            sensorOrientationDeg = first.sensorOrientationDeg,
-            yPlane = out.yPlane,
-            uPlane = out.uPlane,
-            vPlane = out.vPlane,
-            yRowStride = out.width,
-            uvRowStride = uvWidth,
-            uvPixelStride = 1,
-            captureDurationMs = frames.last().captureDurationMs,
-            activePhysicalCameraId = first.activePhysicalCameraId,
-            halRotateAndCropMode = first.halRotateAndCropMode,
-            rawSensorOrientationDeg = first.rawSensorOrientationDeg
-        )
-        return FusedDarkFrameResult(
-            frame = restored,
-            rawMeanLuma = out.rawMeanLuma,
-            alignedFrames = out.alignedFrames,
-            droppedFrames = out.droppedFrames
-        )
+        return try {
+            val uvWidth = (out.width + 1) / 2
+            val restored = CapturedYuvFrame(
+                cameraId = first.cameraId,
+                width = out.width,
+                height = out.height,
+                sensorOrientationDeg = first.sensorOrientationDeg,
+                yPlane = out.yPlane,
+                uPlane = out.uPlane,
+                vPlane = out.vPlane,
+                yRowStride = out.width,
+                uvRowStride = uvWidth,
+                uvPixelStride = 1,
+                captureDurationMs = frames.last().captureDurationMs,
+                activePhysicalCameraId = first.activePhysicalCameraId,
+                physicalCameraIdSource = first.physicalCameraIdSource,
+                halRotateAndCropMode = first.halRotateAndCropMode,
+                rawSensorOrientationDeg = first.rawSensorOrientationDeg
+            )
+            FusedDarkFrameResult(
+                frame = restored,
+                rawMeanLuma = out.rawMeanLuma,
+                alignedFrames = out.alignedFrames,
+                droppedFrames = out.droppedFrames
+            )
+        } catch (t: Throwable) {
+            out.yPlane.fill(0)
+            out.uPlane.fill(0)
+            out.vPlane.fill(0)
+            throw t
+        }
     }
 
     @Synchronized

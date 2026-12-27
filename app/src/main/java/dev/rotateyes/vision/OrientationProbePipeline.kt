@@ -81,12 +81,17 @@ private fun BlazeFaceDetection.isUsable(): Boolean {
     return detections.all { it.validBox() }
 }
 
-// Avoid treating two strong detections of different people as model agreement.
+// Avoid treating two detections of different people or mismatched sub-patches as model agreement.
 private fun boxesAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
     if (a == null || b == null) return false
+    val minW = minOf(a.width, b.width)
+    val maxW = maxOf(a.width, b.width)
+    val minH = minOf(a.height, b.height)
+    val maxH = maxOf(a.height, b.height)
+    if (minW <= 0f || minH <= 0f || maxW > minW * 2.2f || maxH > minH * 2.2f) return false
     val dx = abs((a.x + a.width * 0.5f) - (b.x + b.width * 0.5f))
     val dy = abs((a.y + a.height * 0.5f) - (b.y + b.height * 0.5f))
-    return dx < minOf(a.width, b.width) * 0.5f && dy < minOf(a.height, b.height) * 0.5f
+    return dx < minW * 0.5f && dy < minH * 0.5f
 }
 
 private fun boxesAndLandmarksAgree(a: FaceDetection?, b: FaceDetection?): Boolean {
@@ -101,6 +106,37 @@ private fun boxesAndLandmarksAgree(a: FaceDetection?, b: FaceDetection?): Boolea
     val eyeDist = kotlin.math.hypot(eyeMidAx - eyeMidBx, eyeMidAy - eyeMidBy)
     val noseDist = kotlin.math.hypot(fa.nose.x - fb.nose.x, fa.nose.y - fb.nose.y)
     return eyeDist <= ref * 0.45f && noseDist <= ref * 0.45f
+}
+
+/**
+ * Returns true iff downsampling `srcWidth x srcHeight` with `maxLongEdge` (matching native
+ * `preprocessYuvToRotatedBgr`) has exact mirror-symmetric sampling indices on BOTH axes:
+ * `p(i) + p(D - 1 - i) == S - 1` for every `i`. When true (e.g. 320x240->256x192, 320x240->320x320,
+ * 640x480->256x192), rotating the first BGR buffer by {90, 180, 270} is bit-for-bit identical on
+ * both Y and UV to running native YUV->BGR preprocessing separately for each orientation.
+ */
+internal fun canReuseRotatedBgr(srcWidth: Int, srcHeight: Int, maxLongEdge: Int): Boolean {
+    if (srcWidth <= 0 || srcHeight <= 0) return false
+    val longEdge = maxOf(srcWidth, srcHeight)
+    var dstW = srcWidth
+    var dstH = srcHeight
+    if (maxLongEdge > 32 && longEdge > maxLongEdge) {
+        val scale = maxLongEdge.toFloat() / longEdge.toFloat()
+        dstW = maxOf(32, kotlin.math.round(srcWidth * scale).toInt() and 1.inv())
+        dstH = maxOf(32, kotlin.math.round(srcHeight * scale).toInt() and 1.inv())
+    }
+    fun axisSymmetric(src: Int, dst: Int): Boolean {
+        if (src == dst) return true
+        val scale = src.toFloat() / dst.toFloat()
+        val half = (dst + 1) / 2
+        for (i in 0 until half) {
+            val p = minOf(src - 1, ((i + 0.5f) * scale).toInt())
+            val q = minOf(src - 1, (((dst - 1 - i) + 0.5f) * scale).toInt())
+            if (p + q != src - 1) return false
+        }
+        return true
+    }
+    return axisSymmetric(srcWidth, dstW) && axisSymmetric(srcHeight, dstH)
 }
 
 /**
@@ -237,13 +273,13 @@ class OrientationProbePipeline private constructor(
         }
     }
 
-    private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null): DisplayFoldProfile {
-        val profile = requireProbeDisplay(reason, target, currentDisplayGeometry, canProbeDisplay)
+    private suspend fun authorizedDisplay(reason: TriggerReason, target: DisplayFoldProfile? = null): DisplayGeometry {
+        val live = requireProbeDisplayGeometry(reason, target, currentDisplayGeometry, canProbeDisplay)
         // A manual diagnostic bypasses per-app rotation rules, never the lock screen.
         if (reason == TriggerReason.MANUAL_DEBUG && !canRunDiagnostic()) {
             throw CancellationException("Diagnostic is no longer visible")
         }
-        return profile
+        return live
     }
 
     override suspend fun execute(request: ProbeRequest): ProbeExecutionResult {
@@ -252,11 +288,14 @@ class OrientationProbePipeline private constructor(
         }
         return try {
             ProbeImages().use { images ->
-                val target = authorizedDisplay(request.reason)
+                val targetGeo = authorizedDisplay(request.reason)
+                val target = targetGeo.foldProfile
                 val result = runProbe(request, images, target)
+                    .copy(isNaturalLandscape = targetGeo.isNaturalLandscape)
                 // A panel swap or rule change during inference invalidates even a successful match.
                 authorizedDisplay(request.reason, target)
                 if (result.outcome.sawDefiniteFace()) recordCameraSuccess(target, result.cameraId)
+                result.debugRgbaBytes?.let { request.onDebugPreviewCreated?.invoke(it) }
                 images.transfer(result.debugRgbaBytes)
                 result
             }
@@ -369,6 +408,10 @@ class OrientationProbePipeline private constructor(
                 }
 
                 var currentBlackPedestal = false
+                var cachedBlackPedestal: Boolean? = null
+                val checkBlackPedestal: () -> Boolean = {
+                    cachedBlackPedestal ?: frame.isBlackPedestal().also { cachedBlackPedestal = it }
+                }
                 val result = try {
                     val detOk = detInit?.await() ?: detector.isInitialized()
                     if (!detOk) {
@@ -394,12 +437,17 @@ class OrientationProbePipeline private constructor(
                                 request = request,
                                 verifierReady = verifierReady,
                                 displayProfile = displayProfile,
-                                images = images
+                                images = images,
+                                checkBlackPedestal = checkBlackPedestal
                             ).also { result ->
                                 currentBlackPedestal = result.meanLuma == 16f &&
                                     !result.outcome.sawDefiniteFace() &&
-                                    frame.isBlackPedestal()
-                                val next = request.rescueCandidate(frame, result)
+                                    checkBlackPedestal()
+                                val next = if (!currentBlackPedestal) {
+                                    request.rescueCandidate(frame, result)
+                                } else {
+                                    null
+                                }
                                 if (next != null && next.preferredOver(images.pending)) {
                                     images.pending?.frame?.clear()
                                     images.pending = next
@@ -704,7 +752,8 @@ class OrientationProbePipeline private constructor(
         images: ProbeImages,
         rescue: RescueAttempt? = null,
         rawPhysicalMeanLuma: Float? = null,
-        rescueEvalMode: RescueEvalMode = RescueEvalMode.FULL_AND_PARTIAL
+        rescueEvalMode: RescueEvalMode = RescueEvalMode.FULL_AND_PARTIAL,
+        checkBlackPedestal: () -> Boolean = { frame.isBlackPedestal() }
     ): ProbeExecutionResult {
         val context = currentCoroutineContext()
         val display = currentDisplayGeometry()
@@ -732,7 +781,11 @@ class OrientationProbePipeline private constructor(
                 CanvasExpandMode.NEUTRAL_BORDER -> 224
                 CanvasExpandMode.MIRROR_SIDES -> 176
             }
+            val canReuseBgr = canvasExpandMode == CanvasExpandMode.NONE &&
+                (!verifierReady || anatomyVerifier?.supportsRotatedViews == true) &&
+                canReuseRotatedBgr(frame.width, frame.height, maxLongEdge)
             val perOrientation = LinkedHashMap<ScreenOrientation, RawOrientationProbe>(4)
+            var baseProbe: RawOrientationProbe? = null
             var meanLuma = 0f
 
             fun scanOrientation(orientation: ScreenOrientation): RawOrientationProbe {
@@ -742,30 +795,76 @@ class OrientationProbePipeline private constructor(
                     sensorOrientationDeg = frame.sensorOrientationDeg,
                     candidateDisplayOrientation = orientation
                 )
-                val yunetRes = detector.detectFromYuv(
-                    frame = frame,
-                    cwRotateDeg = cwRotate,
-                    maxLongEdge = maxLongEdge,
-                    scoreThreshold = when {
-                        canvasExpandMode == CanvasExpandMode.MIRROR_SIDES -> 0.34f
-                        canvasExpandMode == CanvasExpandMode.NEUTRAL_BORDER -> 0.32f
-                        preEnhancedRescue -> 0.38f
-                        enhanceLowLight -> 0.40f
-                        else -> 0.44f
-                    },
-                    nmsThreshold = 0.30f,
-                    enhanceLowLight = if (preEnhancedRescue) false else enhanceLowLight,
-                    returnBgr = verifierReady || request.includeDebugImage,
-                    canvasExpandMode = canvasExpandMode
-                )
-                images.track(yunetRes.bgr)
-                totalPasses++
-                if (rescue != null) rescue.passes++
-                meanLuma = yunetRes.meanLuma
+                val scoreThreshold = when {
+                    canvasExpandMode == CanvasExpandMode.MIRROR_SIDES -> 0.34f
+                    canvasExpandMode == CanvasExpandMode.NEUTRAL_BORDER -> 0.32f
+                    preEnhancedRescue -> 0.38f
+                    enhanceLowLight -> 0.40f
+                    else -> 0.44f
+                }
+
+                val detections: List<FaceDetection>
+                val rotWidth: Int
+                val rotHeight: Int
+                val bgr: ByteArray?
+                val bgrSrcWidth: Int
+                val bgrSrcHeight: Int
+                val bgrRelCwDeg: Int
+
+                val base = baseProbe
+                val reusedDetections = if (canReuseBgr && base?.bgr != null) {
+                    val relCw = ((cwRotate - base.cwRotateDeg) % 360 + 360) % 360
+                    detector.detectFromBgrRotated(
+                        bgr = base.bgr,
+                        srcWidth = base.width,
+                        srcHeight = base.height,
+                        relCwRotateDeg = relCw,
+                        scoreThreshold = scoreThreshold,
+                        nmsThreshold = 0.30f
+                    )?.let { relCw to it }
+                } else {
+                    null
+                }
+
+                if (reusedDetections != null && base != null) {
+                    val (relCw, dets) = reusedDetections
+                    val turned = relCw == 90 || relCw == 270
+                    detections = dets
+                    rotWidth = if (turned) base.height else base.width
+                    rotHeight = if (turned) base.width else base.height
+                    bgr = base.bgr
+                    bgrSrcWidth = base.width
+                    bgrSrcHeight = base.height
+                    bgrRelCwDeg = relCw
+                    totalPasses++
+                    if (rescue != null) rescue.passes++
+                } else {
+                    val yunetRes = detector.detectFromYuv(
+                        frame = frame,
+                        cwRotateDeg = cwRotate,
+                        maxLongEdge = maxLongEdge,
+                        scoreThreshold = scoreThreshold,
+                        nmsThreshold = 0.30f,
+                        enhanceLowLight = if (preEnhancedRescue) false else enhanceLowLight,
+                        returnBgr = verifierReady || request.includeDebugImage || canReuseBgr,
+                        canvasExpandMode = canvasExpandMode
+                    )
+                    images.track(yunetRes.bgr)
+                    totalPasses++
+                    if (rescue != null) rescue.passes++
+                    meanLuma = yunetRes.meanLuma
+                    detections = yunetRes.detections
+                    rotWidth = yunetRes.rotatedWidth
+                    rotHeight = yunetRes.rotatedHeight
+                    bgr = yunetRes.bgr
+                    bgrSrcWidth = yunetRes.rotatedWidth
+                    bgrSrcHeight = yunetRes.rotatedHeight
+                    bgrRelCwDeg = 0
+                }
 
                 fun validRoll(det: FaceDetection): FaceRollEvaluation? {
                     if (isMirroredCanvas && !CoordinateMapper.isGroundedInMirroredCanvas(
-                            det, yunetRes.rotatedWidth, yunetRes.rotatedHeight
+                            det, rotWidth, rotHeight
                         )
                     ) {
                         return null
@@ -775,8 +874,8 @@ class OrientationProbePipeline private constructor(
                         confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
                         deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
                         partialFaceMode = isPartialMode,
-                        imageWidth = yunetRes.rotatedWidth,
-                        imageHeight = yunetRes.rotatedHeight
+                        imageWidth = rotWidth,
+                        imageHeight = rotHeight
                     ).takeUnless { it.verdict == RollVerdict.REJECTED_GEOMETRY }
                 }
 
@@ -784,35 +883,42 @@ class OrientationProbePipeline private constructor(
                 val primaryFace: FaceDetection?
                 val primaryEval: FaceRollEvaluation?
                 var rejectedYunetBox: FaceDetection? = null
-                if (yunetRes.detections.size <= 1) {
-                    val only = yunetRes.detections.firstOrNull()
+                if (detections.size <= 1) {
+                    val only = detections.firstOrNull()
                     primaryEval = only?.let { validRoll(it) }
                     primaryFace = if (primaryEval == null) null else only
                     if (only != null && primaryFace == null) rejectedYunetBox = only
                 } else {
-                    val validFaces = yunetRes.detections.mapNotNull { det ->
+                    val validFaces = detections.mapNotNull { det ->
                         validRoll(det)?.let { det to it }
                     }
                     primaryFace = CoordinateMapper.selectPrimaryFace(
                         detections = validFaces.map { it.first },
-                        imageWidth = yunetRes.rotatedWidth,
-                        imageHeight = yunetRes.rotatedHeight
+                        imageWidth = rotWidth,
+                        imageHeight = rotHeight
                     )
                     primaryEval = primaryFace?.let { pf -> validFaces.first { it.first === pf }.second }
-                    if (primaryFace == null) rejectedYunetBox = yunetRes.detections.firstOrNull()
+                    if (primaryFace == null) rejectedYunetBox = detections.firstOrNull()
                 }
 
-                return RawOrientationProbe(
+                val probe = RawOrientationProbe(
                     orientation = orientation,
                     cwRotateDeg = cwRotate,
-                    width = yunetRes.rotatedWidth,
-                    height = yunetRes.rotatedHeight,
-                    bgr = yunetRes.bgr,
+                    width = rotWidth,
+                    height = rotHeight,
+                    bgr = bgr,
+                    bgrSrcWidth = bgrSrcWidth,
+                    bgrSrcHeight = bgrSrcHeight,
+                    bgrRelCwDeg = bgrRelCwDeg,
                     primaryFace = primaryFace,
                     rollEval = primaryEval,
-                    detectionCount = yunetRes.detections.size,
+                    detectionCount = detections.size,
                     rejectedYunetBox = rejectedYunetBox
                 )
+                if (canReuseBgr && baseProbe == null && bgr != null && bgrRelCwDeg == 0) {
+                    baseProbe = probe
+                }
+                return probe
             }
 
             fun runBlazeIfNeeded(ori: ScreenOrientation) {
@@ -821,7 +927,13 @@ class OrientationProbePipeline private constructor(
                 val bgr = probe.bgr ?: return
                 context.ensureActive()
                 rescue?.checkBudget()
-                val rawBlaze = anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
+                val rawBlaze = if (probe.bgrRelCwDeg != 0) {
+                    anatomyVerifier!!.detectBlazeFaceRotated(
+                        bgr, probe.bgrSrcWidth, probe.bgrSrcHeight, probe.bgrRelCwDeg
+                    ) ?: INVALID_BLAZE
+                } else {
+                    anatomyVerifier!!.detectBlazeFace(bgr, probe.width, probe.height)
+                }
                 val sanitizedBlaze = when {
                     !rawBlaze.isUsable() -> INVALID_BLAZE
                     isMirroredCanvas && rawBlaze.detections.isNotEmpty() -> {
@@ -834,6 +946,28 @@ class OrientationProbePipeline private constructor(
                     else -> rawBlaze
                 }
                 perOrientation[ori] = probe.copy(blaze = sanitizedBlaze)
+            }
+
+            fun runMeshOn(probe: RawOrientationProbe, box: FaceDetection): MeshVerificationResult {
+                val bgr = probe.bgr ?: return NO_MESH
+                context.ensureActive()
+                rescue?.checkBudget()
+                return if (probe.bgrRelCwDeg != 0) {
+                    anatomyVerifier!!.verifyFaceMeshRotated(
+                        bgr = bgr,
+                        srcWidth = probe.bgrSrcWidth,
+                        srcHeight = probe.bgrSrcHeight,
+                        relCwRotateDeg = probe.bgrRelCwDeg,
+                        faceBox = box
+                    ) ?: NO_MESH
+                } else {
+                    anatomyVerifier!!.verifyFaceMesh(
+                        bgr = bgr,
+                        width = probe.width,
+                        height = probe.height,
+                        faceBox = box
+                    )
+                }
             }
 
             val allowShortcut = !request.includeDebugImage && !isPartialMode &&
@@ -879,8 +1013,18 @@ class OrientationProbePipeline private constructor(
                 val offset = if (clockwise) 90 else 270
                 val ori = orientations.first { it.degrees == (probe.orientation.degrees + offset) % 360 }
                 perOrientation[ori] = RawOrientationProbe(
-                    ori, (probe.cwRotateDeg + offset) % 360, probe.height, probe.width,
-                    bgr = null, primaryFace = null, rollEval = null, detectionCount = null, blaze = blaze
+                    orientation = ori,
+                    cwRotateDeg = (probe.cwRotateDeg + offset) % 360,
+                    width = probe.height,
+                    height = probe.width,
+                    bgr = null,
+                    bgrSrcWidth = 0,
+                    bgrSrcHeight = 0,
+                    bgrRelCwDeg = 0,
+                    primaryFace = null,
+                    rollEval = null,
+                    detectionCount = null,
+                    blaze = blaze
                 )
                 return isCleanBlazeScore(blaze.score) && blaze.detection == null
             }
@@ -892,7 +1036,7 @@ class OrientationProbePipeline private constructor(
                 if (!allowPitchBlackShortCircuit || !meanLuma.isFinite()) return null
                 if (meanLuma >= PITCH_BLACK_LUMA_THRESHOLD) {
                     if (enhanceLowLight || meanLuma != 16f || probe.detectionCount != 0 ||
-                        !frame.isBlackPedestal()
+                        !checkBlackPedestal()
                     ) return null
                     blackPedestal = true
                 }
@@ -905,6 +1049,9 @@ class OrientationProbePipeline private constructor(
                     debugBgr = null,
                     debugWidth = 0,
                     debugHeight = 0,
+                    debugSrcWidth = 0,
+                    debugSrcHeight = 0,
+                    debugRelCwDeg = 0,
                     debugOrientation = null,
                     debugCwRotateDeg = null
                 )
@@ -939,8 +1086,8 @@ class OrientationProbePipeline private constructor(
             }
 
             // Step A: Ultra-fast ncnn FP16 YuNet scan for any orientations not yet evaluated.
-            // On a side conflict, always rescan and let Step B run BlazeFace directly on the
-            // freshly rotated BGR so pixels are guaranteed 100% consistent.
+            // On a side conflict with fresh BGR conversion, let Step B rerun BlazeFace for pixel
+            // consistency; when reusing the identical base BGR, keep the bit-identical quarter-turn BlazeFace.
             for ((index, orientation) in orientations.withIndex()) {
                 val previous = perOrientation[orientation]
                 if (previous != null && (!needsFullVerification || previous.detectionCount != null)) continue
@@ -948,7 +1095,10 @@ class OrientationProbePipeline private constructor(
                 if (index == 0 && perOrientation.isEmpty()) {
                     pitchBlackExitIfTriggered(scanned)?.let { return it }
                 }
-                perOrientation[orientation] = scanned
+                val reusableBlaze = previous?.blaze?.takeIf {
+                    canReuseBgr && scanned.bgr != null && scanned.bgr === baseProbe?.bgr && it.isUsable()
+                }
+                perOrientation[orientation] = if (reusableBlaze != null) scanned.copy(blaze = reusableBlaze) else scanned
             }
 
             // Step B: Always evaluate BlazeFace across all 4 orientations (reusing any already-run
@@ -974,6 +1124,8 @@ class OrientationProbePipeline private constructor(
             val blazeActive = perOrientation.values.any { it.blazeScore >= 0.35f }
 
             // Step C: verify all candidate faces and their 180° opposites with FaceMesh.
+            // Separate direct candidate boxes from anti-180° projected boxes so traversal order
+            // can never overwrite a disjoint real face on the opposite orientation (Issue #1 #5).
             val blazeRollEvals = HashMap<ScreenOrientation, FaceRollEvaluation?>(4)
             if (verifierReady && !unanimousFastPath) {
                 for (ori in orientations) {
@@ -991,7 +1143,9 @@ class OrientationProbePipeline private constructor(
                     }
                 }
             }
-            val meshBoxes = HashMap<ScreenOrientation, FaceDetection>()
+
+            val directMeshBoxes = HashMap<ScreenOrientation, FaceDetection>(4)
+            val anti180MeshBoxes = HashMap<ScreenOrientation, FaceDetection>(4)
             if (verifierReady && !unanimousFastPath) {
                 for (ori in orientations) {
                     val probe = perOrientation.getValue(ori)
@@ -999,20 +1153,31 @@ class OrientationProbePipeline private constructor(
                     val face = probe.primaryFace
                         ?: probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f && blazeGeomValid }
                         ?: continue
-                    meshBoxes[ori] = face
+                    directMeshBoxes[ori] = face
+                }
+                for ((ori, face) in directMeshBoxes) {
                     val opp = ori.opposite()
-                    val oppProbe = perOrientation[opp]
-                    if (oppProbe != null && oppProbe.primaryFace == null) {
-                        val mirrored = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
-                        val oppBlazeGeomValid = blazeRollEvals[opp]?.verdict != RollVerdict.REJECTED_GEOMETRY
-                        val oppBlaze = oppProbe.blazeBox?.takeIf { oppProbe.blazeScore >= 0.42f && oppBlazeGeomValid }
-                        // Always inspect the mirrored face box if opposite lacks an agreeing valid BlazeFace box
-                        // so a stray background poster or garbled upside-down box cannot hijack anti-180° check.
-                        if (oppBlaze == null || !boxesAgree(mirrored, oppBlaze)) {
-                            meshBoxes[opp] = mirrored
-                        } else if (!meshBoxes.containsKey(opp)) {
-                            meshBoxes[opp] = oppBlaze
-                        }
+                    val oppProbe = perOrientation[opp] ?: continue
+                    val mirrored = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
+                    val oppDirect = directMeshBoxes[opp]
+                    if (oppDirect == null || !boxesAgree(mirrored, oppDirect)) {
+                        anti180MeshBoxes[ori] = mirrored
+                    }
+                }
+            }
+
+            val directMeshResults = HashMap<ScreenOrientation, MeshVerificationResult>(4)
+            val anti180MeshResults = HashMap<ScreenOrientation, MeshVerificationResult>(4)
+            if (verifierReady && !unanimousFastPath) {
+                for (ori in orientations) {
+                    val directBox = directMeshBoxes[ori]
+                    if (directBox != null) {
+                        directMeshResults[ori] = runMeshOn(perOrientation.getValue(ori), directBox)
+                    }
+                    val antiBox = anti180MeshBoxes[ori]
+                    if (antiBox != null) {
+                        val oppProbe = perOrientation.getValue(ori.opposite())
+                        anti180MeshResults[ori] = runMeshOn(oppProbe, antiBox)
                     }
                 }
             }
@@ -1021,17 +1186,13 @@ class OrientationProbePipeline private constructor(
                 context.ensureActive()
                 rescue?.checkBudget()
                 val probe = perOrientation.getValue(ori)
-                val meshBox = meshBoxes[ori]
-                val meshRes = if (verifierReady && meshBox != null && probe.bgr != null) {
-                    anatomyVerifier!!.verifyFaceMesh(
-                        bgr = probe.bgr,
-                        width = probe.width,
-                        height = probe.height,
-                        faceBox = meshBox
-                    )
-                } else {
-                    NO_MESH
-                }
+                val opp = ori.opposite()
+                // When ori has its own direct box, use ONLY its own direct FaceMesh result.
+                // When ori has NO direct box (the common single-person case), display the
+                // opposite face's anti-180° FaceMesh check on ori's scoreCard for telemetry.
+                val meshRes = directMeshResults[ori]
+                    ?: anti180MeshResults[opp]
+                    ?: NO_MESH
 
                 // Match BlazeFace spatially to primaryFace when BlazeFace returned decoded boxes,
                 // preventing a background poster/second face from crediting a different face's score.
@@ -1081,6 +1242,39 @@ class OrientationProbePipeline private constructor(
                     )
                 }
 
+                // When the opposite orientation owns a disjoint direct face box, evaluate ori's
+                // dedicated anti-180° projected FaceMesh check as anti180OppositeFusedScore so
+                // ori cannot bypass anti-180° rejection AND never clobbers opp's own scoreCard.
+                val anti180OppositeFused = if (verifierReady && !unanimousFastPath &&
+                    directMeshBoxes[opp] != null && anti180MeshResults[ori] != null
+                ) {
+                    val antiMesh = anti180MeshResults.getValue(ori)
+                    val mirroredBox = anti180MeshBoxes.getValue(ori)
+                    val oppProbe = perOrientation.getValue(opp)
+                    val matchingOppBlaze = oppProbe.matchingBlazeBox(mirroredBox)
+                    val matchingOppBlazeValid = matchingOppBlaze?.let {
+                        CoordinateMapper.evaluateFaceRoll(
+                            detection = it,
+                            confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                            deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                            partialFaceMode = isPartialMode,
+                            imageWidth = oppProbe.width,
+                            imageHeight = oppProbe.height
+                        ).verdict != RollVerdict.REJECTED_GEOMETRY
+                    } == true
+                    CoordinateMapper.computeFusedUprightScore(
+                        yunetScore = 0f,
+                        blazeScore = if (matchingOppBlazeValid) matchingOppBlaze!!.score else 0f,
+                        meshLogit = antiMesh.faceFlagLogit,
+                        meshProb = antiMesh.faceFlagProb,
+                        anatomyOrderValid = antiMesh.anatomyOrderValid,
+                        hasAnatomyVerifier = true,
+                        blazeActiveAcrossFrame = blazeActive
+                    )
+                } else {
+                    null
+                }
+
                 val effectiveDet = probe.primaryFace ?: matchedBlazeBox
                 // Preserve REJECTED_GEOMETRY from BlazeFace AND do not let BlazeFace resurrect a
                 // face on the exact spot where YuNet already rejected geometry unless FaceMesh
@@ -1124,7 +1318,8 @@ class OrientationProbePipeline private constructor(
                     rollEvaluation = effectiveRollEval,
                     anatomy = meshRes.anatomy,
                     rotatedWidth = probe.width,
-                    rotatedHeight = probe.height
+                    rotatedHeight = probe.height,
+                    anti180OppositeFusedScore = anti180OppositeFused
                 )
             }
 
@@ -1143,7 +1338,7 @@ class OrientationProbePipeline private constructor(
 
             if (outcome is ProbeOutcome.Failed) {
                 perOrientation.values.forEach { images.discard(it.bgr) }
-                return PassEvaluation(meanLuma, isDark, outcome, emptyList(), null, 0, 0, null, null)
+                return PassEvaluation(meanLuma, isDark, outcome, emptyList(), null, 0, 0, 0, 0, 0, null, null)
             }
 
             val displayProbe = if (request.includeDebugImage) {
@@ -1156,7 +1351,7 @@ class OrientationProbePipeline private constructor(
             }
 
             for (probe in perOrientation.values) {
-                if (probe !== displayProbe) images.discard(probe.bgr)
+                if (probe.bgr !== displayProbe?.bgr) images.discard(probe.bgr)
             }
             return PassEvaluation(
                 meanLuma = meanLuma,
@@ -1166,6 +1361,9 @@ class OrientationProbePipeline private constructor(
                 debugBgr = displayProbe?.bgr,
                 debugWidth = displayProbe?.width ?: 0,
                 debugHeight = displayProbe?.height ?: 0,
+                debugSrcWidth = displayProbe?.bgrSrcWidth ?: 0,
+                debugSrcHeight = displayProbe?.bgrSrcHeight ?: 0,
+                debugRelCwDeg = displayProbe?.bgrRelCwDeg ?: 0,
                 debugOrientation = displayProbe?.orientation,
                 debugCwRotateDeg = displayProbe?.cwRotateDeg
             )
@@ -1314,7 +1512,14 @@ class OrientationProbePipeline private constructor(
             is ProbeOutcome.FaceMatched -> if (usedDarkRescue) o.copy(usedDarkRescue = true) else o
             else -> o
         }
-        val preview = eval.debugBgr?.let { images.renderPreview(it, eval.debugWidth, eval.debugHeight) }
+        val preview = eval.debugBgr?.let {
+            images.renderPreview(
+                bgr = it,
+                width = eval.debugSrcWidth,
+                height = eval.debugSrcHeight,
+                relCwRotateDeg = eval.debugRelCwDeg
+            )
+        }
         val inferMs = elapsedRealtimeMs() - inferStartMs
         return ProbeExecutionResult(
             sensorOrientationDeg = frame.sensorOrientationDeg,
@@ -1349,6 +1554,9 @@ class OrientationProbePipeline private constructor(
         val width: Int,
         val height: Int,
         val bgr: ByteArray?,
+        val bgrSrcWidth: Int = width,
+        val bgrSrcHeight: Int = height,
+        val bgrRelCwDeg: Int = 0,
         val primaryFace: FaceDetection?,
         val rollEval: FaceRollEvaluation?,
         val detectionCount: Int?, // null for a perpendicular BlazeFace-only view
@@ -1373,6 +1581,9 @@ class OrientationProbePipeline private constructor(
         val debugBgr: ByteArray?,
         val debugWidth: Int,
         val debugHeight: Int,
+        val debugSrcWidth: Int,
+        val debugSrcHeight: Int,
+        val debugRelCwDeg: Int,
         val debugOrientation: ScreenOrientation?,
         val debugCwRotateDeg: Int?
     )
@@ -1486,19 +1697,26 @@ class OrientationProbePipeline private constructor(
 }
 
 /** Pin a probe to its original panel. Revocation cancels the probe without a fallback decision. */
-internal suspend inline fun requireProbeDisplay(
+internal suspend inline fun requireProbeDisplayGeometry(
     reason: TriggerReason,
     target: DisplayFoldProfile?,
     readDisplay: () -> DisplayGeometry?,
     canProbeDisplay: (DisplayGeometry) -> Boolean
-): DisplayFoldProfile {
+): DisplayGeometry {
     currentCoroutineContext().ensureActive()
     val live = readDisplay()
     if (live == null || (target != null && live.foldProfile != target) ||
         (reason != TriggerReason.MANUAL_DEBUG && !canProbeDisplay(live))
     ) throw CancellationException("Probe display or foreground rule changed")
-    return live.foldProfile
+    return live
 }
+
+internal suspend inline fun requireProbeDisplay(
+    reason: TriggerReason,
+    target: DisplayFoldProfile?,
+    readDisplay: () -> DisplayGeometry?,
+    canProbeDisplay: (DisplayGeometry) -> Boolean
+): DisplayFoldProfile = requireProbeDisplayGeometry(reason, target, readDisplay, canProbeDisplay).foldProfile
 
 /** Own all BGR frames and RGBA previews until the selected debug preview is handed over to the state machine. */
 internal class ProbeImages : AutoCloseable {
@@ -1514,19 +1732,69 @@ internal class ProbeImages : AutoCloseable {
     }
 
     /** Only a requested diagnostic preview needs the Android bitmap channel order and alpha. */
-    fun renderPreview(bgr: ByteArray, width: Int, height: Int): ByteArray {
+    fun renderPreview(bgr: ByteArray, width: Int, height: Int, relCwRotateDeg: Int = 0): ByteArray {
         val pixels = width.toLong() * height
         require(width > 0 && height > 0 && pixels <= Int.MAX_VALUE / 4 && pixels * 3 == bgr.size.toLong())
+        val rot = ((relCwRotateDeg % 360) + 360) % 360
         val rgba = ByteArray(pixels.toInt() * 4)
         track(rgba)
-        var src = 0
-        var dst = 0
-        while (src < bgr.size) {
-            rgba[dst++] = bgr[src + 2]
-            rgba[dst++] = bgr[src + 1]
-            rgba[dst++] = bgr[src]
-            rgba[dst++] = 0xff.toByte()
-            src += 3
+        when (rot) {
+            0 -> {
+                var src = 0
+                var dst = 0
+                while (src < bgr.size) {
+                    rgba[dst++] = bgr[src + 2]
+                    rgba[dst++] = bgr[src + 1]
+                    rgba[dst++] = bgr[src]
+                    rgba[dst++] = 0xff.toByte()
+                    src += 3
+                }
+            }
+            180 -> {
+                var dst = 0
+                for (dy in 0 until height) {
+                    val sy = height - 1 - dy
+                    val rowBase = sy * width * 3
+                    for (dx in 0 until width) {
+                        val s = rowBase + (width - 1 - dx) * 3
+                        rgba[dst++] = bgr[s + 2]
+                        rgba[dst++] = bgr[s + 1]
+                        rgba[dst++] = bgr[s]
+                        rgba[dst++] = 0xff.toByte()
+                    }
+                }
+            }
+            90 -> {
+                val outW = height
+                val outH = width
+                var dst = 0
+                for (dy in 0 until outH) {
+                    val sxOff = dy * 3
+                    for (dx in 0 until outW) {
+                        val s = (height - 1 - dx) * width * 3 + sxOff
+                        rgba[dst++] = bgr[s + 2]
+                        rgba[dst++] = bgr[s + 1]
+                        rgba[dst++] = bgr[s]
+                        rgba[dst++] = 0xff.toByte()
+                    }
+                }
+            }
+            270 -> {
+                val outW = height
+                val outH = width
+                var dst = 0
+                for (dy in 0 until outH) {
+                    val sxOff = (width - 1 - dy) * 3
+                    for (dx in 0 until outW) {
+                        val s = dx * width * 3 + sxOff
+                        rgba[dst++] = bgr[s + 2]
+                        rgba[dst++] = bgr[s + 1]
+                        rgba[dst++] = bgr[s]
+                        rgba[dst++] = 0xff.toByte()
+                    }
+                }
+            }
+            else -> throw IllegalArgumentException("Unsupported preview rotation: $relCwRotateDeg")
         }
         discard(bgr)
         return rgba

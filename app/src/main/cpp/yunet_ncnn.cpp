@@ -141,6 +141,7 @@ bool YuNetNcnnEngine::loadFromAssets(
 }
 #endif
 
+#ifndef __ANDROID__
 bool YuNetNcnnEngine::loadFromFiles(
     const char* paramPath,
     const char* binPath,
@@ -160,6 +161,7 @@ bool YuNetNcnnEngine::loadFromFiles(
     loaded_ = true;
     return true;
 }
+#endif
 
 float YuNetNcnnEngine::computeIoU(const YuNetFace& a, const YuNetFace& b) {
     const float xx1 = std::max(a.x, b.x);
@@ -182,15 +184,34 @@ std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
     float nmsThreshold,
     int topK
 ) const {
+    return detectBgrRotated(bgr, width, height, 0, scoreThreshold, nmsThreshold, topK);
+}
+
+std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgrRotated(
+    const uint8_t* bgr,
+    int srcWidth,
+    int srcHeight,
+    int relCwRotateDeg,
+    float scoreThreshold,
+    float nmsThreshold,
+    int topK
+) const {
     std::vector<YuNetFace> results;
-    if (!loaded_ || !bgr || width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+    if (!loaded_ || !bgr || srcWidth <= 0 || srcHeight <= 0 || srcWidth > 4096 || srcHeight > 4096 ||
         topK <= 0 || !std::isfinite(scoreThreshold) || !std::isfinite(nmsThreshold)) {
         return std::nullopt;
     }
 
+    int rot = ((relCwRotateDeg % 360) + 360) % 360;
+    if (rot != 0 && rot != 90 && rot != 180 && rot != 270) rot = 0;
+
+    const int width = (rot == 90 || rot == 270) ? srcHeight : srcWidth;
+    const int height = (rot == 90 || rot == 270) ? srcWidth : srcHeight;
+
     // Pad bottom & right with zeros to multiple of 32 (exact OpenCV FaceDetectorYN contract).
     // YuNet expects planar float32 BGR [0, 255] with no mean/std normalization; populate a single
-    // padded tensor directly to avoid allocating and scrubbing two float32 mats.
+    // padded tensor directly (with 16x16 cache-blocked transpose on 90°/270°) to avoid allocating
+    // and scrubbing any intermediate rotated BGR or float32 mats.
     const int padW = ((width - 1) / kDivisor + 1) * kDivisor;
     const int padH = ((height - 1) / kDivisor + 1) * kDivisor;
 
@@ -202,24 +223,95 @@ std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
     float* chG = chB + in.cstep;
     float* chR = chG + in.cstep;
     const int rightPad = padW - width;
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* srcRow = bgr + static_cast<size_t>(y) * width * 3;
-        const size_t rowOff = static_cast<size_t>(y) * padW;
-        float* dstB = chB + rowOff;
-        float* dstG = chG + rowOff;
-        float* dstR = chR + rowOff;
-        for (int x = 0; x < width; ++x) {
-            const size_t s = static_cast<size_t>(x) * 3;
-            dstB[x] = static_cast<float>(srcRow[s + 0]);
-            dstG[x] = static_cast<float>(srcRow[s + 1]);
-            dstR[x] = static_cast<float>(srcRow[s + 2]);
+
+    if (rot == 0) {
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* srcRow = bgr + static_cast<size_t>(y) * srcWidth * 3;
+            const size_t rowOff = static_cast<size_t>(y) * padW;
+            float* dstB = chB + rowOff;
+            float* dstG = chG + rowOff;
+            float* dstR = chR + rowOff;
+            for (int x = 0; x < width; ++x) {
+                const size_t s = static_cast<size_t>(x) * 3;
+                dstB[x] = static_cast<float>(srcRow[s + 0]);
+                dstG[x] = static_cast<float>(srcRow[s + 1]);
+                dstR[x] = static_cast<float>(srcRow[s + 2]);
+            }
+            if (rightPad > 0) {
+                std::fill_n(dstB + width, rightPad, 0.0f);
+                std::fill_n(dstG + width, rightPad, 0.0f);
+                std::fill_n(dstR + width, rightPad, 0.0f);
+            }
+        }
+    } else if (rot == 180) {
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* srcRow = bgr + static_cast<size_t>(srcHeight - 1 - y) * srcWidth * 3;
+            const size_t rowOff = static_cast<size_t>(y) * padW;
+            float* dstB = chB + rowOff;
+            float* dstG = chG + rowOff;
+            float* dstR = chR + rowOff;
+            for (int x = 0; x < width; ++x) {
+                const size_t s = static_cast<size_t>(srcWidth - 1 - x) * 3;
+                dstB[x] = static_cast<float>(srcRow[s + 0]);
+                dstG[x] = static_cast<float>(srcRow[s + 1]);
+                dstR[x] = static_cast<float>(srcRow[s + 2]);
+            }
+            if (rightPad > 0) {
+                std::fill_n(dstB + width, rightPad, 0.0f);
+                std::fill_n(dstG + width, rightPad, 0.0f);
+                std::fill_n(dstR + width, rightPad, 0.0f);
+            }
+        }
+    } else {
+        // 90° CW: dst(x, y) = src(sx = y, sy = srcHeight - 1 - x)
+        // 270° CW: dst(x, y) = src(sx = srcWidth - 1 - y, sy = x)
+        constexpr int kTile = 16;
+        const size_t srcStride = static_cast<size_t>(srcWidth) * 3;
+        if (rot == 90) {
+            for (int ty = 0; ty < height; ty += kTile) {
+                const int yEnd = std::min(height, ty + kTile);
+                for (int tx = 0; tx < width; tx += kTile) {
+                    const int xEnd = std::min(width, tx + kTile);
+                    for (int y = ty; y < yEnd; ++y) {
+                        const size_t dstRow = static_cast<size_t>(y) * padW;
+                        const size_t sxOff = static_cast<size_t>(y) * 3;
+                        for (int x = tx; x < xEnd; ++x) {
+                            const uint8_t* px = bgr + static_cast<size_t>(srcHeight - 1 - x) * srcStride + sxOff;
+                            chB[dstRow + x] = static_cast<float>(px[0]);
+                            chG[dstRow + x] = static_cast<float>(px[1]);
+                            chR[dstRow + x] = static_cast<float>(px[2]);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int ty = 0; ty < height; ty += kTile) {
+                const int yEnd = std::min(height, ty + kTile);
+                for (int tx = 0; tx < width; tx += kTile) {
+                    const int xEnd = std::min(width, tx + kTile);
+                    for (int y = ty; y < yEnd; ++y) {
+                        const size_t dstRow = static_cast<size_t>(y) * padW;
+                        const size_t sxOff = static_cast<size_t>(srcWidth - 1 - y) * 3;
+                        for (int x = tx; x < xEnd; ++x) {
+                            const uint8_t* px = bgr + static_cast<size_t>(x) * srcStride + sxOff;
+                            chB[dstRow + x] = static_cast<float>(px[0]);
+                            chG[dstRow + x] = static_cast<float>(px[1]);
+                            chR[dstRow + x] = static_cast<float>(px[2]);
+                        }
+                    }
+                }
+            }
         }
         if (rightPad > 0) {
-            std::fill_n(dstB + width, rightPad, 0.0f);
-            std::fill_n(dstG + width, rightPad, 0.0f);
-            std::fill_n(dstR + width, rightPad, 0.0f);
+            for (int y = 0; y < height; ++y) {
+                const size_t rowOff = static_cast<size_t>(y) * padW + width;
+                std::fill_n(chB + rowOff, rightPad, 0.0f);
+                std::fill_n(chG + rowOff, rightPad, 0.0f);
+                std::fill_n(chR + rowOff, rightPad, 0.0f);
+            }
         }
     }
+
     if (padH > height) {
         const size_t tailOff = static_cast<size_t>(height) * padW;
         const size_t tailCount = static_cast<size_t>(padH - height) * padW;
@@ -234,6 +326,13 @@ std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
     const float clampedThreshold = std::max(0.0f, scoreThreshold);
     const float threshSq = clampedThreshold * clampedThreshold;
     std::vector<YuNetFace> candidates;
+    candidates.reserve(32);
+    struct CandidateScrubGuard {
+        std::vector<YuNetFace>& vec;
+        ~CandidateScrubGuard() {
+            if (!vec.empty()) secureZero(vec.data(), vec.size() * sizeof(YuNetFace));
+        }
+    } candGuard{candidates};
 
     for (int sIdx = 0; sIdx < 3; ++sIdx) {
         const int stride = kStrides[sIdx];
@@ -263,7 +362,7 @@ std::optional<std::vector<YuNetFace>> YuNetNcnnEngine::detectBgr(
 
                 const float clsRaw = clsMat.row(idx)[0];
                 const float objRaw = objMat.row(idx)[0];
-                if (!std::isfinite(clsRaw) || !std::isfinite(objRaw)) continue;
+                if (!std::isfinite(clsRaw) || !std::isfinite(objRaw)) return std::nullopt;
                 const float clsScore = std::clamp(clsRaw, 0.0f, 1.0f);
                 const float objScore = std::clamp(objRaw, 0.0f, 1.0f);
                 const float scoreSq = clsScore * objScore;

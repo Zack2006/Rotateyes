@@ -55,7 +55,20 @@ class LiteRtAnatomyVerifier(
     private var meshLandmarksOutputIdx: Int = 0
     private var meshFlagOutputIdx: Int = 1
 
-    internal enum class BlazeView { DIRECT, CLOCKWISE, COUNTERCLOCKWISE }
+    internal enum class BlazeView {
+        DIRECT, CLOCKWISE, UPSIDE_DOWN, COUNTERCLOCKWISE;
+
+        companion object {
+            fun fromRelCwDeg(deg: Int): BlazeView = when (((deg % 360) + 360) % 360) {
+                90 -> CLOCKWISE
+                180 -> UPSIDE_DOWN
+                270 -> COUNTERCLOCKWISE
+                else -> DIRECT
+            }
+        }
+    }
+
+    override val supportsRotatedViews: Boolean = true
 
     // Keep ~960 KiB of direct pixel buffers out of the camera-free standalone rules mode and release on close().
     internal class FrameBuffers(private val size: Int) {
@@ -69,30 +82,74 @@ class LiteRtAnatomyVerifier(
         fun stageBlaze(
             bgr: ByteArray, width: Int, height: Int, scale: Float, padX: Float, padY: Float,
             view: BlazeView = BlazeView.DIRECT
+        ): FloatBuffer = stageRotatedView(
+            bgr = bgr,
+            srcWidth = width,
+            srcHeight = height,
+            lut = BLAZE_NORM_LUT,
+            padding = -1f,
+            view = view,
+            viewX = { floor((it + 0.5f) * scale - padX).toInt() },
+            viewY = { floor((it + 0.5f) * scale - padY).toInt() }
+        )
+
+        fun stageMesh(
+            bgr: ByteArray,
+            width: Int,
+            height: Int,
+            step: Float,
+            cropX: Float,
+            cropY: Float,
+            view: BlazeView = BlazeView.DIRECT
+        ): FloatBuffer = stageRotatedView(
+            bgr = bgr,
+            srcWidth = width,
+            srcHeight = height,
+            lut = UNIT_NORM_LUT,
+            padding = 0f,
+            view = view,
+            viewX = { floor(cropX + (it + 0.5f) * step).toInt() },
+            viewY = { floor(cropY + (it + 0.5f) * step).toInt() }
+        )
+
+        private inline fun stageRotatedView(
+            bgr: ByteArray,
+            srcWidth: Int,
+            srcHeight: Int,
+            lut: FloatArray,
+            padding: Float,
+            view: BlazeView,
+            viewX: (Int) -> Int,
+            viewY: (Int) -> Int
         ): FloatBuffer {
-            val turned = view != BlazeView.DIRECT
-            // Letterbox the view first. A quarter turn swaps the two byte strides, then
-            // reverses one sampled axis. All mapping stays outside the inner pixel loop.
+            val turned = view == BlazeView.CLOCKWISE || view == BlazeView.COUNTERCLOCKWISE
+            // Quarter turns swap column and row byte strides; 90/180/270 reverse the matching axis.
             return stagePixels(
-                bgr, if (turned) height else width, if (turned) width else height, BLAZE_NORM_LUT, -1f,
-                columnStride = if (turned) width * 3 else 3,
-                rowStride = if (turned) 3 else width * 3,
+                bgr = bgr,
+                width = if (turned) srcHeight else srcWidth,
+                height = if (turned) srcWidth else srcHeight,
+                lut = lut,
+                padding = padding,
+                columnStride = if (turned) srcWidth * 3 else 3,
+                rowStride = if (turned) 3 else srcWidth * 3,
                 sourceX = {
-                    val x = floor((it + 0.5f) * scale - padX).toInt()
-                    if (view == BlazeView.CLOCKWISE) height - 1 - x else x
+                    val x = viewX(it)
+                    when (view) {
+                        BlazeView.CLOCKWISE -> srcHeight - 1 - x
+                        BlazeView.UPSIDE_DOWN -> srcWidth - 1 - x
+                        BlazeView.DIRECT, BlazeView.COUNTERCLOCKWISE -> x
+                    }
                 },
                 sourceY = {
-                    val y = floor((it + 0.5f) * scale - padY).toInt()
-                    if (view == BlazeView.COUNTERCLOCKWISE) width - 1 - y else y
+                    val y = viewY(it)
+                    when (view) {
+                        BlazeView.COUNTERCLOCKWISE -> srcWidth - 1 - y
+                        BlazeView.UPSIDE_DOWN -> srcHeight - 1 - y
+                        BlazeView.DIRECT, BlazeView.CLOCKWISE -> y
+                    }
                 }
             )
         }
-
-        fun stageMesh(bgr: ByteArray, width: Int, height: Int, step: Float, cropX: Float, cropY: Float): FloatBuffer =
-            stagePixels(bgr, width, height, UNIT_NORM_LUT, 0f,
-                sourceX = { floor(cropX + (it + 0.5f) * step).toInt() },
-                sourceY = { floor(cropY + (it + 0.5f) * step).toInt() }
-            )
 
         private inline fun stagePixels(
             bgr: ByteArray, width: Int, height: Int, lut: FloatArray, padding: Float,
@@ -301,6 +358,15 @@ class LiteRtAnatomyVerifier(
         bgr, width, height, if (clockwise) BlazeView.CLOCKWISE else BlazeView.COUNTERCLOCKWISE
     )
 
+    override fun detectBlazeFaceRotated(
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int
+    ): BlazeFaceDetection? = detectBlazeView(
+        bgr, srcWidth, srcHeight, BlazeView.fromRelCwDeg(relCwRotateDeg)
+    )
+
     private fun detectBlazeView(
         bgr: ByteArray, width: Int, height: Int, view: BlazeView
     ): BlazeFaceDetection? {
@@ -314,8 +380,9 @@ class LiteRtAnatomyVerifier(
             val regFloats = blazeRegFloats ?: return null
             val input = blazeInput ?: FrameBuffers(BLAZE_SIZE).also { blazeInput = it }
             val side = max(width, height)
-            val viewWidth = if (view == BlazeView.DIRECT) width else height
-            val viewHeight = if (view == BlazeView.DIRECT) height else width
+            val turned = view == BlazeView.CLOCKWISE || view == BlazeView.COUNTERCLOCKWISE
+            val viewWidth = if (turned) height else width
+            val viewHeight = if (turned) width else height
             val padX = (side - viewWidth) * 0.5f
             val padY = (side - viewHeight) * 0.5f
             val scale = side.toFloat() / BLAZE_SIZE.toFloat()
@@ -334,6 +401,7 @@ class LiteRtAnatomyVerifier(
             fun toPxX(normX: Float): Float = normX * side - padX
             fun toPxY(normY: Float): Float = normY * side - padY
 
+            var foundCorruptTensor = false
             fun decodeAnchor(idx: Int, score: Float): FaceDetection? {
                 val anchorX: Float
                 val anchorY: Float
@@ -349,8 +417,15 @@ class LiteRtAnatomyVerifier(
                 }
 
                 val regBase = idx * 16
-                // Reject non-finite box and all 6 keypoint regressions before decoding.
-                for (i in regBase until regBase + 16) if (!regFloats.get(i).isFinite()) return null
+                // Separate non-finite tensor corruption from finite implausible box dimensions:
+                // BlazeFace regresses w/h linearly, so a noise anchor or ultra-close-up face on a
+                // non-face angle can legitimately regress <4px or >1.6x without tensor corruption.
+                for (i in regBase until regBase + 16) {
+                    if (!regFloats.get(i).isFinite()) {
+                        foundCorruptTensor = true
+                        return null
+                    }
+                }
                 val rawBw = regFloats.get(regBase + 2) * invSize * side
                 val rawBh = regFloats.get(regBase + 3) * invSize * side
                 if (rawBw < 4f || rawBh < 4f || rawBw > side * 1.6f || rawBh > side * 1.6f) return null
@@ -402,7 +477,6 @@ class LiteRtAnatomyVerifier(
             // Collect top anchors above 0.35f and run compact IoU NMS so multi-face/poster scenes
             // can spatially match YuNet instead of mixing face A (YuNet) with poster B (BlazeFace).
             val rawCandidates = ArrayList<FaceDetection>(8)
-            var foundCorruptTop = false
             for (idx in 0 until blazeNumAnchors) {
                 val rawLogit = scoreFloats.get(idx)
                 if (rawLogit < BLAZE_MIN_CANDIDATE_LOGIT) continue
@@ -411,12 +485,11 @@ class LiteRtAnatomyVerifier(
                 val decoded = decodeAnchor(idx, s)
                 if (decoded != null) {
                     rawCandidates.add(decoded)
-                } else if (idx == bestIdx) {
-                    foundCorruptTop = true
                 }
             }
+            if (foundCorruptTensor) return null
             if (rawCandidates.isEmpty()) {
-                return if (foundCorruptTop) null else BlazeFaceDetection(topScore, null)
+                return BlazeFaceDetection(0f, null, emptyList())
             }
             rawCandidates.sortByDescending { it.score }
             val kept = ArrayList<FaceDetection>(min(rawCandidates.size, BLAZE_NMS_MAX_DETECTIONS))
@@ -436,6 +509,24 @@ class LiteRtAnatomyVerifier(
         width: Int,
         height: Int,
         faceBox: FaceDetection
+    ): MeshVerificationResult = verifyFaceMeshView(bgr, width, height, BlazeView.DIRECT, faceBox)
+
+    override fun verifyFaceMeshRotated(
+        bgr: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        relCwRotateDeg: Int,
+        faceBox: FaceDetection
+    ): MeshVerificationResult = verifyFaceMeshView(
+        bgr, srcWidth, srcHeight, BlazeView.fromRelCwDeg(relCwRotateDeg), faceBox
+    )
+
+    private fun verifyFaceMeshView(
+        bgr: ByteArray,
+        width: Int,
+        height: Int,
+        view: BlazeView,
+        faceBox: FaceDetection
     ): MeshVerificationResult {
         if (width <= 0 || height <= 0 || width.toLong() * height > bgr.size / 3) {
             return MeshVerificationResult(-50f, 0f, false, null, null)
@@ -454,7 +545,7 @@ class LiteRtAnatomyVerifier(
                 return INVALID_MESH
             }
 
-            input.stageMesh(bgr, width, height, step, cropX1, cropY1)
+            input.stageMesh(bgr, width, height, step, cropX1, cropY1, view)
             input.run(interp, meshOutputsMap)
 
             val logit = meshFlagOut[0][0][0][0]

@@ -148,7 +148,8 @@ internal data class RecentRuleResult(val app: String, val outcome: String, val s
 internal class RuleAppIndex(
     launchableApps: List<RuleApp>,
     configuredPackages: Set<String>,
-    private val summaries: Map<String, String> = emptyMap()
+    private val summaries: Map<String, String> = emptyMap(),
+    unlaunchableLabel: String = "未找到启动入口"
 ) {
     private val configured: List<RuleApp>
     private val all: List<RuleApp>
@@ -157,7 +158,7 @@ internal class RuleAppIndex(
     init {
         val missing = configuredPackages.toMutableSet()
         val matched = launchableApps.filter { missing.remove(it.packageName) }
-        val hidden = missing.sorted().map { RuleApp(it, "未找到启动入口", launchable = false) }
+        val hidden = missing.sorted().map { RuleApp(it, unlaunchableLabel, launchable = false) }
         configured = matched + hidden
         all = if (hidden.isEmpty()) launchableApps else launchableApps + hidden
     }

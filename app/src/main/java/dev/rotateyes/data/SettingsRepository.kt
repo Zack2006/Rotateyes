@@ -5,19 +5,23 @@ package dev.rotateyes.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.rotateyes.core.display.PerAppRuleCodec
+import dev.rotateyes.core.model.AppLanguage
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppScreenRules
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DarkEnhancementMode
+import dev.rotateyes.core.model.DisplayFoldProfile
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
@@ -33,7 +37,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import java.io.IOException
 
-private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "rotateyes_settings")
+private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "rotateyes_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 // A previous build may have written the same preference name with a different type.
 // Read mismatched fields as unset, without discarding the rest of the saved preferences.
@@ -73,6 +80,7 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         val SERVICE_DESIRED_ENABLED = booleanPreferencesKey("service_desired_enabled")
         val PREFERRED_OUTER_CAMERA_ID = stringPreferencesKey("preferred_outer_camera_id")
         val PREFERRED_INNER_CAMERA_ID = stringPreferencesKey("preferred_inner_camera_id")
+        val APP_LANGUAGE = stringPreferencesKey("app_language_v100")
     }
 
     private val readFailure = MutableStateFlow(false)
@@ -116,7 +124,8 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
                 excludeFromRecentsEnabled = prefs.read(Keys.EXCLUDE_FROM_RECENTS) ?: defaults.excludeFromRecentsEnabled,
                 serviceDesiredEnabled = prefs.read(Keys.SERVICE_DESIRED_ENABLED) ?: defaults.serviceDesiredEnabled,
                 preferredOuterCameraId = prefs.read(Keys.PREFERRED_OUTER_CAMERA_ID).orEmpty(),
-                preferredInnerCameraId = prefs.read(Keys.PREFERRED_INNER_CAMERA_ID).orEmpty()
+                preferredInnerCameraId = prefs.read(Keys.PREFERRED_INNER_CAMERA_ID).orEmpty(),
+                appLanguage = prefs.readEnum(Keys.APP_LANGUAGE, defaults.appLanguage)
             )
             readFailure.value = false
             settings
@@ -211,6 +220,40 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
         }
     }
 
+    /**
+     * Atomically patches only the modified display slot(s) of [packageName] inside a single
+     * DataStore transaction, preventing a stale snapshot from overwriting the other screen's rule.
+     */
+    suspend fun patchPerAppRule(
+        packageName: String,
+        outer: AppRotationRule? = null,
+        inner: AppRotationRule? = null
+    ) {
+        require(PerAppRuleCodec.validKey(packageName))
+        if (outer == null && inner == null) return
+        store.edit { prefs ->
+            val entries = prefs.readAppRules().toMutableMap()
+            val existing = entries[packageName] ?: AppScreenRules()
+            val merged = AppScreenRules(
+                outer = outer ?: existing.outer,
+                inner = inner ?: existing.inner
+            )
+            if (merged.configured) entries[packageName] = merged else entries.remove(packageName)
+            prefs.writeAppRules(entries)
+        }
+    }
+
+    suspend fun setPerAppScreenRule(
+        packageName: String,
+        profile: DisplayFoldProfile,
+        rule: AppRotationRule
+    ) {
+        when (profile) {
+            DisplayFoldProfile.OUTER_OR_SLAB -> patchPerAppRule(packageName, outer = rule)
+            DisplayFoldProfile.INNER_UNFOLDED -> patchPerAppRule(packageName, inner = rule)
+        }
+    }
+
     suspend fun clearAllPerAppRules() {
         store.edit { it.writeAppRules(emptyMap()) }
     }
@@ -260,5 +303,9 @@ class SettingsRepository internal constructor(private val store: DataStore<Prefe
 
     suspend fun setPreferredInnerCameraId(cameraId: String) {
         store.edit { it[Keys.PREFERRED_INNER_CAMERA_ID] = cameraId }
+    }
+
+    suspend fun setAppLanguage(language: AppLanguage) {
+        store.edit { it[Keys.APP_LANGUAGE] = language.name }
     }
 }

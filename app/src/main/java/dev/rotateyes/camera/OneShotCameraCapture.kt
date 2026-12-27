@@ -47,6 +47,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
+enum class PhysicalCameraIdSource {
+    EXACT,
+    INHERITED,
+    UNKNOWN
+}
+
 /**
  * Self-contained YUV_420_888 frame copied into memory so the Camera2 session can be closed
  * immediately before running inference (minimizing camera-active duration & green privacy dot).
@@ -67,7 +73,12 @@ data class CapturedYuvFrame(
     val iso: Int? = null,
     val activePhysicalCameraId: String? = null,
     val halRotateAndCropMode: Int? = null,
-    val rawSensorOrientationDeg: Int = sensorOrientationDeg
+    val rawSensorOrientationDeg: Int = sensorOrientationDeg,
+    val physicalCameraIdSource: PhysicalCameraIdSource = if (activePhysicalCameraId != null) {
+        PhysicalCameraIdSource.EXACT
+    } else {
+        PhysicalCameraIdSource.UNKNOWN
+    }
 ) {
     fun clear() {
         yPlane.fill(0)
@@ -106,16 +117,32 @@ internal fun resolveEffectiveSensorOrientationDeg(
 internal class ExposureGeometry(
     val physicalId: String?,
     val rawDegrees: Int,
-    val rotateAndCrop: Int?
+    val rotateAndCrop: Int?,
+    val physicalIdSource: PhysicalCameraIdSource = if (physicalId != null) {
+        PhysicalCameraIdSource.EXACT
+    } else {
+        PhysicalCameraIdSource.UNKNOWN
+    }
 ) {
     val degrees = resolveEffectiveSensorOrientationDeg(rawDegrees, rotateAndCrop)
 
+    fun asInherited(): ExposureGeometry =
+        if (physicalId == null || physicalIdSource == PhysicalCameraIdSource.INHERITED) {
+            this
+        } else {
+            ExposureGeometry(physicalId, rawDegrees, rotateAndCrop, PhysicalCameraIdSource.INHERITED)
+        }
+
     fun annotate(frame: CapturedYuvFrame): CapturedYuvFrame =
         if (frame.activePhysicalCameraId == physicalId && frame.rawSensorOrientationDeg == rawDegrees &&
-            frame.halRotateAndCropMode == rotateAndCrop && frame.sensorOrientationDeg == degrees
+            frame.halRotateAndCropMode == rotateAndCrop && frame.sensorOrientationDeg == degrees &&
+            frame.physicalCameraIdSource == physicalIdSource
         ) frame else frame.copy(
-            activePhysicalCameraId = physicalId, rawSensorOrientationDeg = rawDegrees,
-            halRotateAndCropMode = rotateAndCrop, sensorOrientationDeg = degrees
+            activePhysicalCameraId = physicalId,
+            rawSensorOrientationDeg = rawDegrees,
+            halRotateAndCropMode = rotateAndCrop,
+            sensorOrientationDeg = degrees,
+            physicalCameraIdSource = physicalIdSource
         )
 }
 
@@ -125,7 +152,7 @@ internal class ExposureGeometryHistory(
     private val baseDegrees: Int,
     private val readDegrees: (String, Int) -> Int
 ) {
-    private val base = ExposureGeometry(null, baseDegrees, null)
+    private val base = ExposureGeometry(null, baseDegrees, null, PhysicalCameraIdSource.UNKNOWN)
     private var latest = base
     private var history: Array<ExposureGeometry?>? = null
     private var stamps: LongArray? = null
@@ -135,9 +162,14 @@ internal class ExposureGeometryHistory(
     fun record(timestamp: Long?, physicalId: String?, crop: Int?) {
         val prior = if (physicalId == null && latest.physicalId != null && timestamp != null) at(timestamp) else latest
         val id = physicalId ?: prior.physicalId
-        latest = if (id == prior.physicalId && crop == prior.rotateAndCrop) prior else {
+        val source = when {
+            physicalId != null -> PhysicalCameraIdSource.EXACT
+            id != null -> PhysicalCameraIdSource.INHERITED
+            else -> PhysicalCameraIdSource.UNKNOWN
+        }
+        latest = if (id == prior.physicalId && crop == prior.rotateAndCrop && source == prior.physicalIdSource) prior else {
             val raw = if (id == null || id == prior.physicalId) prior.rawDegrees else readDegrees(id, baseDegrees)
-            ExposureGeometry(id, raw, crop)
+            ExposureGeometry(id, raw, crop, source)
         }
         if (timestamp == null || timestamp <= 0L) {
             legacy = latest
@@ -155,8 +187,8 @@ internal class ExposureGeometryHistory(
     }
 
     fun at(timestamp: Long): ExposureGeometry {
-        val entries = history ?: return latest
-        if (timestamp <= 0L) return latest
+        val entries = history ?: return if (latest.physicalId != null) latest.asInherited() else latest
+        if (timestamp <= 0L) return if (latest.physicalId != null) latest.asInherited() else latest
         val times = stamps!!
         var best = legacy ?: base
         var preceding = 0L
@@ -169,7 +201,7 @@ internal class ExposureGeometryHistory(
                 best = entries[index]!!
             }
         }
-        return best
+        return best.asInherited()
     }
 }
 
@@ -846,7 +878,8 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private val totalBudgetMs: Long = 850L,
     private val pitchBlackMinFrames: Int = 3,
     private val pitchBlackMinSessionMs: Long = 220L,
-    private val baselineMeanLuma: Float? = null
+    private val baselineMeanLuma: Float? = null,
+    private val waitForLastFrameMetadata: Boolean = false
 ) : AutoCloseable {
     protected abstract fun timestamp(image: I): Long
     protected abstract fun readPlanes(image: I): P
@@ -864,6 +897,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private val stamps = LongArray(targetFrames)
     private val exactMetadataAttached = BooleanArray(targetFrames)
     private var frameNumber = 0
+    private var extraImagesAfterCap = 0
     private var finished = false
     private var newestTimestamp = 0L
     private var lastTotalElapsedMs = 0L
@@ -904,41 +938,61 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         }
     }
 
+    private fun isAwaitingTailMetadata(totalElapsedMs: Long): Boolean =
+        waitForLastFrameMetadata &&
+            totalElapsedMs < totalBudgetMs &&
+            collected.isNotEmpty() &&
+            !exactMetadataAttached[collected.lastIndex] &&
+            stamps[collected.lastIndex] > 0L
+
     fun onImage(image: I, totalElapsedMs: Long, sessionElapsedMs: Long): CapturedYuvBurst? {
         var abortBlack = false
         var earlyStop = false
+        var flushAtCap = false
         try {
             if (finished) return null
-            val stamp = timestamp(image)
-            if (stamp > 0L) {
-                if (stamp <= newestTimestamp) return null
-                newestTimestamp = stamp
+            if (collected.size >= targetFrames || frameNumber >= maxFrames) {
+                lastTotalElapsedMs = totalElapsedMs
+                // On 2-stage ISPs where TotalCaptureResult lags ImageReader by 1-2 frames,
+                // discard up to 2 extra repeating-request images while awaiting the tail frame's
+                // exact metadata instead of flushing prematurely with INHERITED physical lens ID.
+                if (isAwaitingTailMetadata(totalElapsedMs) && extraImagesAfterCap < MAX_EXTRA_IMAGES_WHILE_AWAITING_TAIL_METADATA) {
+                    extraImagesAfterCap++
+                } else {
+                    flushAtCap = true
+                }
+            } else {
+                val stamp = timestamp(image)
+                if (stamp > 0L) {
+                    if (stamp <= newestTimestamp) return null
+                    newestTimestamp = stamp
+                }
+                if (++frameNumber < 2) return null
+                val planes = readPlanes(image)
+                val stats = sampleStats(image, planes)
+                val black = stats.meanLuma < 1f && stats.maxLuma < 5 && confirmBlack(image, planes)
+                // A discarded black glitch must not invalidate metadata for the last
+                // retained exposure. Only a new retained frame replaces its AE candidate.
+                if (!black || blackOnly) {
+                    // A single bad read must never erase a usable exposure. A covered lens
+                    // needs consecutive black samples after warm-up, not just a black frame #3.
+                    abortBlack = black && collected.isNotEmpty() &&
+                        frameNumber >= pitchBlackMinFrames && sessionElapsedMs >= pitchBlackMinSessionMs
+                    val frame = copyFrame(image, planes) ?: return null
+                    if (abortBlack || !black && blackOnly) clearCollected()
+                    blackOnly = black
+                    noiseFloorOnly = noiseFloorOnly && stats.p96Luma <= 2 && stats.meanLuma <= 2.2f
+                    val slot = collected.size
+                    stamps[slot] = stamp
+                    exactMetadataAttached[slot] = false
+                    collected.add(frame)
+                    val convergence = tracker.convergenceForImage(stamp)
+                    attachMetadata(slot, exactResultPresent = stamp > 0L && convergence != null)
+                    earlyStopCandidate = enoughLight(stats)
+                    earlyStop = earlyStopCandidate && convergence == true
+                }
+                lastTotalElapsedMs = totalElapsedMs
             }
-            if (++frameNumber < 2) return null
-            val planes = readPlanes(image)
-            val stats = sampleStats(image, planes)
-            val black = stats.meanLuma < 1f && stats.maxLuma < 5 && confirmBlack(image, planes)
-            // A discarded black glitch must not invalidate metadata for the last
-            // retained exposure. Only a new retained frame replaces its AE candidate.
-            if (!black || blackOnly) {
-                // A single bad read must never erase a usable exposure. A covered lens
-                // needs consecutive black samples after warm-up, not just a black frame #3.
-                abortBlack = black && collected.isNotEmpty() &&
-                    frameNumber >= pitchBlackMinFrames && sessionElapsedMs >= pitchBlackMinSessionMs
-                val frame = copyFrame(image, planes) ?: return null
-                if (abortBlack || !black && blackOnly) clearCollected()
-                blackOnly = black
-                noiseFloorOnly = noiseFloorOnly && stats.p96Luma <= 2 && stats.meanLuma <= 2.2f
-                val slot = collected.size
-                stamps[slot] = stamp
-                exactMetadataAttached[slot] = false
-                collected.add(frame)
-                val convergence = tracker.convergenceForImage(stamp)
-                attachMetadata(slot, exactResultPresent = stamp > 0L && convergence != null)
-                earlyStopCandidate = enoughLight(stats)
-                earlyStop = earlyStopCandidate && convergence == true
-            }
-            lastTotalElapsedMs = totalElapsedMs
         } finally {
             // Keep ownership until close succeeds. Otherwise a throwing Image.close() could
             // lose a detached burst between evaluating a return value and delivering it.
@@ -949,9 +1003,14 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
                 throw failure
             }
         }
-        if (!earlyStop && !abortBlack && collected.size < targetFrames &&
-            totalElapsedMs < totalBudgetMs && frameNumber < maxFrames
-        ) return null
+        if (flushAtCap) return finish(totalElapsedMs)
+        if (collected.size >= targetFrames || frameNumber >= maxFrames) {
+            if (isAwaitingTailMetadata(totalElapsedMs)) return null
+            return finish(totalElapsedMs, abortBlack)
+        }
+        val reachedCap = earlyStop || abortBlack || totalElapsedMs >= totalBudgetMs
+        if (!reachedCap) return null
+        if (!abortBlack && isAwaitingTailMetadata(totalElapsedMs)) return null
         return finish(totalElapsedMs, abortBlack)
     }
 
@@ -967,10 +1026,25 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         for (index in collected.indices) {
             if (stamps[index] != sensorTimestampNs) continue
             attachMetadata(index, exactResultPresent = true)
-            if (index == collected.lastIndex && earlyStopCandidate && settled) {
+            if (index == collected.lastIndex &&
+                ((earlyStopCandidate && settled) ||
+                    (waitForLastFrameMetadata && (collected.size >= targetFrames || frameNumber >= maxFrames)))
+            ) {
                 return finish(totalElapsedMs)
             }
-            break
+            return null
+        }
+        // Camera2 delivers onCaptureCompleted strictly in timestamp order: if a later frame's
+        // result arrives while we are waiting at cap for the tail frame, that tail result was
+        // dropped by the HAL, so finish immediately instead of waiting for budget expiry.
+        if (waitForLastFrameMetadata &&
+            (collected.size >= targetFrames || frameNumber >= maxFrames) &&
+            collected.isNotEmpty() &&
+            !exactMetadataAttached[collected.lastIndex] &&
+            stamps[collected.lastIndex] > 0L &&
+            sensorTimestampNs > stamps[collected.lastIndex]
+        ) {
+            return finish(totalElapsedMs)
         }
         return null
     }
@@ -1017,6 +1091,10 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     override fun close() {
         finished = true
         clearCollected()
+    }
+
+    companion object {
+        private const val MAX_EXTRA_IMAGES_WHILE_AWAITING_TAIL_METADATA = 2
     }
 }
 
@@ -1527,15 +1605,15 @@ class OneShotCameraCapture(context: Context) {
 
                 override fun onOpened(camera: CameraDevice) {
                     release.onOpened()
+                    if (closed || !captureJob.isActive || result.isCompleted) {
+                        closeDevice(camera)
+                        return
+                    }
                     onCameraOpened?.invoke(budget != null)
                     if (Trace.isEnabled()) {
                         val name = if (budget == null) "Rotateyes.camera.single" else "Rotateyes.camera.rescue"
                         traceName = name
                         Trace.beginAsyncSection(name, System.identityHashCode(release))
-                    }
-                    if (closed || !captureJob.isActive || result.isCompleted) {
-                        closeDevice(camera)
-                        return
                     }
                     cameraDevice = camera
                     openedDevice.complete(camera)
@@ -1745,6 +1823,7 @@ class OneShotCameraCapture(context: Context) {
                     sensorOrientationDeg = view.degrees,
                     rawSensorOrientationDeg = view.rawDegrees,
                     activePhysicalCameraId = view.physicalId,
+                    physicalCameraIdSource = view.physicalIdSource,
                     halRotateAndCropMode = view.rotateAndCrop,
                     startMs = startMs
                 ).also(onFrameCopied)
@@ -1781,8 +1860,8 @@ class OneShotCameraCapture(context: Context) {
                                 result.get(CaptureResult.CONTROL_AE_STATE)
                             ) ?: return
                             frameResult.publishFrame(copied)
-                        } catch (e: Exception) {
-                            frameResult.completeExceptionally(e)
+                        } catch (t: Throwable) {
+                            frameResult.completeExceptionally(t)
                         }
                     }
                 }
@@ -1802,8 +1881,8 @@ class OneShotCameraCapture(context: Context) {
                                     if (!job.isActive || frameResult.isCompleted) return@Runnable
                                     try {
                                         frames.flushPending()?.let { frameResult.publishFrame(it) }
-                                    } catch (e: Exception) {
-                                        frameResult.completeExceptionally(e)
+                                    } catch (t: Throwable) {
+                                        frameResult.completeExceptionally(t)
                                     }
                                 }
                             }
@@ -1813,8 +1892,8 @@ class OneShotCameraCapture(context: Context) {
                                 "前摄帧回调线程已退出"
                             }
                         }
-                    } catch (e: Exception) {
-                        frameResult.completeExceptionally(e)
+                    } catch (t: Throwable) {
+                        frameResult.completeExceptionally(t)
                     }
                 }
             }, handler)
@@ -1858,7 +1937,8 @@ class OneShotCameraCapture(context: Context) {
             targetFrames = targetFrames,
             maxFrames = maxFrames,
             totalBudgetMs = budget.totalMs,
-            baselineMeanLuma = baselineMeanLuma
+            baselineMeanLuma = baselineMeanLuma,
+            waitForLastFrameMetadata = config.isLogicalMultiCamera || config.hasNonNoneRotateAndCropModes
         ) {
             override fun timestamp(image: Image) = image.timestamp
             override fun readPlanes(image: Image) = image.planes
@@ -1883,6 +1963,7 @@ class OneShotCameraCapture(context: Context) {
                     sensorOrientationDeg = view.degrees,
                     rawSensorOrientationDeg = view.rawDegrees,
                     activePhysicalCameraId = view.physicalId,
+                    physicalCameraIdSource = view.physicalIdSource,
                     halRotateAndCropMode = view.rotateAndCrop,
                     startMs = startMs
                 )
@@ -1912,7 +1993,6 @@ class OneShotCameraCapture(context: Context) {
                         try {
                             val stamp = geometry.observe(result)
                             val now = SystemClock.elapsedRealtime()
-                            if (now - startMs > budget.totalMs) return
                             val burst = selector.onResult(
                                 sensorTimestampNs = stamp,
                                 aeState = result.get(CaptureResult.CONTROL_AE_STATE),
@@ -1922,8 +2002,8 @@ class OneShotCameraCapture(context: Context) {
                             ) ?: return
                             onBurstReady(burst)
                             burstResult.publishBurst(burst)
-                        } catch (e: Exception) {
-                            burstResult.completeExceptionally(e)
+                        } catch (t: Throwable) {
+                            burstResult.completeExceptionally(t)
                         }
                     }
                 }
@@ -1942,8 +2022,8 @@ class OneShotCameraCapture(context: Context) {
                         ) ?: return@setOnImageAvailableListener
                         onBurstReady(burst)
                         burstResult.publishBurst(burst)
-                    } catch (e: Exception) {
-                        burstResult.completeExceptionally(e)
+                    } catch (t: Throwable) {
+                        burstResult.completeExceptionally(t)
                     }
                 }
             }, handler)
@@ -1961,6 +2041,11 @@ class OneShotCameraCapture(context: Context) {
         sensorOrientationDeg: Int,
         rawSensorOrientationDeg: Int = sensorOrientationDeg,
         activePhysicalCameraId: String? = null,
+        physicalCameraIdSource: PhysicalCameraIdSource = if (activePhysicalCameraId != null) {
+            PhysicalCameraIdSource.EXACT
+        } else {
+            PhysicalCameraIdSource.UNKNOWN
+        },
         halRotateAndCropMode: Int? = null,
         startMs: Long
     ): CapturedYuvFrame {
@@ -1995,7 +2080,8 @@ class OneShotCameraCapture(context: Context) {
                 captureDurationMs = SystemClock.elapsedRealtime() - startMs,
                 activePhysicalCameraId = activePhysicalCameraId,
                 halRotateAndCropMode = halRotateAndCropMode,
-                rawSensorOrientationDeg = rawSensorOrientationDeg
+                rawSensorOrientationDeg = rawSensorOrientationDeg,
+                physicalCameraIdSource = physicalCameraIdSource
             )
         }
     }
@@ -2008,16 +2094,10 @@ class OneShotCameraCapture(context: Context) {
         /**
          * Chooses the smallest YUV_420_888 size with short edge >= 180 and closest to 320x240,
          * mildly penalizing ultra-wide/tall aspect ratios (> 3:2) so 4:3 outputs stay preferred.
+         * When [activeArrayAspectRatio] is valid, also penalizes narrow-cropped modes deviating
+         * > 8% from the sensor's full active array so close-up and side-lying faces keep full FOV.
          */
-        fun chooseOptimalLowResSize(sizes: Array<Size>): Size =
-            chooseOptimalLowResSize(sizes, activeArrayAspectRatio = null)
-
-        /**
-         * Sensor-FOV-aware overload of [chooseOptimalLowResSize]. When [activeArrayAspectRatio]
-         * is valid, mildly penalizes narrow-cropped modes deviating > 8% from the sensor's full
-         * active array so close-up and side-lying faces keep maximum field of view.
-         */
-        fun chooseOptimalLowResSize(sizes: Array<Size>, activeArrayAspectRatio: Float?): Size {
+        fun chooseOptimalLowResSize(sizes: Array<Size>, activeArrayAspectRatio: Float? = null): Size {
             if (sizes.isEmpty()) return Size(320, 240)
             val (width, height) = chooseOptimalLowResPair(
                 sizes = sizes.map { it.width to it.height },

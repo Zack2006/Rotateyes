@@ -7,7 +7,7 @@
 
 ## 1. 设计目标与边界
 
-- **项目代号**：`Rotateyes`（包名 `dev.rotateyes`），产物与文档同步归档至 `Google Drive / Antigravity / Rotateyes`。
+- **项目代号**：`Rotateyes`（包名 `dev.rotateyes`），GPL-3.0 开源本地端侧应用。
 - **核心场景**：解决躺床/侧卧玩手机时纯重力旋转误触发，以及换姿势后屏幕方向与视线不一致的问题。
 - **体验优先级**：**识别效率与准确度第一**（优先面向现代 ARM64 Android 设备做极致响应与暗光/半遮挡精度优化，而非迁就老旧设备兼容性）。
 - **平台范围**：Android 10+（`minSdk = 29`，`targetSdk = 35`，主打 `arm64-v8a`），Kotlin + Coroutines + Jetpack Compose（极简 Material 3 UI）+ Native C++ 视觉加速层。
@@ -309,10 +309,9 @@ interface FaceOrientationDetector : Closeable {
 
 ---
 
-## 8. 里程碑、交付与真机调试策略
+## 8. 里程碑与真机调试策略（早期规划归档）
 
-- **开发环境**：本云端开发机（4 vCPU / 15 GiB RAM / 85 GB 可用磁盘，预装 Java + Gradle + Android SDK 34/35/36）可本地完成全量编译、JVM 单测、NDK/C++ 编译与 APK 打包。
-- **云盘同步**：所有设计文档与构建好的测试 APK 均同步上传至你的 **`Google Drive / Antigravity / Rotateyes`** 目录，方便你在手机端直接下载侧载测试。
+- **构建环境**：标准 Linux x86_64 构建环境（JDK 17 + Gradle + Android SDK 35 + NDK 27 + CMake 3.22）可完整执行本地编译、JVM 单元测试、C++ ASan/UBSan 测试、Android Lint 与双 ABI APK 打包。
 
 ### V0.1 — 核心链路验证 MVP
 1. 工程骨架（`dev.rotateyes`，零 `INTERNET` 权限自动校验、Material 3 主页、权限引导卡片）。
@@ -323,14 +322,6 @@ interface FaceOrientationDetector : Closeable {
 
 ### V0.2 — 日常可用打磨
 1. Quick Settings 快捷磁贴（一键启停 / 点击立即复核方向）+ Android 14+ 透明中转页。
-2. 暗光二段自适应增强微调（依据你真机暗光实测数据校准参数）与 Fallback 策略配置。
-3. 前摄占用避让 + 锁屏/息屏节能联动 + 国产 ROM 电池优化引导卡片。
+2. 暗光二段自适应增强微调与 Fallback 策略配置。
+3. 前摄占用避让 + 锁屏/息屏节能联动 + 电池优化引导卡片。
 4. 开源文档（README 隐私说明、权限清单逐项解释、GitHub Release 构建脚本）。
-
----
-
-## 确认后即可进入 V0.1 开发
-
-如上述 **Rotateyes** 架构与 **ncnn (大核 FP16) + YuNet** 定型方案确认无误，你可直接点确认或告诉我：
-1. 是否同时在你的 GitHub 账号下新建 `Rotateyes` 仓库（公开 / 私有，还是先只放开发机 + Google Drive）？
-2. 你手头准备用于侧载实测的手机机型与 Android 版本（选填，用于针对性优化相机与保活细节）。

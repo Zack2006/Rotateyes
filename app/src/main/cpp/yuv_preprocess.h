@@ -64,25 +64,7 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
     int cwRotateDeg,
     int maxLongEdge,
     bool enhanceLowLight,
-    CanvasExpandMode expandMode
-);
-
-PreprocessedFrame preprocessYuvToRotatedBgr(
-    const uint8_t* yPlane,
-    std::size_t ySize,
-    const uint8_t* uPlane,
-    std::size_t uSize,
-    const uint8_t* vPlane,
-    std::size_t vSize,
-    int srcWidth,
-    int srcHeight,
-    int yRowStride,
-    int uvRowStride,
-    int uvPixelStride,
-    int cwRotateDeg,
-    int maxLongEdge,
-    bool enhanceLowLight,
-    bool expandPartialFaceCanvas = false
+    CanvasExpandMode expandMode = CanvasExpandMode::None
 );
 
 /**

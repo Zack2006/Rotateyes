@@ -260,4 +260,74 @@ class SystemSettingsRotationControllerTest {
         ctrl.reapplyOrientation(PORTRAIT, LANDSCAPE)
         assertEquals(listOf("rotation=0", "rotation=1"), store.writes)
     }
+
+    @Test fun yieldToSystemRetriesTransientFailureAndRespectsUserEditOrNewOwner() {
+        // Case A: transient writeAuto failure on restore schedules a bounded retry that succeeds.
+        store.auto = 1
+        store.rotation = 0
+        controller.applyOrientation(LANDSCAPE)
+        store.writes.clear()
+        store.rejectNextAuto = true
+        controller.yieldToSystem()
+        assertFalse(controller.holdsSnapshot)
+        assertNotNull("Transient restore failure must schedule a bounded retry", store.pending)
+        assertEquals(0, store.auto)
+        val firstRetry = checkNotNull(store.pending)
+        store.pending = null
+        firstRetry.run()
+        assertNull("Successful retry must not schedule another retry", store.pending)
+        assertEquals(1, store.auto)
+        assertEquals(0, store.rotation)
+
+        // Case B: if the user manually edits USER_ROTATION to an unrelated value before retry fires,
+        // retry MUST abort and never overwrite the user's manual choice.
+        store.auto = 1
+        store.rotation = 0
+        controller.applyOrientation(LANDSCAPE)
+        store.writes.clear()
+        store.rejectNextAuto = true
+        controller.yieldToSystem()
+        val retryAfterUserEdit = checkNotNull(store.pending)
+        store.pending = null
+        store.rotation = 2 // Neither lastWrittenRotation (1) nor saved.userRotation (0).
+        store.writes.clear()
+        retryAfterUserEdit.run()
+        assertNull("Aborted retry after user edit must not reschedule", store.pending)
+        assertTrue("Retry must abort after an unattributable user edit: ${store.writes}", store.writes.isEmpty())
+        assertEquals(2, store.rotation)
+
+        // Case C: a new owner acquiring control cancels any pending restore retry immediately.
+        store.auto = 1
+        store.rotation = 0
+        controller.applyOrientation(LANDSCAPE)
+        store.rejectNextAuto = true
+        controller.yieldToSystem()
+        val staleRetry = checkNotNull(store.pending)
+        controller.applyOrientation(REVERSE_LANDSCAPE)
+        store.writes.clear()
+        staleRetry.run()
+        assertTrue("Stale restore retry must be ignored after new owner acquires: ${store.writes}", store.writes.isEmpty())
+        assertTrue(controller.holdsSnapshot)
+    }
+
+    @Test fun cancelPendingVerifyCancelsDelayedVerifyWhilePreservingOriginalSnapshot() {
+        store.auto = 1
+        store.rotation = 0
+        val saved = store.read()
+        controller.applyOrientation(LANDSCAPE)
+        val cancelledVerify = checkNotNull(store.pending)
+
+        controller.cancelPendingVerify()
+        assertNull("cancelPendingVerify must remove delayed verify callback", store.pending)
+        assertTrue("cancelPendingVerify must preserve original restore snapshot", controller.holdsSnapshot)
+
+        store.rotation = 3
+        store.writes.clear()
+        cancelledVerify.run()
+        assertTrue("Cancelled verify runnable must no-op if already dequeued", store.writes.isEmpty())
+
+        controller.yieldToSystem()
+        assertEquals(saved, store.read())
+    }
 }
+

@@ -24,7 +24,8 @@ int main() {
         for (int rotation : {0, 90, 180, 270}) {
             const auto frame = rotateyes::preprocessYuvToRotatedBgr(
                 y.data(), y.size(), u.data(), u.size(), v.data(), v.size(),
-                320, height, stride, stride, 2, rotation, 256, false, false
+                320, height, stride, stride, 2, rotation, 256, false,
+                rotateyes::CanvasExpandMode::None
             );
             if (frame.bgr.empty()) return 1;
             // Keep the same sampled red pixels as the earlier RGBA benchmark.

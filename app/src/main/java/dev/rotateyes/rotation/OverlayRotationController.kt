@@ -29,10 +29,10 @@ class OverlayRotationController(
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var activeWindowManager: WindowManager? = null
-    private var overlayView: View? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
-    private var lastAttachedAtMs = 0L
+    @Volatile private var activeWindowManager: WindowManager? = null
+    @Volatile private var overlayView: View? = null
+    @Volatile private var layoutParams: WindowManager.LayoutParams? = null
+    @Volatile private var lastAttachedAtMs = 0L
     private var lastReassertAtMs = 0L
     private var lastReassertTarget: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var cachedWindowContextDisplayId: Int = android.view.Display.INVALID_DISPLAY
@@ -238,7 +238,7 @@ class OverlayRotationController(
      * [systemSettingsFallback] state owned by [SystemSettingsRotationController].
      */
     fun withdrawOverlayIfAttached() {
-        if (overlayView != null) {
+        if (Looper.myLooper() != Looper.getMainLooper() || overlayView != null) {
             removeOverlayOnly()
         }
     }
@@ -327,7 +327,9 @@ class OverlayRotationController(
         systemSettingsFallback.release()
     }
 
-    override fun activeBackendLabel(): String {
+    override fun activeBackendLabel(): String = activeBackendLabel(english = false)
+
+    override fun activeBackendLabel(english: Boolean): String {
         val geometry = displayGeometryReader.read()
         val canWrite = systemSettingsFallback.hasPermission()
         val usesOverlay = shouldUseOverlay(
@@ -336,20 +338,38 @@ class OverlayRotationController(
             forceFixed = false,
             canWrite = canWrite
         )
-        return when {
-            usesOverlay -> if (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) {
-                "透明悬浮窗（内屏建议同时授 WRITE_SETTINGS 避免系统忽略）"
-            } else {
-                "1×1 透明悬浮窗（强力模式）"
+        return if (english) {
+            when {
+                usesOverlay -> if (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) {
+                    "Transparent Overlay (grant WRITE_SETTINGS on inner screen too)"
+                } else {
+                    "1×1 Transparent Overlay (Force Mode)"
+                }
+                canWrite && (geometry.isLargeScreen || geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) ->
+                    "Large-Screen USER_ROTATION Bridge (bypasses ≥600dp overlay block)"
+                geometry.isLargeScreen ->
+                    "Large Screen Needs WRITE_SETTINGS (≥600dp blocks global overlay)"
+                canWrite ->
+                    "System USER_ROTATION (overlay missing, native fallback)"
+                else ->
+                    "Missing Overlay & Modify System Settings Permissions"
             }
-            canWrite && (geometry.isLargeScreen || geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) ->
-                "大屏自动桥接 USER_ROTATION（绕过 ≥600dp 悬浮窗屏蔽）"
-            geometry.isLargeScreen ->
-                "大屏需授 WRITE_SETTINGS（≥600dp 系统屏蔽全局悬浮窗方向）"
-            canWrite ->
-                "系统 USER_ROTATION（缺少悬浮窗权限，已回退系统通道）"
-            else ->
-                "缺少悬浮窗与修改系统设置权限"
+        } else {
+            when {
+                usesOverlay -> if (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) {
+                    "透明悬浮窗（内屏建议同时授 WRITE_SETTINGS 避免系统忽略）"
+                } else {
+                    "1×1 透明悬浮窗（强力模式）"
+                }
+                canWrite && (geometry.isLargeScreen || geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) ->
+                    "大屏自动桥接 USER_ROTATION（绕过 ≥600dp 悬浮窗屏蔽）"
+                geometry.isLargeScreen ->
+                    "大屏需授 WRITE_SETTINGS（≥600dp 系统屏蔽全局悬浮窗方向）"
+                canWrite ->
+                    "系统 USER_ROTATION（缺少悬浮窗权限，已回退系统通道）"
+                else ->
+                    "缺少悬浮窗与修改系统设置权限"
+            }
         }
     }
 

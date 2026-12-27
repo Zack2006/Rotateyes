@@ -100,7 +100,36 @@ class AccessibilityEventGatePolicyTest {
             innerLauncherPolicy = InnerLauncherPolicy.LOCK_NATURAL
         )
 
-        for (cfg in listOf(withRules, withOverlayEngine, withOuterRecentsLock, withInnerLock)) {
+        // When the foreground app itself is ruled, keep FULL_WATCH so HyperOS Recents CONTENT works.
+        val ruledForegroundMode = AccessibilityEventGatePolicy.resolveMode(
+            isScreenInteractive = true,
+            hasLoadedSettings = true,
+            hasAcceptedTransition = true,
+            currentCategory = WindowCategory.NORMAL_APP,
+            isOwnPackageForeground = false,
+            settings = withRules,
+            isCurrentAppRuled = true
+        )
+        assertEquals(A11yPowerMode.FULL_WATCH, ruledForegroundMode)
+        assertTrue(
+            (AccessibilityEventGatePolicy.eventTypesFor(ruledForegroundMode) and AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) != 0
+        )
+
+        // When another app is ruled but the current foreground app is unruled (default native engine),
+        // drop 25 Hz CONTENT Binder IPC while keeping STATE/FOCUS/ANNOUNCEMENT live.
+        val unruledForegroundMode = AccessibilityEventGatePolicy.resolveMode(
+            isScreenInteractive = true,
+            hasLoadedSettings = true,
+            hasAcceptedTransition = true,
+            currentCategory = WindowCategory.NORMAL_APP,
+            isOwnPackageForeground = false,
+            settings = withRules,
+            isCurrentAppRuled = false
+        )
+        assertEquals(A11yPowerMode.NORMAL_APP_GATED, unruledForegroundMode)
+        assertEquals(0, AccessibilityEventGatePolicy.eventTypesFor(unruledForegroundMode) and AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+
+        for (cfg in listOf(withOverlayEngine, withOuterRecentsLock, withInnerLock)) {
             val mode = AccessibilityEventGatePolicy.resolveMode(
                 isScreenInteractive = true,
                 hasLoadedSettings = true,
@@ -156,16 +185,19 @@ class AccessibilityEventGatePolicyTest {
 
     @Test fun pauseGlobalInBatterySaverOnlySilencesUnusedSubscriptions() {
         val raw = AppSettings(serviceDesiredEnabled = true, powerSaveModePolicy = PowerSaveModePolicy.PAUSE_GLOBAL)
-        fun mode(s: AppSettings, saving: Boolean) = AccessibilityEventGatePolicy.resolveMode(
+        fun mode(s: AppSettings, saving: Boolean, ruled: Boolean = false) = AccessibilityEventGatePolicy.resolveMode(
             true, true, true, WindowCategory.NORMAL_APP, false,
-            PowerSavePolicyResolver.resolve(s, saving).effectiveSettings
+            PowerSavePolicyResolver.resolve(s, saving).effectiveSettings,
+            isCurrentAppRuled = ruled
         )
         assertEquals(A11yPowerMode.NORMAL_APP_GATED, mode(raw, false))
         assertEquals(A11yPowerMode.IDLE_MINIMAL, mode(raw, true))
         for (rule in listOf(AppRotationRule.FOLLOW_ROTATEYES, AppRotationRule.FORCE_LANDSCAPE_RIGHT)) {
             val configured = raw.copy(perAppRules = mapOf("player" to AppScreenRules(rule)))
-            assertEquals(A11yPowerMode.FULL_WATCH, mode(configured, true))
-            assertEquals(A11yPowerMode.FULL_WATCH, mode(configured, false))
+            assertEquals(A11yPowerMode.FULL_WATCH, mode(configured, true, ruled = true))
+            assertEquals(A11yPowerMode.FULL_WATCH, mode(configured, false, ruled = true))
+            assertEquals(A11yPowerMode.NORMAL_APP_GATED, mode(configured, true, ruled = false))
+            assertEquals(A11yPowerMode.NORMAL_APP_GATED, mode(configured, false, ruled = false))
         }
     }
 }

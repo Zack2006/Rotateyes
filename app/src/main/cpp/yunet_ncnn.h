@@ -60,11 +60,13 @@ public:
     );
 #endif
 
+#ifndef __ANDROID__
     bool loadFromFiles(
         const char* paramPath,
         const char* binPath,
         int numThreads = 2
     );
+#endif
 
     /**
      * Detects faces from packed BGR uint8 [width * height * 3].
@@ -75,6 +77,21 @@ public:
         const uint8_t* bgr,
         int width,
         int height,
+        float scoreThreshold = 0.62f,
+        float nmsThreshold = 0.30f,
+        int topK = 500
+    ) const;
+
+    /**
+     * Detects faces directly from a packed BGR uint8 [srcWidth * srcHeight * 3] frame rotated
+     * clockwise by relCwRotateDeg in {0, 90, 180, 270}, without allocating an intermediate BGR buffer.
+     * Output face coordinates are in the rotated frame dimensions.
+     */
+    std::optional<std::vector<YuNetFace>> detectBgrRotated(
+        const uint8_t* bgr,
+        int srcWidth,
+        int srcHeight,
+        int relCwRotateDeg,
         float scoreThreshold = 0.62f,
         float nmsThreshold = 0.30f,
         int topK = 500
