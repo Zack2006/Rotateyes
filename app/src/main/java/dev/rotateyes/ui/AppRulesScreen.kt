@@ -177,60 +177,123 @@ fun AppRulesScreen(
         index.filter(searchQuery, onlyConfigured)
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
+        val availableWidth = maxWidth
+        val columns = when {
+            availableWidth >= 960.dp -> 3
+            availableWidth >= 520.dp -> 2
+            else -> 1
+        }
+        val wideToolbar = availableWidth >= 600.dp
+        val maxContentWidth = if (columns >= 3) 1140.dp else 960.dp
+        val chunkedApps = remember(filteredApps, columns) {
+            if (columns == 1) emptyList() else filteredApps.chunked(columns)
+        }
+
+        val searchField: @Composable (Modifier) -> Unit = { fieldModifier ->
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = fieldModifier,
+                shape = RoundedCornerShape(14.dp),
+                singleLine = true,
+                placeholder = { Text("搜索应用、包名或规则", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "清除搜索")
+                        }
+                    }
+                }
+            )
+        }
+
+        val filterChips: @Composable () -> Unit = {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = !onlyConfigured,
+                    onClick = { onlyConfigured = false },
+                    label = { Text("全部 (${index.size})", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = onlyConfigured,
+                    onClick = { onlyConfigured = true },
+                    label = { Text("已配置 ($configuredCount)", maxLines = 1, softWrap = false) }
+                )
+                if (configuredCount > 0) {
+                    TextButton(
+                        onClick = { confirmClear = true }
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("清空", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
         LazyColumn(
             modifier = Modifier
-                .widthIn(max = 800.dp)
+                .widthIn(max = maxContentWidth)
                 .fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            item(key = "header_description") {
-                Text(
-                    text = "此处的自定义规则不受总开关影响，均会强制生效，无视应用自身的横竖屏限制（动态与固定均适用）。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
             if (latest != null || showPermissions) {
                 item(key = "header_status") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (latest != null) RecentRuleRow(latest, onOpenDiagnostics)
                         if (showPermissions) {
-                            Text(
-                                text = when {
-                                    !accessibilityLive && permissions.accessibilityGuardEnabled ->
-                                        "无障碍服务已断开，请在系统设置中重新开关"
-                                    !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
-                                    !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
-                                    needsOverlayForRules -> "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略规则"
-                                    needsGravityPermission -> "大屏/内屏依据重力传感器建议允许修改系统设置"
-                                    else -> "「依据 Rotateyes」需要相机权限"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (!accessibilityLive) {
-                                    FilledTonalButton(onClick = onRequestAccessibilityGuard) {
-                                        Text(if (permissions.accessibilityGuardEnabled) "重新连接" else "开启无障碍")
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            !accessibilityLive && permissions.accessibilityGuardEnabled ->
+                                                "无障碍服务已断开，请在系统设置中重新开关"
+                                            !accessibilityLive -> "开启窗口感知无障碍后，规则才能随应用切换"
+                                            !hasRotationPerm -> "控制方向需允许修改系统设置或显示悬浮窗"
+                                            needsOverlayForRules -> "自定义规则（动态与固定）需要「悬浮窗权限」，否则锁死竖屏/横屏的应用和游戏会忽略规则"
+                                            needsGravityPermission -> "大屏/内屏依据重力传感器建议允许修改系统设置"
+                                            else -> "「依据 Rotateyes」需要相机权限"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (!accessibilityLive) {
+                                            FilledTonalButton(onClick = onRequestAccessibilityGuard) {
+                                                Text(if (permissions.accessibilityGuardEnabled) "重新连接" else "开启无障碍")
+                                            }
+                                            if (!permissions.accessibilityGuardEnabled) {
+                                                OutlinedButton(onClick = onOpenAppDetails) { Text("受限设置") }
+                                            }
+                                        } else {
+                                            if (needsOverlayForRules || (!hasRotationPerm && !needsGravityPermission)) {
+                                                FilledTonalButton(onClick = onRequestOverlay) { Text("授予悬浮窗权限") }
+                                            }
+                                            if (!hasRotationPerm || needsGravityPermission) {
+                                                FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
+                                            }
+                                        }
+                                        if (needsCameraPermission) {
+                                            FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
+                                        }
                                     }
-                                    if (!permissions.accessibilityGuardEnabled) {
-                                        OutlinedButton(onClick = onOpenAppDetails) { Text("受限设置") }
-                                    }
-                                } else {
-                                    if (needsOverlayForRules || (!hasRotationPerm && !needsGravityPermission)) {
-                                        FilledTonalButton(onClick = onRequestOverlay) { Text("授予悬浮窗权限") }
-                                    }
-                                    if (!hasRotationPerm || needsGravityPermission) {
-                                        FilledTonalButton(onClick = onRequestWriteSettings) { Text("修改系统设置") }
-                                    }
-                                }
-                                if (needsCameraPermission) {
-                                    FilledTonalButton(onClick = onRequestCamera) { Text("授予相机权限") }
                                 }
                             }
                         }
@@ -238,48 +301,23 @@ fun AppRulesScreen(
                 }
             }
 
-            item(key = "header_search") {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    placeholder = { Text("搜索应用、包名或规则") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "清除搜索")
-                            }
-                        }
+            if (wideToolbar) {
+                item(key = "header_toolbar_wide") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        searchField(Modifier.weight(1f))
+                        filterChips()
                     }
-                )
-            }
-
-            item(key = "header_filters") {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = !onlyConfigured,
-                        onClick = { onlyConfigured = false },
-                        label = { Text("全部 (${index.size})") }
-                    )
-                    FilterChip(
-                        selected = onlyConfigured,
-                        onClick = { onlyConfigured = true },
-                        label = { Text("已配置 ($configuredCount)") }
-                    )
-                    if (configuredCount > 0) {
-                        TextButton(
-                            onClick = { confirmClear = true }
-                        ) {
-                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("清空", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
+                }
+            } else {
+                item(key = "header_search") {
+                    searchField(Modifier.fillMaxWidth())
+                }
+                item(key = "header_filters") {
+                    filterChips()
                 }
             }
 
@@ -316,7 +354,7 @@ fun AppRulesScreen(
                         )
                     }
                 }
-            } else {
+            } else if (columns == 1) {
                 items(
                     items = filteredApps,
                     key = { it.packageName },
@@ -333,6 +371,38 @@ fun AppRulesScreen(
                             editingLaunchable = app.launchable
                         }
                     )
+                }
+                item(key = "footer_spacer") {
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+            } else {
+                items(
+                    items = chunkedApps,
+                    key = { row -> row.first().packageName },
+                    contentType = { "app_rule_grid_row" }
+                ) { rowApps ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowApps.forEach { app ->
+                            AppRuleRow(
+                                app = app,
+                                iconCache = iconCache,
+                                iconPx = iconPx,
+                                summary = summaries[app.packageName],
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    editingPackage = app.packageName
+                                    editingLabel = app.label
+                                    editingLaunchable = app.launchable
+                                }
+                            )
+                        }
+                        repeat(columns - rowApps.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
                 }
                 item(key = "footer_spacer") {
                     Spacer(modifier = Modifier.height(12.dp))
@@ -436,6 +506,7 @@ private fun AppRuleRow(
     iconCache: LruCache<String, ImageBitmap>,
     iconPx: Int,
     summary: String?,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     // Decode only visible rows with bounded parallelism; scrolling back reuses the shared cache.
@@ -460,18 +531,22 @@ private fun AppRuleRow(
     val isCustom = summary != null
     Card(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 66.dp),
+        shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (isCustom) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
             } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                MaterialTheme.colorScheme.surfaceContainerLow
             }
         )
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 66.dp)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween

@@ -371,6 +371,39 @@ class RotationStateMachine(
             currentIsNaturalLandscape ||
             currentFoldProfile == DisplayFoldProfile.INNER_UNFOLDED
 
+    @Volatile var sessionCameraOpens: Int = 0
+        private set
+
+    @Volatile var sessionDarkBursts: Int = 0
+        private set
+
+    /**
+     * Zero-allocation gate queried by GravityMonitor before dropping to L1 accelerometer-only sleep.
+     * Guarantees L2 6-DoF sensors stay awake during Tier 5 EXTREME, active motion/probes, pending
+     * unlock/fold/camera-recovery checks, pass-through pre-lock, and low-confidence upright rescue.
+     */
+    fun shouldKeepHighRateSensorsAwake(): Boolean {
+        if (settings.sensitivityProfile == SensitivityProfile.EXTREME) return true
+        val st = _state.value
+        if (st == ServiceState.DEBOUNCING ||
+            st == ServiceState.CAPTURING ||
+            st == ServiceState.INFERRING ||
+            st == ServiceState.RECHECKING
+        ) {
+            return true
+        }
+        return isDeviceMoving ||
+            pendingUnlockRecheck ||
+            pendingFoldRecheck ||
+            awaitingFreshGravityHeading ||
+            cameraRecoveryAtMs != 0L ||
+            preLockedFromPassThrough ||
+            lowConfidenceRescueArmed ||
+            deferredSettledEvent != null ||
+            pendingNudge != null ||
+            followUpJob?.isActive == true
+    }
+
     fun currentLivePostureTelemetry(): LivePostureTelemetry {
         val now = clockMs()
         val backoffRem = if (isInDarkBackoff()) (darkBackoffUntilMs - now).coerceAtLeast(0L) else 0L
@@ -638,6 +671,8 @@ class RotationStateMachine(
         preLockedFromPassThrough = false
         withheldPassThroughBecauseFlat = false
         motionGeneration = 0L
+        sessionCameraOpens = 0
+        sessionDarkBursts = 0
         isDeviceMoving = false
         _state.value = if (preconditions.isScreenInteractive() && !preconditions.isKeyguardLocked()) {
             ServiceState.IDLE_MONITORING
@@ -2641,6 +2676,13 @@ class RotationStateMachine(
             val visitChanged = startVisit != foregroundVisit
             val willDiscard = execResult == null || (!isDebug && (pendingNudge != null || staleEvidence(execResult)))
             val touchedCamera = execResult == null || execResult.darkBurstAttempted || execResult.captureMs > 0L
+            if (!isDebug && touchedCamera) {
+                sessionCameraOpens++
+                if (execResult?.darkBurstAttempted == true) {
+                    sessionCameraOpens++
+                    sessionDarkBursts++
+                }
+            }
             val hasImmediateFollowOn = pendingNudge != null || deferredSettledEvent != null || visitChanged
             if (!isDebug && willDiscard && touchedCamera) {
                 markOwnCameraHandoffWindow()

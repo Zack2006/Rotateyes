@@ -293,6 +293,33 @@ class MotionSettlementTracker(
     /** An actual hub outage must not join two unrelated wrist movements. */
     internal fun onGyroGap() = pitchNudgeDetector.resetImpulse()
 
+    /**
+     * Clears quaternion references when the Sensor Hub powers down the gyroscope in L1 sleep.
+     * Preserves gravity vectors, buckets, and posture latches so waking back to L2 cleanly adopts
+     * the new arbitrary GAME_ROTATION_VECTOR yaw frame without a false 0°–180° jump.
+     */
+    internal fun clearQuaternionReference() {
+        anchorPose.hasQuaternion = false
+        quietStartPose.hasQuaternion = false
+        currPose.hasQuaternion = false
+        prevPose.hasQuaternion = false
+    }
+
+    /**
+     * True only when the device has rested steadily in a non-flat posture with no pending shift,
+     * active gesture, or un-emitted gravity bucket change — safe to power down the MEMS gyroscope.
+     */
+    internal fun isReadyForSensorSleep(nowSampleMs: Long, minQuietMs: Long): Boolean {
+        if (!hasSmoothedPose || !hasAnchorPose || !hasQuietStartPose) return false
+        if (inMotionEpisode || lastObservedIsFlat || pitchNudgeDetector.isTrackingActive()) return false
+        if ((nowSampleMs - quietStartMs) < minQuietMs) return false
+        val cfg = configProvider()
+        if (lastObservedDelta3DDeg >= cfg.settleTrigger3DDeg) return false
+        if (peakExcursionDeg >= cfg.peakExcursionTriggerDeg) return false
+        if (latestGravityBucket != null && latestGravityBucket != anchorGravityBucket) return false
+        return true
+    }
+
     /** Zero-allocation primitive hot path driven by [dev.rotateyes.sensor.GravityMonitor]. */
     internal fun onRawSample(
         timestampMs: Long,

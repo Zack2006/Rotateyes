@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
+package dev.rotateyes.service
+
+import android.view.accessibility.AccessibilityEvent
+import dev.rotateyes.core.display.WindowCategory
+import dev.rotateyes.core.model.AppRotationRule
+import dev.rotateyes.core.model.AppScreenRules
+import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.InnerLauncherPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
+import dev.rotateyes.core.model.OuterRotationEngine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AccessibilityEventGatePolicyTest {
+
+    @Test
+    fun screenOffDropsContentFocusAndAnnouncement() {
+        val mode = AccessibilityEventGatePolicy.resolveMode(
+            isScreenInteractive = false,
+            hasLoadedSettings = true,
+            hasAcceptedTransition = true,
+            currentCategory = WindowCategory.HOME_DESKTOP,
+            isOwnPackageForeground = false,
+            settings = AppSettings(
+                serviceDesiredEnabled = true,
+                perAppRules = mapOf("com.miHoYo.Yuanshen" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_LEFT))
+            )
+        )
+        assertEquals(A11yPowerMode.SCREEN_OFF_SILENT, mode)
+        assertEquals(
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEventGatePolicy.eventTypesFor(mode)
+        )
+    }
+
+    @Test
+    fun idleGlobalOffWithNoRulesUsesMinimalStateOnly() {
+        val mode = AccessibilityEventGatePolicy.resolveMode(
+            isScreenInteractive = true,
+            hasLoadedSettings = true,
+            hasAcceptedTransition = true,
+            currentCategory = WindowCategory.HOME_DESKTOP,
+            isOwnPackageForeground = false,
+            settings = AppSettings(serviceDesiredEnabled = false, perAppRules = emptyMap())
+        )
+        assertEquals(A11yPowerMode.IDLE_MINIMAL, mode)
+        assertEquals(
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEventGatePolicy.eventTypesFor(mode)
+        )
+    }
+
+    @Test
+    fun defaultConfigNormalAppDrops25HzContentStream() {
+        val defaultActive = AppSettings(
+            serviceDesiredEnabled = true,
+            perAppRules = emptyMap(),
+            outerRotationEngine = OuterRotationEngine.SYSTEM_COHERENT,
+            outerLauncherPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+            innerLauncherPolicy = InnerLauncherPolicy.ALLOW_ROTATE
+        )
+        val mode = AccessibilityEventGatePolicy.resolveMode(
+            isScreenInteractive = true,
+            hasLoadedSettings = true,
+            hasAcceptedTransition = true,
+            currentCategory = WindowCategory.NORMAL_APP,
+            isOwnPackageForeground = false,
+            settings = defaultActive
+        )
+        assertEquals(A11yPowerMode.NORMAL_APP_GATED, mode)
+        val mask = AccessibilityEventGatePolicy.eventTypesFor(mode)
+        assertTrue((mask and AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) != 0)
+        assertTrue((mask and AccessibilityEvent.TYPE_VIEW_FOCUSED) != 0)
+        assertTrue((mask and AccessibilityEvent.TYPE_ANNOUNCEMENT) != 0)
+        assertEquals(0, mask and AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+    }
+
+    @Test
+    fun perAppRulesOverlayOrRecentsLockRetainsContentForHyperOsRecents() {
+        val withRules = AppSettings(
+            serviceDesiredEnabled = true,
+            perAppRules = mapOf("com.miHoYo.Yuanshen" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT))
+        )
+        val withOverlayEngine = AppSettings(
+            serviceDesiredEnabled = true,
+            outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY
+        )
+        val withOuterRecentsLock = AppSettings(
+            serviceDesiredEnabled = true,
+            outerLauncherPolicy = OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS
+        )
+        val withInnerLock = AppSettings(
+            serviceDesiredEnabled = true,
+            innerLauncherPolicy = InnerLauncherPolicy.LOCK_NATURAL
+        )
+
+        for (cfg in listOf(withRules, withOverlayEngine, withOuterRecentsLock, withInnerLock)) {
+            val mode = AccessibilityEventGatePolicy.resolveMode(
+                isScreenInteractive = true,
+                hasLoadedSettings = true,
+                hasAcceptedTransition = true,
+                currentCategory = WindowCategory.NORMAL_APP,
+                isOwnPackageForeground = false,
+                settings = cfg
+            )
+            assertEquals(A11yPowerMode.FULL_WATCH, mode)
+            assertTrue(
+                (AccessibilityEventGatePolicy.eventTypesFor(mode) and AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) != 0
+            )
+        }
+    }
+
+    @Test
+    fun homeRecentsOwnAppAndColdStartRetainFullWatch() {
+        val defaultActive = AppSettings(serviceDesiredEnabled = true)
+        assertEquals(
+            A11yPowerMode.FULL_WATCH,
+            AccessibilityEventGatePolicy.resolveMode(
+                isScreenInteractive = true,
+                hasLoadedSettings = false,
+                hasAcceptedTransition = false,
+                currentCategory = null,
+                isOwnPackageForeground = false,
+                settings = defaultActive
+            )
+        )
+        assertEquals(
+            A11yPowerMode.FULL_WATCH,
+            AccessibilityEventGatePolicy.resolveMode(
+                isScreenInteractive = true,
+                hasLoadedSettings = true,
+                hasAcceptedTransition = true,
+                currentCategory = WindowCategory.HOME_DESKTOP,
+                isOwnPackageForeground = false,
+                settings = defaultActive
+            )
+        )
+        assertEquals(
+            A11yPowerMode.FULL_WATCH,
+            AccessibilityEventGatePolicy.resolveMode(
+                isScreenInteractive = true,
+                hasLoadedSettings = true,
+                hasAcceptedTransition = true,
+                currentCategory = WindowCategory.NORMAL_APP,
+                isOwnPackageForeground = true,
+                settings = defaultActive
+            )
+        )
+    }
+}

@@ -4,26 +4,98 @@
 package dev.rotateyes.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.LruCache
 import android.view.accessibility.AccessibilityEvent
+import androidx.core.content.ContextCompat
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.ForegroundWindowTracker
 import dev.rotateyes.core.display.ManifestOrientationClass
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.WindowSignal
+import dev.rotateyes.core.model.AppSettings
+import dev.rotateyes.core.model.InnerLauncherPolicy
+import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
+import dev.rotateyes.core.model.OuterRotationEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+/**
+ * Runtime Binder IPC power tier for [LauncherGuardAccessibilityService].
+ */
+enum class A11yPowerMode(val labelZh: String, val shortLabelZh: String) {
+    OFF("未运行", "未开启"),
+    SCREEN_OFF_SILENT("息屏静默（零内容事件）", "息屏静默"),
+    IDLE_MINIMAL("待机省电（仅窗口切换）", "待机极省"),
+    NORMAL_APP_GATED("常规应用省电（已屏蔽25Hz内容流）", "省电门控"),
+    FULL_WATCH("全量监听（桌面/多任务/强控保活）", "全量监听")
+}
+
+/**
+ * Pure-Kotlin event-mask gate policy that slashes cross-process Binder IPC without ever regressing
+ * HyperOS QuickStep Recents (`RecentsView` CONTENT) or per-app rule game resumes:
+ * - Screen off: drops CONTENT, VIEW_FOCUSED, and ANNOUNCEMENT (0 screen-off AoD/clock IPC).
+ * - Idle (global OFF & no per-app rules): drops CONTENT, VIEW_FOCUSED, and ANNOUNCEMENT.
+ * - Settled in a normal third-party app under default zero-overlay config (`perAppRules` empty,
+ *   `SYSTEM_COHERENT`, and neither outer nor inner Recents locking): drops CONTENT (eliminates
+ *   25 Hz scroll/video/chat Binder IPC with zero Recents or game-resume regression).
+ * - Otherwise (cold start, Home/Recents, own app, or active per-app rules / overlay / Recents lock):
+ *   keeps full 4-event watch, backed by zero-allocation same-app CONTENT rejection in-process.
+ */
+internal object AccessibilityEventGatePolicy {
+    fun resolveMode(
+        isScreenInteractive: Boolean,
+        hasLoadedSettings: Boolean,
+        hasAcceptedTransition: Boolean,
+        currentCategory: WindowCategory?,
+        isOwnPackageForeground: Boolean,
+        settings: AppSettings
+    ): A11yPowerMode {
+        if (!isScreenInteractive) return A11yPowerMode.SCREEN_OFF_SILENT
+        if (!hasLoadedSettings) return A11yPowerMode.FULL_WATCH
+        val hasAnyRules = settings.perAppRules.isNotEmpty()
+        if (!settings.serviceDesiredEnabled && !hasAnyRules) return A11yPowerMode.IDLE_MINIMAL
+        val needsRecentsContentWatch = hasAnyRules ||
+            settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY ||
+            settings.outerLauncherPolicy == OuterLauncherRecentsPolicy.LOCK_DESKTOP_AND_RECENTS ||
+            settings.innerLauncherPolicy == InnerLauncherPolicy.LOCK_NATURAL
+        if (!needsRecentsContentWatch &&
+            hasAcceptedTransition &&
+            currentCategory == WindowCategory.NORMAL_APP &&
+            !isOwnPackageForeground
+        ) {
+            return A11yPowerMode.NORMAL_APP_GATED
+        }
+        return A11yPowerMode.FULL_WATCH
+    }
+
+    fun eventTypesFor(mode: A11yPowerMode): Int = when (mode) {
+        A11yPowerMode.OFF,
+        A11yPowerMode.SCREEN_OFF_SILENT,
+        A11yPowerMode.IDLE_MINIMAL -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        A11yPowerMode.NORMAL_APP_GATED -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_FOCUSED or
+            AccessibilityEvent.TYPE_ANNOUNCEMENT
+        A11yPowerMode.FULL_WATCH -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_FOCUSED or
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+            AccessibilityEvent.TYPE_ANNOUNCEMENT
+    }
+}
 
 /**
  * Optional ultra-lightweight foreground App & Launcher/Recents detector.
@@ -39,10 +111,15 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private val activityOrientationCache = LruCache<String, Int>(ACTIVITY_ORIENTATION_CACHE_SIZE)
     private var activeNormalAppPkg: String = ""
     private var activeActivityManifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
+    private var currentWindowCategory: WindowCategory? = null
+    private var currentForegroundPkg: String = ""
 
     private var tracker: ForegroundWindowTracker? = null
     private var connectionJob: Job? = null
     private var delayedContent: Job? = null
+    private var screenReceiver: BroadcastReceiver? = null
+    private var lastAppliedEventTypes: Int = -1
+    private var isScreenInteractive: Boolean = true
     private var rawEventCount: Long = 0L
     private var lastRawPkg: String = ""
     private var hasAcceptedTransition: Boolean = false
@@ -50,11 +127,14 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         liveServiceRef = java.lang.ref.WeakReference(this)
-        ensureServiceInfoConfigured()
+        isScreenInteractive = queryScreenInteractive()
+        lastAppliedEventTypes = -1
         refreshHomePackages()
         activityOrientationCache.evictAll()
         activeNormalAppPkg = ""
         activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
+        currentWindowCategory = null
+        currentForegroundPkg = ""
         tracker = ForegroundWindowTracker(
             ownPackage = packageName,
             overlayViewClass = dev.rotateyes.rotation.OverlayRotationController.OVERLAY_VIEW_CLASS_NAME,
@@ -65,44 +145,100 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         hasAcceptedTransition = false
         _lastWindowDiagnostic.value = "尚未感知到窗口切换"
         _isRunning.value = true
+        registerScreenStateReceiver()
+        syncEventSubscription()
         val app = application as? RotateyesApplication ?: return
         app.container.onDisplayConfigurationChanged()
         connectionJob?.cancel()
         connectionJob = app.container.appScope.launch {
             app.container.awaitInitialSettings()
-            if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
-                app.container.attemptAutoRecovery(reason = "accessibility_connected")
+            if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return@launch
+            syncEventSubscription()
+            app.container.attemptAutoRecovery(reason = "accessibility_connected")
+            app.container.settings.collect {
+                if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
+                    syncEventSubscription()
+                }
             }
         }
     }
 
-    /**
-     * Re-applies non-default event subscription on connect so an in-place APK upgrade on
-     * HyperOS/Android cannot retain a stale XML `flagDefault` configuration that starves events
-     * whenever another accessibility service is enabled.
-     */
-    private fun ensureServiceInfoConfigured() {
+    private fun queryScreenInteractive(): Boolean = runCatching {
+        (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+    }.getOrDefault(true)
+
+    private fun registerScreenStateReceiver() {
+        unregisterScreenStateReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        isScreenInteractive = false
+                        syncEventSubscription()
+                    }
+                    Intent.ACTION_SCREEN_ON,
+                    Intent.ACTION_USER_PRESENT -> {
+                        isScreenInteractive = queryScreenInteractive()
+                        syncEventSubscription()
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
         runCatching {
-            val info = serviceInfo ?: android.accessibilityservice.AccessibilityServiceInfo()
-            val desiredEvents = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-                AccessibilityEvent.TYPE_VIEW_FOCUSED or
-                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
-                AccessibilityEvent.TYPE_ANNOUNCEMENT
-            val cleanedFlags = info.flags and
-                android.accessibilityservice.AccessibilityServiceInfo.DEFAULT.inv()
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            screenReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenReceiver ?: return
+        screenReceiver = null
+        runCatching { unregisterReceiver(receiver) }
+    }
+
+    /**
+     * Re-applies non-default event subscription and dynamic power gating so:
+     * 1) In-place APK upgrades on HyperOS/Android never retain a stale XML `flagDefault`.
+     * 2) Screen-off, idle, and default-config settled normal apps drop unnecessary IPC events.
+     */
+    private fun syncEventSubscription() {
+        val app = application as? RotateyesApplication
+        val hasLoaded = app?.container?.hasLoadedSettings == true
+        val activeSettings = app?.container?.settings?.value ?: AppSettings()
+        val mode = AccessibilityEventGatePolicy.resolveMode(
+            isScreenInteractive = isScreenInteractive,
+            hasLoadedSettings = hasLoaded,
+            hasAcceptedTransition = hasAcceptedTransition,
+            currentCategory = currentWindowCategory,
+            isOwnPackageForeground = currentForegroundPkg == packageName,
+            settings = activeSettings
+        )
+        _powerMode.value = mode
+        val desiredEvents = AccessibilityEventGatePolicy.eventTypesFor(mode)
+        if (lastAppliedEventTypes == desiredEvents) return
+        runCatching {
+            val info = serviceInfo ?: return
+            val cleanedFlags = info.flags and AccessibilityServiceInfo.DEFAULT.inv()
             if (info.eventTypes != desiredEvents ||
                 info.flags != cleanedFlags ||
-                info.feedbackType != android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_GENERIC ||
+                info.feedbackType != AccessibilityServiceInfo.FEEDBACK_GENERIC ||
                 info.notificationTimeout != 40L ||
                 info.packageNames != null
             ) {
                 info.eventTypes = desiredEvents
                 info.flags = cleanedFlags
-                info.feedbackType = android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_GENERIC
+                info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 info.notificationTimeout = 40L
                 info.packageNames = null
                 serviceInfo = info
             }
+            lastAppliedEventTypes = desiredEvents
         }
     }
 
@@ -122,8 +258,25 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_ANNOUNCEMENT -> WindowSignal.ANNOUNCEMENT
             else -> return
         }
+        // Self-heal if ACTION_SCREEN_ON was missed before the first awake window transition.
+        if (!isScreenInteractive && signal == WindowSignal.STATE && queryScreenInteractive()) {
+            isScreenInteractive = true
+            syncEventSubscription()
+        }
         val app = application as? RotateyesApplication ?: return
-        val pkg = event.packageName?.toString()?.trim() ?: return
+        val rawPkg = event.packageName ?: return
+        // Zero-allocation hot-path reject: same-app CONTENT events are always dropped once settled
+        // in a normal app (never confirming, never a system window), avoiding String/map churn.
+        if (signal == WindowSignal.CONTENT &&
+            hasAcceptedTransition &&
+            app.container.hasLoadedSettings &&
+            activeNormalAppPkg.isNotEmpty() &&
+            rawPkg.contentEquals(activeNormalAppPkg)
+        ) {
+            return
+        }
+        val pkg = rawPkg.toString().trim()
+        if (pkg.isEmpty()) return
         rawEventCount++
         if (!hasAcceptedTransition && (rawEventCount <= 5L || pkg != lastRawPkg)) {
             lastRawPkg = pkg
@@ -191,6 +344,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
 
         hasAcceptedTransition = true
+        currentWindowCategory = category
+        currentForegroundPkg = pkg
+        syncEventSubscription()
         val shortCls = cls?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
         val catLabel = when (category) {
             WindowCategory.HOME_DESKTOP -> "系统桌面"
@@ -262,6 +418,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun clearState() {
+        unregisterScreenStateReceiver()
         connectionJob?.cancel()
         connectionJob = null
         delayedContent?.cancel()
@@ -269,11 +426,15 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         tracker = null
         activeNormalAppPkg = ""
         activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
+        currentWindowCategory = null
+        currentForegroundPkg = ""
+        lastAppliedEventTypes = -1
         activityOrientationCache.evictAll()
         // onDestroy may follow onUnbind, or arrive after a replacement has connected.
         if (liveServiceRef?.get() !== this) return
         liveServiceRef = null
         _isRunning.value = false
+        _powerMode.value = A11yPowerMode.OFF
         _lastWindowDiagnostic.value = "未运行"
         val app = application as? RotateyesApplication ?: return
         app.container.onForegroundAppChanged(
@@ -317,6 +478,9 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _powerMode = MutableStateFlow(A11yPowerMode.OFF)
+        val powerMode: StateFlow<A11yPowerMode> = _powerMode.asStateFlow()
 
         private val _lastWindowDiagnostic = MutableStateFlow("尚未感知到窗口切换")
         val lastWindowDiagnostic: StateFlow<String> = _lastWindowDiagnostic.asStateFlow()

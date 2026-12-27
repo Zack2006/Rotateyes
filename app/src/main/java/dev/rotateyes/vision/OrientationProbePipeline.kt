@@ -32,6 +32,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -184,7 +185,7 @@ class OrientationProbePipeline private constructor(
         canProbeDisplay = canProbeDisplay,
         canRunDiagnostic = canRunDiagnostic,
         ioDispatcher = Dispatchers.IO,
-        inferDispatcher = Dispatchers.Default,
+        inferDispatcher = EFFICIENCY_INFER_DISPATCHER,
         elapsedRealtimeMs = SystemClock::elapsedRealtime
     )
 
@@ -1345,6 +1346,23 @@ class OrientationProbePipeline private constructor(
         const val MIN_BURST_BUDGET_MS = 350L
         private val NO_MESH = MeshVerificationResult(-50f, 0f, false, null, null)
         private val INVALID_BLAZE = BlazeFaceDetection(Float.NaN, null)
+
+        // Dedicated 2-thread daemon pool at nice +2 (normal foreground cgroup, NOT background cgroup):
+        // keeps inference fast on mid-cores while discouraging Linux EAS from spiking Prime cores to >4W.
+        private val EFFICIENCY_INFER_DISPATCHER: CoroutineDispatcher by lazy {
+            val counter = AtomicInteger(1)
+            val executor = java.util.concurrent.Executors.newFixedThreadPool(2) { runnable ->
+                Thread({
+                    runCatching {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT + 2)
+                    }
+                    runnable.run()
+                }, "rotateyes-infer-${counter.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            }
+            executor.asCoroutineDispatcher()
+        }
 
         internal fun createForTest(
             captureFrame: suspend (cameraId: String, onCameraClosed: () -> Unit) -> CapturedYuvFrame,

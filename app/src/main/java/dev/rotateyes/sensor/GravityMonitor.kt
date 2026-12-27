@@ -17,18 +17,151 @@ import dev.rotateyes.core.motion.MotionSettlementTracker
 import dev.rotateyes.core.motion.PitchNudgeDetector
 import dev.rotateyes.core.motion.SettlementConfig
 import java.util.function.BooleanSupplier
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
- * Low-power 3D posture & motion-settlement monitor running on the Android Sensor Hub.
+ * Hardware power tier for the Sensor Hub posture driver.
+ */
+enum class SensorPowerTier(val labelZh: String, val shortLabelZh: String) {
+    OFF("休眠断传", "息屏断传"),
+    L1_ACCEL_CRUISE("L1 陀螺断电巡航", "L1陀螺休眠"),
+    L2_ACTIVE_6DOF("L2 6DoF 全速感知", "L2全速感知")
+}
+
+/**
+ * RAM-only snapshot of live sensor power-management efficiency in the current awake session.
+ */
+data class SensorPowerSnapshot(
+    val tier: SensorPowerTier,
+    val l1CruisePercent: Int,
+    val l1WakeCount: Int,
+    val gyroHardwareOff: Boolean,
+    val activeFifoLatencyMs: Long
+)
+
+/**
+ * Pure-Kotlin physics decision policy for OEM-grade L1 (accelerometer-only + Sensor Hub FIFO,
+ * physical MEMS gyroscope powered off) <-> L2 (full 6-DoF gravity + quaternion + gyro) switching.
+ */
+internal object SensorSleepPolicy {
+    // cos(2.5°) — matches MotionSettlementTracker.GYRO_DRIFT_MAX_GRAVITY_DEG
+    const val WAKE_TILT_COS_THRESHOLD = 0.9990482f
+    const val WAKE_LINEAR_IMPULSE_MPS2 = 1.15f
+    const val WAKE_FLAT_Z_RATIO = 0.84f
+    const val PASS_THROUGH_WAKE_TILT_DEG = 18f
+    const val PASS_THROUGH_WAKE_ABS_Z = 0.65f
+    const val PASS_THROUGH_WAKE_BED_Z = -0.30f
+    const val ANCHOR_MAG_MIN_MPS2 = 9.3f
+    const val ANCHOR_MAG_MAX_MPS2 = 10.3f
+
+    enum class WakeReason {
+        NONE,
+        FORCE_AWAKE,
+        LINEAR_IMPULSE,
+        RAW_TILT_DRIFT,
+        FILTERED_TILT_DRIFT,
+        NEAR_FLAT,
+        PASS_THROUGH_BOUNDARY
+    }
+
+    fun evaluateRawL1Wake(
+        forceAwake: Boolean,
+        rawAx: Float,
+        rawAy: Float,
+        rawAz: Float,
+        anchorUgX: Float,
+        anchorUgY: Float,
+        anchorUgZ: Float,
+        anchorMag: Float
+    ): WakeReason {
+        if (forceAwake) return WakeReason.FORCE_AWAKE
+        val rawMagSq = rawAx * rawAx + rawAy * rawAy + rawAz * rawAz
+        if (!rawMagSq.isFinite() || rawMagSq < 1e-4f) return WakeReason.NONE
+        val rawMag = sqrt(rawMagSq)
+        val refMag = anchorMag.coerceIn(ANCHOR_MAG_MIN_MPS2, ANCHOR_MAG_MAX_MPS2)
+        if (abs(rawMag - refMag) >= WAKE_LINEAR_IMPULSE_MPS2) {
+            return WakeReason.LINEAR_IMPULSE
+        }
+        val rux = rawAx / rawMag
+        val ruy = rawAy / rawMag
+        val ruz = (rawAz / rawMag).coerceIn(-1f, 1f)
+        if (abs(ruz) >= WAKE_FLAT_Z_RATIO) {
+            return WakeReason.NEAR_FLAT
+        }
+        val rawDot = rux * anchorUgX + ruy * anchorUgY + ruz * anchorUgZ
+        if (rawDot <= WAKE_TILT_COS_THRESHOLD) {
+            return WakeReason.RAW_TILT_DRIFT
+        }
+        return WakeReason.NONE
+    }
+
+    fun evaluateFilteredL1Wake(
+        filteredUx: Float,
+        filteredUy: Float,
+        filteredUz: Float,
+        anchorUgX: Float,
+        anchorUgY: Float,
+        anchorUgZ: Float,
+        passThroughActive: Boolean,
+        tiltFromCurrentDeg: Float,
+        proposedGravity: ScreenOrientation?,
+        currentOrientation: ScreenOrientation
+    ): WakeReason {
+        if (abs(filteredUz) >= WAKE_FLAT_Z_RATIO) return WakeReason.NEAR_FLAT
+        val dot = filteredUx * anchorUgX + filteredUy * anchorUgY + filteredUz * anchorUgZ
+        if (dot <= WAKE_TILT_COS_THRESHOLD) return WakeReason.FILTERED_TILT_DRIFT
+        if (passThroughActive && (
+                tiltFromCurrentDeg >= PASS_THROUGH_WAKE_TILT_DEG ||
+                    abs(filteredUz) >= PASS_THROUGH_WAKE_ABS_Z ||
+                    filteredUz <= PASS_THROUGH_WAKE_BED_Z
+                )
+        ) {
+            return WakeReason.PASS_THROUGH_BOUNDARY
+        }
+        if (!passThroughActive &&
+            tiltFromCurrentDeg >= PASS_THROUGH_WAKE_TILT_DEG &&
+            proposedGravity != null &&
+            proposedGravity != currentOrientation
+        ) {
+            return WakeReason.FILTERED_TILT_DRIFT
+        }
+        return WakeReason.NONE
+    }
+
+    fun canEnterL1Sleep(
+        allowL1Sleep: Boolean,
+        keepAwake: Boolean,
+        inWarmup: Boolean,
+        trackerReady: Boolean,
+        unitZ: Float,
+        passThroughActive: Boolean,
+        tiltFromCurrentDeg: Float
+    ): Boolean {
+        if (!allowL1Sleep || keepAwake || inWarmup || !trackerReady) return false
+        if (abs(unitZ) >= WAKE_FLAT_Z_RATIO) return false
+        if (passThroughActive && (
+                tiltFromCurrentDeg >= PASS_THROUGH_WAKE_TILT_DEG ||
+                    abs(unitZ) >= PASS_THROUGH_WAKE_ABS_Z ||
+                    unitZ <= PASS_THROUGH_WAKE_BED_Z
+                )
+        ) {
+            return false
+        }
+        return true
+    }
+}
+
+/**
+ * OEM-grade 3-tier (L0 / L1 / L2) 3D posture & motion-settlement monitor running on the Android Sensor Hub.
  *
- * Combines:
- * - TYPE_GRAVITY (fallback TYPE_ACCELEROMETER with low-pass) for Earth-frame upright/flat/bed pitch
- *   and 20 Hz continuous tilt tracking (powering instant ~1ms pre-lock when Gravity-Aligned
- *   Pass-Through is active, well ahead of Android WindowOrientationListener's ~55°/300ms threshold)
- * - TYPE_GAME_ROTATION_VECTOR (fallback TYPE_ROTATION_VECTOR, optional) for full 3D quaternion tracking
- *   (including in-plane phone spins while lying flat on one's back, and smooth angular-speed stillness).
- *
- * Completely unregisters all sensors when stopped / screen off (0 power draw while asleep).
+ * - **L0 (Screen Off / Suspended)**: All sensors unregistered (0 mA, 0 wakeups).
+ * - **L1 (Stationary Cruise)**: Unregisters `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR`, and `TYPE_GYROSCOPE`
+ *   so the Sensor Hub physically powers down the MEMS gyroscope (~1.5–4.0 mA -> 0.00 mA), leaving only
+ *   `TYPE_ACCELEROMETER` (12.5 Hz) with hardware FIFO batching (`160 ms`) and seamless LPF seeding.
+ * - **L2 (Active 6-DoF)**: Wakes immediately (<5 ms on tilt >= 2.5°, pickup/nudge impulse >= 1.15 m/s²,
+ *   flat-desk `|uZ| >= 0.84`, pass-through proximity, fold/unlock/app-switch, or Tier 5 EXTREME) with
+ *   zero-blind-gap FIFO tail continuity and clean quaternion epoch handoff.
  */
 class GravityMonitor(
     context: Context,
@@ -37,6 +170,9 @@ class GravityMonitor(
     private val switchThresholdProvider: SwitchThresholdProvider,
     private val settlementConfigProvider: () -> SettlementConfig = { SettlementConfig() },
     private val lowPowerCadenceProvider: () -> Boolean = { false },
+    private val allowL1SleepProvider: () -> Boolean = { true },
+    private val keepAwakeProvider: () -> Boolean = { false },
+    private val passThroughActiveProvider: () -> Boolean = { false },
     private val onLiveGravitySample: GravitySampleListener = GravitySampleListener { _, _, _, _, _ -> },
     private val onRestart: () -> Unit = {},
     private val onMotionEvent: (MotionEvent) -> Unit
@@ -75,18 +211,37 @@ class GravityMonitor(
     private var activeLowPowerCadence: Boolean = false
 
     @Volatile
+    var activePowerTier: SensorPowerTier = SensorPowerTier.OFF
+        private set
+
+    @Volatile
     var lastSensorEventAtMs: Long = 0L
         private set
 
     private var usingRawAccel = false
+    private var awaitingFirstL2Gravity = false
     private var hasRotationSensorRegistered = false
     private var startedAtWallMs = 0L
+    private var l2WarmupUntilWallMs = 0L
+    private var activeBatchLatencyMs = 0L
+
+    // L1 sleep anchor (unit gravity + local calibrated magnitude)
+    private var sleepAnchorUgX = 0f
+    private var sleepAnchorUgY = 1f
+    private var sleepAnchorUgZ = 0f
+    private var sleepAnchorMag = 9.81f
+
+    // RAM-only duty-cycle accounting for honest diagnostic visibility
+    private var powerAccountingSinceWallMs = 0L
+    private var totalAwakeMonitoredMs = 0L
+    private var l1CruiseAccumulatedMs = 0L
+    private var l1WakeCount = 0
 
     private val gravityClock = SensorSampleClock()
     private val quatClock = SensorSampleClock()
     private val gyroClock = SensorSampleClock()
 
-    // Low-pass filter state when falling back to raw accelerometer
+    // Low-pass filter state when running on raw accelerometer (L1 cruise or accel-only device)
     private var filteredX = 0f
     private var filteredY = 9.81f
     private var filteredZ = 0f
@@ -128,6 +283,7 @@ class GravityMonitor(
         val gyroPeriodUs = if (lowPower) LOW_POWER_GYRO_SAMPLE_PERIOD_US else GYRO_SAMPLE_PERIOD_US
 
         hasFilterInit = false
+        awaitingFirstL2Gravity = false
         hasQuat = false
         hasGyro = false
         gyroWindow.resetAll()
@@ -140,7 +296,11 @@ class GravityMonitor(
         lastFeedMs = 0L
         lastSensorEventAtMs = 0L
         latestProposedOrientation = null
-        startedAtWallMs = SystemClock.elapsedRealtime()
+        val nowWall = SystemClock.elapsedRealtime()
+        startedAtWallMs = nowWall
+        l2WarmupUntilWallMs = nowWall + L2_STARTUP_WARMUP_MS
+        activeBatchLatencyMs = 0L
+        powerAccountingSinceWallMs = nowWall
         tracker.reset()
         deskEvidence.reset()
 
@@ -148,22 +308,43 @@ class GravityMonitor(
         usingRawAccel = !register(gravitySensor, gravityPeriodUs)
         if (usingRawAccel && !register(accelSensor, gravityPeriodUs)) return
         isRegistered = true
+        activePowerTier = SensorPowerTier.L2_ACTIVE_6DOF
         hasRotationSensorRegistered = register(gameRotationSensor, rotationPeriodUs) ||
             register(rotationSensor, rotationPeriodUs)
         register(gyroSensor, gyroPeriodUs)
     }
 
-    private fun register(sensor: Sensor?, periodUs: Int): Boolean =
-        sensor != null && try {
+    private fun register(sensor: Sensor?, periodUs: Int, maxReportLatencyUs: Int = 0): Boolean {
+        if (sensor == null) return false
+        val effectiveLatency = if (maxReportLatencyUs > 0 && sensor.fifoMaxEventCount > 0) maxReportLatencyUs else 0
+        if (effectiveLatency > 0) {
+            val batched = try {
+                sensorManager.registerListener(this, sensor, periodUs, effectiveLatency)
+            } catch (_: RuntimeException) {
+                false
+            }
+            if (batched) return true
+        }
+        return try {
             sensorManager.registerListener(this, sensor, periodUs)
         } catch (_: RuntimeException) {
             // Some vendor HALs reject optional sensors. Keep gravity and its fallback usable.
             false
         }
+    }
+
+    private fun unregisterSensor(sensor: Sensor?) {
+        if (sensor == null) return
+        runCatching { sensorManager.unregisterListener(this, sensor) }
+    }
 
     fun stop() {
         if (!isRegistered) return
+        accumulatePowerDuration(SystemClock.elapsedRealtime())
         isRegistered = false
+        activePowerTier = SensorPowerTier.OFF
+        activeBatchLatencyMs = 0L
+        awaitingFirstL2Gravity = false
         runCatching { sensorManager.unregisterListener(this) }
         hasRotationSensorRegistered = false
         hasQuat = false
@@ -190,8 +371,9 @@ class GravityMonitor(
         maxSilenceMs: Long = SENSOR_STALE_MS
     ): Boolean {
         if (!isRegistered) return true
+        val effectiveLimit = maxOf(maxSilenceMs, activeBatchLatencyMs * 4L + 2_000L)
         val ref = if (lastSensorEventAtMs > 0L) lastSensorEventAtMs else startedAtWallMs
-        return ref > 0L && (nowMs - ref) > maxSilenceMs
+        return ref > 0L && (nowMs - ref) > effectiveLimit
     }
 
     fun forceRestart() {
@@ -212,6 +394,19 @@ class GravityMonitor(
     }
 
     /**
+     * Explicitly wakes L1 stationary cruise back to full 6-DoF L2 without wiping the tracker anchor
+     * (used on fold/unfold, app switch, or switching into Tier 5 EXTREME; never called by watchdog).
+     */
+    fun wakeToActive(warmupMs: Long = L2_WAKE_HOLD_MS) {
+        if (!isRegistered) return
+        val nowWall = SystemClock.elapsedRealtime()
+        l2WarmupUntilWallMs = maxOf(l2WarmupUntilWallMs, nowWall + warmupMs)
+        if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
+            wakeFromL1ToL2(nowWall)
+        }
+    }
+
+    /**
      * Locks the tracker's reference 3D anchor onto the current posture once a probe begins,
      * preventing repeated probes while resting still (even when gravity disagrees with screen).
      */
@@ -219,14 +414,135 @@ class GravityMonitor(
         tracker.acknowledgeAnchor()
     }
 
+    fun powerSnapshot(nowWallMs: Long = SystemClock.elapsedRealtime()): SensorPowerSnapshot {
+        var totalMs = totalAwakeMonitoredMs
+        var l1Ms = l1CruiseAccumulatedMs
+        if (isRegistered && powerAccountingSinceWallMs > 0L && nowWallMs > powerAccountingSinceWallMs) {
+            val delta = nowWallMs - powerAccountingSinceWallMs
+            totalMs += delta
+            if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) l1Ms += delta
+        }
+        val pct = if (totalMs > 0L) ((l1Ms * 100L) / totalMs).toInt().coerceIn(0, 100) else 0
+        return SensorPowerSnapshot(
+            tier = activePowerTier,
+            l1CruisePercent = pct,
+            l1WakeCount = l1WakeCount,
+            gyroHardwareOff = activePowerTier != SensorPowerTier.L2_ACTIVE_6DOF,
+            activeFifoLatencyMs = activeBatchLatencyMs
+        )
+    }
+
+    private fun accumulatePowerDuration(nowWallMs: Long) {
+        if (isRegistered && powerAccountingSinceWallMs > 0L && nowWallMs > powerAccountingSinceWallMs) {
+            val delta = nowWallMs - powerAccountingSinceWallMs
+            totalAwakeMonitoredMs += delta
+            if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
+                l1CruiseAccumulatedMs += delta
+            }
+        }
+        powerAccountingSinceWallMs = nowWallMs
+    }
+
+    private fun enterL1Cruise(wallNowMs: Long, unitX: Float, unitY: Float, unitZ: Float, mag: Float) {
+        if (!isRegistered || activePowerTier != SensorPowerTier.L2_ACTIVE_6DOF) return
+        val accel = accelSensor ?: return
+        val batchLatencyUs = if (accel.fifoMaxEventCount > 0) L1_FIFO_MAX_LATENCY_US else 0
+        // If already running on raw accel (device without TYPE_GRAVITY), re-register with FIFO batching;
+        // otherwise register TYPE_ACCELEROMETER BEFORE unregistering L2 sensors so the stream never drops.
+        if (usingRawAccel) {
+            unregisterSensor(accel)
+        }
+        if (!register(accel, L1_ACCEL_SAMPLE_PERIOD_US, batchLatencyUs)) {
+            if (usingRawAccel) {
+                val period = if (activeLowPowerCadence) LOW_POWER_GRAVITY_SAMPLE_PERIOD_US else GRAVITY_SAMPLE_PERIOD_US
+                register(accel, period)
+            }
+            return
+        }
+
+        // Unregister all gyroscope-dependent virtual & physical sensors so Sensor Hub powers off MEMS gyro.
+        if (!usingRawAccel) unregisterSensor(gravitySensor)
+        unregisterSensor(gameRotationSensor)
+        unregisterSensor(rotationSensor)
+        unregisterSensor(gyroSensor)
+
+        accumulatePowerDuration(wallNowMs)
+        activePowerTier = SensorPowerTier.L1_ACCEL_CRUISE
+        activeBatchLatencyMs = if (batchLatencyUs > 0) batchLatencyUs / 1000L else 0L
+        awaitingFirstL2Gravity = false
+        hasRotationSensorRegistered = false
+
+        // Seamless LPF seeding from exact current gravity prevents any step jump on the first accel sample.
+        filteredX = lastGx
+        filteredY = lastGy
+        filteredZ = lastGz
+        hasFilterInit = true
+        lastAccelMs = gravityClock.timeMs
+        sleepAnchorUgX = unitX
+        sleepAnchorUgY = unitY
+        sleepAnchorUgZ = unitZ
+        sleepAnchorMag = mag.coerceIn(SensorSleepPolicy.ANCHOR_MAG_MIN_MPS2, SensorSleepPolicy.ANCHOR_MAG_MAX_MPS2)
+
+        // Clear gyro/quat references so waking back to L2 cleanly adopts the new GAME_ROTATION_VECTOR yaw frame.
+        hasGyro = false
+        lastGyroWallMs = 0L
+        hasQuat = false
+        lastQuatWallMs = 0L
+        gyroWindow.resetAll()
+        gyroClock.reset()
+        quatClock.reset()
+        tracker.onGyroGap()
+        tracker.clearQuaternionReference()
+        if (!usingRawAccel) gravityClock.markSourceSwitch()
+    }
+
+    private fun wakeFromL1ToL2(wallNowMs: Long) {
+        if (!isRegistered || activePowerTier != SensorPowerTier.L1_ACCEL_CRUISE) return
+        val lowPower = activeLowPowerCadence
+        val gravityPeriodUs = if (lowPower) LOW_POWER_GRAVITY_SAMPLE_PERIOD_US else GRAVITY_SAMPLE_PERIOD_US
+        val rotationPeriodUs = if (lowPower) LOW_POWER_ROTATION_SAMPLE_PERIOD_US else ROTATION_SAMPLE_PERIOD_US
+        val gyroPeriodUs = if (lowPower) LOW_POWER_GYRO_SAMPLE_PERIOD_US else GYRO_SAMPLE_PERIOD_US
+
+        accumulatePowerDuration(wallNowMs)
+        activePowerTier = SensorPowerTier.L2_ACTIVE_6DOF
+        activeBatchLatencyMs = 0L
+        l1WakeCount++
+        l2WarmupUntilWallMs = maxOf(l2WarmupUntilWallMs, wallNowMs + L2_WAKE_HOLD_MS)
+
+        // Register TYPE_GRAVITY before unregistering TYPE_ACCELEROMETER; keep accepting queued FIFO tail
+        // accel samples via awaitingFirstL2Gravity until the first real TYPE_GRAVITY tick arrives.
+        val gravityReady = register(gravitySensor, gravityPeriodUs)
+        if (gravityReady) {
+            usingRawAccel = false
+            awaitingFirstL2Gravity = true
+            unregisterSensor(accelSensor)
+            gravityClock.markSourceSwitch()
+        } else {
+            // Device lacks TYPE_GRAVITY: switch TYPE_ACCELEROMETER back to unbatched immediate delivery.
+            usingRawAccel = true
+            awaitingFirstL2Gravity = false
+            unregisterSensor(accelSensor)
+            register(accelSensor, gravityPeriodUs, maxReportLatencyUs = 0)
+        }
+        hasRotationSensorRegistered = register(gameRotationSensor, rotationPeriodUs) ||
+            register(rotationSensor, rotationPeriodUs)
+        register(gyroSensor, gyroPeriodUs)
+    }
+
     fun diagnosticSummary(): String {
         if (!isRegistered) return "传感器已暂停（息屏休眠）"
-        val liveTag = if (isSensorStreamStale()) "⚠无回调" else "活跃"
-        val rateTag = if (activeLowPowerCadence) "12Hz省电" else "20Hz"
+        val snap = powerSnapshot()
+        val liveTag = if (isSensorStreamStale()) "⚠无回调" else snap.tier.shortLabelZh
+        val rateTag = when {
+            activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE ->
+                if (snap.activeFifoLatencyMs > 0L) "FIFO${snap.activeFifoLatencyMs}ms" else "12Hz仅加计"
+            activeLowPowerCadence -> "12Hz省电"
+            else -> "20Hz"
+        }
         val qTag = if (hasQuat) "四元数✓" else "四元数✗"
-        val gTag = if (hasGyro) "陀螺仪✓" else "陀螺仪✗"
+        val gTag = if (hasGyro) "陀螺✓" else "陀螺休眠"
         val flatTag = if (tracker.lastObservedIsFlat) "平放" else "立持"
-        return "$liveTag($rateTag) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(java.util.Locale.US, tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(java.util.Locale.US, tracker.lastObservedYawDeg)}°"
+        return "$liveTag($rateTag·巡航${snap.l1CruisePercent}%) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(java.util.Locale.US, tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(java.util.Locale.US, tracker.lastObservedYawDeg)}°"
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -247,24 +563,50 @@ class GravityMonitor(
         //   startedAtWallMs because many OEM Sensor Hubs run on CLOCK_MONOTONIC which lags behind
         //   CLOCK_BOOTTIME after deep sleep!
         val wallNowMs = SystemClock.elapsedRealtime()
+        var wokeByLinearImpulse = false
         when (type) {
             Sensor.TYPE_GRAVITY -> {
-                if (usingRawAccel || !gravityClock.advance(event.timestamp, wallNowMs)) return
+                if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE || usingRawAccel) return
+                if (!gravityClock.advance(event.timestamp, wallNowMs)) return
+                awaitingFirstL2Gravity = false
                 lastGx = event.values[0]
                 lastGy = event.values[1]
                 lastGz = event.values[2]
             }
             Sensor.TYPE_ACCELEROMETER -> {
-                if (!usingRawAccel || !gravityClock.advance(event.timestamp, wallNowMs)) return
+                val acceptAccel = activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE ||
+                    usingRawAccel || awaitingFirstL2Gravity
+                if (!acceptAccel) return
+
+                // Evaluate raw pickup/flick/tilt/flat wake triggers BEFORE LPF and BEFORE minFeedIntervalMs!
+                if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
+                    val rawWake = SensorSleepPolicy.evaluateRawL1Wake(
+                        forceAwake = !allowL1SleepProvider() || keepAwakeProvider() || wallNowMs < l2WarmupUntilWallMs,
+                        rawAx = event.values[0],
+                        rawAy = event.values[1],
+                        rawAz = event.values[2],
+                        anchorUgX = sleepAnchorUgX,
+                        anchorUgY = sleepAnchorUgY,
+                        anchorUgZ = sleepAnchorUgZ,
+                        anchorMag = sleepAnchorMag
+                    )
+                    if (rawWake != SensorSleepPolicy.WakeReason.NONE) {
+                        wokeByLinearImpulse = rawWake == SensorSleepPolicy.WakeReason.LINEAR_IMPULSE
+                        wakeFromL1ToL2(wallNowMs)
+                    }
+                }
+
+                if (!gravityClock.advance(event.timestamp, wallNowMs)) return
                 val sampleTime = gravityClock.timeMs
                 if (!hasFilterInit) {
                     filteredX = event.values[0]
                     filteredY = event.values[1]
                     filteredZ = event.values[2]
                     hasFilterInit = true
-                } else {
+                } else if (!wokeByLinearImpulse || gravitySensor == null) {
                     // dt-aware low-pass filter keeps cutoff frequency invariant even when another app
-                    // raises accelerometer delivery to 200-400 Hz.
+                    // raises accelerometer delivery to 200-400 Hz. Skip corrupting LPF on transient
+                    // shock samples when TYPE_GRAVITY is waking immediately to take over.
                     val dtMs = (sampleTime - lastAccelMs).coerceIn(1L, 500L).toFloat()
                     val alpha = (RAW_ACCEL_LPF_TAU_MS / (RAW_ACCEL_LPF_TAU_MS + dtMs)).coerceIn(0.45f, 0.96f)
                     filteredX = alpha * filteredX + (1f - alpha) * event.values[0]
@@ -278,6 +620,7 @@ class GravityMonitor(
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
+                if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) return
                 // Co-subscriber guard: throttle 100-400 Hz game/AR streams before quaternion math.
                 val minQuatMs = if (activeLowPowerCadence) LOW_POWER_QUAT_MIN_INTERVAL_MS else QUAT_MIN_INTERVAL_MS
                 // Callbacks queued by a busy main thread can arrive together. Use
@@ -291,8 +634,8 @@ class GravityMonitor(
                 // Guard against OEM HALs that leave rv[3] == 0 on 4-element arrays
                 val xyzSq = qx * qx + qy * qy + qz * qz
                 val normSq = xyzSq + qw * qw
-                if (!qw.isFinite() || kotlin.math.abs(normSq - 1f) > 0.2f) {
-                    qw = kotlin.math.sqrt((1f - xyzSq).coerceAtLeast(0f))
+                if (!qw.isFinite() || abs(normSq - 1f) > 0.2f) {
+                    qw = sqrt((1f - xyzSq).coerceAtLeast(0f))
                 }
                 if (xyzSq.isFinite() && xyzSq <= 1.2f && qw.isFinite()) {
                     lastQw = qw
@@ -305,6 +648,7 @@ class GravityMonitor(
                 return
             }
             Sensor.TYPE_GYROSCOPE -> {
+                if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) return
                 if (!gyroClock.advance(event.timestamp, wallNowMs)) return
                 val continuous = gyroWindow.onGyroSample(
                     timestampNs = event.timestamp,
@@ -333,7 +677,11 @@ class GravityMonitor(
 
         // Pre-throttle BEFORE orientation math & FSM callback so 100-400 Hz co-subscribers
         // cannot multiply CPU wakeups or main-thread work.
-        val minFeedIntervalMs = if (activeLowPowerCadence) LOW_POWER_MIN_FEED_INTERVAL_MS else MIN_FEED_INTERVAL_MS
+        val minFeedIntervalMs = if (activeLowPowerCadence || activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
+            LOW_POWER_MIN_FEED_INTERVAL_MS
+        } else {
+            MIN_FEED_INTERVAL_MS
+        }
         if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < minFeedIntervalMs) {
             return
         }
@@ -356,7 +704,31 @@ class GravityMonitor(
         )
         latestProposedOrientation = gravityScratch.proposedOrientation
         deskEvidence.accept(wallNowMs, gravityScratch.isFlat, lastGz)
-        val unitZ = (lastGz / kotlin.math.sqrt(magnitudeSquared)).coerceIn(-1f, 1f)
+        val mag = sqrt(magnitudeSquared)
+        val unitX = lastGx / mag
+        val unitY = lastGy / mag
+        val unitZ = (lastGz / mag).coerceIn(-1f, 1f)
+        val passThroughActive = passThroughActiveProvider()
+
+        // Secondary L1 wake check on filtered posture & pass-through proximity before feeding FSM.
+        if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
+            val filteredWake = SensorSleepPolicy.evaluateFilteredL1Wake(
+                filteredUx = unitX,
+                filteredUy = unitY,
+                filteredUz = unitZ,
+                anchorUgX = sleepAnchorUgX,
+                anchorUgY = sleepAnchorUgY,
+                anchorUgZ = sleepAnchorUgZ,
+                passThroughActive = passThroughActive,
+                tiltFromCurrentDeg = gravityScratch.tiltFromCurrentDeg,
+                proposedGravity = gravityScratch.proposedOrientation,
+                currentOrientation = curOrient
+            )
+            if (filteredWake != SensorSleepPolicy.WakeReason.NONE) {
+                wakeFromL1ToL2(wallNowMs)
+            }
+        }
+
         onLiveGravitySample.onSample(
             gravityScratch.tiltFromCurrentDeg,
             gravityScratch.isFlat,
@@ -365,8 +737,7 @@ class GravityMonitor(
             unitZ
         )
 
-        // Wait briefly for the first quaternion sample when a rotation vector sensor is registered
-        // so the initial 3D anchor includes full quaternion state.
+        // Wait briefly for the first quaternion sample ONLY on cold start (never after L1 -> L2 wake).
         if (hasRotationSensorRegistered && !hasQuat && (wallNowMs - startedAtWallMs) < QUAT_WARMUP_MS) {
             return
         }
@@ -407,6 +778,24 @@ class GravityMonitor(
         )
         if (motionEvent != null) {
             onMotionEvent(motionEvent)
+            return
+        }
+
+        // Drop cleanly into L1 stationary cruise (powering down MEMS gyroscope) once the device
+        // has rested steadily in a non-flat posture outside warmup and active FSM guards.
+        if (activePowerTier == SensorPowerTier.L2_ACTIVE_6DOF &&
+            accelSensor != null &&
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = allowL1SleepProvider(),
+                keepAwake = keepAwakeProvider(),
+                inWarmup = wallNowMs < l2WarmupUntilWallMs,
+                trackerReady = tracker.isReadyForSensorSleep(sampleMs, L1_ENTER_STILL_MS),
+                unitZ = unitZ,
+                passThroughActive = passThroughActive,
+                tiltFromCurrentDeg = gravityScratch.tiltFromCurrentDeg
+            )
+        ) {
+            enterL1Cruise(wallNowMs, unitX, unitY, unitZ, mag)
         }
     }
 
@@ -419,6 +808,11 @@ class GravityMonitor(
         private const val LOW_POWER_GRAVITY_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver cadence
         private const val LOW_POWER_GYRO_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz power-saver gyro cadence
         private const val LOW_POWER_ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz power-saver quaternion cadence
+        private const val L1_ACCEL_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz accel-only cruise
+        private const val L1_FIFO_MAX_LATENCY_US = 160_000 // 160 ms Sensor Hub hardware FIFO batching (2 samples/wakeup)
+        private const val L1_ENTER_STILL_MS = 3_000L // Enter L1 gyro-off cruise after 3s continuous stillness
+        private const val L2_STARTUP_WARMUP_MS = 3_500L
+        private const val L2_WAKE_HOLD_MS = 3_500L
         private const val MIN_FEED_INTERVAL_MS = 45L
         private const val LOW_POWER_MIN_FEED_INTERVAL_MS = 70L
         private const val QUAT_MIN_INTERVAL_MS = 42L
@@ -590,10 +984,17 @@ internal class SensorSampleClock {
     private var previousRawMs = -1L
     private var previousWallMs = 0L
     private var usingHardware = false
+    private var sourceSwitchPending = false
 
     fun reset() {
         timeMs = 0L
         previousRawMs = -1L
+        sourceSwitchPending = false
+    }
+
+    /** Marks a transition between TYPE_GRAVITY and TYPE_ACCELEROMETER to bridge disjoint HAL clock offsets. */
+    fun markSourceSwitch() {
+        if (previousRawMs >= 0L) sourceSwitchPending = true
     }
 
     fun advance(timestampNs: Long, wallMs: Long, minIntervalMs: Long = 0L): Boolean {
@@ -603,11 +1004,22 @@ internal class SensorSampleClock {
             timeMs = raw
         } else if (hardware != usingHardware) {
             timeMs += (wallMs - previousWallMs).coerceAtLeast(1L)
+        } else if (sourceSwitchPending) {
+            val delta = raw - previousRawMs
+            if (delta in 1L..2_000L) {
+                if (delta < minIntervalMs) return false
+                timeMs += delta
+            } else {
+                val wallDelta = (wallMs - previousWallMs).coerceAtLeast(1L)
+                if (wallDelta < minIntervalMs) return false
+                timeMs += wallDelta
+            }
         } else {
             val delta = raw - previousRawMs
             if (delta <= 0L || delta < minIntervalMs) return false
             timeMs += delta
         }
+        sourceSwitchPending = false
         usingHardware = hardware
         previousRawMs = raw
         previousWallMs = wallMs

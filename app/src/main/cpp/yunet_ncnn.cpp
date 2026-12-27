@@ -70,9 +70,9 @@ YuNetNcnnEngine::~YuNetNcnnEngine() {
 void YuNetNcnnEngine::configureOptions(int numThreads) {
     numThreads_ = std::clamp(numThreads, 1, 4);
     net_.opt.num_threads = numThreads_;
-    // Short OpenMP spin window avoids burning big cores for 20ms after each ~4ms one-shot inference,
+    // Minimal OpenMP spin window avoids burning big/mid cores after each ~4ms one-shot inference,
     // without calling process-wide set_cpu_powersave() which leaks affinity onto JVM/UI threads.
-    net_.opt.openmp_blocktime = 2;
+    net_.opt.openmp_blocktime = 1;
     net_.opt.use_vulkan_compute = false;
     net_.opt.use_fp16_packed = true;
     net_.opt.use_fp16_storage = true;

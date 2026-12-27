@@ -70,6 +70,7 @@ class SmartRotateService : Service() {
     private var screenStateMonitor: ScreenStateMonitor? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
     private var interactiveWatchdogJob: kotlinx.coroutines.Job? = null
+    private var screenOffEngineReleaseJob: kotlinx.coroutines.Job? = null
     private var startedForeground = false
     private lateinit var displayGeometry: DisplayGeometry
     private var lastFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
@@ -278,6 +279,12 @@ class SmartRotateService : Service() {
             lowPowerCadenceProvider = {
                 container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence
             },
+            allowL1SleepProvider = {
+                container.effectiveSettings.value.sensitivityProfile !=
+                    dev.rotateyes.core.model.SensitivityProfile.EXTREME
+            },
+            keepAwakeProvider = container.stateMachine::shouldKeepHighRateSensorsAwake,
+            passThroughActiveProvider = { container.stateMachine.isGravityPassThroughActive.value },
             onLiveGravitySample = { tiltDeg, isFlat, proposedGravity, continuousCcwDeg, unitZ ->
                 container.stateMachine.onLiveGravitySample(
                     tiltFromCurrentDeg = tiltDeg,
@@ -299,8 +306,10 @@ class SmartRotateService : Service() {
             onPanelChange = { geometry, window ->
                 checkForFoldTransition(forcedByHinge = false, sample = geometry, incoming = window)
             },
+            onAppSwitched = { gravityMonitor?.wakeToActive(APP_SWITCH_L2_WARMUP_MS) },
             shutdown = ::shutdownService
         )
+        container.liveSensorPowerProvider = { gravityMonitor?.powerSnapshot() }
         container.liveSensorDiagnosticProvider = {
             if (!shouldMonitorMotion()) {
                 "应用规则/待命接管 · 姿态传感器已暂停"
@@ -317,8 +326,12 @@ class SmartRotateService : Service() {
                 pauseMotionMonitoring()
                 container.systemSettingsController.onScreenOff()
                 container.stateMachine.onScreenOff()
+                scheduleScreenOffVisionRelease()
             },
-            onScreenUnlocked = { ensureActiveAndHealthy(knownAwakeUnlocked = true) }
+            onScreenUnlocked = {
+                cancelScreenOffVisionRelease()
+                ensureActiveAndHealthy(knownAwakeUnlocked = true)
+            }
         )
         screenStateMonitor = sMon
         sMon.start(initiallyUnlocked = container.stateMachine.state.value != ServiceState.PAUSED_SCREEN_OFF)
@@ -444,12 +457,31 @@ class SmartRotateService : Service() {
 
         serviceScope.launch {
             container.effectiveSettings
-                .map { it.sensitivityProfile.lowPowerSensorCadence }
+                .map {
+                    it.sensitivityProfile.lowPowerSensorCadence to
+                        (it.sensitivityProfile == dev.rotateyes.core.model.SensitivityProfile.EXTREME)
+                }
                 .distinctUntilChanged()
-                .collect { lowPower ->
+                .collect { (lowPower, isExtreme) ->
                     gravityMonitor?.syncSensorCadence(lowPower)
+                    if (isExtreme) gravityMonitor?.wakeToActive()
                 }
         }
+    }
+
+    private fun scheduleScreenOffVisionRelease() {
+        screenOffEngineReleaseJob?.cancel()
+        screenOffEngineReleaseJob = serviceScope.launch {
+            kotlinx.coroutines.delay(SCREEN_OFF_ENGINE_RELEASE_DELAY_MS)
+            if (startedForeground && container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
+                container.releaseIdleVisionEnginesAsync(deferIfBusy = false, allowWhileScreenOff = true)
+            }
+        }
+    }
+
+    private fun cancelScreenOffVisionRelease() {
+        screenOffEngineReleaseJob?.cancel()
+        screenOffEngineReleaseJob = null
     }
 
     /**
@@ -463,6 +495,7 @@ class SmartRotateService : Service() {
     private fun ensureActiveAndHealthy(knownAwakeUnlocked: Boolean = false) {
         if (!startedForeground) return
         if (!knownAwakeUnlocked && screenStateMonitor?.refresh() != true) return
+        cancelScreenOffVisionRelease()
         container.refreshSystemPowerSaveMode(reason = "service_health")
         if (!startedForeground) return
 
@@ -513,7 +546,8 @@ class SmartRotateService : Service() {
 
     /**
      * Ultra-lightweight interactive-only heartbeat (0 wakeups while screen is off).
-     * Verifies every 5s while awake that sensor callbacks remain alive and FSM isn't stalled.
+     * Verifies every 25s while awake that sensor callbacks remain alive and FSM isn't stalled,
+     * without waking L1 stationary sensor cruise.
      */
     private fun startInteractiveWatchdog() {
         if (interactiveWatchdogJob?.isActive == true) return
@@ -582,6 +616,7 @@ class SmartRotateService : Service() {
         }
         lastFoldTriggerAtMs = nowMs
         gravityMonitor?.clearDeskEvidence()
+        gravityMonitor?.wakeToActive(FOLD_L2_WARMUP_MS)
 
         if (!profileChanged && !naturalPanelSwapped) {
             // Hardware hinge moved before DisplayManager swapped panels: schedule a clean
@@ -615,10 +650,12 @@ class SmartRotateService : Service() {
     private fun stopMonitoringPipeline() {
         if (!startedForeground) return
         startedForeground = false
+        cancelScreenOffVisionRelease()
         serviceScope.coroutineContext.cancelChildren()
         stopInteractiveWatchdog()
         container.monitoringSession = null
         container.liveSensorDiagnosticProvider = null
+        container.liveSensorPowerProvider = null
         container.stateMachine.onAnchorAcknowledged = null
         container.stateMachine.isFaceUpDesk = null
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = null
@@ -789,7 +826,10 @@ class SmartRotateService : Service() {
         private const val PANEL_SWAP_DELTA_PX = 150
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val HINGE_POST_DISPLAY_DEDUP_MS = 2_000L
-        private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 5_000L
+        private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 25_000L
+        private const val SCREEN_OFF_ENGINE_RELEASE_DELAY_MS = 15_000L
+        private const val FOLD_L2_WARMUP_MS = 4_000L
+        private const val APP_SWITCH_L2_WARMUP_MS = 3_000L
 
         @Volatile
         private var channelsInitialized = false

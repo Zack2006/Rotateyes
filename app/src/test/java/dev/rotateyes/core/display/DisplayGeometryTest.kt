@@ -266,6 +266,15 @@ class DisplayGeometryTest {
         assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(1200f, 750f))
         // 8. Narrow split screen half on unfolded foldable (430x608dp) -> Bottom NavigationBar
         assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(430f, 608f))
+        // 9. Compact outer cover landscape under large display scale (540x368dp, w/h=1.47) -> Left NavigationRail!
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(540f, 368f))
+        assertTrue(AdaptiveNavigationPolicy.isCompactHeightLandscape(540f, 368f))
+        assertTrue(AdaptiveNavigationPolicy.shouldUseNavigationRail(580f, 396f))
+        assertTrue(AdaptiveNavigationPolicy.isCompactHeightLandscape(580f, 396f))
+        // 10. Unfolded inner landscape (860x608dp) uses full-height TopAppBar, NOT compact landscape bar
+        assertFalse(AdaptiveNavigationPolicy.isCompactHeightLandscape(860f, 608f))
+        // 11. Tiny narrow horizontal split pane (< 480dp wide) stays on Bottom NavigationBar
+        assertFalse(AdaptiveNavigationPolicy.shouldUseNavigationRail(440f, 340f))
     }
 
     @Test

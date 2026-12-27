@@ -24,12 +24,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -56,7 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,10 +77,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.rotateyes.BuildConfig
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.core.display.AdaptiveNavigationPolicy
@@ -173,8 +179,6 @@ fun RotateyesAppScaffold(
                 modifier = contentModifier,
                 container = container,
                 permissions = permissions,
-                preventDebugScreenshots = preventDebugScreenshots,
-                onTogglePreventDebugScreenshots = onTogglePreventDebugScreenshots,
                 onRefreshPermissions = onRefreshPermissions,
                 onRequestCamera = onRequestCamera
             )
@@ -186,38 +190,60 @@ fun RotateyesAppScaffold(
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        // Aspect-ratio-aware foldable & large-screen navigation:
-        // - Horizontal / Landscape wide screen (e.g. 860x608dp) or nearly-square big foldable -> Left NavigationRail
-        // - Vertical / Portrait wide foldable (e.g. 608x860dp), compact outer screen, or split screen -> Bottom NavigationBar
+        val widthDp = maxWidth.value
+        val heightDp = maxHeight.value
         val useNavigationRail = AdaptiveNavigationPolicy.shouldUseNavigationRail(
-            widthDp = maxWidth.value,
-            heightDp = maxHeight.value
+            widthDp = widthDp,
+            heightDp = heightDp
         )
-        val topBarSubtitle = if (readFailed) "设置读取失败，正在重试" else "本地离线人脸旋转 · 零联网权限"
-        val subtitleColor = if (readFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+        val compactLandscape = AdaptiveNavigationPolicy.isCompactHeightLandscape(
+            widthDp = widthDp,
+            heightDp = heightDp
+        )
 
         if (useNavigationRail) {
             Row(modifier = Modifier.fillMaxSize()) {
                 NavigationRail(
                     modifier = Modifier.fillMaxHeight(),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
+                    windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
+                    header = if (heightDp >= 390f) {
+                        {
+                            Surface(
+                                modifier = Modifier
+                                    .padding(top = if (compactLandscape) 6.dp else 10.dp)
+                                    .size(if (compactLandscape) 36.dp else 42.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_tile_rotateyes),
+                                        contentDescription = "Rotateyes",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(if (compactLandscape) 20.dp else 22.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else null
                 ) {
-                    Spacer(modifier = Modifier.height(16.dp))
+                    val itemGap = if (compactLandscape) 4.dp else 8.dp
+                    Spacer(modifier = Modifier.height(if (compactLandscape) 6.dp else 12.dp))
                     NavigationRailItem(
                         selected = selectedTab == AppTab.CONTROL,
                         onClick = { onSelectTab(AppTab.CONTROL) },
                         icon = { Icon(Icons.Default.Home, contentDescription = null) },
                         label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(itemGap))
                     NavigationRailItem(
                         selected = selectedTab == AppTab.RULES,
                         onClick = { onSelectTab(AppTab.RULES) },
                         icon = appsIcon,
                         label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(itemGap))
                     NavigationRailItem(
                         selected = selectedTab == AppTab.DEBUG,
                         onClick = { onSelectTab(AppTab.DEBUG) },
@@ -225,23 +251,19 @@ fun RotateyesAppScaffold(
                         label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                 }
-                VerticalDivider(modifier = Modifier.fillMaxHeight())
                 Scaffold(
                     modifier = Modifier.weight(1f),
+                    containerColor = MaterialTheme.colorScheme.surface,
                     contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.End),
                     topBar = {
-                        TopAppBar(
+                        RotateyesContextualTopBar(
+                            selectedTab = selectedTab,
+                            readFailed = readFailed,
+                            compactLandscape = compactLandscape,
+                            showBrandEmblem = false,
                             windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End),
-                            title = {
-                                Column {
-                                    Text("Rotateyes", fontWeight = FontWeight.Bold)
-                                    Text(
-                                        text = topBarSubtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = subtitleColor
-                                    )
-                                }
-                            }
+                            preventDebugScreenshots = preventDebugScreenshots,
+                            onTogglePreventDebugScreenshots = onTogglePreventDebugScreenshots
                         )
                     }
                 ) { innerPadding ->
@@ -254,24 +276,22 @@ fun RotateyesAppScaffold(
             }
         } else {
             Scaffold(
+                containerColor = MaterialTheme.colorScheme.surface,
                 contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = {
-                    TopAppBar(
+                    RotateyesContextualTopBar(
+                        selectedTab = selectedTab,
+                        readFailed = readFailed,
+                        compactLandscape = false,
+                        showBrandEmblem = true,
                         windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
-                        title = {
-                            Column {
-                                Text("Rotateyes", fontWeight = FontWeight.Bold)
-                                Text(
-                                    text = topBarSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = subtitleColor
-                                )
-                            }
-                        }
+                        preventDebugScreenshots = preventDebugScreenshots,
+                        onTogglePreventDebugScreenshots = onTogglePreventDebugScreenshots
                     )
                 },
                 bottomBar = {
                     NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
                         windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
                     ) {
                         NavigationBarItem(
@@ -302,6 +322,181 @@ fun RotateyesAppScaffold(
                 )
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RotateyesContextualTopBar(
+    selectedTab: AppTab,
+    readFailed: Boolean,
+    compactLandscape: Boolean,
+    showBrandEmblem: Boolean,
+    windowInsets: WindowInsets,
+    preventDebugScreenshots: Boolean,
+    onTogglePreventDebugScreenshots: (Boolean) -> Unit
+) {
+    val titleText = when (selectedTab) {
+        AppTab.CONTROL -> "Rotateyes"
+        AppTab.RULES -> "应用规则"
+        AppTab.DEBUG -> "真机诊断"
+    }
+    val subtitleText = when {
+        readFailed -> "设置读取失败，正在重试"
+        selectedTab == AppTab.CONTROL -> "本地离线人脸旋转 · 零联网权限"
+        selectedTab == AppTab.RULES -> "强制覆盖应用横竖屏 · 独立于总开关"
+        else -> "仅驻内存 · 零落盘 · 切页或退后台即清零"
+    }
+    val subtitleColor = if (readFailed) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val debugScreenshotAction: @Composable () -> Unit = {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .padding(end = 12.dp)
+                .heightIn(min = 44.dp)
+                .clickable(role = Role.Switch) {
+                    onTogglePreventDebugScreenshots(!preventDebugScreenshots)
+                }
+                .padding(horizontal = 4.dp)
+        ) {
+            Text(
+                text = "防截屏",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
+            )
+            Switch(
+                checked = preventDebugScreenshots,
+                onCheckedChange = onTogglePreventDebugScreenshots
+            )
+        }
+    }
+
+    if (compactLandscape) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(windowInsets)
+                    .height(48.dp)
+                    .padding(start = 16.dp, end = if (selectedTab == AppTab.DEBUG) 4.dp else 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = titleText,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (selectedTab == AppTab.DEBUG) {
+                    VersionPillBadge()
+                } else {
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (selectedTab == AppTab.DEBUG) {
+                    Spacer(modifier = Modifier.weight(1f))
+                    debugScreenshotAction()
+                }
+            }
+        }
+    } else {
+        TopAppBar(
+            windowInsets = windowInsets,
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+            ),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (showBrandEmblem && selectedTab == AppTab.CONTROL) {
+                        Surface(
+                            modifier = Modifier.size(34.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_tile_rotateyes),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = titleText,
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            if (selectedTab == AppTab.DEBUG) {
+                                VersionPillBadge()
+                            }
+                        }
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = subtitleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            },
+            actions = {
+                if (selectedTab == AppTab.DEBUG) {
+                    debugScreenshotAction()
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun VersionPillBadge() {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Text(
+            text = "V${BuildConfig.VERSION_NAME}",
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
     }
 }
 
@@ -353,11 +548,12 @@ private fun MasterControlCard(
 
     Card(
         modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (isRunning) {
                 MaterialTheme.colorScheme.primaryContainer
             } else {
-                MaterialTheme.colorScheme.surfaceVariant
+                MaterialTheme.colorScheme.surfaceContainerHigh
             }
         )
     ) {
@@ -530,59 +726,50 @@ private fun MainControlScreen(
         rotationPermission.takeUnless { rotationPermReady }
     )
 
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.TopCenter
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 800.dp)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+    val primaryColumnCards: @Composable () -> Unit = {
+        MasterControlCard(
+            container = container,
+            settings = settings,
+            displayGeometry = displayGeometry,
+            isFoldable = isFoldable,
+            accessibilityLive = accessibilityLive,
+            permissionsLoaded = permissions.loaded,
+            canStart = canStart,
+            missingForStart = missingForStart,
+            onToggleService = onToggleService,
+            onRequestAddQuickSettingsTile = onRequestAddQuickSettingsTile
+        )
+
+        PermissionsCard(
+            settings = settings,
+            permissions = permissions,
+            missingForStart = missingForStart,
+            accessibilityLive = accessibilityLive,
+            isFoldable = isFoldable,
+            isTablet = isTablet,
+            isLargeScreen = displayGeometry.isLargeScreen,
+            onRequestCamera = onRequestCamera,
+            onRequestWriteSettings = onRequestWriteSettings,
+            onRequestOverlay = onRequestOverlay,
+            onRequestAccessibilityGuard = onRequestAccessibilityGuard,
+            onOpenAppDetails = onOpenAppDetails
+        )
+
+        ResponseCard(
+            profile = settings.sensitivityProfile,
+            pitchNudgeEnabled = settings.pitchNudgeEnabled,
+            isDowngradedToEcoByPowerSave = powerState.isDowngradedToEcoByPowerSave,
+            onSelectProfile = { container.saveSetting { setSensitivityProfile(it) } },
+            onToggleNudge = { container.saveSetting { setPitchNudgeEnabled(it) } }
+        )
+    }
+
+    val secondaryColumnCards: @Composable () -> Unit = {
+        SettingsGroup(
+            title = if (isFoldable) "内外屏与桌面" else "旋转与桌面",
+            summary = settings.rotationSummary(formFactor)
         ) {
-            MasterControlCard(
-                container = container,
-                settings = settings,
-                displayGeometry = displayGeometry,
-                isFoldable = isFoldable,
-                accessibilityLive = accessibilityLive,
-                permissionsLoaded = permissions.loaded,
-                canStart = canStart,
-                missingForStart = missingForStart,
-                onToggleService = onToggleService,
-                onRequestAddQuickSettingsTile = onRequestAddQuickSettingsTile
-            )
-
-            PermissionsCard(
-                settings = settings,
-                permissions = permissions,
-                missingForStart = missingForStart,
-                accessibilityLive = accessibilityLive,
-                isFoldable = isFoldable,
-                isTablet = isTablet,
-                isLargeScreen = displayGeometry.isLargeScreen,
-                onRequestCamera = onRequestCamera,
-                onRequestWriteSettings = onRequestWriteSettings,
-                onRequestOverlay = onRequestOverlay,
-                onRequestAccessibilityGuard = onRequestAccessibilityGuard,
-                onOpenAppDetails = onOpenAppDetails
-            )
-
-            ResponseCard(
-                profile = settings.sensitivityProfile,
-                pitchNudgeEnabled = settings.pitchNudgeEnabled,
-                isDowngradedToEcoByPowerSave = powerState.isDowngradedToEcoByPowerSave,
-                onSelectProfile = { container.saveSetting { setSensitivityProfile(it) } },
-                onToggleNudge = { container.saveSetting { setPitchNudgeEnabled(it) } }
-            )
-
-            SettingsGroup(
-                title = if (isFoldable) "内外屏与桌面" else "旋转与桌面",
-                summary = settings.rotationSummary(formFactor)
-            ) {
-                // Unfolded inner-screen / tablet section (hidden on standard slab phones)
+            // Unfolded inner-screen / tablet section (hidden on standard slab phones)
                 if (isFoldable || isTablet) {
                     Text(
                         text = if (isFoldable) "展开内屏" else "桌面与多任务",
@@ -962,8 +1149,54 @@ private fun MainControlScreen(
                     )
                 }
             }
+    }
 
-            Spacer(modifier = Modifier.height(12.dp))
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        val twoColumnDashboard = maxWidth >= 700.dp
+        if (twoColumnDashboard) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 1080.dp)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        primaryColumnCards()
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        secondaryColumnCards()
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                primaryColumnCards()
+                secondaryColumnCards()
+                Spacer(modifier = Modifier.height(12.dp))
+            }
         }
     }
 }
@@ -1014,7 +1247,13 @@ private fun SettingsGroup(
     LaunchedEffect(needsAttention) {
         if (needsAttention) expanded = true
     }
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth()
                 .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") {
@@ -1059,7 +1298,13 @@ private fun ResponseCard(
     onSelectProfile: (SensitivityProfile) -> Unit,
     onToggleNudge: (Boolean) -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1068,7 +1313,7 @@ private fun ResponseCard(
             val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
             FlowRow(
                 modifier = Modifier.fillMaxWidth().selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 maxItemsInEachRow = if (fontScale >= 1.5f) 3 else Int.MAX_VALUE
             ) {
@@ -1076,8 +1321,8 @@ private fun ResponseCard(
                     val selected = tier == profile
                     Surface(
                         modifier = Modifier.weight(1f).widthIn(min = 42.dp),
-                        shape = MaterialTheme.shapes.medium,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest
                     ) {
                         Box(
                             modifier = Modifier.selectable(selected, role = Role.RadioButton) {
@@ -1088,6 +1333,8 @@ private fun ResponseCard(
                             Text(
                                 text = tier.shortLabel,
                                 style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 softWrap = false
                             )

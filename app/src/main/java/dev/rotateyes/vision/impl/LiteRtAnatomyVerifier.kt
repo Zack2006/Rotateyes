@@ -216,12 +216,19 @@ class LiteRtAnatomyVerifier(
         var blaze: Interpreter? = null
         var mesh: Interpreter? = null
         try {
-            val opts = Interpreter.Options().apply {
-                setNumThreads(numThreads)
+            // Energy-delay optimal thread caps: tiny 128x128 BlazeFace (225 KB) incurs unnecessary
+            // barrier-sync & multi-core cluster wakeups beyond 2 threads, while 256x256 FaceMesh
+            // saturates efficiently at <=3 threads without slamming Prime cores.
+            val blazeOpts = Interpreter.Options().apply {
+                setNumThreads(numThreads.coerceIn(1, 2))
                 setUseXNNPACK(true)
             }
-            blaze = Interpreter(loadMappedAsset(blazeAssetPath), opts)
-            mesh = Interpreter(loadMappedAsset(meshAssetPath), opts)
+            val meshOpts = Interpreter.Options().apply {
+                setNumThreads(numThreads.coerceIn(1, 3))
+                setUseXNNPACK(true)
+            }
+            blaze = Interpreter(loadMappedAsset(blazeAssetPath), blazeOpts)
+            mesh = Interpreter(loadMappedAsset(meshAssetPath), meshOpts)
 
             var regOutputIdx = -1
             for (i in 0 until blaze.outputTensorCount) {

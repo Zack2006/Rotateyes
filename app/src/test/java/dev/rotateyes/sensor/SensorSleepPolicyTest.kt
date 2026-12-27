@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
+
+package dev.rotateyes.sensor
+
+import dev.rotateyes.core.model.ScreenOrientation
+import dev.rotateyes.core.motion.MotionEvent
+import dev.rotateyes.core.motion.MotionSettlementTracker
+import dev.rotateyes.core.motion.PoseSample
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+class SensorSleepPolicyTest {
+
+    @Test
+    fun canEnterL1Sleep_blocksExtremeFlatWarmupActiveAndPassThroughBoundaries() {
+        assertTrue(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = false,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = 0.25f,
+                passThroughActive = false,
+                tiltFromCurrentDeg = 8f
+            )
+        )
+        assertFalse(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = false, // Tier 5 EXTREME
+                keepAwake = false,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = 0.25f,
+                passThroughActive = false,
+                tiltFromCurrentDeg = 8f
+            )
+        )
+        assertFalse(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = true,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = 0.25f,
+                passThroughActive = false,
+                tiltFromCurrentDeg = 8f
+            )
+        )
+        assertFalse(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = false,
+                inWarmup = true,
+                trackerReady = true,
+                unitZ = 0.25f,
+                passThroughActive = false,
+                tiltFromCurrentDeg = 8f
+            )
+        )
+        assertFalse(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = false,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = 0.85f, // Near flat desk -> must keep gyro + DeskEvidence alive
+                passThroughActive = false,
+                tiltFromCurrentDeg = 0f
+            )
+        )
+        assertFalse(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = false,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = 0.20f,
+                passThroughActive = true,
+                tiltFromCurrentDeg = 18.5f // Near AUTO=1 pre-lock threshold
+            )
+        )
+        assertFalse(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = false,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = -0.32f, // Approaching bed pitch boundary under pass-through
+                passThroughActive = true,
+                tiltFromCurrentDeg = 5f
+            )
+        )
+    }
+
+    @Test
+    fun evaluateRawL1Wake_staysQuietWithCalibrationOffsetAndWakesOnImpulseOrTiltOrFlat() {
+        // Real MEMS accel with slight calibration offset (9.55 m/s^2) and 1.2° jitter stays in L1
+        val jitterRad = 1.2 * PI / 180.0
+        val jitterReason = SensorSleepPolicy.evaluateRawL1Wake(
+            forceAwake = false,
+            rawAx = (9.55 * sin(jitterRad)).toFloat(),
+            rawAy = (9.55 * cos(jitterRad)).toFloat(),
+            rawAz = 0f,
+            anchorUgX = 0f,
+            anchorUgY = 1f,
+            anchorUgZ = 0f,
+            anchorMag = 9.55f
+        )
+        assertEquals(SensorSleepPolicy.WakeReason.NONE, jitterReason)
+
+        // Crisp pickup / Pitch-Nudge linear impulse (>= 1.15 m/s^2) wakes L2 immediately
+        val impulseReason = SensorSleepPolicy.evaluateRawL1Wake(
+            forceAwake = false,
+            rawAx = 0f,
+            rawAy = 9.55f,
+            rawAz = 1.30f, // mag ~ 9.64? Wait: add along +Y so |mag - 9.55| >= 1.15
+            anchorUgX = 0f,
+            anchorUgY = 1f,
+            anchorUgZ = 0f,
+            anchorMag = 9.55f
+        )
+        assertEquals(SensorSleepPolicy.WakeReason.RAW_TILT_DRIFT, impulseReason)
+
+        val pureLinearImpulse = SensorSleepPolicy.evaluateRawL1Wake(
+            forceAwake = false,
+            rawAx = 0f,
+            rawAy = 10.85f,
+            rawAz = 0f,
+            anchorUgX = 0f,
+            anchorUgY = 1f,
+            anchorUgZ = 0f,
+            anchorMag = 9.55f
+        )
+        assertEquals(SensorSleepPolicy.WakeReason.LINEAR_IMPULSE, pureLinearImpulse)
+
+        // 3.5° tilt wakes L2 immediately on raw sample before LPF attenuation
+        val tiltRad = 3.5 * PI / 180.0
+        val tiltReason = SensorSleepPolicy.evaluateRawL1Wake(
+            forceAwake = false,
+            rawAx = (9.81 * sin(tiltRad)).toFloat(),
+            rawAy = (9.81 * cos(tiltRad)).toFloat(),
+            rawAz = 0f,
+            anchorUgX = 0f,
+            anchorUgY = 1f,
+            anchorUgZ = 0f,
+            anchorMag = 9.81f
+        )
+        assertEquals(SensorSleepPolicy.WakeReason.RAW_TILT_DRIFT, tiltReason)
+
+        // Approaching flat desk (|uZ| >= 0.84) wakes L2 immediately
+        val flatReason = SensorSleepPolicy.evaluateRawL1Wake(
+            forceAwake = false,
+            rawAx = 0f,
+            rawAy = 4.9f,
+            rawAz = 8.5f,
+            anchorUgX = 0f,
+            anchorUgY = 0.7f,
+            anchorUgZ = 0.714f,
+            anchorMag = 9.81f
+        )
+        assertEquals(SensorSleepPolicy.WakeReason.NEAR_FLAT, flatReason)
+    }
+
+    @Test
+    fun clearQuaternionReference_preventsFalseJumpWhenGyroRebootsWithNewYawEpoch() {
+        val tracker = MotionSettlementTracker()
+        // Establish upright portrait anchor with initial GAME_ROTATION_VECTOR yaw = 0°
+        var t = 1_000L
+        repeat(65) {
+            val ev = tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 0f,
+                    gy = 9.81f,
+                    gz = 0f,
+                    qx = 0f,
+                    qy = 0f,
+                    qz = 0f,
+                    qw = 1f,
+                    hasQuaternion = true
+                ),
+                currentOrientation = ScreenOrientation.PORTRAIT,
+                allowReversePortrait = false,
+                gravitySwitchThresholdDeg = 35f
+            )
+            assertNull(ev)
+            t += 50L
+        }
+        assertTrue(tracker.isReadyForSensorSleep(t - 50L, 3_000L))
+
+        // Enter L1: gyroscope powered off -> clear quaternion references
+        tracker.clearQuaternionReference()
+
+        // Several L1 accel-only samples (hasQuaternion = false)
+        repeat(10) {
+            val ev = tracker.onSample(
+                PoseSample(timestampMs = t, gx = 0f, gy = 9.81f, gz = 0f, hasQuaternion = false),
+                currentOrientation = ScreenOrientation.PORTRAIT,
+                allowReversePortrait = false,
+                gravitySwitchThresholdDeg = 35f
+            )
+            assertNull(ev)
+            t += 80L
+        }
+
+        // Wake back to L2: Sensor Hub re-initializes GAME_ROTATION_VECTOR with a completely different
+        // arbitrary 120° yaw origin (qz = sin(60°), qw = cos(60°)) while phone stayed physically still!
+        val qzNew = sin(60.0 * PI / 180.0).toFloat()
+        val qwNew = cos(60.0 * PI / 180.0).toFloat()
+        repeat(20) {
+            val ev = tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 0f,
+                    gy = 9.81f,
+                    gz = 0f,
+                    qx = 0f,
+                    qy = 0f,
+                    qz = qzNew,
+                    qw = qwNew,
+                    hasQuaternion = true
+                ),
+                currentOrientation = ScreenOrientation.PORTRAIT,
+                allowReversePortrait = false,
+                gravitySwitchThresholdDeg = 35f
+            )
+            assertNull("Re-initializing gyro yaw epoch after L1 sleep must never emit fake motion", ev)
+            t += 50L
+        }
+        assertTrue(tracker.lastObservedDelta3DDeg < 1.0f)
+
+        // Subsequent real 90° tilt to landscape must still settle cleanly!
+        var sawSettled = false
+        for (step in 1..25) {
+            val frac = (step / 10f).coerceAtMost(1f)
+            val ang = frac * (PI / 2.0)
+            val ev = tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = (9.81 * sin(ang)).toFloat(),
+                    gy = (9.81 * cos(ang)).toFloat(),
+                    gz = 0f,
+                    qx = 0f,
+                    qy = 0f,
+                    qz = qzNew,
+                    qw = qwNew,
+                    hasQuaternion = true
+                ),
+                currentOrientation = ScreenOrientation.PORTRAIT,
+                allowReversePortrait = false,
+                gravitySwitchThresholdDeg = 35f
+            )
+            if (ev is MotionEvent.Settled) sawSettled = true
+            t += 50L
+        }
+        assertTrue("Real rotation after L1->L2 wakeup must still trigger Settled", sawSettled)
+    }
+
+    @Test
+    fun sensorSampleClock_markSourceSwitchBridgesDisjointHalClockOffsets() {
+        val clock = SensorSampleClock()
+        // TYPE_GRAVITY on clock domain A (~100_000 ms)
+        assertTrue(clock.advance(100_000_000_000L, wallMs = 5_000L))
+        assertEquals(100_000L, clock.timeMs)
+        assertTrue(clock.advance(100_050_000_000L, wallMs = 5_050L))
+        assertEquals(100_050L, clock.timeMs)
+
+        // Switch to TYPE_ACCELEROMETER whose vendor HAL reports a disjoint clock domain B (~12_000 ms)
+        clock.markSourceSwitch()
+        assertTrue(clock.advance(12_000_000_000L, wallMs = 5_130L))
+        assertEquals(100_130L, clock.timeMs)
+        // Subsequent accel ticks continue advancing monotonically on domain B
+        assertTrue(clock.advance(12_080_000_000L, wallMs = 5_210L))
+        assertEquals(100_210L, clock.timeMs)
+    }
+}

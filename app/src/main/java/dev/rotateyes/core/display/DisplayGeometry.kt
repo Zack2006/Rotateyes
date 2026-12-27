@@ -482,20 +482,31 @@ object PerAppRuleCodec {
 /**
  * Aspect-ratio-aware Android Material 3 adaptive navigation policy for foldables, tablets, and phones.
  *
- * - Compact windows (`widthDp < 600dp`, outer cover screen / slab portrait / narrow split-screen):
- *   ALWAYS Bottom NavigationBar.
- * - Tall / Portrait wide foldables & tablets (e.g. Xiaomi 18 Fold unfolded vertically `608×860dp`,
- *   `w/h = 0.71 < 0.92`): Bottom NavigationBar so tall vertical screens keep full width.
- * - Landscape / Horizontal wide screens (e.g. Xiaomi 18 Fold unfolded horizontally `860×608dp`,
- *   `w/h = 1.41`, or slab landscape `>= 600dp`) and nearly-square big foldables (`w/h >= 0.92`):
- *   Left NavigationRail matching Google Play / Android large-screen canonical layouts.
+ * Designed cleanly across all 4 foldable states (improving on apps that leave a bottom bar on
+ * landscape cover screens):
+ * - Portrait cover screen (`425×622dp`, ratio `0.68`) & portrait slab (`393×873dp`): Bottom NavigationBar.
+ * - Portrait unfolded inner screen (`608×860dp`, ratio `0.71`) & portrait tablet: Bottom NavigationBar
+ *   so tall vertical screens preserve full card width.
+ * - Landscape unfolded inner screen (`860×608dp`, ratio `1.41`), nearly-square big foldable (`w/h >= 0.92`),
+ *   AND landscape outer cover / slab screen (`widthDp >= 480dp && w/h >= 1.15`, e.g. `540–622×370–425dp`):
+ *   Left NavigationRail so horizontal screens never lose precious vertical height to a bottom dock.
+ * - Narrow vertical split-screen half (`widthDp < 480dp`): Bottom NavigationBar.
  */
 object AdaptiveNavigationPolicy {
-    private const val RAIL_MIN_WIDTH_DP = 600f
-    private const val RAIL_MIN_ASPECT_RATIO = 0.92f
+    private const val RAIL_MIN_WIDE_WIDTH_DP = 600f
+    private const val RAIL_MIN_WIDE_ASPECT_RATIO = 0.92f
+    private const val RAIL_MIN_LANDSCAPE_WIDTH_DP = 480f
+    private const val RAIL_MIN_LANDSCAPE_ASPECT_RATIO = 1.15f
+    private const val COMPACT_LANDSCAPE_MAX_HEIGHT_DP = 500f
 
     fun shouldUseNavigationRail(widthDp: Float, heightDp: Float): Boolean {
-        if (widthDp < RAIL_MIN_WIDTH_DP || heightDp <= 0f) return false
-        return (widthDp / heightDp) >= RAIL_MIN_ASPECT_RATIO
+        if (heightDp <= 0f || widthDp <= 0f) return false
+        val ratio = widthDp / heightDp
+        if (widthDp >= RAIL_MIN_WIDE_WIDTH_DP && ratio >= RAIL_MIN_WIDE_ASPECT_RATIO) return true
+        return widthDp >= RAIL_MIN_LANDSCAPE_WIDTH_DP && ratio >= RAIL_MIN_LANDSCAPE_ASPECT_RATIO
     }
+
+    /** True on short-height landscape cover/slab screens where a compact top bar maximizes vertical space. */
+    fun isCompactHeightLandscape(widthDp: Float, heightDp: Float): Boolean =
+        shouldUseNavigationRail(widthDp, heightDp) && heightDp < COMPACT_LANDSCAPE_MAX_HEIGHT_DP
 }

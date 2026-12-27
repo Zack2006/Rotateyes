@@ -88,6 +88,8 @@ class PitchNudgeDetector {
         lastTriggerMs = Long.MIN_VALUE / 4
     }
 
+    internal fun isTrackingActive(): Boolean = phase != Phase.IDLE
+
     internal fun resetImpulse() {
         if (phase == Phase.IDLE) return
         phase = Phase.IDLE

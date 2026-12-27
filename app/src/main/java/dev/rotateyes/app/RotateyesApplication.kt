@@ -235,6 +235,7 @@ class AppContainer(private val appContext: Context) {
         val onResume: (knownAwakeUnlocked: Boolean) -> Unit,
         val checkScreen: () -> Boolean,
         val onPanelChange: (DisplayGeometry, ForegroundWindow) -> Unit,
+        val onAppSwitched: () -> Unit = {},
         val shutdown: () -> Unit
     )
 
@@ -248,11 +249,37 @@ class AppContainer(private val appContext: Context) {
         monitoringSession?.shutdown?.invoke()
     }
 
+    data class PowerEfficiencySnapshot(
+        val sensorTier: dev.rotateyes.sensor.SensorPowerTier,
+        val l1CruisePercent: Int,
+        val l1WakeCount: Int,
+        val a11yMode: dev.rotateyes.service.A11yPowerMode,
+        val sessionCameraOpens: Int,
+        val sessionDarkBursts: Int,
+        val modelsResident: Boolean
+    )
+
     @Volatile
     var liveSensorDiagnosticProvider: (() -> String)? = null
 
+    @Volatile
+    var liveSensorPowerProvider: (() -> dev.rotateyes.sensor.SensorPowerSnapshot?)? = null
+
     fun currentSensorDiagnosticSummary(): String =
         liveSensorDiagnosticProvider?.invoke() ?: "服务未启动"
+
+    fun currentPowerEfficiencySnapshot(): PowerEfficiencySnapshot {
+        val sensorSnap = liveSensorPowerProvider?.invoke()
+        return PowerEfficiencySnapshot(
+            sensorTier = sensorSnap?.tier ?: dev.rotateyes.sensor.SensorPowerTier.OFF,
+            l1CruisePercent = sensorSnap?.l1CruisePercent ?: 0,
+            l1WakeCount = sensorSnap?.l1WakeCount ?: 0,
+            a11yMode = LauncherGuardAccessibilityService.powerMode.value,
+            sessionCameraOpens = stateMachine.sessionCameraOpens,
+            sessionDarkBursts = stateMachine.sessionDarkBursts,
+            modelsResident = faceDetector.isInitialized() || anatomyVerifier.isInitialized()
+        )
+    }
 
     /**
      * Belt-and-suspenders anti-freeze self-heal: whenever the screen is awake & unlocked, verifies
@@ -1194,6 +1221,7 @@ class AppContainer(private val appContext: Context) {
         }
         if (needsTrace) recordCurrentRule()
         if (isServiceActive()) {
+            if (!samePackage) session?.onAppSwitched?.invoke()
             if (wasPaused || alreadyAwake) session?.onResume?.invoke(alreadyAwake)
         } else {
             applyStandaloneRuleForCurrentApp(packageName, windowCategory, geometry, newWindowReassert = samePackage)
@@ -1415,6 +1443,7 @@ class AppContainer(private val appContext: Context) {
         val accessibilityLive: Boolean,
         val lastWindowDiag: String,
         val ruleTraceDetails: String,
+        val powerEfficiency: PowerEfficiencySnapshot,
         val report: dev.rotateyes.core.model.ProbeReport?
     )
 
@@ -1534,12 +1563,19 @@ class AppContainer(private val appContext: Context) {
         return entries
     }
 
-    fun releaseIdleVisionEnginesAsync(deferIfBusy: Boolean = true) {
-        if (isServiceActive() || stateMachine.isDebugCaptureRunning.value) return
+    fun releaseIdleVisionEnginesAsync(
+        deferIfBusy: Boolean = true,
+        allowWhileScreenOff: Boolean = false
+    ) {
+        val pausedScreenOff = stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF
+        val busyOrLive = stateMachine.isDebugCaptureRunning.value ||
+            (isServiceActive() && !(allowWhileScreenOff && pausedScreenOff))
+        if (busyOrLive) return
         if (!probePipeline.isProbing() && !faceDetector.isInitialized() && !anatomyVerifier.isInitialized()) return
         appScope.launch {
             probePipeline.releaseIdleEnginesIfInactive(deferIfBusy) {
-                isServiceActive() || stateMachine.isDebugCaptureRunning.value
+                stateMachine.isDebugCaptureRunning.value ||
+                    (isServiceActive() && !(allowWhileScreenOff && stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF))
             }
         }
     }
