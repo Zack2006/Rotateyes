@@ -44,17 +44,24 @@ void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressi
     }
 
     const int lowTarget = std::max(1, pixelCount / 50);        // 2nd percentile
+    const int medTarget = std::max(1, pixelCount / 2);         // 50th percentile
     const int highTarget = std::max(lowTarget + 1, pixelCount - pixelCount / 50); // 98th percentile
 
     int acc = 0;
     int pLow = 0;
+    int pMed = 0;
     int pHigh = 255;
     bool foundLow = false;
+    bool foundMed = false;
     for (int v = 0; v < 256; ++v) {
         acc += hist[v];
         if (!foundLow && acc >= lowTarget) {
             pLow = v;
             foundLow = true;
+        }
+        if (!foundMed && acc >= medTarget) {
+            pMed = v;
+            foundMed = true;
         }
         if (acc >= highTarget) {
             pHigh = v;
@@ -62,10 +69,15 @@ void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressi
         }
     }
 
-    // Clamp minimum dynamic range so pure sensor noise in pitch darkness doesn't explode
+    // Clamp minimum dynamic range so pure sensor noise in pitch darkness doesn't explode.
+    // When a dark bedroom (pMed < 24) has a bright screen-lit pillow or lamp stealing p98
+    // (pHigh > 75), lift shadows a bit harder so the dark face beside it stays legible.
     const int minRange = aggressive ? 22 : 28;
     const float denom = static_cast<float>(std::max(pHigh - pLow, minRange));
-    const float gamma = aggressive ? 0.45f : 0.52f;
+    const bool darkSceneBrightDistractor = (pMed < 24 && pHigh > 75);
+    const float gamma = darkSceneBrightDistractor
+        ? (aggressive ? 0.38f : 0.44f)
+        : (aggressive ? 0.45f : 0.52f);
 
     std::array<uint8_t, 256> lut{};
     TableScrubGuard<decltype(lut)> lutGuard{lut};
@@ -76,9 +88,29 @@ void boostBgrRows(uint8_t* bgr, int width, int height, int stride, bool aggressi
         lut[v] = clampByte(static_cast<int>(lifted * 255.0f + 0.5f));
     }
 
+    // Base the frame chroma cap on min(pHigh, pMed * 2) so a bright pillow or small lamp
+    // cannot disable dark-current purple suppression across a genuinely dark room.
+    const int darknessRef = std::min(pHigh, pMed * 2);
+    const int frameCapQ8 = (darknessRef < 44) ? 64
+        : (darknessRef < 72) ? (64 + ((darknessRef - 44) * 192) / 28)
+        : 256;
+
     for (int y = 0; y < height; ++y) {
         auto* row = bgr + static_cast<size_t>(y) * stride;
-        for (int x = 0; x < width * 3; ++x) row[x] = lut[row[x]];
+        for (int x = 0; x < width * 3; x += 3) {
+            const int b = row[x];
+            const int g = row[x + 1];
+            const int r = row[x + 2];
+            const int luma = (b + (g << 1) + r) >> 2;
+            const int yOut = lut[luma];
+            const int pixelChromaQ8 = (luma <= 12) ? 0
+                : (luma < 38) ? ((luma - 12) * 256) / 26
+                : 256;
+            const int chromaQ8 = std::min(pixelChromaQ8, frameCapQ8);
+            row[x] = clampByte(yOut + (((b - luma) * chromaQ8) >> 8));
+            row[x + 1] = clampByte(yOut + (((g - luma) * chromaQ8) >> 8));
+            row[x + 2] = clampByte(yOut + (((r - luma) * chromaQ8) >> 8));
+        }
     }
 }
 
@@ -198,6 +230,23 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
         columns[dx] = sample(dx, rotSrcW, scaleX, rot == 90 || rot == 180, transposed);
     }
 
+    // On genuinely dark frames with enhanceLowLight, attenuate deep-shadow UV bias BEFORE
+    // BT.601 conversion so CMOS dark-current magenta shift cannot clamp G to 0 and invert
+    // true facial luminance prior to boostBgrRows.
+    bool attenuateDarkChroma = false;
+    if (enhanceLowLight) {
+        uint32_t gridSum = 0;
+        for (int gy = 0; gy < 8; ++gy) {
+            const int sy = std::min(srcHeight - 1, static_cast<int>(((gy * 2 + 1ULL) * srcHeight) / 16));
+            const uint8_t* yRow = yPlane + static_cast<size_t>(sy) * yRowStride;
+            for (int gx = 0; gx < 8; ++gx) {
+                const int sx = std::min(srcWidth - 1, static_cast<int>(((gx * 2 + 1ULL) * srcWidth) / 16));
+                gridSum += yRow[sx];
+            }
+        }
+        attenuateDarkChroma = (gridSum < 48u * 64u);
+    }
+
     for (int dy = 0; dy < dstH; ++dy) {
         const auto base = sample(dy, rotSrcH, scaleY, rot == 180 || rot == 270, !transposed);
         uint8_t* dstRow = center + static_cast<size_t>(dy) * stride;
@@ -206,10 +255,16 @@ PreprocessedFrame preprocessYuvToRotatedBgr(
             const size_t yIdx = base.y + columns[dx].y;
             const size_t uvIdx = base.uv + columns[dx].uv;
             const int yVal = yPlane[yIdx];
-            const int uVal = static_cast<int>(uPlane[uvIdx]) - 128;
-            const int vVal = static_cast<int>(vPlane[uvIdx]) - 128;
+            int uVal = static_cast<int>(uPlane[uvIdx]) - 128;
+            int vVal = static_cast<int>(vPlane[uvIdx]) - 128;
 
             lumaSum += static_cast<uint64_t>(yVal);
+
+            if (attenuateDarkChroma && yVal < 42) {
+                const int chromaQ8 = (yVal <= 12) ? 0 : ((yVal - 12) * 256) / 30;
+                uVal = (uVal * chromaQ8) >> 8;
+                vVal = (vVal * chromaQ8) >> 8;
+            }
 
             // Standard BT.601 full-range YUV -> RGB integer approximation
             const int r = yVal + ((359 * vVal) >> 8);
@@ -1259,10 +1314,18 @@ FusedYuvFrame fuseAndRestoreDarkBurst(
     smoothChroma3x3(vFused, out.vPlane, uvW, uvH);
     // Outside local equalization, chroma gain is a pure function of
     // the filtered 10-bit Y value. Tabulate once per frame.
-    const auto gainFor = [](int yIn, int yOut) {
-        if (yIn < 12) return 0.55f + (static_cast<float>(yIn) / 12.0f) * 0.30f;
-        return std::clamp(0.75f + 0.25f * std::sqrt(
-            static_cast<float>(yOut + 4) / static_cast<float>(yIn + 4)), 0.75f, 1.35f);
+    // On high-ISO dark bedroom scenes (darkMedian && refMean < 32), cap chroma instead
+    // of amplifying CMOS purple dark-current shift up to 1.35x across facial pixels.
+    const float darkChromaCap = (darkMedian && refMean < 32.0f)
+        ? std::clamp(0.24f + (refMean - 10.0f) * (0.76f / 22.0f), 0.24f, 1.0f)
+        : 1.0f;
+    const auto gainFor = [darkChromaCap](int yIn, int yOut) {
+        if (yIn <= 8) return 0.0f;
+        const float rawGain = (yIn < 24)
+            ? (static_cast<float>(yIn - 8) / 16.0f) * 0.75f
+            : std::clamp(0.75f + 0.25f * std::sqrt(
+                static_cast<float>(yOut + 4) / static_cast<float>(yIn + 4)), 0.75f, 1.35f);
+        return std::min(rawGain, darkChromaCap);
     };
     std::array<float, 1021> gains;
     TableScrubGuard<decltype(gains)> gainGuard{gains};

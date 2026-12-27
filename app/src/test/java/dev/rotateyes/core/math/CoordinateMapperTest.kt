@@ -1083,5 +1083,179 @@ class CoordinateMapperTest {
         )
         assertEquals(ScreenOrientation.LANDSCAPE, readingPure180.proposedOrientation)
     }
+
+    @Test
+    fun v094_darkMirroredAndDeepNegMeshGhostsBlocked_whileRealDarkCloseUpAndMirroredFaceStillMatch() {
+        fun darkCand(
+            ori: ScreenOrientation,
+            yunet: Float,
+            blaze: Float,
+            meshLogit: Float,
+            anatomyValid: Boolean
+        ): FourWayCandidate {
+            val det = if (yunet > 0f) {
+                FaceDetection(
+                    x = 70f, y = 40f, width = 90f, height = 100f, score = yunet,
+                    rightEye = Point2D(95f, 74f), leftEye = Point2D(135f, 74f),
+                    nose = Point2D(115f, 94f), rightMouth = Point2D(102f, 118f), leftMouth = Point2D(128f, 118f)
+                )
+            } else null
+            val rollEval = det?.let { CoordinateMapper.evaluateFaceRoll(it, partialFaceMode = true, imageWidth = 256, imageHeight = 256) }
+            val meshProb = CoordinateMapper.meshLogitToProb(meshLogit)
+            val fused = CoordinateMapper.computeFusedUprightScore(
+                yunetScore = yunet,
+                blazeScore = blaze,
+                meshLogit = meshLogit,
+                meshProb = meshProb,
+                anatomyOrderValid = anatomyValid,
+                hasAnatomyVerifier = true,
+                blazeActiveAcrossFrame = true
+            )
+            return FourWayCandidate(
+                scoreCard = OrientationScoreCard(
+                    orientation = ori,
+                    cwRotateDeg = CoordinateMapper.frontCameraCwRotationDeg(270, ori),
+                    yunetScore = yunet,
+                    blazeScore = blaze,
+                    meshLogit = meshLogit,
+                    meshProb = meshProb,
+                    fusedScore = fused,
+                    rollDeg = rollEval?.residualRollDeg,
+                    anatomyOrderValid = anatomyValid
+                ),
+                detection = det,
+                rollEvaluation = rollEval,
+                anatomy = null,
+                rotatedWidth = 256,
+                rotatedHeight = 256
+            )
+        }
+
+        // Case 1: Dark MIRROR_SIDES canvas where 0° missed and 90° hallucinated (YuNet=0.78, Blaze=0.56, Mesh=-6.4✗)
+        // MUST be rejected as NoFaceFound instead of flipping upright portrait phone into sideways landscape!
+        val darkMirrorGhost = listOf(
+            darkCand(ScreenOrientation.PORTRAIT, 0f, 0.25f, -50f, false),
+            darkCand(ScreenOrientation.LANDSCAPE, 0.78f, 0.56f, -6.4f, false),
+            darkCand(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.15f, -50f, false),
+            darkCand(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.20f, -50f, false)
+        )
+        val (_, ghostOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = darkMirrorGhost,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            partialFaceMode = true,
+            isMirroredCanvas = true
+        )
+        assertTrue("Dark MIRROR_SIDES ghost (-6.4✗) must be rejected, got $ghostOutcome",
+            ghostOutcome is dev.rotateyes.core.model.ProbeOutcome.NoFaceFound)
+
+        // Case 2: Real dark MIRROR_SIDES face (YuNet=0.74, Blaze=0.71, Mesh=-1.6✗) still matches cleanly!
+        val realDarkMirror = listOf(
+            darkCand(ScreenOrientation.PORTRAIT, 0.74f, 0.71f, -1.6f, false),
+            darkCand(ScreenOrientation.LANDSCAPE, 0.78f, 0.56f, -6.4f, false),
+            darkCand(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.42f, -12.0f, false),
+            darkCand(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.30f, -50f, false)
+        )
+        val (_, realMirrorOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = realDarkMirror,
+            currentOrientation = ScreenOrientation.LANDSCAPE,
+            allowReversePortrait = false,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            partialFaceMode = true,
+            isMirroredCanvas = true
+        )
+        assertTrue("Real dark MIRROR_SIDES face (-1.6✗) must still match, got $realMirrorOutcome",
+            realMirrorOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.PORTRAIT, (realMirrorOutcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched).orientation)
+
+        // Case 3: Dark close-up face (YuNet=0.84, Blaze=0.44, Mesh=-4.3✗, fused ~0.51) vs 180° BlazeFace-only noise
+        // (YuNet=0.00, Blaze=0.72, Mesh=+0.1✗): 180° unverified noise MUST be penalized so 0° wins with huge margin > 0.25!
+        val darkCloseUp = listOf(
+            darkCand(ScreenOrientation.PORTRAIT, 0.84f, 0.44f, -4.3f, false),
+            darkCand(ScreenOrientation.LANDSCAPE, 0.65f, 0.43f, -5.3f, false),
+            darkCand(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.72f, +0.1f, false),
+            darkCand(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.62f, -16.4f, false)
+        )
+        val (_, closeUpOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = darkCloseUp,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            partialFaceMode = true,
+            isMirroredCanvas = false
+        )
+        assertTrue("Real dark close-up (-4.3✗) must win cleanly, got $closeUpOutcome",
+            closeUpOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        val matchedCloseUp = closeUpOutcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched
+        assertEquals(ScreenOrientation.PORTRAIT, matchedCloseUp.orientation)
+        assertTrue("Margin vs 180° Blaze-only noise must be > 0.25, got ${matchedCloseUp.marginVsOpposite}",
+            matchedCloseUp.marginVsOpposite > 0.25f)
+
+        // Case 4: Same sideways ghost (0.65, 0.43, -5.3✗) alone when 0° misses MUST be blocked!
+        val darkSidewaysOnly = listOf(
+            darkCand(ScreenOrientation.PORTRAIT, 0f, 0.20f, -50f, false),
+            darkCand(ScreenOrientation.LANDSCAPE, 0.65f, 0.43f, -5.3f, false),
+            darkCand(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.72f, +0.1f, false),
+            darkCand(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.62f, -16.4f, false)
+        )
+        val (_, sidewaysOnlyOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = darkSidewaysOnly,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            partialFaceMode = true,
+            isMirroredCanvas = false
+        )
+        assertTrue("Deep negative-mesh sideways ghost (-5.3✗) must be blocked, got $sidewaysOnlyOutcome",
+            sidewaysOnlyOutcome is dev.rotateyes.core.model.ProbeOutcome.NoFaceFound)
+    }
+
+    @Test
+    fun v094_evaluateFaceRoll_bottomClippedFaceInsideNeutralBorderPaddedCanvas_usesNoseTriangleRescue() {
+        // On NeutralBorder (padY = 28%), canvasHeight = 348 -> real camera frame bottom is at y ≈ 0.82 * 348 = 285.
+        // A close-up chin-cropped face has eyes at y=220, nose at y=250, mouth compressed near real bottom y=274
+        // (mouthRoll slightly skewed due to edge crop, yet rigid eye->nose downward triangle is crisp upright).
+        val paddedBottomClipped = FaceDetection(
+            x = 70f, y = 175f, width = 110f, height = 108f, score = 0.76f,
+            rightEye = Point2D(98f, 220f),
+            leftEye = Point2D(152f, 222f),
+            nose = Point2D(125f, 250f),
+            rightMouth = Point2D(108f, 276f),
+            leftMouth = Point2D(142f, 258f) // skewed lip regression right against real frame bottom
+        )
+        val eval = CoordinateMapper.evaluateFaceRoll(
+            detection = paddedBottomClipped,
+            partialFaceMode = true,
+            imageWidth = 256,
+            imageHeight = 348
+        )
+        assertEquals(
+            "Bottom-clipped upright face inside NeutralBorder canvas must pass via nose triangle, got $eval",
+            RollVerdict.CONFIRMED_UPRIGHT,
+            eval.verdict
+        )
+
+        // Inverted polarity (nose above eyes) at the same padded bottom location MUST STILL be rejected!
+        val invertedAtBottom = paddedBottomClipped.copy(
+            nose = Point2D(125f, 198f),
+            rightMouth = Point2D(108f, 186f),
+            leftMouth = Point2D(142f, 186f)
+        )
+        assertEquals(
+            RollVerdict.REJECTED_GEOMETRY,
+            CoordinateMapper.evaluateFaceRoll(
+                detection = invertedAtBottom,
+                partialFaceMode = true,
+                imageWidth = 256,
+                imageHeight = 348
+            ).verdict
+        )
+    }
 }
+
 

@@ -97,7 +97,14 @@ object CoordinateMapper {
         } else {
             0f
         }
-        val anatomyPenalty = if (meshLogit > 0f && !anatomyOrderValid) 0.18f else 0f
+        val anatomyPenalty = when {
+            meshLogit > 0f && !anatomyOrderValid -> 0.18f
+            // When primary YuNet found nothing and FaceMesh failed to confirm anatomy (e.g. dark
+            // close-up BlazeFace noise on the 180°-opposite view), prevent noise from inflating
+            // oppositeFused and shrinking the 0° vs 180° margin into a false Ambiguous180.
+            yunetScore <= 0f && meshLogit > -45f && !anatomyOrderValid -> 0.16f
+            else -> 0f
+        }
         return (base - negMeshPenalty - anatomyPenalty).coerceIn(0f, 1f)
     }
 
@@ -147,7 +154,8 @@ object CoordinateMapper {
         partialFaceMode: Boolean = false,
         confirmMaxRollDeg: Float = 35f,
         deadzoneMaxRollDeg: Float = 55f,
-        currentOrientationVerified: Boolean = true
+        currentOrientationVerified: Boolean = true,
+        isMirroredCanvas: Boolean = false
     ): Pair<FourWayCandidate?, ProbeOutcome> {
         if (candidates.isEmpty()) {
             return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
@@ -183,6 +191,28 @@ object CoordinateMapper {
                 sc.blazeScore >= (if (partialFaceMode) 0.58f else 0.72f) &&
                 sc.meshLogit >= (if (partialFaceMode) 4.0f else 5.0f)
             if (!yunetOk && !anatomyOverrideOk) return false
+
+            // Reject dark/partial sideways hallucinations where FaceMesh strongly denies an upright
+            // face (e.g. Mesh = -5.3..-6.4 ✗, fused = 0.38..0.41) while preserving real dark close-ups
+            // (e.g. YuNet = 0.84, Mesh = -4.3, fused = 0.51).
+            val deepNegMeshNoise = hasAnatomyVerifier &&
+                (isDarkFrame || partialFaceMode) &&
+                sc.meshLogit > -45f &&
+                sc.meshLogit < DARK_DEEP_NEG_MESH_LOGIT &&
+                !sc.anatomyOrderValid &&
+                sc.fusedScore < DARK_DEEP_NEG_MESH_OVERRIDE_FUSED
+            if (deepNegMeshNoise) return false
+
+            // On Pass 3B synthetic horizontal-mirror canvases in dark rooms, mirrored shadows easily
+            // form symmetric Rorschach ghosts with high YuNet but deep negative FaceMesh.
+            val darkMirrorHallucination = isDarkFrame &&
+                isMirroredCanvas &&
+                hasAnatomyVerifier &&
+                sc.meshLogit > -45f &&
+                !sc.anatomyOrderValid &&
+                (sc.meshLogit < DARK_MIRROR_MIN_MESH_LOGIT || sc.fusedScore < DARK_MIRROR_MIN_FUSED)
+            if (darkMirrorHallucination) return false
+
             if (sc.fusedScore >= effectiveMinFused) return true
             // At 35°-55° head tilt in bright rooms, un-derotated BlazeFace/FaceMesh scores dip even
             // when YuNet cleanly detects the tilted face. Recognize it as DEADZONE (keeping current
@@ -306,6 +336,19 @@ object CoordinateMapper {
                     }
                 }
             }
+        }
+
+        // In dark or partial-face recovery frames, switching away from currentOrientation without
+        // positive FaceMesh confirmation requires stronger fused confidence (never flip on 0.38-0.47 noise).
+        if (winCard.orientation != currentOrientation &&
+            (isDarkFrame || partialFaceMode) &&
+            hasAnatomyVerifier &&
+            winCard.meshLogit > -45f &&
+            winCard.meshLogit < 0f &&
+            !winCard.anatomyOrderValid &&
+            winCard.fusedScore < DARK_NEG_MESH_SWITCH_MIN_FUSED
+        ) {
+            return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
         }
 
         return winner to ProbeOutcome.FaceMatched(
@@ -600,12 +643,17 @@ object CoordinateMapper {
             }
         }
 
+        val effectiveBottom = if (partialFaceMode && imageHeight > 0) {
+            imageHeight * 0.82f
+        } else {
+            imageHeight.toFloat()
+        }
         val bottomEdgeMargin = maxOf(6f, detection.height * 0.08f)
         val mouthEdgeMargin = maxOf(8f, eyeDist * 0.28f)
         val boxBottom = detection.y + detection.height
         val lowerFaceBottomClipped = imageHeight > 0 &&
-            (boxBottom >= imageHeight - bottomEdgeMargin || mouthMidY >= imageHeight - mouthEdgeMargin) &&
-            eyeMidY < imageHeight - maxOf(8f, eyeDist * 0.35f)
+            (boxBottom >= effectiveBottom - bottomEdgeMargin || mouthMidY >= effectiveBottom - mouthEdgeMargin) &&
+            eyeMidY < effectiveBottom - maxOf(8f, eyeDist * 0.35f)
 
         val minVertRatio = if (partialFaceMode) 0.24f else 0.35f
         val maxConsistencyDiff = if (partialFaceMode) 48f else 40f
@@ -790,5 +838,10 @@ object CoordinateMapper {
     private const val ADJACENT_SWITCH_ESCAPE_ROLL_ADVANTAGE_DEG = 10f
     private const val ADJACENT_SWITCH_DECISIVE_MESH_LOGIT = 8.0f
     private const val ADJACENT_SWITCH_DECISIVE_MESH_GAP = 5.0f
+    private const val DARK_DEEP_NEG_MESH_LOGIT = -4.8f
+    private const val DARK_DEEP_NEG_MESH_OVERRIDE_FUSED = 0.54f
+    private const val DARK_MIRROR_MIN_MESH_LOGIT = -3.0f
+    private const val DARK_MIRROR_MIN_FUSED = 0.48f
+    private const val DARK_NEG_MESH_SWITCH_MIN_FUSED = 0.48f
     private const val GRAVITY_FAR_HOLE_MAX_SNAP_DEG = 65f
 }

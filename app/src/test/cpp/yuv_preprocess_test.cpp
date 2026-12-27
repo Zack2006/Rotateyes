@@ -747,7 +747,90 @@ int main() {
         assert(smallNeutral.dstHeight == 14 + 2 * 7);
         assert(smallNeutral.bgr.size() == static_cast<size_t>(smallNeutral.dstWidth) * smallNeutral.dstHeight * 3);
     }
+
+    // ---- Dark CMOS magenta/purple dark-current suppression tests ----
+    {
+        using rotateyes::CanvasExpandMode;
+        using rotateyes::YuvFrameView;
+        using rotateyes::fuseAndRestoreDarkBurst;
+
+        // Reproduce dark-room CMOS purple dark-current bias: dark background (Y=4, U=152, V=152)
+        // surrounding a genuinely brighter face patch (Y=18, U=128, V=128).
+        // Without dark chroma suppression, G clamps to 0 while R/B explode to ~255 neon purple,
+        // inverting face-vs-background contrast!
+        constexpr int dw = 64, dh = 48;
+        std::vector<uint8_t> dy(static_cast<size_t>(dw) * dh, 4);
+        std::vector<uint8_t> du(static_cast<size_t>(dw / 2) * (dh / 2), 152);
+        std::vector<uint8_t> dv(static_cast<size_t>(dw / 2) * (dh / 2), 152);
+        for (int r = 12; r < 36; ++r) {
+            for (int c = 20; c < 44; ++c) {
+                dy[static_cast<size_t>(r) * dw + c] = 18;
+            }
+        }
+        for (int r = 6; r < 18; ++r) {
+            for (int c = 10; c < 22; ++c) {
+                du[static_cast<size_t>(r) * (dw / 2) + c] = 128;
+                dv[static_cast<size_t>(r) * (dw / 2) + c] = 128;
+            }
+        }
+
+        const auto boosted = preprocessYuvToRotatedBgr(
+            dy.data(), dy.size(), du.data(), du.size(), dv.data(), dv.size(),
+            dw, dh, dw, dw / 2, 1, 0, 256, true, CanvasExpandMode::None
+        );
+        assert(boosted.dstWidth == dw && boosted.dstHeight == dh);
+        // Background pixel (2, 2) must stay calm & neutral gray (NO neon purple R/B >> G explosion!)
+        const size_t bgIdx = (static_cast<size_t>(2) * dw + 2) * 3;
+        const int bgB = boosted.bgr[bgIdx];
+        const int bgG = boosted.bgr[bgIdx + 1];
+        const int bgR = boosted.bgr[bgIdx + 2];
+        assert(std::abs(bgB - bgG) <= 4 && std::abs(bgR - bgG) <= 4);
+        assert(bgG < 40);
+
+        // Center face pixel (32, 24) must be clearly brighter than purple-biased dark background!
+        const size_t faceIdx = (static_cast<size_t>(24) * dw + 32) * 3;
+        const int faceG = boosted.bgr[faceIdx + 1];
+        assert(faceG > bgG + 100);
+
+        // Stage 4A/4B dark rescue must zero out deep-shadow (Y <= 8) CMOS purple bias AND strongly
+        // neutralize mid-shadow facial pixels (Y=24) under high-ISO magenta cast instead of boosting 1.35x.
+        std::vector<uint8_t> dyFace = dy;
+        std::vector<uint8_t> duAll(static_cast<size_t>(dw / 2) * (dh / 2), 152);
+        std::vector<uint8_t> dvAll(static_cast<size_t>(dw / 2) * (dh / 2), 152);
+        for (int r = 12; r < 36; ++r) {
+            for (int c = 20; c < 44; ++c) {
+                dyFace[static_cast<size_t>(r) * dw + c] = 24;
+            }
+        }
+        YuvFrameView darkView{dyFace.data(), dyFace.size(), duAll.data(), duAll.size(), dvAll.data(), dvAll.size(), dw, dw / 2, 1};
+        const auto darkFused = fuseAndRestoreDarkBurst(&darkView, 1, dw, dh);
+        assert(darkFused.uPlane[1 * (dw / 2) + 1] == 128);
+        assert(darkFused.vPlane[1 * (dw / 2) + 1] == 128);
+        const int faceU = darkFused.uPlane[12 * (dw / 2) + 16];
+        const int faceV = darkFused.vPlane[12 * (dw / 2) + 16];
+        assert(std::abs(faceU - 128) <= 8 && std::abs(faceV - 128) <= 8);
+
+        // Dark room with a bright white pillow (~16% of frame at Y=140) stealing p98 must STILL keep
+        // dark-current purple crushed on the adjacent dark face (Y=24, U=152, V=152) and lift face G cleanly.
+        std::vector<uint8_t> pillowY = dyFace;
+        for (int r = 0; r < dh; ++r) {
+            for (int c = 0; c < 10; ++c) {
+                pillowY[static_cast<size_t>(r) * dw + c] = 140;
+            }
+        }
+        const auto pillowBoost = preprocessYuvToRotatedBgr(
+            pillowY.data(), pillowY.size(), duAll.data(), duAll.size(), dvAll.data(), dvAll.size(),
+            dw, dh, dw, dw / 2, 1, 0, 256, true, CanvasExpandMode::None
+        );
+        const size_t pFaceIdx = (static_cast<size_t>(24) * dw + 32) * 3;
+        const int pFaceB = pillowBoost.bgr[pFaceIdx];
+        const int pFaceG = pillowBoost.bgr[pFaceIdx + 1];
+        const int pFaceR = pillowBoost.bgr[pFaceIdx + 2];
+        assert(pFaceG >= 85);
+        assert(std::abs(pFaceR - pFaceG) <= 18 && std::abs(pFaceB - pFaceG) <= 18);
+    }
 }
+
 
 
 

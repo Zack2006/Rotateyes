@@ -1397,13 +1397,65 @@ class AppContainer(private val appContext: Context) {
         diagnosticController = null
     }
 
+    data class FrozenDiagnosticSnapshot(
+        val frozenAtLabel: String,
+        val serviceState: ServiceState,
+        val currentOrientation: ScreenOrientation,
+        val displayGeometry: DisplayGeometry,
+        val formFactor: DeviceFormFactor,
+        val sysRotSnapshot: SystemRotationSnapshot,
+        val backendLabel: String,
+        val passThroughActive: Boolean,
+        val activeOverride: EffectiveForegroundOverride,
+        val postureTelemetry: dev.rotateyes.core.fsm.LivePostureTelemetry,
+        val sensorDiag: String,
+        val sceneTag: String?,
+        val powerSummary: String,
+        val isPowerSaveActive: Boolean,
+        val accessibilityLive: Boolean,
+        val lastWindowDiag: String,
+        val ruleTraceDetails: String,
+        val report: dev.rotateyes.core.model.ProbeReport?
+    )
+
+    private val _frozenDiagnostic = MutableStateFlow<FrozenDiagnosticSnapshot?>(null)
+    val frozenDiagnostic: StateFlow<FrozenDiagnosticSnapshot?> = _frozenDiagnostic.asStateFlow()
+
+    fun freezeDiagnostics(snapshot: FrozenDiagnosticSnapshot) {
+        val previous = _frozenDiagnostic.value
+        val isolatedReport = snapshot.report?.let { rep ->
+            val copiedBytes = rep.debugRgbaBytes?.copyOf()
+            rep.copy(debugRgbaBytes = copiedBytes)
+        }
+        _frozenDiagnostic.value = snapshot.copy(report = isolatedReport)
+        previous?.report?.debugRgbaBytes?.fill(0)
+    }
+
+    fun unfreezeDiagnostics() {
+        val previous = _frozenDiagnostic.value ?: return
+        _frozenDiagnostic.value = null
+        previous.report?.debugRgbaBytes?.fill(0)
+    }
+
+    /** Scrubs only the face preview pixels while keeping the frozen text telemetry & scoreboard visible. */
+    fun clearFrozenPreview() {
+        val current = _frozenDiagnostic.value ?: return
+        val bytes = current.report?.debugRgbaBytes ?: return
+        _frozenDiagnostic.value = current.copy(
+            report = current.report.copy(debugRgbaBytes = null, debugWidth = 0, debugHeight = 0)
+        )
+        bytes.fill(0)
+    }
+
     fun leaveDiagnostics(switchingTabs: Boolean = false) {
+        unfreezeDiagnostics()
         endDiagnosticSession()
         stateMachine.cancelDebugCapture(resumePendingMotion = switchingTabs)
         releaseIdleVisionEnginesAsync()
     }
 
     fun runDebugCapture() {
+        unfreezeDiagnostics()
         stateMachine.triggerManualProbe(
             reason = TriggerReason.MANUAL_DEBUG,
             proposedGravity = null,
@@ -1494,6 +1546,7 @@ class AppContainer(private val appContext: Context) {
 
     fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            unfreezeDiagnostics()
             _catalog.value.icons.evictAll()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {

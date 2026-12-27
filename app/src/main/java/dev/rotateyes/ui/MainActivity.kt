@@ -227,8 +227,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         // Immediately scrub RAM-only diagnostic preview when truly backgrounding (not during rotation).
         if (!isChangingConfigurations) {
-            if (selectedTab == AppTab.DEBUG) container.leaveDiagnostics()
-            else container.stateMachine.cancelDebugCapture()
+            if (selectedTab == AppTab.DEBUG) {
+                container.leaveDiagnostics()
+            } else {
+                container.unfreezeDiagnostics()
+                container.stateMachine.cancelDebugCapture()
+            }
         }
         super.onStop()
     }
@@ -491,7 +495,8 @@ private fun DebugPreviewFlagSecureGuard(
     // Opt-in screenshot guard (default off so users can freely screenshot DebugScreen for bug reports).
     if (!enabled || selectedTab != AppTab.DEBUG) return
     val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-    val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null
+    val frozenSnapshot by container.frozenDiagnostic.collectAsStateWithLifecycle()
+    val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null || frozenSnapshot?.report?.debugRgbaBytes != null
     if (hasLiveDebugPreview) {
         DisposableEffect(window) {
             val secure = WindowManager.LayoutParams.FLAG_SECURE

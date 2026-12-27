@@ -139,6 +139,24 @@ interface PreconditionChecker {
     fun canEnableSystemAutoRotate(): Boolean = true
 }
 
+data class LivePostureTelemetry(
+    val proposedGravity: ScreenOrientation?,
+    val gravityCcwDeg: Float,
+    val tiltFromCurrentDeg: Float,
+    val unitZ: Float,
+    val isFlat: Boolean,
+    val isMoving: Boolean,
+    val hasAppliedControl: Boolean,
+    val inDarkBackoff: Boolean,
+    val darkBackoffRemainingMs: Long,
+    val lowConfidenceRescueArmed: Boolean,
+    val uprightRescueTarget: ScreenOrientation?,
+    val uprightRescueElapsedMs: Long,
+    val fallbackPolicy: FallbackPolicy,
+    val sensitivityProfile: SensitivityProfile,
+    val darkEnhancementMode: dev.rotateyes.core.model.DarkEnhancementMode
+)
+
 /**
  * Event-driven state machine coordinating 3D motion-settlement detection, bounded post-settle
  * confirmation/retry rechecks, foldable fold/unfold posture transitions, per-app custom rotation
@@ -166,7 +184,8 @@ class RotationStateMachine(
         val isFaceUpFlat: Boolean = false,
         val rescueConsumed: Boolean = false,
         val confirmingRescuedFace: Boolean = false,
-        val isHighPitch: Boolean = false
+        val isHighPitch: Boolean = false,
+        val gravityBucketChanged: Boolean = false
     )
 
     private data class FollowUpPlan(
@@ -313,6 +332,10 @@ class RotationStateMachine(
     private var ownHandoffRetryUntilMs: Long = Long.MIN_VALUE
     private var recentDarkRoomAtMs: Long = Long.MIN_VALUE
     private var lastPitchNudgeAtMs: Long = Long.MIN_VALUE
+    private var lowConfidenceRescueArmed: Boolean = false
+    private var uprightRescueTarget: ScreenOrientation? = null
+    private var uprightRescueSinceMs: Long = 0L
+    private var uprightRescueSampleCount: Int = 0
 
     private fun setActiveForegroundOverride(override: EffectiveForegroundOverride) {
         _activeForegroundOverride.value = override
@@ -330,6 +353,50 @@ class RotationStateMachine(
 
     private fun clearDarkBackoff() {
         darkBackoffUntilMs = 0L
+    }
+
+    private fun resetUprightRescueProgress() {
+        uprightRescueTarget = null
+        uprightRescueSinceMs = 0L
+        uprightRescueSampleCount = 0
+    }
+
+    private fun disarmLowConfidenceRescue() {
+        lowConfidenceRescueArmed = false
+        resetUprightRescueProgress()
+    }
+
+    private fun isRotation180Allowed(): Boolean =
+        settings.allowReversePortrait ||
+            currentIsNaturalLandscape ||
+            currentFoldProfile == DisplayFoldProfile.INNER_UNFOLDED
+
+    fun currentLivePostureTelemetry(): LivePostureTelemetry {
+        val now = clockMs()
+        val backoffRem = if (isInDarkBackoff()) (darkBackoffUntilMs - now).coerceAtLeast(0L) else 0L
+        val rescueElapsed = if (lowConfidenceRescueArmed && uprightRescueSinceMs > 0L && uprightRescueTarget != null) {
+            (now - uprightRescueSinceMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val activeSettings = settings
+        return LivePostureTelemetry(
+            proposedGravity = lastKnownGravity,
+            gravityCcwDeg = lastKnownGravityCcwDeg,
+            tiltFromCurrentDeg = lastKnownTiltFromCurrentDeg,
+            unitZ = lastKnownUnitZ,
+            isFlat = lastKnownIsFlat,
+            isMoving = isDeviceMoving,
+            hasAppliedControl = hasAppliedControl,
+            inDarkBackoff = backoffRem > 0L,
+            darkBackoffRemainingMs = backoffRem,
+            lowConfidenceRescueArmed = lowConfidenceRescueArmed,
+            uprightRescueTarget = if (lowConfidenceRescueArmed) uprightRescueTarget else null,
+            uprightRescueElapsedMs = rescueElapsed,
+            fallbackPolicy = activeSettings.fallbackPolicy,
+            sensitivityProfile = activeSettings.sensitivityProfile,
+            darkEnhancementMode = activeSettings.darkEnhancementMode
+        )
     }
 
     private fun cancelUnlockDeferral() {
@@ -556,6 +623,7 @@ class RotationStateMachine(
         gravityBeforeExternalCameraBusy = null
         flatBeforeExternalCameraBusy = false
         clearDarkBackoff()
+        disarmLowConfidenceRescue()
         ownHandoffRetryUntilMs = Long.MIN_VALUE
         recentDarkRoomAtMs = Long.MIN_VALUE
         lastPitchNudgeAtMs = Long.MIN_VALUE
@@ -605,6 +673,7 @@ class RotationStateMachine(
         gravityBeforeExternalCameraBusy = null
         flatBeforeExternalCameraBusy = false
         clearDarkBackoff()
+        disarmLowConfidenceRescue()
         ownHandoffRetryUntilMs = Long.MIN_VALUE
         recentDarkRoomAtMs = Long.MIN_VALUE
         lastPitchNudgeAtMs = Long.MIN_VALUE
@@ -639,6 +708,7 @@ class RotationStateMachine(
         gravityBeforeExternalCameraBusy = null
         flatBeforeExternalCameraBusy = false
         clearDarkBackoff()
+        disarmLowConfidenceRescue()
         ownHandoffRetryUntilMs = Long.MIN_VALUE
         recentDarkRoomAtMs = Long.MIN_VALUE
         lastPitchNudgeAtMs = Long.MIN_VALUE
@@ -809,6 +879,7 @@ class RotationStateMachine(
             currentManifestOrientation = incoming.manifestOrientation
         }
         clearDarkBackoff()
+        disarmLowConfidenceRescue()
         cancelUnlockDeferral()
         if (newProfile != currentFoldProfile) recentDarkRoomAtMs = Long.MIN_VALUE
         lastPitchNudgeAtMs = Long.MIN_VALUE
@@ -913,6 +984,7 @@ class RotationStateMachine(
     fun onDiagnosticOrientationApplied(target: ScreenOrientation) {
         val st = _state.value
         if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED) return
+        disarmLowConfidenceRescue()
         _currentOrientation.value = target
         _isGravityPassThroughActive.value = false
         preLockedFromPassThrough = false
@@ -1206,6 +1278,7 @@ class RotationStateMachine(
 
         if (desiredOverride.suspendsFaceProbes()) {
             cancelPendingWork()
+            disarmLowConfidenceRescue()
             _state.value = ServiceState.IDLE_MONITORING
             clearPassThrough()
             pendingFoldRecheck = false
@@ -1350,6 +1423,7 @@ class RotationStateMachine(
         isDeviceMoving = false
         lastKnownGravity = null
         lastKnownIsFlat = false
+        resetUprightRescueProgress()
     }
 
     private fun clearPassThrough() {
@@ -1483,7 +1557,15 @@ class RotationStateMachine(
             }
         }
 
-        if (!_isGravityPassThroughActive.value) return
+        if (!_isGravityPassThroughActive.value) {
+            evaluateZeroCameraUprightRescue(
+                isFlat = isFlat,
+                proposedGravity = proposedGravity,
+                continuousCcwDeg = continuousCcwDeg,
+                unitZ = lastKnownUnitZ
+            )
+            return
+        }
 
         val st = _state.value
         if (st == ServiceState.STOPPED ||
@@ -1506,6 +1588,171 @@ class RotationStateMachine(
             preLockedFromPassThrough = true
             applyVerifiedLock()
         }
+    }
+
+    /**
+     * Zero-camera dark/low-confidence stuck-orientation self-rescue ("暗光低置信度防烂尾兜底"):
+     * When a dark or low-confidence probe left the screen misaligned (e.g. stuck in Landscape after a
+     * dark miss, or yielded while Control Center AUTO=0 kept stale USER_ROTATION), and 20 Hz/12.5 Hz
+     * gravity+gyro sensors continuously confirm an unmistakable, stationary, non-bed, non-flat upright
+     * posture (tilt <= 18°, unitZ in [-0.22, +0.62]) for >= 1.2s, automatically realign to gravity
+     * without opening the camera — while strictly preserving verified side-lying locks.
+     */
+    private fun evaluateZeroCameraUprightRescue(
+        isFlat: Boolean,
+        proposedGravity: ScreenOrientation?,
+        continuousCcwDeg: Float,
+        unitZ: Float
+    ) {
+        if (!lowConfidenceRescueArmed) return
+        val st = _state.value
+        val activeIdle = st == ServiceState.IDLE_MONITORING ||
+            st == ServiceState.COOLDOWN ||
+            st == ServiceState.RECHECKING
+        if (!activeIdle ||
+            isDeviceMoving ||
+            externalCameraBusy ||
+            _activeForegroundOverride.value.suspendsFaceProbes() ||
+            !preconditions.isScreenInteractive() ||
+            preconditions.isKeyguardLocked()
+        ) {
+            resetUprightRescueProgress()
+            return
+        }
+        if (isFlat ||
+            proposedGravity == null ||
+            !continuousCcwDeg.isFinite() ||
+            unitZ < UPRIGHT_RESCUE_MIN_UNIT_Z ||
+            unitZ > UPRIGHT_RESCUE_MAX_UNIT_Z ||
+            (proposedGravity == ScreenOrientation.REVERSE_PORTRAIT && !isRotation180Allowed())
+        ) {
+            resetUprightRescueProgress()
+            return
+        }
+        val tiltFromTarget = ScreenOrientation.angularDistance(continuousCcwDeg, proposedGravity.degrees.toFloat())
+        if (tiltFromTarget > UPRIGHT_RESCUE_MAX_TILT_DEG) {
+            resetUprightRescueProgress()
+            return
+        }
+        val liveDisplay = displayOrientationProvider?.invoke()
+        val curOrient = _currentOrientation.value
+        val needsCorrection = curOrient != proposedGravity || (liveDisplay != null && liveDisplay != proposedGravity)
+        if (!needsCorrection) {
+            disarmLowConfidenceRescue()
+            return
+        }
+        // Protect face-locked Portrait (including dark-rescued side-lying Portrait!) from ever being
+        // pushed into Landscape by gravity alone when we have not yielded after a posture change.
+        if (!currentIsNaturalLandscape &&
+            curOrient == ScreenOrientation.PORTRAIT &&
+            hasAppliedControl &&
+            !_isYieldedToSystem.value &&
+            proposedGravity != ScreenOrientation.PORTRAIT
+        ) {
+            resetUprightRescueProgress()
+            return
+        }
+        // Under explicit KEEP_CURRENT, only rescue unverified states or stuck sideways screens back
+        // to natural upright Portrait — never override a deliberate verified orientation into Landscape.
+        if (settings.fallbackPolicy == FallbackPolicy.KEEP_CURRENT &&
+            hasAppliedControl &&
+            !_isYieldedToSystem.value &&
+            (currentIsNaturalLandscape || proposedGravity != ScreenOrientation.PORTRAIT)
+        ) {
+            resetUprightRescueProgress()
+            return
+        }
+
+        val now = clockMs()
+        if (uprightRescueTarget != proposedGravity || uprightRescueSinceMs == 0L) {
+            uprightRescueTarget = proposedGravity
+            uprightRescueSinceMs = now
+            uprightRescueSampleCount = 1
+            return
+        }
+        uprightRescueSampleCount++
+        if ((now - uprightRescueSinceMs) < UPRIGHT_RESCUE_HOLD_MS ||
+            uprightRescueSampleCount < UPRIGHT_RESCUE_MIN_SAMPLES
+        ) {
+            return
+        }
+
+        // Sustained steady upright posture confirmed over multiple samples — rescue with ZERO camera opens!
+        disarmLowConfidenceRescue()
+        clearDarkBackoff()
+        cancelFollowUp()
+        val prevOrient = _currentOrientation.value
+        val activeSettings = settings
+        val activeOv = _activeForegroundOverride.value
+        val usePassThrough = canUseGravityAlignedPassThrough(
+            targetOrientation = proposedGravity,
+            proposedGravity = proposedGravity,
+            isFlatPosture = false,
+            activeSettings = activeSettings,
+            isBedOrHighPitch = false
+        )
+        _currentOrientation.value = proposedGravity
+        hasAppliedControl = true
+        _isYieldedToSystem.value = false
+        withheldPassThroughBecauseFlat = false
+        when {
+            activeOv == EffectiveForegroundOverride.LauncherNaturalLock -> {
+                _isGravityPassThroughActive.value = false
+                preLockedFromPassThrough = false
+                clearPendingReapply()
+                rotationApplier.suspendForLauncher(lockNatural = true, coherentOrientation = ScreenOrientation.PORTRAIT)
+            }
+            usePassThrough -> {
+                _isGravityPassThroughActive.value = true
+                preLockedFromPassThrough = false
+                clearPendingReapply()
+                rotationApplier.enableGravityAlignedPassThrough(proposedGravity)
+            }
+            activeOv == EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
+                _isGravityPassThroughActive.value = false
+                preLockedFromPassThrough = false
+                clearPendingReapply()
+                rotationApplier.suspendForLauncher(lockNatural = false, coherentOrientation = proposedGravity)
+            }
+            else -> {
+                _isGravityPassThroughActive.value = false
+                preLockedFromPassThrough = false
+                if (liveDisplay != null && liveDisplay != proposedGravity && prevOrient == proposedGravity) {
+                    reapplyActiveFaceOrientation(liveDisplay, proposedGravity)
+                } else {
+                    applyActiveFaceOrientation(proposedGravity)
+                }
+                if (displayOrientationProvider != null) {
+                    startPendingReapplyWatchdog(proposedGravity)
+                } else {
+                    clearPendingReapply()
+                }
+            }
+        }
+        if (_state.value == ServiceState.RECHECKING) {
+            _state.value = ServiceState.IDLE_MONITORING
+        }
+        onAnchorAcknowledged?.invoke()
+        val summary = "暗光低置信度防烂尾兜底：重力连续确认直立（倾角 ${"%.1f".format(tiltFromTarget)}°），零前摄自动回正至 ${proposedGravity.shortLabelForDisplay(currentIsNaturalLandscape)}"
+        _lastReport.value?.debugRgbaBytes?.fill(0)
+        _lastReport.value = ProbeReport(
+            timestampMs = System.currentTimeMillis(),
+            triggerReason = TriggerReason.GRAVITY_CHANGE,
+            sensorOrientationDeg = -1,
+            proposedGravityOrientation = proposedGravity,
+            previousOrientation = prevOrient,
+            appliedOrientation = proposedGravity,
+            probeElapsedMs = 0L,
+            captureMs = 0L,
+            inferMs = 0L,
+            totalPasses = 0,
+            meanLuma = _lastReport.value?.meanLuma ?: 0f,
+            usedLowLightBoost = false,
+            outcome = ProbeOutcome.Skipped(summary),
+            decisionSummary = summary,
+            displayProfile = currentFoldProfile,
+            yieldedToSystem = false
+        )
     }
 
     /**
@@ -1781,6 +2028,7 @@ class RotationStateMachine(
         when (event) {
             is MotionEvent.PitchNudge -> {
                 clearDarkBackoff()
+                disarmLowConfidenceRescue()
                 cancelUnlockDeferral()
                 isDeviceMoving = false
                 val nudgeIsFlat = event.isFaceUpFlat || event.isFaceDownFlat
@@ -1840,6 +2088,7 @@ class RotationStateMachine(
                 lastPitchNudgeAtMs = Long.MIN_VALUE
                 motionGeneration++
                 isDeviceMoving = true
+                resetUprightRescueProgress()
                 cancelFollowUp()
                 debounceJob?.cancel()
                 debounceJob = null
@@ -2035,7 +2284,8 @@ class RotationStateMachine(
                 attempt = 0,
                 isConfirmation = false,
                 isFaceUpFlat = event.isFaceUpFlat,
-                isHighPitch = event.isHighPitch
+                isHighPitch = event.isHighPitch,
+                gravityBucketChanged = event.gravityBucketChanged
             )
         )
     }
@@ -2472,6 +2722,28 @@ class RotationStateMachine(
                     meanLuma = execResult.meanLuma,
                     isFaceUpFlat = contextAtStart.isFaceUpFlat
                 )
+            // Protect a face-verified side-lying lock from being violently slammed into Landscape by
+            // yieldToSystem() (AUTO=1) when the user barely moved (no gravity bucket change):
+            // 1) Ambiguous180 on the verified 0°/180° axis proves the face is NOT 90° sideways;
+            // 2) Dark/dim NoFaceFound while holding the exact same side-lying posture (Face != Gravity)
+            //    has zero evidence of a posture change.
+            val isVerifiedAxisAmbiguous180 = !isDebug &&
+                hasAppliedControl &&
+                !_isYieldedToSystem.value &&
+                execResult.outcome is ProbeOutcome.Ambiguous180 &&
+                (curOrientation == execResult.outcome.bestOrientation ||
+                    curOrientation == execResult.outcome.oppositeOrientation) &&
+                contextAtStart?.gravityBucketChanged != true
+            val isStationarySideLyingMiss = !isDebug &&
+                hasAppliedControl &&
+                !_isYieldedToSystem.value &&
+                activeSettings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
+                execResult.outcome is ProbeOutcome.NoFaceFound &&
+                contextAtStart != null &&
+                !contextAtStart.gravityBucketChanged &&
+                !contextAtStart.isFaceUpFlat &&
+                proposedGravity != null &&
+                proposedGravity != curOrientation
             val decision = when {
                 isInconclusiveConfirm -> DecisionAction.KeepOnly(
                     curOrientation,
@@ -2480,6 +2752,14 @@ class RotationStateMachine(
                     } else {
                         "复核未获更明确方向，保持 ${curOrientation.shortLabel}"
                     }
+                )
+                isVerifiedAxisAmbiguous180 -> DecisionAction.KeepOnly(
+                    curOrientation,
+                    "正反置信度接近，保留已验证的 ${curOrientation.shortLabelForDisplay(currentIsNaturalLandscape)} 防侧躺误翻"
+                )
+                isStationarySideLyingMiss -> DecisionAction.KeepOnly(
+                    curOrientation,
+                    "暗光未见清晰人脸且握持方向未变，保持侧躺已锁定的 ${curOrientation.shortLabelForDisplay(currentIsNaturalLandscape)}"
                 )
                 willRetryBrightNoFace -> DecisionAction.KeepOnly(
                     curOrientation,
@@ -2712,6 +2992,26 @@ class RotationStateMachine(
                     is ProbeOutcome.FaceMatched,
                     is ProbeOutcome.InRollDeadzone,
                     is ProbeOutcome.DisallowedOrientation -> clearDarkBackoff()
+                    else -> Unit
+                }
+            }
+
+            if (!isDebug) {
+                when (execResult.outcome) {
+                    is ProbeOutcome.FaceMatched,
+                    is ProbeOutcome.InRollDeadzone -> {
+                        disarmLowConfidenceRescue()
+                    }
+                    is ProbeOutcome.NoFaceFound,
+                    is ProbeOutcome.Ambiguous180 -> {
+                        if (isVerifiedAxisAmbiguous180 || isStationarySideLyingMiss || isInconclusiveConfirm) {
+                            lowConfidenceRescueArmed = false
+                            resetUprightRescueProgress()
+                        } else if (contextAtStart?.isFaceUpFlat != true) {
+                            lowConfidenceRescueArmed = true
+                            resetUprightRescueProgress()
+                        }
+                    }
                     else -> Unit
                 }
             }
@@ -3170,6 +3470,11 @@ class RotationStateMachine(
         private const val PASS_THROUGH_MAX_ABS_UNIT_Z = 0.68f
         private const val PASS_THROUGH_PRELOCK_ABS_UNIT_Z = 0.72f
         private const val PASS_THROUGH_BED_UNIT_Z = -0.35f
+        private const val UPRIGHT_RESCUE_MAX_TILT_DEG = 18f
+        private const val UPRIGHT_RESCUE_MIN_UNIT_Z = -0.22f
+        private const val UPRIGHT_RESCUE_MAX_UNIT_Z = 0.62f
+        private const val UPRIGHT_RESCUE_HOLD_MS = 1_200L
+        private const val UPRIGHT_RESCUE_MIN_SAMPLES = 6
         private const val PROBE_HARD_TIMEOUT_MS = 6_500L
         private const val PROBE_STUCK_RECOVERY_MS = 10_000L
     }

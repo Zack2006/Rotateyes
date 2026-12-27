@@ -6972,4 +6972,290 @@ class RotationStateMachineTest {
         assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
         fsm.stop()
     }
+
+    @Test
+    fun v094_darkRescuedSideLyingLock_outerAndInner_neverYieldsOnStationaryMissAmbiguous180OrSidewaysGravity() = runTest {
+        for (profile in listOf(DisplayFoldProfile.OUTER_OR_SLAB, DisplayFoldProfile.INNER_UNFOLDED)) {
+            val targetFaceOri = if (profile == DisplayFoldProfile.OUTER_OR_SLAB) {
+                ScreenOrientation.PORTRAIT
+            } else {
+                ScreenOrientation.REVERSE_LANDSCAPE
+            }
+            val sidewaysGravityOri = if (profile == DisplayFoldProfile.OUTER_OR_SLAB) {
+                ScreenOrientation.LANDSCAPE
+            } else {
+                ScreenOrientation.PORTRAIT
+            }
+            val sidewaysCcw = sidewaysGravityOri.degrees.toFloat()
+
+            var probeIdx = 0
+            var yieldCount = 0
+            val applied = mutableListOf<ScreenOrientation>()
+            var liveDisplay = targetFaceOri
+
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { _ ->
+                    probeIdx++
+                    when (probeIdx) {
+                        1 -> ProbeExecutionResult(
+                            sensorOrientationDeg = 270, captureMs = 260L, inferMs = 80L,
+                            totalPasses = 12, meanLuma = 7f, usedLowLightBoost = true,
+                            usedDarkRescue = true, darkRescueFrames = 4,
+                            outcome = ProbeOutcome.FaceMatched(
+                                orientation = targetFaceOri,
+                                detection = sampleFace(),
+                                residualRollDeg = 8f,
+                                probePassIndex = 0,
+                                rotatedWidth = 180,
+                                rotatedHeight = 240,
+                                cwRotateDeg = 270,
+                                fusedScore = 0.51f,
+                                marginVsOpposite = 0.28f,
+                                usedDarkRescue = true
+                            )
+                        )
+                        2 -> ProbeExecutionResult(
+                            sensorOrientationDeg = 270, captureMs = 120L, inferMs = 40L,
+                            totalPasses = 8, meanLuma = 7f, usedLowLightBoost = true,
+                            outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                        )
+                        else -> ProbeExecutionResult(
+                            sensorOrientationDeg = 270, captureMs = 120L, inferMs = 40L,
+                            totalPasses = 8, meanLuma = 8f, usedLowLightBoost = true,
+                            outcome = ProbeOutcome.Ambiguous180(
+                                bestOrientation = targetFaceOri,
+                                oppositeOrientation = targetFaceOri.opposite(),
+                                bestFusedScore = 0.44f,
+                                oppositeFusedScore = 0.39f
+                            )
+                        )
+                    }
+                },
+                rotationApplier = applier(
+                    onApply = { applied += it; liveDisplay = it },
+                    onYield = { yieldCount++ }
+                ),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime },
+                displayOrientationProvider = { liveDisplay }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.BALANCED,
+                    fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                    postSettleRecheckEnabled = true,
+                    cooldownMs = 500L,
+                    settleConfirmDelayMs = 1500L,
+                    settleRetryDelayMs = 1200L
+                )
+            )
+            fsm.start(targetFaceOri, profile)
+
+            // 1. Dark Rescue succeeds while user lies on side (gravity is 90° orthogonal to face).
+            fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = sidewaysGravityOri, continuousCcwDeg = sidewaysCcw, unitZ = 0.08f)
+            val stationarySideShift = MotionEvent.Settled(
+                proposedGravity = sidewaysGravityOri,
+                delta3DDeg = 22f,
+                peakExcursionDeg = 22f,
+                pitchDeltaDeg = 6f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+            fsm.onMotionEvent(stationarySideShift)
+            advanceTimeBy(3_500L)
+            runCurrent()
+
+            assertEquals("[$profile] Dark rescue must lock $targetFaceOri", targetFaceOri, fsm.currentOrientation.value)
+            assertEquals("[$profile] Dark POST_SETTLE_CONFIRM miss must NEVER yield AUTO=1", 0, yieldCount)
+            assertFalse("[$profile] Must not be yielded to system", fsm.isYieldedToSystem.value)
+
+            // 2. Subsequent tiny stationary hand fidget gets dark NoFaceFound (or Ambiguous180) without
+            //    changing gravity bucket -> MUST preserve side-lying lock with ZERO yieldToSystem!
+            advanceTimeBy(12_000L) // past any dark backoff
+            fsm.onMotionEvent(stationarySideShift)
+            advanceTimeBy(3_000L)
+            runCurrent()
+            assertEquals("[$profile] Stationary dark Ambiguous180 on verified axis must keep lock", targetFaceOri, fsm.currentOrientation.value)
+            assertEquals("[$profile] Must NEVER yield to system during stationary side-lying jitter", 0, yieldCount)
+
+            // 3. Stream steady sideways gravity samples for 5+ seconds: zero-camera upright rescue MUST NOT
+            //    arm or overwrite the verified dark-rescued face lock!
+            repeat(30) {
+                advanceTimeBy(200L)
+                fsm.onLiveGravitySample(
+                    tiltFromCurrentDeg = 88f,
+                    isFlat = false,
+                    proposedGravity = sidewaysGravityOri,
+                    continuousCcwDeg = sidewaysCcw,
+                    unitZ = 0.10f
+                )
+            }
+            runCurrent()
+            assertEquals("[$profile] Steady sideways gravity must NEVER overwrite dark-rescued face lock", targetFaceOri, fsm.currentOrientation.value)
+            assertEquals("[$profile] Yield count must remain 0", 0, yieldCount)
+            assertFalse("[$profile] Low-confidence rescue must NOT arm on protected side-lying lock",
+                fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v094_zeroCameraSteadyUprightSelfRescue_recoversStuckSidewaysWithoutCameraAndRespectsTiltBedFlatGuards() = runTest {
+        for (policy in listOf(FallbackPolicy.YIELD_TO_SYSTEM, FallbackPolicy.KEEP_CURRENT)) {
+            var probeCount = 0
+            val applied = mutableListOf<ScreenOrientation>()
+            var liveDisplay = ScreenOrientation.LANDSCAPE
+
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { _ ->
+                    probeCount++
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270, captureMs = 100L, inferMs = 30L,
+                        totalPasses = 4, meanLuma = 5f, usedLowLightBoost = true,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                    )
+                },
+                rotationApplier = applier(
+                    onApply = { applied += it; liveDisplay = it }
+                ),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime },
+                displayOrientationProvider = { liveDisplay }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.BALANCED,
+                    fallbackPolicy = policy,
+                    postSettleRecheckEnabled = false,
+                    cooldownMs = 500L
+                )
+            )
+            fsm.start(ScreenOrientation.LANDSCAPE)
+
+            // Dark NoFaceFound while display is stuck in LANDSCAPE -> arms low-confidence rescue.
+            fsm.onMotionEvent(
+                MotionEvent.Settled(
+                    proposedGravity = ScreenOrientation.PORTRAIT,
+                    delta3DDeg = 40f,
+                    peakExcursionDeg = 40f,
+                    pitchDeltaDeg = 10f,
+                    gravityBucketChanged = true,
+                    isFaceUpFlat = false,
+                    isFaceDownFlat = false,
+                    isBedPosture = false
+                )
+            )
+            runCurrent()
+            val probesAfterMiss = probeCount
+            assertTrue("[$policy] Must arm low-confidence rescue after genuine dark miss",
+                fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+
+            // Guard 1: Tilted 32° -> must NOT rescue
+            repeat(10) {
+                advanceTimeBy(200L)
+                fsm.onLiveGravitySample(58f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 32f, unitZ = 0.25f)
+            }
+            assertEquals("[$policy] 32° tilt must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+            // Guard 2: Bed-lying (unitZ = -0.45) even at 4° -> must NOT rescue
+            repeat(10) {
+                advanceTimeBy(200L)
+                fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 4f, unitZ = -0.45f)
+            }
+            assertEquals("[$policy] Bed-lying posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+            // Guard 3: Flat on table -> must NOT rescue
+            repeat(10) {
+                advanceTimeBy(200L)
+                fsm.onLiveGravitySample(0f, isFlat = true, proposedGravity = null, continuousCcwDeg = Float.NaN, unitZ = 0.96f)
+            }
+            assertEquals("[$policy] Flat posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+            // Steady unmistakable upright PORTRAIT (ccw=5°, unitZ=+0.25) for >= 1.2s (>= 6 samples):
+            // MUST rescue cleanly back to PORTRAIT with ZERO extra camera opens!
+            repeat(8) {
+                advanceTimeBy(200L)
+                fsm.onLiveGravitySample(85f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 5f, unitZ = 0.25f)
+            }
+            runCurrent()
+            assertEquals("[$policy] Must rescue stuck LANDSCAPE back to upright PORTRAIT", ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+            assertEquals("[$policy] Zero-camera rescue must open camera 0 additional times", probesAfterMiss, probeCount)
+            assertFalse("[$policy] Dark backoff must be cleared after upright rescue",
+                fsm.currentLivePostureTelemetry().inDarkBackoff)
+            assertFalse("[$policy] Rescue armed flag must reset after recovery",
+                fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v094_sideLyingUserSittingUpInPitchDark_gravityBucketChangedYieldsAndRescuesCleanly() = runTest {
+        var probeIdx = 0
+        var yieldCount = 0
+        var liveDisplay = ScreenOrientation.PORTRAIT
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { _ ->
+                probeIdx++
+                if (probeIdx == 1) {
+                    matched(ScreenOrientation.PORTRAIT)
+                } else {
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270, captureMs = 100L, inferMs = 30L,
+                        totalPasses = 4, meanLuma = 4f, usedLowLightBoost = true,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                    )
+                }
+            },
+            rotationApplier = applier(
+                onApply = { liveDisplay = it },
+                onYield = { yieldCount++ }
+            ),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.BALANCED,
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+
+        // 1. User side-lying locked to PORTRAIT (gravity = LANDSCAPE)
+        fsm.onLiveGravitySample(88f, isFlat = false, proposedGravity = ScreenOrientation.LANDSCAPE, continuousCcwDeg = 90f, unitZ = 0.05f)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 30f, peakExcursionDeg = 30f, pitchDeltaDeg = 5f,
+                gravityBucketChanged = true, isFaceUpFlat = false, isFaceDownFlat = false, isBedPosture = true
+            )
+        )
+        runCurrent()
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals(0, yieldCount)
+
+        // 2. User physically turns phone to LANDSCAPE upright (gravityBucketChanged = true) in pitch dark ->
+        //    NoFaceFound MUST NOT be suppressed by stationary side-lying guard; yields to system as expected!
+        advanceTimeBy(1_000L)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                delta3DDeg = 90f, peakExcursionDeg = 90f, pitchDeltaDeg = 12f,
+                gravityBucketChanged = true, isFaceUpFlat = false, isFaceDownFlat = false, isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Deliberate gravity bucket change in pitch dark must yield cleanly", 1, yieldCount)
+        assertTrue(fsm.isYieldedToSystem.value)
+        fsm.stop()
+    }
 }
+

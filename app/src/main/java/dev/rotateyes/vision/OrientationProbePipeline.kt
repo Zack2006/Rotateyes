@@ -932,19 +932,40 @@ class OrientationProbePipeline private constructor(
             val blazeActive = perOrientation.values.any { it.blazeScore >= 0.35f }
 
             // Step C: verify all candidate faces and their 180° opposites with FaceMesh.
+            val blazeRollEvals = HashMap<ScreenOrientation, FaceRollEvaluation?>(4)
+            if (verifierReady && !unanimousFastPath) {
+                for (ori in orientations) {
+                    val probe = perOrientation.getValue(ori)
+                    val bBox = if (probe.primaryFace != null) probe.matchingBlazeBox(probe.primaryFace) else probe.blazeBox
+                    blazeRollEvals[ori] = bBox?.let {
+                        CoordinateMapper.evaluateFaceRoll(
+                            detection = it,
+                            confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                            deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                            partialFaceMode = isPartialMode,
+                            imageWidth = probe.width,
+                            imageHeight = probe.height
+                        )
+                    }
+                }
+            }
             val meshBoxes = HashMap<ScreenOrientation, FaceDetection>()
             if (verifierReady && !unanimousFastPath) {
                 for (ori in orientations) {
                     val probe = perOrientation.getValue(ori)
-                    val face = probe.primaryFace ?: probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f } ?: continue
+                    val blazeGeomValid = blazeRollEvals[ori]?.verdict != RollVerdict.REJECTED_GEOMETRY
+                    val face = probe.primaryFace
+                        ?: probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f && blazeGeomValid }
+                        ?: continue
                     meshBoxes[ori] = face
                     val opp = ori.opposite()
                     val oppProbe = perOrientation[opp]
                     if (oppProbe != null && oppProbe.primaryFace == null) {
                         val mirrored = CoordinateMapper.rotateFaceBox180(face, oppProbe.width, oppProbe.height)
-                        val oppBlaze = oppProbe.blazeBox?.takeIf { oppProbe.blazeScore >= 0.42f }
-                        // Always inspect the mirrored face box if opposite lacks an agreeing BlazeFace box
-                        // so a stray background poster on the opposite view cannot hijack anti-180° check.
+                        val oppBlazeGeomValid = blazeRollEvals[opp]?.verdict != RollVerdict.REJECTED_GEOMETRY
+                        val oppBlaze = oppProbe.blazeBox?.takeIf { oppProbe.blazeScore >= 0.42f && oppBlazeGeomValid }
+                        // Always inspect the mirrored face box if opposite lacks an agreeing valid BlazeFace box
+                        // so a stray background poster or garbled upside-down box cannot hijack anti-180° check.
                         if (oppBlaze == null || !boxesAgree(mirrored, oppBlaze)) {
                             meshBoxes[opp] = mirrored
                         } else if (!meshBoxes.containsKey(opp)) {
@@ -977,8 +998,25 @@ class OrientationProbePipeline private constructor(
                 } else {
                     probe.blazeBox
                 }
+                val blazeRollEval = if (ori in blazeRollEvals) {
+                    blazeRollEvals[ori]
+                } else {
+                    matchedBlazeBox?.let { bBox ->
+                        CoordinateMapper.evaluateFaceRoll(
+                            detection = bBox,
+                            confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
+                            deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
+                            partialFaceMode = isPartialMode,
+                            imageWidth = probe.width,
+                            imageHeight = probe.height
+                        )
+                    }
+                }
+                val blazeOnlyRejectedGeometry = probe.primaryFace == null &&
+                    blazeRollEval?.verdict == RollVerdict.REJECTED_GEOMETRY
                 val effectiveBlazeScore = when {
                     !probe.blazeScore.isFinite() -> probe.blazeScore
+                    blazeOnlyRejectedGeometry -> 0f
                     probe.primaryFace != null && probe.blaze?.detections?.isNotEmpty() == true ->
                         matchedBlazeBox?.score ?: 0f
                     else -> probe.blazeScore
@@ -1005,16 +1043,6 @@ class OrientationProbePipeline private constructor(
                 // Preserve REJECTED_GEOMETRY from BlazeFace AND do not let BlazeFace resurrect a
                 // face on the exact spot where YuNet already rejected geometry unless FaceMesh
                 // itself strongly confirms a valid upright face (logit >= 8.0 & anatomyOrderValid).
-                val blazeRollEval = matchedBlazeBox?.let { bBox ->
-                    CoordinateMapper.evaluateFaceRoll(
-                        detection = bBox,
-                        confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
-                        deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
-                        partialFaceMode = isPartialMode,
-                        imageWidth = probe.width,
-                        imageHeight = probe.height
-                    )
-                }
                 val suppressedByRejectedYunet = probe.primaryFace == null &&
                     probe.rejectedYunetBox != null &&
                     matchedBlazeBox != null &&
@@ -1067,7 +1095,8 @@ class OrientationProbePipeline private constructor(
                 partialFaceMode = isPartialMode,
                 confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
                 deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
-                currentOrientationVerified = request.currentOrientationVerified
+                currentOrientationVerified = request.currentOrientationVerified,
+                isMirroredCanvas = isMirroredCanvas
             )
 
             if (outcome is ProbeOutcome.Failed) {

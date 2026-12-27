@@ -36,8 +36,8 @@ android {
         applicationId = "dev.rotateyes"
         minSdk = 29
         targetSdk = 35
-        versionCode = 33
-        versionName = "0.9.3-beta"
+        versionCode = 34
+        versionName = "0.9.4-beta"
 
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
 

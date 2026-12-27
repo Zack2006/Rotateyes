@@ -1197,5 +1197,91 @@ class OrientationProbePipelineSpeedTest {
         assertTrue("Expected FaceMatched(REVERSE_PORTRAIT), got ${result.outcome}", result.outcome is ProbeOutcome.FaceMatched)
         assertEquals(ScreenOrientation.REVERSE_PORTRAIT, (result.outcome as ProbeOutcome.FaceMatched).orientation)
     }
+
+    @Test
+    fun v094_liteRtEvaluateMeshAnatomyValid_rejectsNearZeroNoiseLogitAndAcceptsAboveThreshold() {
+        val box = FaceDetection(
+            x = 60f, y = 40f, width = 100f, height = 120f, score = 0.85f,
+            rightEye = Point2D(85f, 80f), leftEye = Point2D(135f, 80f),
+            nose = Point2D(110f, 105f), rightMouth = Point2D(92f, 130f), leftMouth = Point2D(128f, 130f)
+        )
+        val upright = AnatomyLandmarks(
+            forehead = Point2D(110f, 48f),
+            rightEyeOuter = Point2D(82f, 80f),
+            leftEyeOuter = Point2D(138f, 80f),
+            noseTip = Point2D(110f, 108f),
+            upperLip = Point2D(110f, 128f),
+            lowerLip = Point2D(110f, 136f),
+            chin = Point2D(110f, 158f),
+            rightEar = Point2D(62f, 95f),
+            leftEar = Point2D(158f, 95f)
+        )
+        // Near-zero noise logits (+0.1, +1.0) on upside-down dark frames must NOT be marked valid!
+        assertFalse(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 0.1f))
+        assertFalse(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 1.49f))
+        // Genuine positive confirmation (>= 1.5f) passes cleanly.
+        assertTrue(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 1.5f))
+    }
+
+    @Test
+    fun v094_rejectedGeometryBlazeOnlyOppositeNoise_isZeroedBeforeAnti180MarginCalculation() = runTest {
+        // Real dark close-up face at PORTRAIT (0°); REVERSE_PORTRAIT (180°) has NO YuNet detection,
+        // only a geometrically inverted BlazeFace box (mouth above eyes, score = 0.78).
+        // Pipeline MUST zero effectiveBlazeScore on 180° so 0° wins with clean margin instead of Ambiguous180!
+        val invertedBlazeBox = FaceDetection(
+            x = 70f, y = 40f, width = 90f, height = 100f, score = 0.78f,
+            rightEye = Point2D(135f, 118f),
+            leftEye = Point2D(95f, 118f),
+            nose = Point2D(115f, 96f),
+            rightMouth = Point2D(128f, 72f),
+            leftMouth = Point2D(102f, 72f)
+        )
+        val detector = FakeDetector(
+            meanLuma = 18f,
+            detectionsByOrientation = mapOf(
+                ScreenOrientation.PORTRAIT to listOf(makeFace(score = 0.84f, rollDeg = 4f))
+            )
+        )
+        val customVerifier = object : AnatomicalOrientationVerifier {
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            private fun oriFrom(bgr: ByteArray) = ScreenOrientation.entries[bgr[0].toInt() - 1]
+            override fun detectBlazeFace(bgr: ByteArray, width: Int, height: Int): BlazeFaceDetection {
+                return when (oriFrom(bgr)) {
+                    ScreenOrientation.PORTRAIT -> BlazeFaceDetection(0.46f, makeFace(score = 0.46f, rollDeg = 4f), listOf(makeFace(score = 0.46f, rollDeg = 4f)))
+                    ScreenOrientation.REVERSE_PORTRAIT -> BlazeFaceDetection(0.78f, invertedBlazeBox, listOf(invertedBlazeBox))
+                    else -> BlazeFaceDetection(0.10f, null, emptyList())
+                }
+            }
+            override fun verifyFaceMesh(bgr: ByteArray, width: Int, height: Int, faceBox: FaceDetection): MeshVerificationResult {
+                return if (oriFrom(bgr) == ScreenOrientation.PORTRAIT) {
+                    MeshVerificationResult(-4.1f, CoordinateMapper.meshLogitToProb(-4.1f), false, 4f, null)
+                } else {
+                    MeshVerificationResult(-8.0f, CoordinateMapper.meshLogitToProb(-8.0f), false, 180f, null)
+                }
+            }
+        }
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = customVerifier
+        )
+
+        val result = pipeline.execute(
+            makeRequest(
+                current = ScreenOrientation.PORTRAIT,
+                proposed = ScreenOrientation.LANDSCAPE,
+                includeDebugImage = true
+            )
+        )
+        assertTrue("Expected FaceMatched(PORTRAIT), got ${result.outcome}", result.outcome is ProbeOutcome.FaceMatched)
+        val matched = result.outcome as ProbeOutcome.FaceMatched
+        assertEquals(ScreenOrientation.PORTRAIT, matched.orientation)
+        val revCard = result.orientationScores.first { it.orientation == ScreenOrientation.REVERSE_PORTRAIT }
+        assertEquals("Geometrically rejected BlazeFace-only 180° box must be zeroed", 0f, revCard.blazeScore, 1e-4f)
+        assertTrue("Anti-180° margin must stay wide (> 0.35), got ${matched.marginVsOpposite}", matched.marginVsOpposite > 0.35f)
+    }
 }
+
 

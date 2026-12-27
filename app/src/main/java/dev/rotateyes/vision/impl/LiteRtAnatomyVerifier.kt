@@ -588,9 +588,9 @@ class LiteRtAnatomyVerifier(
         internal fun evaluateMeshAnatomyValid(
             faceBox: FaceDetection,
             anatomy: AnatomyLandmarks,
-            faceFlagLogit: Float = 1f
+            faceFlagLogit: Float = MIN_ANATOMY_VALID_LOGIT
         ): Boolean {
-            if (!faceFlagLogit.isFinite() || faceFlagLogit <= 0f) return false
+            if (!faceFlagLogit.isFinite() || faceFlagLogit < MIN_ANATOMY_VALID_LOGIT) return false
             if (!isAnatomyFinite(anatomy)) return false
             val minBox = min(faceBox.width, faceBox.height)
             if (!minBox.isFinite() || minBox <= 0f) return false
@@ -671,6 +671,7 @@ class LiteRtAnatomyVerifier(
                 isPointFinite(a.leftEar)
 
         private val INVALID_MESH = MeshVerificationResult(Float.NaN, Float.NaN, false, null, null)
+        private const val MIN_ANATOMY_VALID_LOGIT = 1.5f
         private const val BLAZE_SIZE = 128
         private const val BLAZE_MIN_CANDIDATE_LOGIT = -0.62f // sigmoid(-0.62) ≈ 0.3498
         private const val BLAZE_NMS_IOU_THRESHOLD = 0.35f

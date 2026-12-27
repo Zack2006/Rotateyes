@@ -313,6 +313,7 @@ class SmartRotateService : Service() {
         val sMon = ScreenStateMonitor(
             context = this,
             onScreenOff = {
+                container.unfreezeDiagnostics()
                 pauseMotionMonitoring()
                 container.systemSettingsController.onScreenOff()
                 container.stateMachine.onScreenOff()
