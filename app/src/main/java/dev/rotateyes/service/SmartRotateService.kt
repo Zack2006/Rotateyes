@@ -70,7 +70,17 @@ class SmartRotateService : Service() {
     private var screenStateMonitor: ScreenStateMonitor? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
     private var interactiveWatchdogJob: kotlinx.coroutines.Job? = null
-    private var screenOffEngineReleaseJob: kotlinx.coroutines.Job? = null
+    private val modelRelease = ScreenOffModelRelease(
+        scope = serviceScope,
+        elapsedMs = android.os.SystemClock::elapsedRealtime,
+        lowRam = { getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice != false },
+        hasWorkOrModels = { container.hasVisionWorkOrModels() },
+        release = { valid ->
+            if (startedForeground && container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
+                container.releaseIdleVisionEnginesAsync(allowWhileScreenOff = true, stillValid = valid)
+            }
+        }
+    )
     private var startedForeground = false
     private lateinit var displayGeometry: DisplayGeometry
     private var lastFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
@@ -326,10 +336,9 @@ class SmartRotateService : Service() {
                 pauseMotionMonitoring()
                 container.systemSettingsController.onScreenOff()
                 container.stateMachine.onScreenOff()
-                scheduleScreenOffVisionRelease()
+                modelRelease.screenOff()
             },
             onScreenUnlocked = {
-                cancelScreenOffVisionRelease()
                 ensureActiveAndHealthy(knownAwakeUnlocked = true)
             }
         )
@@ -337,6 +346,8 @@ class SmartRotateService : Service() {
         sMon.start(initiallyUnlocked = container.stateMachine.state.value != ServiceState.PAUSED_SCREEN_OFF)
         // A synchronous unlock can reconcile Battery Saver and tear down this session.
         if (!startedForeground) return
+
+        if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) modelRelease.screenOff()
 
         // Stop the three high-rate streams together. The hinge and display listeners stay
         // active so an app switch or a panel change can immediately resume normal sampling.
@@ -469,21 +480,6 @@ class SmartRotateService : Service() {
         }
     }
 
-    private fun scheduleScreenOffVisionRelease() {
-        screenOffEngineReleaseJob?.cancel()
-        screenOffEngineReleaseJob = serviceScope.launch {
-            kotlinx.coroutines.delay(SCREEN_OFF_ENGINE_RELEASE_DELAY_MS)
-            if (startedForeground && container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
-                container.releaseIdleVisionEnginesAsync(deferIfBusy = false, allowWhileScreenOff = true)
-            }
-        }
-    }
-
-    private fun cancelScreenOffVisionRelease() {
-        screenOffEngineReleaseJob?.cancel()
-        screenOffEngineReleaseJob = null
-    }
-
     /**
      * Idempotent anti-freeze recovery called by ScreenStateMonitor (SCREEN_ON/USER_PRESENT/unlock
      * watcher), DisplayListener, MainActivity.onResume, LauncherGuardAccessibilityService, and the
@@ -495,7 +491,7 @@ class SmartRotateService : Service() {
     private fun ensureActiveAndHealthy(knownAwakeUnlocked: Boolean = false) {
         if (!startedForeground) return
         if (!knownAwakeUnlocked && screenStateMonitor?.refresh() != true) return
-        cancelScreenOffVisionRelease()
+        modelRelease.cancel()
         container.refreshSystemPowerSaveMode(reason = "service_health")
         if (!startedForeground) return
 
@@ -650,7 +646,7 @@ class SmartRotateService : Service() {
     private fun stopMonitoringPipeline() {
         if (!startedForeground) return
         startedForeground = false
-        cancelScreenOffVisionRelease()
+        modelRelease.cancel()
         serviceScope.coroutineContext.cancelChildren()
         stopInteractiveWatchdog()
         container.monitoringSession = null
@@ -827,7 +823,6 @@ class SmartRotateService : Service() {
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val HINGE_POST_DISPLAY_DEDUP_MS = 2_000L
         private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 25_000L
-        private const val SCREEN_OFF_ENGINE_RELEASE_DELAY_MS = 15_000L
         private const val FOLD_L2_WARMUP_MS = 4_000L
         private const val APP_SWITCH_L2_WARMUP_MS = 3_000L
 

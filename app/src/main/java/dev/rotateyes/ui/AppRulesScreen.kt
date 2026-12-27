@@ -31,8 +31,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -93,6 +95,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
+import dev.rotateyes.core.display.AdaptiveContentPolicy
 import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppScreenRules
@@ -102,6 +105,7 @@ import dev.rotateyes.core.model.ScreenOrientation
 import dev.rotateyes.rotation.RuleStatus
 import dev.rotateyes.service.LauncherGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 private val IconDecodeDispatcher = Dispatchers.IO.limitedParallelism(3)
@@ -181,17 +185,10 @@ fun AppRulesScreen(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
-        val availableWidth = maxWidth
-        val columns = when {
-            availableWidth >= 960.dp -> 3
-            availableWidth >= 520.dp -> 2
-            else -> 1
-        }
-        val wideToolbar = availableWidth >= 600.dp
+        val fontScale = LocalDensity.current.fontScale
+        val columns = AdaptiveContentPolicy.ruleColumns(maxWidth.value, fontScale)
+        val wideToolbar = AdaptiveContentPolicy.useWideRuleToolbar(maxWidth.value, fontScale)
         val maxContentWidth = if (columns >= 3) 1140.dp else 960.dp
-        val chunkedApps = remember(filteredApps, columns) {
-            if (columns == 1) emptyList() else filteredApps.chunked(columns)
-        }
 
         val searchField: @Composable (Modifier) -> Unit = { fieldModifier ->
             OutlinedTextField(
@@ -239,7 +236,10 @@ fun AppRulesScreen(
             }
         }
 
-        LazyColumn(
+        // Keep package keys and indices valid when the grid changes columns.
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columns),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .widthIn(max = maxContentWidth)
                 .fillMaxSize(),
@@ -247,7 +247,7 @@ fun AppRulesScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (latest != null || showPermissions) {
-                item(key = "header_status") {
+                item(key = "header_status", span = { GridItemSpan(maxLineSpan) }) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (latest != null) RecentRuleRow(latest, onOpenDiagnostics)
                         if (showPermissions) {
@@ -301,8 +301,8 @@ fun AppRulesScreen(
                 }
             }
 
-            if (wideToolbar) {
-                item(key = "header_toolbar_wide") {
+            item(key = "header_toolbar", span = { GridItemSpan(maxLineSpan) }) {
+                if (wideToolbar) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -311,25 +311,23 @@ fun AppRulesScreen(
                         searchField(Modifier.weight(1f))
                         filterChips()
                     }
-                }
-            } else {
-                item(key = "header_search") {
-                    searchField(Modifier.fillMaxWidth())
-                }
-                item(key = "header_filters") {
-                    filterChips()
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        searchField(Modifier.fillMaxWidth())
+                        filterChips()
+                    }
                 }
             }
 
             if (loadFailed && !loadingApps) {
-                item(key = "state_failure") {
+                item(key = "state_failure", span = { GridItemSpan(maxLineSpan) }) {
                     OutlinedButton(onClick = { container.reloadLaunchableApps() }, modifier = Modifier.fillMaxWidth()) {
                         Text("读取应用列表失败，点击重试")
                     }
                 }
             }
             if (loadingApps && installedApps.isEmpty()) {
-                item(key = "state_loading") {
+                item(key = "state_loading", span = { GridItemSpan(maxLineSpan) }) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -340,7 +338,7 @@ fun AppRulesScreen(
                     }
                 }
             } else if (filteredApps.isEmpty()) {
-                item(key = "state_empty") {
+                item(key = "state_empty", span = { GridItemSpan(maxLineSpan) }) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -354,7 +352,7 @@ fun AppRulesScreen(
                         )
                     }
                 }
-            } else if (columns == 1) {
+            } else {
                 items(
                     items = filteredApps,
                     key = { it.packageName },
@@ -372,39 +370,7 @@ fun AppRulesScreen(
                         }
                     )
                 }
-                item(key = "footer_spacer") {
-                    Spacer(modifier = Modifier.height(12.dp))
-                }
-            } else {
-                items(
-                    items = chunkedApps,
-                    key = { row -> row.first().packageName },
-                    contentType = { "app_rule_grid_row" }
-                ) { rowApps ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        rowApps.forEach { app ->
-                            AppRuleRow(
-                                app = app,
-                                iconCache = iconCache,
-                                iconPx = iconPx,
-                                summary = summaries[app.packageName],
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    editingPackage = app.packageName
-                                    editingLabel = app.label
-                                    editingLaunchable = app.launchable
-                                }
-                            )
-                        }
-                        repeat(columns - rowApps.size) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
-                item(key = "footer_spacer") {
+                item(key = "footer_spacer", span = { GridItemSpan(maxLineSpan) }) {
                     Spacer(modifier = Modifier.height(12.dp))
                 }
             }
@@ -512,16 +478,19 @@ private fun AppRuleRow(
     // Decode only visible rows with bounded parallelism; scrolling back reuses the shared cache.
     val appContext = LocalContext.current.applicationContext
     val iconKey = remember(app.packageName, iconPx) { "${app.packageName}:$iconPx" }
-    var icon by remember(iconKey, iconCache) {
+    var icon by remember(iconKey, iconCache, app.launchable) {
         mutableStateOf(if (app.launchable) iconCache.get(iconKey) else null)
     }
-    LaunchedEffect(app.packageName, iconPx, iconCache) {
+    LaunchedEffect(iconKey, iconCache, app.launchable) {
         if (!app.launchable || icon != null) return@LaunchedEffect
         val loaded = withContext(IconDecodeDispatcher) {
-            runCatching {
-                val drawable = appContext.packageManager.getApplicationIcon(app.packageName)
-                drawableToSmallBitmap(drawable, iconPx)?.asImageBitmap()
-            }.getOrNull()
+            iconCache.get(iconKey)?.let { return@withContext it }
+            val drawable = runCatching {
+                appContext.packageManager.getApplicationIcon(app.packageName)
+            }.getOrNull() ?: return@withContext null
+            // A binder call can outlive a fast fling. Skip rasterization for stale cells.
+            ensureActive()
+            runCatching { drawableToSmallBitmap(drawable, iconPx).asImageBitmap() }.getOrNull()
         }
         if (loaded != null) {
             iconCache.put(iconKey, loaded)
@@ -1040,12 +1009,14 @@ private fun PhoneOrientationDiagram(
     }
 }
 
-private fun drawableToSmallBitmap(drawable: Drawable?, sizePx: Int): Bitmap? {
-    if (drawable == null) return null
-    if (drawable is BitmapDrawable && drawable.bitmap != null &&
-        drawable.bitmap.width <= sizePx * 2 && drawable.bitmap.height <= sizePx * 2
-    ) {
-        return drawable.bitmap
+private fun drawableToSmallBitmap(drawable: Drawable, sizePx: Int): Bitmap {
+    if (drawable is BitmapDrawable) {
+        val source = drawable.bitmap
+        if (source != null && source.width <= sizePx && source.height <= sizePx &&
+            source.allocationByteCount <= source.width * source.height * 4
+        ) {
+            return source
+        }
     }
     val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)

@@ -902,7 +902,7 @@ class CameraCaptureTest {
             override fun readPlanes(image: TestImage) = Unit
             override fun sampleStats(image: TestImage, planes: Unit) =
                 YPlaneGridStats(meanLuma = image.luma, medianLuma = image.luma, p95Luma = 40, maxLuma = 60)
-            override fun annotateFrameMetadata(frame: CapturedYuvFrame): CapturedYuvFrame =
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long): CapturedYuvFrame =
                 if (!metadataSeen || frame.sensorOrientationDeg == resolvedSensorDeg) frame
                 else frame.copy(sensorOrientationDeg = resolvedSensorDeg)
             override fun copyFrame(image: TestImage, planes: Unit) = CapturedYuvFrame(
@@ -937,5 +937,99 @@ class CameraCaptureTest {
         )
         selector.close()
     }
-}
 
+    @Test
+    fun delayedHealthyImageWaitsForItsOwnGeometryEvenWhenNewerResultArrived() {
+        for (resultFirst in listOf(true, false)) {
+            TestSelector(waitForMetadataBeforeEarlyStop = true).use { selector ->
+                assertNull(selector.onImage(TestImage(stamp = 100L, luma = 120f), 20L))
+                if (resultFirst) assertNull(selector.onResult(300L, null))
+                val target = TestImage(stamp = 200L, luma = 120f)
+                assertNull(selector.onImage(target, 60L))
+                if (!resultFirst) assertNull(selector.onResult(300L, null))
+                assertTrue(selector.hasPending)
+                assertNotNull(selector.onResult(200L, null))
+                assertEquals(1, target.closes)
+            }
+        }
+    }
+
+    @Test
+    fun physicalCameraAndRotationAreMatchedByExposureTime() {
+        val history = ExposureGeometryHistory(270) { id, _ -> if (id == "A") 90 else 270 }
+        history.record(200, "A", HAL_ROTATE_AND_CROP_90)
+        history.record(400, "B", HAL_ROTATE_AND_CROP_180)
+        history.record(300, "A", HAL_ROTATE_AND_CROP_NONE)
+        assertEquals(270, history.at(100).degrees)
+        assertNull(history.at(100).physicalId)
+        assertEquals(0, history.at(200).degrees)
+        assertEquals("A", history.at(200).physicalId)
+        assertEquals(90, history.at(300).degrees)
+        assertEquals("B", history.at(400).physicalId)
+        assertEquals("B", history.at(500).physicalId)
+        assertEquals(90, history.at(500).degrees)
+        history.record(500, null, HAL_ROTATE_AND_CROP_NONE)
+        assertEquals("B", history.at(500).physicalId)
+        assertEquals(270, history.at(500).degrees)
+        history.record(null, "B", HAL_ROTATE_AND_CROP_270)
+        assertEquals(0, history.at(0).degrees)
+        assertEquals(90, history.at(400).degrees)
+    }
+
+    @Test
+    fun pendingHealthyExposureSurvivesUnsettledReplacementUntilExactResultOrDeadline() {
+        for (resultFirst in listOf(true, false)) for (exact in listOf(true, false)) {
+            TestSelector(waitForMetadataBeforeEarlyStop = true).use { selector ->
+                assertNull(selector.onImage(TestImage(10L), 30L))
+                val healthy = TestImage(20L, 120f)
+                val rejected = TestImage(30L, 4f)
+                assertNull(selector.onImage(healthy, 60L))
+                val searching = CaptureResult.CONTROL_AE_STATE_SEARCHING
+                if (resultFirst) assertNull(selector.onResult(30L, searching))
+                assertNull(selector.onImage(rejected, 90L))
+                if (!resultFirst) assertNull(selector.onResult(30L, searching))
+                assertEquals(1, rejected.closes)
+                assertEquals(0, healthy.closes)
+                assertTrue(selector.copies.isEmpty())
+                val selected = if (exact) selector.onResult(20L, null) else selector.flushPending()
+                checkNotNull(selected).clear()
+                assertEquals(listOf(healthy), selector.copies)
+                assertEquals(1, healthy.closes)
+                assertNull(selector.flushPending())
+            }
+        }
+    }
+
+    @Test
+    fun pendingGeometryNeverExtendsCapsAndNewUsableExposureStillWins() {
+        for (last in listOf(3, 5)) for (bright in listOf(true, false)) {
+            TestSelector(waitForMetadataBeforeEarlyStop = true).use { selector ->
+                assertNull(selector.onImage(TestImage(10L), 30L))
+                val healthy = TestImage(20L, 120f)
+                assertNull(selector.onImage(healthy, 60L))
+                for (n in 3 until last) {
+                    val dark = TestImage(n * 10L, 5f)
+                    assertNull(selector.onImage(dark, n * 30L))
+                    assertEquals(1, dark.closes)
+                }
+                val finalImage = TestImage(last * 10L, if (bright) 90f else 245f)
+                checkNotNull(selector.onImage(finalImage, if (last == 3) 260L else 150L)).clear()
+                assertEquals(listOf(if (bright) finalImage else healthy), selector.copies)
+                assertEquals(1, finalImage.closes)
+                assertEquals(1, healthy.closes)
+                assertFalse(selector.hasPending)
+            }
+        }
+        TestSelector(waitForMetadataBeforeEarlyStop = true).use { selector ->
+            assertNull(selector.onImage(TestImage(10L), 30L))
+            val healthy = TestImage(20L, 120f)
+            val confirmed = TestImage(30L, 5f)
+            assertNull(selector.onImage(healthy, 60L))
+            assertNull(selector.onResult(30L, CaptureResult.CONTROL_AE_STATE_CONVERGED))
+            checkNotNull(selector.onImage(confirmed, 90L)).clear()
+            assertEquals(listOf(confirmed), selector.copies)
+            assertEquals(1, healthy.closes)
+            assertEquals(1, confirmed.closes)
+        }
+    }
+}

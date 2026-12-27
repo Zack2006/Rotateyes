@@ -278,6 +278,47 @@ class DisplayGeometryTest {
     }
 
     @Test
+    fun portraitWindowHintResolvesNearSquareWindowsWithoutMovingLandscapeNavigation() {
+        val nav = AdaptiveNavigationPolicy
+        for (w in listOf(700f, 720f)) {
+            assertFalse(nav.shouldUseNavigationRail(w, 760f, portraitWindow = true))
+            assertTrue(nav.shouldUseNavigationRail(760f, w, portraitWindow = false))
+        }
+        assertTrue(nav.shouldUseNavigationRail(720f, 760f, portraitWindow = false))
+        assertTrue(nav.shouldUseNavigationRail(540f, 368f, portraitWindow = true))
+        assertFalse(nav.shouldUseNavigationRail(440f, 340f, portraitWindow = false))
+        assertFalse(nav.shouldUseNavigationRail(Float.POSITIVE_INFINITY, 760f))
+        assertFalse(nav.shouldUseNavigationRail(760f, 0f))
+    }
+
+    @Test
+    fun adaptiveGridKeepsNormalDensityAndMakesRoomForLargeType() {
+        val layout = AdaptiveContentPolicy
+        assertEquals(1, layout.ruleColumns(519f, 1f))
+        assertEquals(2, layout.ruleColumns(520f, 1f))
+        assertEquals(3, layout.ruleColumns(960f, 1f))
+        assertEquals(1, layout.ruleColumns(520f, 1.3f))
+        assertEquals(2, layout.ruleColumns(960f, 2f))
+        assertTrue(layout.useWideRuleToolbar(600f, 1f))
+        assertFalse(layout.useWideRuleToolbar(600f, 1.3f))
+        assertEquals(3, layout.diagnosticColumns(272f, 1f))
+        assertEquals(2, layout.diagnosticColumns(272f, 1.3f))
+        assertEquals(1, layout.diagnosticColumns(272f, 2f))
+        for (width in 240..1200 step 16) {
+            var previousRules = 3
+            var previousHud = 3
+            for (scale in listOf(0.85f, 1f, 1.15f, 1.3f, 1.5f, 2f)) {
+                val rules = layout.ruleColumns(width.toFloat(), scale)
+                val hud = layout.diagnosticColumns(width.toFloat(), scale)
+                assertTrue(rules in 1..previousRules)
+                assertTrue(hud in 1..previousHud)
+                previousRules = rules
+                previousHud = hud
+            }
+        }
+    }
+
+    @Test
     fun deviceFormFactorDetector_separatesSlabFoldableAndTabletAccurately() {
         val slabGeo = DisplayGeometry.fromMetrics(1080, 2400, 2.75f, 0)
         val foldOuterGeo = DisplayGeometry.fromMetrics(1168, 1712, 2.75f, 0)

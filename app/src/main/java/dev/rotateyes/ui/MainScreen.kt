@@ -3,6 +3,7 @@
 
 package dev.rotateyes.ui
 
+import android.content.res.Configuration
 import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -194,17 +195,19 @@ fun RotateyesAppScaffold(
         val heightDp = maxHeight.value
         val useNavigationRail = AdaptiveNavigationPolicy.shouldUseNavigationRail(
             widthDp = widthDp,
-            heightDp = heightDp
+            heightDp = heightDp,
+            portraitWindow = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
         )
         val compactLandscape = AdaptiveNavigationPolicy.isCompactHeightLandscape(
             widthDp = widthDp,
             heightDp = heightDp
         )
 
-        if (useNavigationRail) {
-            Row(modifier = Modifier.fillMaxSize()) {
+        // Keep a single scaffold and state provider as the navigation changes sides.
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (useNavigationRail) {
                 NavigationRail(
-                    modifier = Modifier.fillMaxHeight(),
+                    modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
                     header = if (heightDp >= 390f) {
@@ -251,75 +254,52 @@ fun RotateyesAppScaffold(
                         label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
                 }
-                Scaffold(
-                    modifier = Modifier.weight(1f),
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.End),
-                    topBar = {
-                        RotateyesContextualTopBar(
-                            selectedTab = selectedTab,
-                            readFailed = readFailed,
-                            compactLandscape = compactLandscape,
-                            showBrandEmblem = false,
-                            windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End),
-                            preventDebugScreenshots = preventDebugScreenshots,
-                            onTogglePreventDebugScreenshots = onTogglePreventDebugScreenshots
-                        )
-                    }
-                ) { innerPadding ->
-                    contentBody(
-                        Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                    )
-                }
             }
-        } else {
+            val horizontal = if (useNavigationRail) WindowInsetsSides.End else WindowInsetsSides.Horizontal
             Scaffold(
+                modifier = Modifier.weight(1f),
                 containerColor = MaterialTheme.colorScheme.surface,
-                contentWindowInsets = WindowInsets.safeDrawing,
+                contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + horizontal),
                 topBar = {
                     RotateyesContextualTopBar(
                         selectedTab = selectedTab,
                         readFailed = readFailed,
-                        compactLandscape = false,
-                        showBrandEmblem = true,
-                        windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                        compactLandscape = compactLandscape,
+                        showBrandEmblem = !useNavigationRail,
+                        windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + horizontal),
                         preventDebugScreenshots = preventDebugScreenshots,
                         onTogglePreventDebugScreenshots = onTogglePreventDebugScreenshots
                     )
                 },
                 bottomBar = {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-                    ) {
-                        NavigationBarItem(
-                            selected = selectedTab == AppTab.CONTROL,
-                            onClick = { onSelectTab(AppTab.CONTROL) },
-                            icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                            label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                        )
-                        NavigationBarItem(
-                            selected = selectedTab == AppTab.RULES,
-                            onClick = { onSelectTab(AppTab.RULES) },
-                            icon = appsIcon,
-                            label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                        )
-                        NavigationBarItem(
-                            selected = selectedTab == AppTab.DEBUG,
-                            onClick = { onSelectTab(AppTab.DEBUG) },
-                            icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
-                            label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                        )
+                    if (!useNavigationRail) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                        ) {
+                            NavigationBarItem(
+                                selected = selectedTab == AppTab.CONTROL,
+                                onClick = { onSelectTab(AppTab.CONTROL) },
+                                icon = { Icon(Icons.Default.Home, contentDescription = null) },
+                                label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == AppTab.RULES,
+                                onClick = { onSelectTab(AppTab.RULES) },
+                                icon = appsIcon,
+                                label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == AppTab.DEBUG,
+                                onClick = { onSelectTab(AppTab.DEBUG) },
+                                icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
+                                label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                        }
                     }
                 }
             ) { innerPadding ->
-                contentBody(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                )
+                contentBody(Modifier.fillMaxSize().padding(innerPadding))
             }
         }
     }
@@ -359,10 +339,12 @@ private fun RotateyesContextualTopBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .padding(end = 12.dp)
-                .heightIn(min = 44.dp)
-                .clickable(role = Role.Switch) {
-                    onTogglePreventDebugScreenshots(!preventDebugScreenshots)
-                }
+                .heightIn(min = 48.dp)
+                .toggleable(
+                    value = preventDebugScreenshots,
+                    role = Role.Switch,
+                    onValueChange = onTogglePreventDebugScreenshots
+                )
                 .padding(horizontal = 4.dp)
         ) {
             Text(
@@ -374,7 +356,7 @@ private fun RotateyesContextualTopBar(
             )
             Switch(
                 checked = preventDebugScreenshots,
-                onCheckedChange = onTogglePreventDebugScreenshots
+                onCheckedChange = null
             )
         }
     }
@@ -388,7 +370,7 @@ private fun RotateyesContextualTopBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .windowInsetsPadding(windowInsets)
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .padding(start = 16.dp, end = if (selectedTab == AppTab.DEBUG) 4.dp else 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -401,7 +383,8 @@ private fun RotateyesContextualTopBar(
                     softWrap = false
                 )
                 if (selectedTab == AppTab.DEBUG) {
-                    VersionPillBadge()
+                    // Let the version badge yield space before the screenshot switch.
+                    Box(Modifier.weight(1f)) { VersionPillBadge() }
                 } else {
                     Text(
                         text = subtitleText,
@@ -413,7 +396,6 @@ private fun RotateyesContextualTopBar(
                     )
                 }
                 if (selectedTab == AppTab.DEBUG) {
-                    Spacer(modifier = Modifier.weight(1f))
                     debugScreenshotAction()
                 }
             }
@@ -1156,46 +1138,23 @@ private fun MainControlScreen(
         contentAlignment = Alignment.TopCenter
     ) {
         val twoColumnDashboard = maxWidth >= 700.dp
-        if (twoColumnDashboard) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 1080.dp)
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        primaryColumnCards()
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        secondaryColumnCards()
-                    }
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 720.dp)
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+        val spacing = if (twoColumnDashboard) 12.dp else 10.dp
+        // Keep scroll and expanded settings in the same composition across width changes.
+        FlowRow(
+            modifier = Modifier
+                .widthIn(max = 1080.dp)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = spacing),
+            maxItemsInEachRow = if (twoColumnDashboard) 2 else 1,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(spacing)
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(spacing)) {
                 primaryColumnCards()
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(spacing)) {
                 secondaryColumnCards()
-                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }

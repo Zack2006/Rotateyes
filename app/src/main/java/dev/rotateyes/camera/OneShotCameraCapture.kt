@@ -101,6 +101,78 @@ internal fun resolveEffectiveSensorOrientationDeg(
     return (((rawSensorOrientationDeg - halCwDeg) % 360) + 360) % 360
 }
 
+/** Geometry is per exposure, not per session. A logical camera can switch physical
+ * sensors or HAL crop rotation while an earlier image is still queued. */
+internal class ExposureGeometry(
+    val physicalId: String?,
+    val rawDegrees: Int,
+    val rotateAndCrop: Int?
+) {
+    val degrees = resolveEffectiveSensorOrientationDeg(rawDegrees, rotateAndCrop)
+
+    fun annotate(frame: CapturedYuvFrame): CapturedYuvFrame =
+        if (frame.activePhysicalCameraId == physicalId && frame.rawSensorOrientationDeg == rawDegrees &&
+            frame.halRotateAndCropMode == rotateAndCrop && frame.sensorOrientationDeg == degrees
+        ) frame else frame.copy(
+            activePhysicalCameraId = physicalId, rawSensorOrientationDeg = rawDegrees,
+            halRotateAndCropMode = rotateAndCrop, sensorOrientationDeg = degrees
+        )
+}
+
+/** Reader-lock confined. Stable sessions reuse one geometry. Keep the most recent
+ * preceding metadata as a fallback at the time/frame cap, never a later lens. */
+internal class ExposureGeometryHistory(
+    private val baseDegrees: Int,
+    private val readDegrees: (String, Int) -> Int
+) {
+    private val base = ExposureGeometry(null, baseDegrees, null)
+    private var latest = base
+    private var history: Array<ExposureGeometry?>? = null
+    private var stamps: LongArray? = null
+    private var cursor = 0
+    private var legacy: ExposureGeometry? = null
+
+    fun record(timestamp: Long?, physicalId: String?, crop: Int?) {
+        val prior = if (physicalId == null && latest.physicalId != null && timestamp != null) at(timestamp) else latest
+        val id = physicalId ?: prior.physicalId
+        latest = if (id == prior.physicalId && crop == prior.rotateAndCrop) prior else {
+            val raw = if (id == null || id == prior.physicalId) prior.rawDegrees else readDegrees(id, baseDegrees)
+            ExposureGeometry(id, raw, crop)
+        }
+        if (timestamp == null || timestamp <= 0L) {
+            legacy = latest
+            return
+        }
+        // No additional arrays for a camera that only reports its default geometry.
+        if (history == null) {
+            if (latest === base) return
+            history = arrayOfNulls(8)
+            stamps = LongArray(8)
+        }
+        history!![cursor] = latest
+        stamps!![cursor] = timestamp
+        cursor = (cursor + 1) % history!!.size
+    }
+
+    fun at(timestamp: Long): ExposureGeometry {
+        val entries = history ?: return latest
+        if (timestamp <= 0L) return latest
+        val times = stamps!!
+        var best = legacy ?: base
+        var preceding = 0L
+        for (offset in entries.indices) {
+            val index = (cursor + entries.lastIndex - offset) % entries.size
+            val t = times[index]
+            if (t == timestamp) return entries[index]!!
+            if (t > preceding && t < timestamp) {
+                preceding = t
+                best = entries[index]!!
+            }
+        }
+        return best
+    }
+}
+
 internal fun formatHalRotateAndCropLabel(mode: Int?): String? = when (mode) {
     null -> null
     HAL_ROTATE_AND_CROP_NONE -> "NONE"
@@ -477,7 +549,8 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     private var frameNumber = 0
     private var finished = false
     private var metadataObserved = false
-    private var lastMetadataTimestampNs = 0L
+    private val metadataStamps = if (waitForMetadataBeforeEarlyStop) LongArray(8) else null
+    private var metadataCursor = 0
     private var hasMetadataWithoutTimestamp = false
     private var pending: I? = null
     private var pendingPlanes: P? = null
@@ -497,7 +570,9 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
                 if (stamp <= newestTimestamp) return null
                 newestTimestamp = stamp
             }
-            discardPending()
+            // A healthy image waiting only for geometry must survive a later
+            // unusable exposure. Retain at most one image between callbacks.
+            if (!pendingReadyForMetadata) discardPending()
             if (++frameNumber < 2) return null
             val settled = tracker.convergenceForImage(stamp)
             val planes = selectCapturePlanes(
@@ -505,7 +580,7 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
                 readPlanes = { readPlanes(image) },
                 sampleLuma = { sampleLuma(image, it) },
                 onUnsettled = {
-                    if (settled == null) {
+                    if (settled == null && !pendingReadyForMetadata) {
                         pendingTimestamp = stamp
                         pendingPlanes = it
                         pending = image
@@ -513,8 +588,19 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
                     }
                 }
             ) ?: return null
+            if (pendingReadyForMetadata) {
+                // At either cap selectCapturePlanes normally skips sampling. Only here
+                // do we have a known healthy alternative to an unsettled final frame.
+                if ((frameNumber >= maxFrames || elapsedMs >= maxWaitMs) && settled != true &&
+                    !isHealthyEarlyStopLuma(sampleLuma(image, planes))
+                ) {
+                    copied = flushPending()
+                    return copied
+                }
+                discardPending()
+            }
             val metadataReadyForFrame = hasMetadataWithoutTimestamp ||
-                (stamp > 0L && lastMetadataTimestampNs >= stamp) ||
+                (stamp > 0L && metadataStamps?.contains(stamp) == true) ||
                 (stamp <= 0L && metadataObserved)
             if (waitForMetadataBeforeEarlyStop && !metadataReadyForFrame &&
                 frameNumber < maxFrames && elapsedMs < maxWaitMs
@@ -536,8 +622,9 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
     fun onResult(sensorTimestampNs: Long?, aeState: Int?): CapturedYuvFrame? {
         metadataObserved = true
         if (sensorTimestampNs != null && sensorTimestampNs > 0L) {
-            if (sensorTimestampNs > lastMetadataTimestampNs) {
-                lastMetadataTimestampNs = sensorTimestampNs
+            metadataStamps?.let {
+                it[metadataCursor] = sensorTimestampNs
+                metadataCursor = (metadataCursor + 1) % it.size
             }
         } else {
             hasMetadataWithoutTimestamp = true
@@ -546,7 +633,7 @@ internal abstract class AeFrameSelector<I : AutoCloseable, P : Any>(
             val matchesPendingFrame = sensorTimestampNs == null ||
                 sensorTimestampNs <= 0L ||
                 pendingTimestamp <= 0L ||
-                sensorTimestampNs >= pendingTimestamp
+                sensorTimestampNs == pendingTimestamp
             if (matchesPendingFrame) {
                 return flushPending()
             }
@@ -765,7 +852,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     protected abstract fun readPlanes(image: I): P
     protected abstract fun sampleStats(image: I, planes: P): YPlaneGridStats
     protected open fun confirmBlack(image: I, planes: P): Boolean = true
-    protected open fun annotateFrameMetadata(frame: CapturedYuvFrame): CapturedYuvFrame = frame
+    protected open fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long): CapturedYuvFrame = frame
     protected abstract fun copyFrame(image: I, planes: P): CapturedYuvFrame?
 
     init {
@@ -807,7 +894,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         if (exposure != null || iso != null) {
             frame = frame.copy(exposureTimeNs = exposure, iso = iso)
         }
-        frame = annotateFrameMetadata(frame)
+        frame = annotateFrameMetadata(frame, stamp)
         if (frame !== collected[index]) {
             collected[index] = frame
         }
@@ -896,7 +983,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private fun finish(elapsedMs: Long, aborted: Boolean = false): CapturedYuvBurst? {
         if (finished || collected.isEmpty()) return null
         for (index in collected.indices) {
-            val annotated = annotateFrameMetadata(collected[index])
+            val annotated = annotateFrameMetadata(collected[index], stamps[index])
             if (annotated !== collected[index]) collected[index] = annotated
         }
         val result = CapturedYuvBurst(
@@ -1111,6 +1198,7 @@ class OneShotCameraCapture(context: Context) {
         aeMaxWaitMs: Long = 260L,
         aeMaxFrames: Int = 5,
         preferLowLightExposure: Boolean = false,
+        onCameraOpened: ((Boolean) -> Unit)? = null,
         onCameraClosed: (() -> Unit)? = null
     ): CapturedYuvFrame {
         // Include serialization behind the previous camera close, setup and the actual image copy.
@@ -1124,6 +1212,7 @@ class OneShotCameraCapture(context: Context) {
                 aeMaxFrames = aeMaxFrames,
                 preferLowLightExposure = preferLowLightExposure,
                 onFrameCopied = copied,
+                onCameraOpened = onCameraOpened,
                 scheduleTeardown = teardown
             )
         }
@@ -1145,6 +1234,7 @@ class OneShotCameraCapture(context: Context) {
         totalBudgetMs: Long = 850L,
         baselineMeanLuma: Float? = null,
         priorReleaseWaitMs: Long = 0L,
+        onCameraOpened: ((Boolean) -> Unit)? = null,
         onCameraClosed: (() -> Unit)? = null
     ): CapturedYuvBurst {
         val startMs = SystemClock.elapsedRealtime()
@@ -1160,6 +1250,7 @@ class OneShotCameraCapture(context: Context) {
                 baselineMeanLuma = baselineMeanLuma,
                 priorReleaseWaitMs = priorReleaseWaitMs,
                 onBurstReady = copied,
+                onCameraOpened = onCameraOpened,
                 scheduleTeardown = teardown
             )
         }
@@ -1330,6 +1421,16 @@ class OneShotCameraCapture(context: Context) {
         }.getOrNull() ?: fallbackDeg
     }
 
+    private fun ExposureGeometryHistory.observe(result: TotalCaptureResult): Long? {
+        val stamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+        val id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.takeIf { it.isNotBlank() }
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            result.get(CaptureResult.SCALER_ROTATE_AND_CROP)
+        } else null
+        record(stamp, id, mode)
+        return stamp
+    }
+
     private fun frontCameraId(targetCameraId: String?): String =
         targetCameraId?.takeIf { it.isNotBlank() }
             ?: CameraAvailabilityTracker.findFrontCameraId(cameraManager)
@@ -1356,6 +1457,7 @@ class OneShotCameraCapture(context: Context) {
         result: CompletableDeferred<T>,
         readerLock: Any,
         selector: AutoCloseable,
+        onCameraOpened: ((Boolean) -> Unit)?,
         scheduleTeardown: (() -> Unit) -> Unit,
         acquire: suspend (CameraCaptureSession, CaptureRequest, ImageReader, Handler) -> T
     ): T {
@@ -1415,6 +1517,7 @@ class OneShotCameraCapture(context: Context) {
 
                 override fun onOpened(camera: CameraDevice) {
                     release.onOpened()
+                    onCameraOpened?.invoke(budget != null)
                     if (Trace.isEnabled()) {
                         val name = if (budget == null) "Rotateyes.camera.single" else "Rotateyes.camera.rescue"
                         traceName = name
@@ -1597,6 +1700,7 @@ class OneShotCameraCapture(context: Context) {
         aeMaxFrames: Int,
         preferLowLightExposure: Boolean = false,
         onFrameCopied: (CapturedYuvFrame) -> Unit,
+        onCameraOpened: ((Boolean) -> Unit)?,
         scheduleTeardown: (() -> Unit) -> Unit
     ): CapturedYuvFrame {
         val job = currentCoroutineContext().job
@@ -1609,9 +1713,7 @@ class OneShotCameraCapture(context: Context) {
         val effectiveAeMaxWaitMs = resolveSingleFrameAeMaxWaitMs(aeMaxWaitMs, preferLowLightExposure)
         val frameResult = CompletableDeferred<CapturedYuvFrame>()
         val readerLock = Any()
-        var activePhysicalId: String? = null
-        var activeRawSensorDeg: Int = baseSensorOrientationDeg
-        var activeHalRotateAndCrop: Int? = null
+        val geometry = ExposureGeometryHistory(baseSensorOrientationDeg, ::readLiveSensorOrientationDeg)
         val frames = object : AeFrameSelector<Image, Array<out Image.Plane>>(
             maxFrames = aeMaxFrames,
             maxWaitMs = effectiveAeMaxWaitMs,
@@ -1625,16 +1727,15 @@ class OneShotCameraCapture(context: Context) {
             }
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
                 if (!job.isActive || frameResult.isCompleted) return null
-                val rawDeg = activeRawSensorDeg
-                val effectiveDeg = resolveEffectiveSensorOrientationDeg(rawDeg, activeHalRotateAndCrop)
+                val view = geometry.at(image.timestamp)
                 return copyYuvImage(
                     cameraId = frontId,
                     image = image,
                     planes = planes,
-                    sensorOrientationDeg = effectiveDeg,
-                    rawSensorOrientationDeg = rawDeg,
-                    activePhysicalCameraId = activePhysicalId,
-                    halRotateAndCropMode = activeHalRotateAndCrop,
+                    sensorOrientationDeg = view.degrees,
+                    rawSensorOrientationDeg = view.rawDegrees,
+                    activePhysicalCameraId = view.physicalId,
+                    halRotateAndCropMode = view.rotateAndCrop,
                     startMs = startMs
                 ).also(onFrameCopied)
             }
@@ -1648,10 +1749,11 @@ class OneShotCameraCapture(context: Context) {
             result = frameResult,
             readerLock = readerLock,
             selector = frames,
+            onCameraOpened = onCameraOpened,
             scheduleTeardown = scheduleTeardown
         ) { session, request, reader, handler ->
-            // Start AE timing after setup. Only a dark/highlight candidate with missing
-            // metadata ever needs a deadline callback. Healthy frame #2 is returned directly.
+            // Start the AE deadline after setup. Schedule it only when pending
+            // exposure or camera geometry data prevents immediate delivery.
             val sessionStartMs = SystemClock.elapsedRealtime()
             var pendingDeadline: Runnable? = null
             val captureCallback = object : FrameCallback(frameResult) {
@@ -1663,17 +1765,9 @@ class OneShotCameraCapture(context: Context) {
                     synchronized(readerLock) {
                         if (!job.isActive || frameResult.isCompleted) return
                         try {
-                            val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-                                ?.takeIf { it.isNotBlank() }
-                            if (phys != null && phys != activePhysicalId) {
-                                activePhysicalId = phys
-                                activeRawSensorDeg = readLiveSensorOrientationDeg(phys, baseSensorOrientationDeg)
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                activeHalRotateAndCrop = result.get(CaptureResult.SCALER_ROTATE_AND_CROP)
-                            }
+                            val stamp = geometry.observe(result)
                             val copied = frames.onResult(
-                                result.get(CaptureResult.SENSOR_TIMESTAMP),
+                                stamp,
                                 result.get(CaptureResult.CONTROL_AE_STATE)
                             ) ?: return
                             frameResult.publishFrame(copied)
@@ -1737,6 +1831,7 @@ class OneShotCameraCapture(context: Context) {
         baselineMeanLuma: Float?,
         priorReleaseWaitMs: Long = 0L,
         onBurstReady: (CapturedYuvBurst) -> Unit,
+        onCameraOpened: ((Boolean) -> Unit)?,
         scheduleTeardown: (() -> Unit) -> Unit
     ): CapturedYuvBurst {
         budget.checkRemaining()
@@ -1748,10 +1843,7 @@ class OneShotCameraCapture(context: Context) {
         val baseSensorOrientationDeg = readLiveSensorOrientationDeg(frontId, config.sensorOrientation)
         val burstResult = CompletableDeferred<CapturedYuvBurst>()
         val readerLock = Any()
-        var activePhysicalId: String? = null
-        var activeRawSensorDeg: Int = baseSensorOrientationDeg
-        var activeHalRotateAndCrop: Int? = null
-        var metadataObserved = false
+        val geometry = ExposureGeometryHistory(baseSensorOrientationDeg, ::readLiveSensorOrientationDeg)
         val selector = object : DarkRescueBurstSelector<Image, Array<out Image.Plane>>(
             targetFrames = targetFrames,
             maxFrames = maxFrames,
@@ -1769,36 +1861,19 @@ class OneShotCameraCapture(context: Context) {
                 val y = planes[0]
                 return y.pixelStride == 1 && confirmBlackPlane(y.buffer, image.width, image.height, y.rowStride)
             }
-            override fun annotateFrameMetadata(frame: CapturedYuvFrame): CapturedYuvFrame {
-                if (!metadataObserved) return frame
-                val rawDeg = activeRawSensorDeg
-                val effectiveDeg = resolveEffectiveSensorOrientationDeg(rawDeg, activeHalRotateAndCrop)
-                if (frame.sensorOrientationDeg == effectiveDeg &&
-                    frame.rawSensorOrientationDeg == rawDeg &&
-                    frame.activePhysicalCameraId == activePhysicalId &&
-                    frame.halRotateAndCropMode == activeHalRotateAndCrop
-                ) {
-                    return frame
-                }
-                return frame.copy(
-                    sensorOrientationDeg = effectiveDeg,
-                    rawSensorOrientationDeg = rawDeg,
-                    activePhysicalCameraId = activePhysicalId,
-                    halRotateAndCropMode = activeHalRotateAndCrop
-                )
-            }
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long) =
+                geometry.at(stamp).annotate(frame)
             override fun copyFrame(image: Image, planes: Array<out Image.Plane>): CapturedYuvFrame? {
                 if (!job.isActive || burstResult.isCompleted) return null
-                val rawDeg = activeRawSensorDeg
-                val effectiveDeg = resolveEffectiveSensorOrientationDeg(rawDeg, activeHalRotateAndCrop)
+                val view = geometry.at(image.timestamp)
                 return copyYuvImage(
                     cameraId = frontId,
                     image = image,
                     planes = planes,
-                    sensorOrientationDeg = effectiveDeg,
-                    rawSensorOrientationDeg = rawDeg,
-                    activePhysicalCameraId = activePhysicalId,
-                    halRotateAndCropMode = activeHalRotateAndCrop,
+                    sensorOrientationDeg = view.degrees,
+                    rawSensorOrientationDeg = view.rawDegrees,
+                    activePhysicalCameraId = view.physicalId,
+                    halRotateAndCropMode = view.rotateAndCrop,
                     startMs = startMs
                 )
             }
@@ -1812,6 +1887,7 @@ class OneShotCameraCapture(context: Context) {
             result = burstResult,
             readerLock = readerLock,
             selector = selector,
+            onCameraOpened = onCameraOpened,
             scheduleTeardown = scheduleTeardown
         ) { session, request, reader, handler ->
             val sessionStartMs = SystemClock.elapsedRealtime()
@@ -1824,20 +1900,11 @@ class OneShotCameraCapture(context: Context) {
                     synchronized(readerLock) {
                         if (!job.isActive || burstResult.isCompleted) return
                         try {
-                            val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-                                ?.takeIf { it.isNotBlank() }
-                            if (phys != null && phys != activePhysicalId) {
-                                activePhysicalId = phys
-                                activeRawSensorDeg = readLiveSensorOrientationDeg(phys, baseSensorOrientationDeg)
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                activeHalRotateAndCrop = result.get(CaptureResult.SCALER_ROTATE_AND_CROP)
-                            }
-                            metadataObserved = true
+                            val stamp = geometry.observe(result)
                             val now = SystemClock.elapsedRealtime()
                             if (now - startMs > budget.totalMs) return
                             val burst = selector.onResult(
-                                sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP),
+                                sensorTimestampNs = stamp,
                                 aeState = result.get(CaptureResult.CONTROL_AE_STATE),
                                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                                 iso = result.get(CaptureResult.SENSOR_SENSITIVITY),

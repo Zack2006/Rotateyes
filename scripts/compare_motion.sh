@@ -9,11 +9,12 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/rotateyes-motion.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 src=app/src/main/java/dev/rotateyes/core
 sources=(model/Models.kt math/CoordinateMapper.kt motion/MotionSettlementTracker.kt motion/PitchNudgeDetector.kt)
+replay=app/src/test/java/dev/rotateyes/core/motion/replay/MotionReplay.kt
 for file in "${sources[@]}"; do
     git show "$base:$src/$file" > "$work/${file##*/}"
 done
-kotlinc -jvm-target 17 scripts/MotionReplay.kt "$work"/*.kt -d "$work/old.jar"
-kotlinc -jvm-target 17 scripts/MotionReplay.kt "${sources[@]/#/$src/}" -d "$work/new.jar"
+kotlinc -jvm-target 17 scripts/MotionReplayBenchmark.kt "$replay" "$work"/*.kt -d "$work/old.jar"
+kotlinc -jvm-target 17 scripts/MotionReplayBenchmark.kt "$replay" "${sources[@]/#/$src/}" -d "$work/new.jar"
 
 # Alternate process order, independently warming each JVM before measuring. Results are
 # descriptive only: host CPU time is not an Android battery or end-to-end latency metric.
@@ -24,7 +25,7 @@ for trial in 1 2 3 4 5; do
     if (( trial % 2 == 0 )); then order=(new old); fi
     for version in "${order[@]}"; do
         kotlin -J-Xbatch -J-XX:ActiveProcessorCount=2 -J-Xms256m -J-Xmx256m -J-XX:+UseSerialGC \
-            -classpath "$work/$version.jar" MotionReplayKt "$work/$version.txt" > "$work/result"
+            -classpath "$work/$version.jar" dev.rotateyes.core.motion.replay.MotionReplayBenchmarkKt "$work/$version.txt" > "$work/result"
         if [[ "$trial/$version" == 1/old ]]; then sed '/^CPU /d' "$work/result"; fi
         ns=$(awk '/^CPU ns\/sample / {print $3}' "$work/result")
         echo "$ns" >> "$work/$version.ns"

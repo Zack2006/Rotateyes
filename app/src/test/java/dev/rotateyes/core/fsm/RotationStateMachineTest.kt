@@ -102,6 +102,79 @@ class RotationStateMachineTest {
         )
 
     @Test
+    fun automaticCountsUseRealOpensAndIgnoreLateCallbacksFromOldSessions() = runTest {
+        val callbacks = mutableListOf<((Boolean) -> Unit)?>()
+        val fsm = RotationStateMachine(this, { request ->
+            callbacks += request.onCameraOpened
+            // A timeout may spend the entire budget waiting, without opening a device.
+            matched().copy(captureMs = 1_200L, darkBurstAttempted = true)
+        }, applier(), FakePreconditions(), { testScheduler.currentTime })
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED)
+        runCurrent()
+        assertEquals(0, fsm.sessionCameraOpens)
+        assertEquals(0, fsm.sessionDarkBursts)
+        val opened = requireNotNull(callbacks.single())
+        opened(false)
+        opened(false)
+        opened(true)
+        assertEquals(3, fsm.sessionCameraOpens)
+        assertEquals(1, fsm.sessionDarkBursts)
+        fsm.stop()
+        fsm.start(ScreenOrientation.PORTRAIT)
+        opened(true)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_DEBUG)
+        runCurrent()
+        assertEquals(2, callbacks.size)
+        assertNull(callbacks.last())
+        assertEquals(0, fsm.sessionCameraOpens)
+        assertEquals(0, fsm.sessionDarkBursts)
+        fsm.stop()
+    }
+
+    @Test
+    fun armedRescueRejectsIneligibleSamplesLocallyAndRequiresContinuousFreshVotes() = runTest {
+        for (restart in listOf(false, true)) for (gestures in listOf(false, true)) {
+            var queries = 0
+            val pre = object : PreconditionChecker {
+                override fun isScreenInteractive(): Boolean { queries++; return true }
+                override fun isKeyguardLocked(): Boolean { queries++; return false }
+                override fun isFrontCameraAvailable() = true
+            }
+            val fsm = RotationStateMachine(this, {
+                matched().copy(outcome = ProbeOutcome.NoFaceFound(isDark = true), meanLuma = 4f)
+            }, applier(), pre, { testScheduler.currentTime }, { ScreenOrientation.LANDSCAPE })
+            fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 500L, pitchNudgeEnabled = gestures))
+            fsm.start(ScreenOrientation.LANDSCAPE)
+            fsm.onMotionEvent(MotionEvent.Settled(
+                ScreenOrientation.PORTRAIT, 40f, 40f, 10f, true, false, false, false
+            ))
+            runCurrent()
+            advanceTimeBy(2000)
+            assertTrue(fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+            queries = 0
+            repeat(1200) {
+                advanceTimeBy(50)
+                fsm.onLiveGravitySample(58f, false, ScreenOrientation.PORTRAIT, 32f, 0.25f)
+            }
+            assertEquals(0, queries)
+            assertEquals(gestures, fsm.shouldKeepHighRateSensorsAwake())
+            fun sample(ccw: Float) = fsm.onLiveGravitySample(90f - ccw, false, ScreenOrientation.PORTRAIT, ccw, 0.25f)
+            sample(20f)
+            assertTrue(fsm.shouldKeepHighRateSensorsAwake())
+            repeat(6) { advanceTimeBy(200); sample(5f) }
+            if (restart) fsm.onMotionStreamRestarted()
+            advanceTimeBy(if (restart) 200L else 1300L)
+            sample(5f)
+            assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+            repeat(6) { advanceTimeBy(200); sample(5f) }
+            assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+            assertFalse(fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+            fsm.stop()
+        }
+    }
+
+    @Test
     fun tabSwitchReevaluatesPendingMotionButBackgroundExitDoesNot() = runTest {
         for (switchingTabs in listOf(true, false)) {
             val requests = mutableListOf<TriggerReason>()

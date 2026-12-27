@@ -19,6 +19,20 @@ import kotlin.math.sin
 class SensorSleepPolicyTest {
 
     @Test
+    fun preserveShortNudgesAcrossIntentionalOrientationConflicts() {
+        val locked = ScreenOrientation.LANDSCAPE
+        fun needsGyro(proposed: ScreenOrientation?, enabled: Boolean = true, tilt: Float = 90f) =
+            SensorSleepPolicy.needsConflictGyro(proposed, locked, tilt, enabled)
+        assertTrue(needsGyro(ScreenOrientation.PORTRAIT))
+        assertTrue(needsGyro(ScreenOrientation.PORTRAIT, tilt = 18f))
+        assertFalse(needsGyro(ScreenOrientation.PORTRAIT, enabled = false))
+        assertFalse(needsGyro(ScreenOrientation.PORTRAIT, tilt = 17.9f))
+        assertFalse(needsGyro(locked))
+        assertFalse(needsGyro(null))
+    }
+
+
+    @Test
     fun canEnterL1Sleep_blocksExtremeFlatWarmupActiveAndPassThroughBoundaries() {
         assertTrue(
             SensorSleepPolicy.canEnterL1Sleep(
@@ -264,7 +278,7 @@ class SensorSleepPolicyTest {
     }
 
     @Test
-    fun sensorSampleClock_markSourceSwitchBridgesDisjointHalClockOffsets() {
+    fun sensorSampleClock_bridgesDisjointHalClockOffsets() {
         val clock = SensorSampleClock()
         // TYPE_GRAVITY on clock domain A (~100_000 ms)
         assertTrue(clock.advance(100_000_000_000L, wallMs = 5_000L))
@@ -273,11 +287,43 @@ class SensorSleepPolicyTest {
         assertEquals(100_050L, clock.timeMs)
 
         // Switch to TYPE_ACCELEROMETER whose vendor HAL reports a disjoint clock domain B (~12_000 ms)
-        clock.markSourceSwitch()
-        assertTrue(clock.advance(12_000_000_000L, wallMs = 5_130L))
+        assertTrue(clock.advance(12_000_000_000L, wallMs = 5_130L, source = 1))
         assertEquals(100_130L, clock.timeMs)
         // Subsequent accel ticks continue advancing monotonically on domain B
-        assertTrue(clock.advance(12_080_000_000L, wallMs = 5_210L))
+        assertTrue(clock.advance(12_080_000_000L, wallMs = 5_210L, source = 1))
         assertEquals(100_210L, clock.timeMs)
+    }
+
+    @Test
+    fun fifoTailStaysOnAccelerometerClockUntilGravityActuallyArrives() {
+        val clock = SensorSampleClock()
+        fun accel(raw: Long) = clock.advance(raw * 1_000_000L, wallMs = 5_300L, source = 1)
+        fun gravity(raw: Long, wall: Long) = clock.advance(raw * 1_000_000L, wallMs = wall, source = 9)
+        assertTrue(gravity(1_000L, 5_000L))
+        assertTrue(accel(100_000L))
+        assertEquals(1_300L, clock.timeMs)
+        assertFalse(accel(100_000L))
+        assertFalse(accel(99_920L))
+        assertTrue(accel(100_080L))
+        assertTrue(accel(100_160L))
+        assertEquals(1_460L, clock.timeMs)
+        assertTrue(gravity(1_400L, 5_400L))
+        assertEquals(1_560L, clock.timeMs)
+        assertFalse(gravity(1_400L, 5_401L))
+        assertTrue(gravity(1_450L, 5_450L))
+        assertEquals(1_610L, clock.timeMs)
+    }
+
+    @Test
+    fun stationaryFaceLockMayDisagreeWithGravityWithoutCyclingSensors() {
+        fun wake(unchanged: Boolean, passThrough: Boolean, ux: Float = 0f, uy: Float = 1f) =
+            SensorSleepPolicy.evaluateFilteredL1Wake(
+                ux, uy, 0f, 0f, 1f, 0f, passThrough, 90f,
+                ScreenOrientation.PORTRAIT, ScreenOrientation.LANDSCAPE, unchanged
+            )
+        assertEquals(SensorSleepPolicy.WakeReason.NONE, wake(true, false))
+        assertEquals(SensorSleepPolicy.WakeReason.FILTERED_TILT_DRIFT, wake(false, false))
+        assertEquals(SensorSleepPolicy.WakeReason.FILTERED_TILT_DRIFT, wake(true, false, 0.1f, 0.995f))
+        assertEquals(SensorSleepPolicy.WakeReason.PASS_THROUGH_BOUNDARY, wake(true, true))
     }
 }

@@ -56,7 +56,9 @@ data class ProbeRequest(
     // True only when currentOrientation was actually face-verified under Rotateyes control;
     // false when yielded, in pass-through, or before first lock so 90° conflict guard never
     // protects an accidental OS AUTO=1 flash.
-    val currentOrientationVerified: Boolean = true
+    val currentOrientationVerified: Boolean = true,
+    // Camera2 owns the callback. A late open belongs to the originating session.
+    val onCameraOpened: ((isBurst: Boolean) -> Unit)? = null
 )
 
 internal class RescueInvalidated : CancellationException("Optional enhancement superseded")
@@ -336,6 +338,7 @@ class RotationStateMachine(
     private var uprightRescueTarget: ScreenOrientation? = null
     private var uprightRescueSinceMs: Long = 0L
     private var uprightRescueSampleCount: Int = 0
+    private var lastUprightSampleMs = 0L
 
     private fun setActiveForegroundOverride(override: EffectiveForegroundOverride) {
         _activeForegroundOverride.value = override
@@ -359,6 +362,7 @@ class RotationStateMachine(
         uprightRescueTarget = null
         uprightRescueSinceMs = 0L
         uprightRescueSampleCount = 0
+        lastUprightSampleMs = 0L
     }
 
     private fun disarmLowConfidenceRescue() {
@@ -371,11 +375,20 @@ class RotationStateMachine(
             currentIsNaturalLandscape ||
             currentFoldProfile == DisplayFoldProfile.INNER_UNFOLDED
 
-    @Volatile var sessionCameraOpens: Int = 0
-        private set
+    // Camera callbacks can outlive the cancelled request. Replace the counters on
+    // restart instead of resetting a shared instance that late callbacks still hold.
+    private class CameraCounts : (Boolean) -> Unit {
+        val opens = java.util.concurrent.atomic.AtomicInteger()
+        val bursts = java.util.concurrent.atomic.AtomicInteger()
+        override fun invoke(isBurst: Boolean) {
+            opens.incrementAndGet()
+            if (isBurst) bursts.incrementAndGet()
+        }
+    }
 
-    @Volatile var sessionDarkBursts: Int = 0
-        private set
+    private var cameraCounts = CameraCounts()
+    val sessionCameraOpens: Int get() = cameraCounts.opens.get()
+    val sessionDarkBursts: Int get() = cameraCounts.bursts.get()
 
     /**
      * Zero-allocation gate queried by GravityMonitor before dropping to L1 accelerometer-only sleep.
@@ -398,10 +411,24 @@ class RotationStateMachine(
             awaitingFreshGravityHeading ||
             cameraRecoveryAtMs != 0L ||
             preLockedFromPassThrough ||
-            lowConfidenceRescueArmed ||
+            needsUprightRescueSampling() ||
             deferredSettledEvent != null ||
             pendingNudge != null ||
             followUpJob?.isActive == true
+    }
+
+    // A miss can remain armed for minutes while reading at an angle. Keep the
+    // original high-rate vote window and a margin wider than the L1 wake angle.
+    // Only the monitor may actually enter cruise, after its own stillness checks.
+    private fun needsUprightRescueSampling(): Boolean {
+        if (!lowConfidenceRescueArmed) return false
+        // A pending recovery was always high-rate. Preserve its short gyro-only nudges.
+        if (settings.pitchNudgeEnabled || uprightRescueTarget != null || !lastKnownGravityCcwDeg.isFinite()) return true
+        val target = lastKnownGravity ?: return true
+        return lastKnownUnitZ >= UPRIGHT_RESCUE_MIN_UNIT_Z - 0.10f &&
+            lastKnownUnitZ <= UPRIGHT_RESCUE_MAX_UNIT_Z + 0.10f &&
+            ScreenOrientation.angularDistance(lastKnownGravityCcwDeg, target.degrees.toFloat()) <=
+            UPRIGHT_RESCUE_MAX_TILT_DEG + 8f
     }
 
     fun currentLivePostureTelemetry(): LivePostureTelemetry {
@@ -614,6 +641,8 @@ class RotationStateMachine(
 
     /** The restarted sensor listener establishes a new anchor on its first sample. */
     fun onMotionStreamRestarted() {
+        // Samples separated by a stopped listener cannot prove continuous stillness.
+        resetUprightRescueProgress()
         clearSuspendedMotion()
         pendingFoldGravity = null
         deferredSettledEvent = null
@@ -671,8 +700,7 @@ class RotationStateMachine(
         preLockedFromPassThrough = false
         withheldPassThroughBecauseFlat = false
         motionGeneration = 0L
-        sessionCameraOpens = 0
-        sessionDarkBursts = 0
+        cameraCounts = CameraCounts()
         isDeviceMoving = false
         _state.value = if (preconditions.isScreenInteractive() && !preconditions.isKeyguardLocked()) {
             ServiceState.IDLE_MONITORING
@@ -1647,9 +1675,7 @@ class RotationStateMachine(
         if (!activeIdle ||
             isDeviceMoving ||
             externalCameraBusy ||
-            _activeForegroundOverride.value.suspendsFaceProbes() ||
-            !preconditions.isScreenInteractive() ||
-            preconditions.isKeyguardLocked()
+            _activeForegroundOverride.value.suspendsFaceProbes()
         ) {
             resetUprightRescueProgress()
             return
@@ -1665,7 +1691,10 @@ class RotationStateMachine(
             return
         }
         val tiltFromTarget = ScreenOrientation.angularDistance(continuousCcwDeg, proposedGravity.degrees.toFloat())
-        if (tiltFromTarget > UPRIGHT_RESCUE_MAX_TILT_DEG) {
+        // Reject ineligible samples before calling PowerManager, KeyguardManager or Display.
+        if (tiltFromTarget > UPRIGHT_RESCUE_MAX_TILT_DEG ||
+            !preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()
+        ) {
             resetUprightRescueProgress()
             return
         }
@@ -1699,7 +1728,9 @@ class RotationStateMachine(
         }
 
         val now = clockMs()
-        if (uprightRescueTarget != proposedGravity || uprightRescueSinceMs == 0L) {
+        val gap = now - lastUprightSampleMs
+        lastUprightSampleMs = now
+        if (uprightRescueTarget != proposedGravity || gap !in 0L..UPRIGHT_RESCUE_MAX_GAP_MS) {
             uprightRescueTarget = proposedGravity
             uprightRescueSinceMs = now
             uprightRescueSampleCount = 1
@@ -2615,7 +2646,8 @@ class RotationStateMachine(
                                 if (probeWork === work) rescueWork = stage
                             },
                             preferLowLightExposure = preferLowLight,
-                            currentOrientationVerified = curOrientationVerified
+                            currentOrientationVerified = curOrientationVerified,
+                            onCameraOpened = if (isDebug) null else cameraCounts
                         )
                     )
                 }
@@ -2676,13 +2708,6 @@ class RotationStateMachine(
             val visitChanged = startVisit != foregroundVisit
             val willDiscard = execResult == null || (!isDebug && (pendingNudge != null || staleEvidence(execResult)))
             val touchedCamera = execResult == null || execResult.darkBurstAttempted || execResult.captureMs > 0L
-            if (!isDebug && touchedCamera) {
-                sessionCameraOpens++
-                if (execResult?.darkBurstAttempted == true) {
-                    sessionCameraOpens++
-                    sessionDarkBursts++
-                }
-            }
             val hasImmediateFollowOn = pendingNudge != null || deferredSettledEvent != null || visitChanged
             if (!isDebug && willDiscard && touchedCamera) {
                 markOwnCameraHandoffWindow()
@@ -3517,6 +3542,9 @@ class RotationStateMachine(
         private const val UPRIGHT_RESCUE_MAX_UNIT_Z = 0.62f
         private const val UPRIGHT_RESCUE_HOLD_MS = 1_200L
         private const val UPRIGHT_RESCUE_MIN_SAMPLES = 6
+        // Exceeds two FIFO windows even at the slowest profile, but cannot
+        // let a stalled stream count a second of silence as upright evidence.
+        private const val UPRIGHT_RESCUE_MAX_GAP_MS = 500L
         private const val PROBE_HARD_TIMEOUT_MS = 6_500L
         private const val PROBE_STUCK_RECOVERY_MS = 10_000L
     }

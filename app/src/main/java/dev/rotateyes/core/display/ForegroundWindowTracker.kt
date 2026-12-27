@@ -36,6 +36,19 @@ internal class ForegroundWindowTracker(
     private var lastEventTime = 0L
     private var needsConfirmation = false
 
+    /**
+     * Fast path before reading event text, class, window ID or a rules snapshot.
+     * A launcher CONTENT hint is meaningful even while the current app has no rule.
+     */
+    fun canSkip(signal: WindowSignal, rawPkg: CharSequence, homePackages: Set<String>): Boolean {
+        if (signal == WindowSignal.STATE || lastCategory != WindowCategory.NORMAL_APP) return false
+        val previous = lastPackage ?: return false
+        if (rawPkg.contentEquals(previous)) return signal != WindowSignal.FOCUS || !needsConfirmation
+        if (signal == WindowSignal.FOCUS || previous == ownPackage || rawPkg !is String) return false
+        if (rawPkg.isEmpty() || rawPkg.first().isWhitespace() || rawPkg.last().isWhitespace()) return false
+        return rawPkg != "com.android.systemui" && rawPkg !in homePackages
+    }
+
     inline fun accept(
         signal: WindowSignal,
         eventTime: Long,
@@ -136,11 +149,9 @@ internal class ForegroundWindowTracker(
             }
             return null
         }
-        // A mixed pair may use the content hint for its fixed panel, but must wait
-        // for a foreground confirmation before the other panel can use face control.
-        needsConfirmation = signal == WindowSignal.CONTENT && !systemWindow &&
-            rules[pkg]?.let { it.outer == AppRotationRule.FOLLOW_ROTATEYES ||
-                it.inner == AppRotationRule.FOLLOW_ROTATEYES } == true
+        // Confirmation describes the window, independent of the rule that happened
+        // to exist when CONTENT arrived. A rule can be enabled before the next FOCUS.
+        needsConfirmation = signal == WindowSignal.CONTENT && !systemWindow
         lastPackage = pkg
         lastCategory = category
         return category

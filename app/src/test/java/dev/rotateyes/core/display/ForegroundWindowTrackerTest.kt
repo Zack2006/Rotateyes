@@ -282,4 +282,48 @@ class ForegroundWindowTrackerTest {
             minifiedTracker.accept(WindowSignal.STATE, 102L, 12, own, "android.widget.FrameLayout", setOf(home), rules) { "" }
         )
     }
+
+    @Test fun fastPathKeepsLauncherContentTransitionsAndFaceConfirmation() {
+        val homes = setOf(home)
+        report("reader", "Article")
+        repeat(10_000) {
+            assertTrue(tracker.canSkip(WindowSignal.CONTENT, "reader", homes))
+            assertTrue(tracker.canSkip(WindowSignal.CONTENT, game, homes))
+            assertTrue(tracker.canSkip(WindowSignal.FOCUS, "reader", homes))
+        }
+        assertTrue(!tracker.canSkip(WindowSignal.FOCUS, game, homes))
+        for (owner in listOf(home, "com.android.systemui")) {
+            assertTrue(!tracker.canSkip(WindowSignal.CONTENT, owner, homes))
+        }
+        assertEquals(WindowCategory.RECENTS_OVERVIEW, report(home, "RecentsView", 3, WindowSignal.CONTENT))
+        assertTrue(!tracker.canSkip(WindowSignal.CONTENT, game, homes))
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "SurfaceView", 4, WindowSignal.CONTENT))
+        // A rule added on a second screen MUST NOT treat a mere content update as confirmation.
+        val face = mapOf(game to AppScreenRules(AppRotationRule.FOLLOW_ROTATEYES))
+        fun signal(s: WindowSignal) = tracker.accept(s, ++clock, 4, game, "SurfaceView", homes, face) {
+            error("Application text must remain private")
+        }
+        assertNull(signal(WindowSignal.CONTENT))
+        assertTrue(!tracker.canSkip(WindowSignal.FOCUS, game, homes))
+        assertEquals(WindowCategory.NORMAL_APP, signal(WindowSignal.FOCUS))
+        assertTrue(tracker.canSkip(WindowSignal.FOCUS, game, homes))
+        assertNull(signal(WindowSignal.FOCUS))
+        assertTrue(!tracker.canSkip(WindowSignal.STATE, game, homes))
+    }
+
+    @Test fun skipOnlyEventsThatCannotChangeTheTrackedWindow() {
+        val homes = setOf(home)
+        for ((source, cls) in listOf(game to "GameActivity", own to main, home to "Launcher",
+            home to "RecentsView", "reader" to "Article")
+        ) for (target in listOf(game, own, "other", home, "com.android.systemui", " $home ")) {
+            for (signal in WindowSignal.entries) {
+                val windows = ForegroundWindowTracker(own)
+                windows.accept(WindowSignal.STATE, 1, 1, source, cls, homes, rules) { "" }
+                if (!windows.canSkip(signal, target, homes)) continue
+                assertNull("$source -> $target $signal", windows.accept(
+                    signal, 2, 2, target.trim(), "RecentsView", homes, rules
+                ) { error("No hint needed for ignored events") })
+            }
+        }
+    }
 }

@@ -487,7 +487,7 @@ object PerAppRuleCodec {
  * - Portrait cover screen (`425×622dp`, ratio `0.68`) & portrait slab (`393×873dp`): Bottom NavigationBar.
  * - Portrait unfolded inner screen (`608×860dp`, ratio `0.71`) & portrait tablet: Bottom NavigationBar
  *   so tall vertical screens preserve full card width.
- * - Landscape unfolded inner screen (`860×608dp`, ratio `1.41`), nearly-square big foldable (`w/h >= 0.92`),
+ * - Landscape unfolded inner screen (`860×608dp`, ratio `1.41`), square big foldable (unless the window reports portrait),
  *   AND landscape outer cover / slab screen (`widthDp >= 480dp && w/h >= 1.15`, e.g. `540–622×370–425dp`):
  *   Left NavigationRail so horizontal screens never lose precious vertical height to a bottom dock.
  * - Narrow vertical split-screen half (`widthDp < 480dp`): Bottom NavigationBar.
@@ -499,8 +499,15 @@ object AdaptiveNavigationPolicy {
     private const val RAIL_MIN_LANDSCAPE_ASPECT_RATIO = 1.15f
     private const val COMPACT_LANDSCAPE_MAX_HEIGHT_DP = 500f
 
-    fun shouldUseNavigationRail(widthDp: Float, heightDp: Float): Boolean {
-        if (heightDp <= 0f || widthDp <= 0f) return false
+    fun shouldUseNavigationRail(
+        widthDp: Float,
+        heightDp: Float,
+        portraitWindow: Boolean = false
+    ): Boolean {
+        if (!widthDp.isFinite() || !heightDp.isFinite() || heightDp <= 0f || widthDp <= 0f) return false
+        // The 0.92 fallback tolerates insets on near-square horizontal windows. An explicit
+        // portrait window takes precedence there, even on the same unfolded panel.
+        if (portraitWindow && widthDp < heightDp) return false
         val ratio = widthDp / heightDp
         if (widthDp >= RAIL_MIN_WIDE_WIDTH_DP && ratio >= RAIL_MIN_WIDE_ASPECT_RATIO) return true
         return widthDp >= RAIL_MIN_LANDSCAPE_WIDTH_DP && ratio >= RAIL_MIN_LANDSCAPE_ASPECT_RATIO
@@ -509,4 +516,26 @@ object AdaptiveNavigationPolicy {
     /** True on short-height landscape cover/slab screens where a compact top bar maximizes vertical space. */
     fun isCompactHeightLandscape(widthDp: Float, heightDp: Float): Boolean =
         shouldUseNavigationRail(widthDp, heightDp) && heightDp < COMPACT_LANDSCAPE_MAX_HEIGHT_DP
+}
+
+internal object AdaptiveContentPolicy {
+    /** The search field and package cards must keep usable space after font scaling. */
+    fun ruleColumns(widthDp: Float, fontScale: Float): Int = when {
+        widthDp >= 960f && widthDp >= 660f * fontScale -> 3
+        widthDp >= 520f && widthDp >= 440f * fontScale -> 2
+        else -> 1
+    }
+
+    fun useWideRuleToolbar(widthDp: Float, fontScale: Float): Boolean =
+        widthDp >= 600f && widthDp >= 520f * fontScale
+
+    /** Account for the fixed inner padding and 6dp gutters independently of text size. */
+    fun diagnosticColumns(widthDp: Float, fontScale: Float): Int {
+        val cell = 14f + 72f * fontScale.coerceAtLeast(1f)
+        return when {
+            widthDp >= 3 * cell + 12 -> 3
+            widthDp >= 2 * cell + 6 -> 2
+            else -> 1
+        }
+    }
 }

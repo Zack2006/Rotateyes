@@ -39,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.rotateyes.R
 import dev.rotateyes.app.AppContainer
@@ -130,9 +129,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            // Isolate live-report subscription so background probe updates never recompose root UI.
             DebugPreviewFlagSecureGuard(
-                container = container,
                 selectedTab = selectedTab,
                 window = window,
                 enabled = preventDebugScreenshots
@@ -487,23 +484,19 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun DebugPreviewFlagSecureGuard(
-    container: AppContainer,
     selectedTab: AppTab,
     window: Window,
     enabled: Boolean
 ) {
     // Opt-in screenshot guard (default off so users can freely screenshot DebugScreen for bug reports).
     if (!enabled || selectedTab != AppTab.DEBUG) return
-    val latestReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-    val frozenSnapshot by container.frozenDiagnostic.collectAsStateWithLifecycle()
-    val hasLiveDebugPreview = latestReport?.debugRgbaBytes != null || frozenSnapshot?.report?.debugRgbaBytes != null
-    if (hasLiveDebugPreview) {
-        DisposableEffect(window) {
-            val secure = WindowManager.LayoutParams.FLAG_SECURE
-            val alreadySecure = window.attributes.flags and secure != 0
-            window.addFlags(secure)
-            onDispose { if (!alreadySecure) window.clearFlags(secure) }
-        }
+    // Secure the whole opt-in page before a frame arrives. Independent report collectors
+    // can otherwise leave the first preview frame and frozen telemetry unprotected.
+    DisposableEffect(window) {
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        val alreadySecure = window.attributes.flags and secure != 0
+        window.addFlags(secure)
+        onDispose { if (!alreadySecure) window.clearFlags(secure) }
     }
 }
 

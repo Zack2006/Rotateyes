@@ -126,6 +126,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        delayedContent?.cancel()
+        delayedContent = null
         liveServiceRef = java.lang.ref.WeakReference(this)
         isScreenInteractive = queryScreenInteractive()
         lastAppliedEventTypes = -1
@@ -155,7 +157,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             if (liveServiceRef?.get() !== this@LauncherGuardAccessibilityService) return@launch
             syncEventSubscription()
             app.container.attemptAutoRecovery(reason = "accessibility_connected")
-            app.container.settings.collect {
+            app.container.effectiveSettings.collect {
                 if (liveServiceRef?.get() === this@LauncherGuardAccessibilityService) {
                     syncEventSubscription()
                 }
@@ -210,7 +212,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private fun syncEventSubscription() {
         val app = application as? RotateyesApplication
         val hasLoaded = app?.container?.hasLoadedSettings == true
-        val activeSettings = app?.container?.settings?.value ?: AppSettings()
+        val activeSettings = app?.container?.effectiveSettings?.value ?: AppSettings()
         val mode = AccessibilityEventGatePolicy.resolveMode(
             isScreenInteractive = isScreenInteractive,
             hasLoadedSettings = hasLoaded,
@@ -219,13 +221,19 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             isOwnPackageForeground = currentForegroundPkg == packageName,
             settings = activeSettings
         )
-        _powerMode.value = mode
         val desiredEvents = AccessibilityEventGatePolicy.eventTypesFor(mode)
-        if (lastAppliedEventTypes == desiredEvents) return
+        if (lastAppliedEventTypes == desiredEvents) {
+            _powerMode.value = mode
+            return
+        }
+        // Do not report a failed Binder update as active. Retry on a later state
+        // transition, never in response to a high-rate stream of content changes.
+        val retry = lastAppliedEventTypes == -1
+        lastAppliedEventTypes = -1
         runCatching {
             val info = serviceInfo ?: return
             val cleanedFlags = info.flags and AccessibilityServiceInfo.DEFAULT.inv()
-            if (info.eventTypes != desiredEvents ||
+            if (retry || info.eventTypes != desiredEvents ||
                 info.flags != cleanedFlags ||
                 info.feedbackType != AccessibilityServiceInfo.FEEDBACK_GENERIC ||
                 info.notificationTimeout != 40L ||
@@ -239,6 +247,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
                 serviceInfo = info
             }
             lastAppliedEventTypes = desiredEvents
+            _powerMode.value = mode
         }
     }
 
@@ -262,19 +271,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         if (!isScreenInteractive && signal == WindowSignal.STATE && queryScreenInteractive()) {
             isScreenInteractive = true
             syncEventSubscription()
+        } else if (lastAppliedEventTypes == -1 && signal == WindowSignal.STATE) {
+            syncEventSubscription()
         }
-        val app = application as? RotateyesApplication ?: return
         val rawPkg = event.packageName ?: return
-        // Zero-allocation hot-path reject: same-app CONTENT events are always dropped once settled
-        // in a normal app (never confirming, never a system window), avoiding String/map churn.
-        if (signal == WindowSignal.CONTENT &&
-            hasAcceptedTransition &&
-            app.container.hasLoadedSettings &&
-            activeNormalAppPkg.isNotEmpty() &&
-            rawPkg.contentEquals(activeNormalAppPkg)
-        ) {
-            return
-        }
+        if (tracker?.canSkip(signal, rawPkg, homePackages) == true) return
+        val app = application as? RotateyesApplication ?: return
         val pkg = rawPkg.toString().trim()
         if (pkg.isEmpty()) return
         rawEventCount++

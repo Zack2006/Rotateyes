@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Zack2006 (https://github.com/Zack2006/Rotateyes)
 
-// Run via scripts/compare_motion.sh. The same source is compiled against each implementation.
+package dev.rotateyes.core.motion.replay
+
+// Shared between the Gradle regression test and scripts/compare_motion.sh.
 import dev.rotateyes.core.math.CoordinateMapper
 import dev.rotateyes.core.math.GravityReading
 import dev.rotateyes.core.model.ScreenOrientation
@@ -12,8 +14,6 @@ import dev.rotateyes.core.motion.PitchNudgeConfig
 import dev.rotateyes.core.motion.PoseSample
 import dev.rotateyes.core.motion.SettlementConfig
 import java.io.BufferedWriter
-import java.io.File
-import java.lang.management.ManagementFactory
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -84,11 +84,17 @@ private fun trajectory(lowPower: Boolean, grip: Int, sensors: Int): List<Frame> 
     }
 }
 
-private class Replay(private val profile: SensitivityProfile, private val enabled: Boolean) {
-    private val config = profile.config(enabled)
+internal class Replay(
+    private val profile: SensitivityProfile,
+    private val enabled: Boolean,
+    private val config: SettlementConfig = profile.config(enabled)
+) {
     private val traces = List(16) { trajectory(profile.lowPowerSensorCadence, it % 4, it / 4) }
 
-    fun run(out: BufferedWriter? = null): Int {
+    fun run(
+        out: BufferedWriter? = null,
+        observe: ((device: Int, timeMs: Long, event: MotionEvent?) -> Unit)? = null
+    ): Int {
         var moving = 0
         var settled = 0
         var nudges = 0
@@ -97,6 +103,7 @@ private class Replay(private val profile: SensitivityProfile, private val enable
             val tracker = MotionSettlementTracker { config }
             for ((pose, reading) in frames) {
                 val event = tracker.onSample(pose, reading)
+                observe?.invoke(device, pose.timestampMs, event)
                 // Compare all event fields, exact time, orientation and live diagnostics, even on null events.
                 out?.appendLine(
                     "$profile/$enabled/$device ${pose.timestampMs} $event ${tracker.currentProposedOrientation} " +
@@ -116,21 +123,4 @@ private class Replay(private val profile: SensitivityProfile, private val enable
         }
         return moving + 31 * settled + 997 * nudges
     }
-}
-
-fun main(args: Array<String>) {
-    val runs = SensitivityProfile.entries.flatMap { listOf(Replay(it, false), Replay(it, true)) }
-    val expected = File(args.single()).bufferedWriter().use { out -> runs.sumOf { it.run(out) } }
-    val clock = ManagementFactory.getThreadMXBean()
-    check(clock.isCurrentThreadCpuTimeSupported)
-    if (!clock.isThreadCpuTimeEnabled) clock.isThreadCpuTimeEnabled = true
-    fun sweep() = check(runs.sumOf { it.run() } == expected)
-    repeat(16) { sweep() }
-    // CPU time of the replay thread only. Excludes input generation, trace I/O and Android hardware.
-    val ns = LongArray(11) {
-        val start = clock.currentThreadCpuTime
-        repeat(4) { sweep() }
-        clock.currentThreadCpuTime - start
-    }
-    println("CPU ns/sample " + ns.sorted()[ns.size / 2].toDouble() / (4 * 16 * 256 * runs.size))
 }

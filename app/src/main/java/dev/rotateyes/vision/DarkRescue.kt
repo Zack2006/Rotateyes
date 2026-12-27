@@ -66,6 +66,36 @@ private fun CapturedYuvFrame.isUniform(value: Byte): Boolean {
     return true
 }
 
+/** Some privacy shutters return studio black (Y=16, neutral U/V). Check every
+ * visible sample, including the final unpadded row, before dropping any work. */
+internal fun CapturedYuvFrame.isBlackPedestal(): Boolean {
+    if (!isPlaneReadable(width, height, yRowStride, 1, yPlane.size) || !isUniform(16)) return false
+    val cols = (width + 1) / 2
+    val rows = (height + 1) / 2
+    if (!isPlaneReadable(cols, rows, uvRowStride, uvPixelStride, minOf(uPlane.size, vPlane.size))) return false
+    for (y in 0 until rows) {
+        var i = y * uvRowStride
+        for (x in 0 until cols) {
+            if (uPlane[i] != (-128).toByte() || vPlane[i] != (-128).toByte()) return false
+            i += uvPixelStride
+        }
+    }
+    return true
+}
+
+/** Never fuse exposures from distinct fields of view, even if two physical
+ * sensors report the same orientation. Keep the original list on a stable HAL. */
+internal fun List<CapturedYuvFrame>.sameViewAs(raw: CapturedYuvFrame): List<CapturedYuvFrame> {
+    fun compatible(frame: CapturedYuvFrame) =
+        frame.cameraId == raw.cameraId && frame.sensorOrientationDeg == raw.sensorOrientationDeg &&
+            frame.width == raw.width && frame.height == raw.height
+    val lens = raw.activePhysicalCameraId
+        ?: firstOrNull { compatible(it) && it.activePhysicalCameraId != null }?.activePhysicalCameraId
+    val identified = lens != null && any { it.activePhysicalCameraId != null }
+    fun usable(frame: CapturedYuvFrame) = compatible(frame) && (!identified || frame.activePhysicalCameraId == lens)
+    return if (all { usable(it) }) this else filter { usable(it) }
+}
+
 /** Local deadline, including dispatch, camera teardown, fusion and model calls. */
 internal class RescueAttempt(private val now: () -> Long) {
     private val started = now()

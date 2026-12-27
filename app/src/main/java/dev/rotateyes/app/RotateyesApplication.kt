@@ -1444,6 +1444,13 @@ class AppContainer(private val appContext: Context) {
         val lastWindowDiag: String,
         val ruleTraceDetails: String,
         val powerEfficiency: PowerEfficiencySnapshot,
+        val recoveryTrace: String,
+        val frontCameras: List<dev.rotateyes.core.model.FrontCameraInfo>,
+        val cameraTracking: Boolean,
+        val cameraPermission: Boolean?,
+        val overlayGranted: Boolean,
+        val overlayNeeded: Boolean,
+        val backgroundPopupAllowed: Boolean?,
         val report: dev.rotateyes.core.model.ProbeReport?
     )
 
@@ -1563,30 +1570,38 @@ class AppContainer(private val appContext: Context) {
         return entries
     }
 
+    internal fun hasVisionWorkOrModels(): Boolean = probePipeline.isProbing() ||
+        faceDetector.isInitialized() || anatomyVerifier.isInitialized()
+
     fun releaseIdleVisionEnginesAsync(
         deferIfBusy: Boolean = true,
-        allowWhileScreenOff: Boolean = false
+        allowWhileScreenOff: Boolean = false,
+        stillValid: () -> Boolean = { true }
     ) {
         val pausedScreenOff = stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF
         val busyOrLive = stateMachine.isDebugCaptureRunning.value ||
             (isServiceActive() && !(allowWhileScreenOff && pausedScreenOff))
         if (busyOrLive) return
-        if (!probePipeline.isProbing() && !faceDetector.isInitialized() && !anatomyVerifier.isInitialized()) return
+        if (!hasVisionWorkOrModels()) return
         appScope.launch {
             probePipeline.releaseIdleEnginesIfInactive(deferIfBusy) {
-                stateMachine.isDebugCaptureRunning.value ||
+                !stillValid() || stateMachine.isDebugCaptureRunning.value ||
                     (isServiceActive() && !(allowWhileScreenOff && stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF))
             }
         }
     }
 
+    @Suppress("DEPRECATION") // Older Android versions still send the RUNNING_* pressure signals.
     fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             unfreezeDiagnostics()
             _catalog.value.icons.evictAll()
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-            releaseIdleVisionEnginesAsync(deferIfBusy = false)
+        // UI_HIDDEN alone is a normal transition to background, not memory pressure.
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            releaseIdleVisionEnginesAsync(deferIfBusy = false, allowWhileScreenOff = true)
         }
     }
 }

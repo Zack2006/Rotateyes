@@ -121,6 +121,7 @@ class OrientationProbePipeline private constructor(
         cameraId: String,
         displayProfile: DisplayFoldProfile,
         preferLowLightExposure: Boolean,
+        onOpened: ((Boolean) -> Unit)?,
         onCameraClosed: () -> Unit
     ) -> CapturedYuvFrame,
     private val captureDarkRescueBurst: (suspend (
@@ -130,6 +131,7 @@ class OrientationProbePipeline private constructor(
         watchdogTimeoutMs: Long,
         baselineMeanLuma: Float,
         priorReleaseWaitMs: Long,
+        onOpened: ((Boolean) -> Unit)?,
         onCameraClosed: () -> Unit
     ) -> CapturedYuvBurst)?,
     private val awaitRescueCamera: suspend (String, AppSettings) -> Boolean,
@@ -155,15 +157,16 @@ class OrientationProbePipeline private constructor(
         canRunDiagnostic: () -> Boolean = { true },
         canProbeDisplay: (DisplayGeometry) -> Boolean = { true }
     ) : this(
-        captureFrame = { camId, profile, preferLowLight, onClosed ->
+        captureFrame = { camId, profile, preferLowLight, onOpened, onClosed ->
             cameraCapture.captureSingleFrame(
                 targetCameraId = camId,
                 displayProfile = profile,
                 preferLowLightExposure = preferLowLight,
+                onCameraOpened = onOpened,
                 onCameraClosed = onClosed
             )
         },
-        captureDarkRescueBurst = { camId, profile, totalBudgetMs, watchdogMs, baselineMeanLuma, priorReleaseWaitMs, onClosed ->
+        captureDarkRescueBurst = { camId, profile, totalBudgetMs, watchdogMs, baselineMeanLuma, priorReleaseWaitMs, onOpened, onClosed ->
             cameraCapture.captureDarkRescueBurst(
                 targetCameraId = camId,
                 displayProfile = profile,
@@ -171,6 +174,7 @@ class OrientationProbePipeline private constructor(
                 totalBudgetMs = totalBudgetMs,
                 baselineMeanLuma = baselineMeanLuma,
                 priorReleaseWaitMs = priorReleaseWaitMs,
+                onCameraOpened = onOpened,
                 onCameraClosed = onClosed
             )
         },
@@ -337,7 +341,7 @@ class OrientationProbePipeline private constructor(
                 val markEndedOnce = beginCapture(cam.id)
                 var captureSucceeded = false
                 val frame = try {
-                    captureFrame(cam.id, displayProfile, request.preferLowLightExposure, markEndedOnce)
+                    captureFrame(cam.id, displayProfile, request.preferLowLightExposure, request.onCameraOpened, markEndedOnce)
                         .also { captureSucceeded = true }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -595,6 +599,7 @@ class OrientationProbePipeline private constructor(
                             remaining,
                             source.baselineLuma,
                             priorReleaseWaitMs,
+                            request.onCameraOpened,
                             onClosed
                         ).also { received = true }
                     } catch (e: CancellationException) {
@@ -615,12 +620,14 @@ class OrientationProbePipeline private constructor(
                         if (burst.abortedPitchBlack || burst.frames.isEmpty()) {
                             return@withTimeoutOrNull runDeferredPartialIfPossible()
                         }
-                        if (!current() || burst.frames.any {
-                                it.cameraId != raw.cameraId ||
-                                    it.sensorOrientationDeg != raw.sensorOrientationDeg
-                            }
-                        ) return@withTimeoutOrNull null
-                        val burstFused = fuse(burst.frames)
+                        if (!current()) return@withTimeoutOrNull null
+                        val exposures = burst.frames.sameViewAs(raw)
+                        if (exposures !== burst.frames) {
+                            attempt.exposureMs = exposures.mapNotNull { it.exposureTimeNs }.maxOrNull()?.div(1_000_000f)
+                            attempt.iso = exposures.mapNotNull { it.iso }.maxOrNull()
+                            if (exposures.isEmpty()) return@withTimeoutOrNull runDeferredPartialIfPossible()
+                        }
+                        val burstFused = fuse(exposures)
                             ?: return@withTimeoutOrNull runDeferredPartialIfPossible()
                         try {
                             clearSingleFused()
@@ -682,6 +689,7 @@ class OrientationProbePipeline private constructor(
         )
 
         var totalPasses = 0
+        var blackPedestal = false
 
         fun evaluatePass(
             enhanceLowLight: Boolean,
@@ -852,9 +860,13 @@ class OrientationProbePipeline private constructor(
                 !request.includeDebugImage && !preEnhancedRescue && !isPartialMode
 
             fun pitchBlackExitIfTriggered(probe: RawOrientationProbe): PassEvaluation? {
-                if (!allowPitchBlackShortCircuit || !meanLuma.isFinite() ||
-                    meanLuma >= PITCH_BLACK_LUMA_THRESHOLD
-                ) return null
+                if (!allowPitchBlackShortCircuit || !meanLuma.isFinite()) return null
+                if (meanLuma >= PITCH_BLACK_LUMA_THRESHOLD) {
+                    if (enhanceLowLight || meanLuma != 16f || probe.detectionCount != 0 ||
+                        !frame.isBlackPedestal()
+                    ) return null
+                    blackPedestal = true
+                }
                 images.discard(probe.bgr)
                 return PassEvaluation(
                     meanLuma = meanLuma,
@@ -1210,7 +1222,7 @@ class OrientationProbePipeline private constructor(
             // Pass 1: Standard fast multi-model evaluation (opposite-pair fast-path or 4-way arbitration)
             eval = evaluatePass(enhanceLowLight = false, canvasExpandMode = CanvasExpandMode.NONE)
             physicalMeanLuma = eval.meanLuma
-            val isPitchBlack = eval.meanLuma < PITCH_BLACK_LUMA_THRESHOLD
+            val isPitchBlack = blackPedestal || eval.meanLuma < PITCH_BLACK_LUMA_THRESHOLD
 
             // Pass 2: Adaptive dim-bedroom boost on full frame when Pass 1 was uncertain and scene is dim
             // Skip in pitch-black / covered-lens frames (< 1.2 luma) where amplifying sensor noise wastes CPU.
@@ -1392,12 +1404,12 @@ class OrientationProbePipeline private constructor(
             elapsedRealtimeMs: () -> Long = { 0L },
             onCapturePreferLowLight: ((Boolean) -> Unit)? = null
         ): OrientationProbePipeline = OrientationProbePipeline(
-            captureFrame = { camId, _, preferLowLight, onClosed ->
+            captureFrame = { camId, _, preferLowLight, _, onClosed ->
                 onCapturePreferLowLight?.invoke(preferLowLight)
                 captureFrame(camId, onClosed)
             },
             captureDarkRescueBurst = captureDarkRescueBurst?.let { fn ->
-                { camId, _, budgetMs, watchdogMs, _, _, onClosed -> fn(camId, budgetMs, watchdogMs, onClosed) }
+                { camId, _, budgetMs, watchdogMs, _, _, _, onClosed -> fn(camId, budgetMs, watchdogMs, onClosed) }
             },
             awaitRescueCamera = { _, settings -> isCameraAvailable(settings) },
             currentDisplayGeometry = displayGeometry,

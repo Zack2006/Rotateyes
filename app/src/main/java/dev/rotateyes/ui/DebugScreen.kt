@@ -54,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.RememberObserver
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,10 +82,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rotateyes.app.AppContainer
 import dev.rotateyes.camera.formatHalRotateAndCropLabel
+import dev.rotateyes.core.display.AdaptiveContentPolicy
 import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.fsm.LivePostureTelemetry
 import dev.rotateyes.core.model.AnatomyLandmarks
@@ -129,19 +134,27 @@ fun DebugDiagnosticScreen(
     onRefreshPermissions: () -> Unit,
     onRequestCamera: () -> Unit
 ) {
+    val frozenSnapshot = container.frozenDiagnostic.collectAsStateWithLifecycle().value
     val liveState by container.stateMachine.state.collectAsStateWithLifecycle()
     val settings by container.settings.collectAsStateWithLifecycle()
     val powerState by container.effectivePowerSaveState.collectAsStateWithLifecycle()
-    val liveCurrentOrientation by container.stateMachine.currentOrientation.collectAsStateWithLifecycle()
-    val liveActiveOverride by container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle()
-    val livePassThroughActive by container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle()
-    val liveReport by container.stateMachine.lastReport.collectAsStateWithLifecycle()
-    val frozenSnapshot by container.frozenDiagnostic.collectAsStateWithLifecycle()
-    val liveAccessibility by LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle()
-    val liveA11yPowerMode by LauncherGuardAccessibilityService.powerMode.collectAsStateWithLifecycle()
-    val liveLastWindowDiag by LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle()
-    val recoveryTrace by container.recoveryTrace.collectAsStateWithLifecycle()
-    val liveRuleTrace by container.ruleTrace.collectAsStateWithLifecycle()
+    val currentOrientation = frozenSnapshot?.currentOrientation
+        ?: container.stateMachine.currentOrientation.collectAsStateWithLifecycle().value
+    val activeOverride = frozenSnapshot?.activeOverride
+        ?: container.stateMachine.activeForegroundOverride.collectAsStateWithLifecycle().value
+    val passThroughActive = frozenSnapshot?.passThroughActive
+        ?: container.stateMachine.isGravityPassThroughActive.collectAsStateWithLifecycle().value
+    val report = if (frozenSnapshot != null) frozenSnapshot.report
+        else container.stateMachine.lastReport.collectAsStateWithLifecycle().value
+    val accessibilityLive = frozenSnapshot?.accessibilityLive
+        ?: LauncherGuardAccessibilityService.isRunning.collectAsStateWithLifecycle().value
+    val a11yPowerMode = frozenSnapshot?.powerEfficiency?.a11yMode
+        ?: LauncherGuardAccessibilityService.powerMode.collectAsStateWithLifecycle().value
+    val lastWindowDiag = frozenSnapshot?.lastWindowDiag
+        ?: LauncherGuardAccessibilityService.lastWindowDiagnostic.collectAsStateWithLifecycle().value
+    val recoveryTrace = frozenSnapshot?.recoveryTrace ?: container.recoveryTrace.collectAsStateWithLifecycle().value
+    val ruleTraceDetails = frozenSnapshot?.ruleTraceDetails
+        ?: container.ruleTrace.collectAsStateWithLifecycle().value.details
     val capturingDebug by container.stateMachine.isDebugCaptureRunning.collectAsStateWithLifecycle()
     val busy = capturingDebug || liveState == ServiceState.CAPTURING || liveState == ServiceState.INFERRING
     val isFrozen = frozenSnapshot != null
@@ -149,7 +162,6 @@ fun DebugDiagnosticScreen(
     val configuration = LocalConfiguration.current
 
     var diagRefreshTick by remember { mutableIntStateOf(0) }
-    var livePostureTick by remember { mutableIntStateOf(0) }
     var pendingDiagRefreshJob by remember { mutableStateOf<Job?>(null) }
     val scheduleDiagRefresh: (Long) -> Unit = { waitMs ->
         pendingDiagRefreshJob?.cancel()
@@ -159,24 +171,42 @@ fun DebugDiagnosticScreen(
         }
     }
 
-    // Poll RAM-only posture & sensor state while live (auto-stops when frozen or off-screen).
-    LaunchedEffect(isFrozen) {
-        if (isFrozen) return@LaunchedEffect
-        while (true) {
-            delay(450L)
-            livePostureTick++
-        }
+    val serviceState = frozenSnapshot?.serviceState ?: liveState
+    val frontCameras = frozenSnapshot?.frontCameras
+        ?: rememberFrontCameras(container, permissions, configuration to diagRefreshTick)
+    val displayGeo = frozenSnapshot?.displayGeometry ?: remember(
+        configuration, currentOrientation, report?.timestampMs, diagRefreshTick
+    ) { container.currentDisplayGeometry() }
+    val formFactor = frozenSnapshot?.formFactor ?: remember(displayGeo, diagRefreshTick) {
+        container.currentDeviceFormFactor(displayGeo)
+    }
+    val isTrackingCameraAvailability = frozenSnapshot?.cameraTracking ?: remember(liveState, diagRefreshTick) {
+        container.cameraAvailabilityTracker.isTrackingAvailability
     }
 
-    val frontCameras = rememberFrontCameras(container, permissions, configuration to diagRefreshTick)
-    val liveDisplayGeo = remember(configuration, liveCurrentOrientation, liveReport?.timestampMs, diagRefreshTick) {
-        container.currentDisplayGeometry()
-    }
-    val liveFormFactor = remember(liveDisplayGeo, diagRefreshTick) {
-        container.currentDeviceFormFactor(liveDisplayGeo)
-    }
-    val isTrackingCameraAvailability = remember(liveState, diagRefreshTick) {
-        container.cameraAvailabilityTracker.isTrackingAvailability
+    // Only the HUD and sensor details read these states. Equal readings leave the entire
+    // composition idle. The observer stops when the page is frozen or not visible.
+    var livePosture by remember(container) { mutableStateOf(container.stateMachine.currentLivePostureTelemetry()) }
+    var livePower by remember(container) { mutableStateOf(container.currentPowerEfficiencySnapshot()) }
+    var liveSensorDiag by remember(container) { mutableStateOf(container.currentSensorDiagnosticSummary()) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(
+        owner, isFrozen, serviceState, activeOverride, currentOrientation,
+        a11yPowerMode, report?.timestampMs, diagRefreshTick, capturingDebug
+    ) {
+        if (isFrozen) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                livePosture = container.stateMachine.currentLivePostureTelemetry()
+                livePower = container.currentPowerEfficiencySnapshot()
+                liveSensorDiag = container.currentSensorDiagnosticSummary()
+                // No time-varying readings remain once the stopped session releases its models.
+                if (serviceState == ServiceState.STOPPED && !capturingDebug && !livePower.modelsResident) {
+                    return@repeatOnLifecycle
+                }
+                delay(450L)
+            }
+        }
     }
 
     var liveSysRotSnapshot by remember {
@@ -190,27 +220,20 @@ fun DebugDiagnosticScreen(
     }
     var liveBackendLabel by remember { mutableStateOf("读取中...") }
     LaunchedEffect(
+        isFrozen,
         configuration,
-        liveCurrentOrientation,
-        liveActiveOverride,
-        liveReport?.timestampMs,
+        currentOrientation,
+        activeOverride,
+        report?.timestampMs,
         diagRefreshTick,
-        livePassThroughActive
+        passThroughActive
     ) {
+        if (isFrozen) return@LaunchedEffect
         val (snap, backend) = withContext(Dispatchers.IO) {
             container.readSystemRotationSnapshot() to container.currentActiveBackendLabel()
         }
         liveSysRotSnapshot = snap
         liveBackendLabel = backend
-    }
-    val liveSensorDiag = remember(liveState, liveActiveOverride, liveReport?.timestampMs, diagRefreshTick, livePostureTick) {
-        container.currentSensorDiagnosticSummary()
-    }
-    val livePosture = remember(liveState, liveCurrentOrientation, liveReport?.timestampMs, diagRefreshTick, livePostureTick) {
-        container.stateMachine.currentLivePostureTelemetry()
-    }
-    val livePowerEff = remember(liveState, liveA11yPowerMode, liveReport?.timestampMs, diagRefreshTick, livePostureTick) {
-        container.currentPowerEfficiencySnapshot()
     }
     val livePowerSummary = when {
         !powerState.isSystemPowerSaveMode ->
@@ -223,28 +246,25 @@ fun DebugDiagnosticScreen(
             "系统省电生效中 · ${settings.powerSaveModePolicy.shortLabel}"
     }
 
-    // Bind entire screen cleanly to either the frozen RAM snapshot or the live streams.
-    val displayGeo = frozenSnapshot?.displayGeometry ?: liveDisplayGeo
-    val formFactor = frozenSnapshot?.formFactor ?: liveFormFactor
-    val serviceState = frozenSnapshot?.serviceState ?: liveState
-    val currentOrientation = frozenSnapshot?.currentOrientation ?: liveCurrentOrientation
     val sysRotSnapshot = frozenSnapshot?.sysRotSnapshot ?: liveSysRotSnapshot
     val backendLabel = frozenSnapshot?.backendLabel ?: liveBackendLabel
-    val passThroughActive = frozenSnapshot?.passThroughActive ?: livePassThroughActive
-    val activeOverride = frozenSnapshot?.activeOverride ?: liveActiveOverride
-    val posture = frozenSnapshot?.postureTelemetry ?: livePosture
-    val sensorDiag = frozenSnapshot?.sensorDiag ?: liveSensorDiag
-    val powerEff = frozenSnapshot?.powerEfficiency ?: livePowerEff
     val powerSummary = frozenSnapshot?.powerSummary ?: livePowerSummary
     val isPowerSaveActive = frozenSnapshot?.isPowerSaveActive ?: powerState.isSystemPowerSaveMode
-    val accessibilityLive = frozenSnapshot?.accessibilityLive ?: liveAccessibility
-    val lastWindowDiag = frozenSnapshot?.lastWindowDiag ?: liveLastWindowDiag
-    val ruleTraceDetails = frozenSnapshot?.ruleTraceDetails ?: liveRuleTrace.details
-    val report = if (frozenSnapshot != null) frozenSnapshot!!.report else liveReport
-
     val isFoldable = formFactor == DeviceFormFactor.FOLDABLE
     val isTablet = formFactor == DeviceFormFactor.TABLET
-    val hyperOsPopup = permissions.hyperOsBackgroundPopupAllowed
+    val hyperOsPopup = if (frozenSnapshot != null) frozenSnapshot.backgroundPopupAllowed
+        else permissions.hyperOsBackgroundPopupAllowed
+    val cameraPermission = if (frozenSnapshot != null) frozenSnapshot.cameraPermission
+        else permissions.cameraGranted.takeIf { permissions.loaded }
+    val overlayGranted = frozenSnapshot?.overlayGranted ?: permissions.overlayGranted
+    val overlayNeeded = frozenSnapshot?.overlayNeeded ?: remember(isFoldable, isTablet, settings) {
+        (!isTablet && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) ||
+            settings.perAppRules.values.any { rules ->
+                if (isFoldable) rules.outer != AppRotationRule.DEFAULT || rules.inner != AppRotationRule.DEFAULT
+                else if (isTablet) rules.inner != AppRotationRule.DEFAULT
+                else rules.outer != AppRotationRule.DEFAULT
+            }
+    }
 
     val captureFreezeSnapshot: () -> Unit = {
         val nowLabel = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
@@ -254,23 +274,30 @@ fun DebugDiagnosticScreen(
             AppContainer.FrozenDiagnosticSnapshot(
                 frozenAtLabel = nowLabel,
                 serviceState = liveState,
-                currentOrientation = liveCurrentOrientation,
+                currentOrientation = currentOrientation,
                 displayGeometry = freshGeo,
                 formFactor = container.currentDeviceFormFactor(freshGeo),
                 sysRotSnapshot = liveSysRotSnapshot,
                 backendLabel = liveBackendLabel,
-                passThroughActive = livePassThroughActive,
-                activeOverride = liveActiveOverride,
+                passThroughActive = passThroughActive,
+                activeOverride = activeOverride,
                 postureTelemetry = freshPosture,
                 sensorDiag = container.currentSensorDiagnosticSummary(),
                 sceneTag = classifyPostureShort(freshPosture, freshGeo.currentOrientation),
                 powerSummary = livePowerSummary,
                 isPowerSaveActive = powerState.isSystemPowerSaveMode,
-                accessibilityLive = liveAccessibility,
-                lastWindowDiag = liveLastWindowDiag,
-                ruleTraceDetails = liveRuleTrace.details,
+                accessibilityLive = accessibilityLive,
+                lastWindowDiag = lastWindowDiag,
+                ruleTraceDetails = ruleTraceDetails,
                 powerEfficiency = container.currentPowerEfficiencySnapshot(),
-                report = liveReport
+                recoveryTrace = recoveryTrace,
+                frontCameras = frontCameras,
+                cameraTracking = isTrackingCameraAvailability,
+                cameraPermission = cameraPermission,
+                overlayGranted = overlayGranted,
+                overlayNeeded = overlayNeeded,
+                backgroundPopupAllowed = hyperOsPopup,
+                report = report
             )
         )
     }
@@ -281,95 +308,99 @@ fun DebugDiagnosticScreen(
     )
 
     val actionBarBlock: @Composable () -> Unit = {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (!permissions.cameraGranted) {
-                Button(
-                    onClick = onRequestCamera,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1.25f)
-                        .height(44.dp)
-                ) {
-                    Text("先授予相机权限", maxLines = 1, softWrap = false)
-                }
-            } else {
-                Button(
-                    onClick = {
-                        container.stateMachine.clearDebugPreview()
-                        container.runDebugCapture()
-                    },
-                    enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1.25f)
-                        .height(44.dp)
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-                    Text(
-                        text = if (busy) "三模型识别中..." else "立即诊断抓拍",
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp),
-                shape = RoundedCornerShape(22.dp),
-                color = if (isFrozen) {
-                    MaterialTheme.colorScheme.tertiaryContainer
-                } else {
-                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
-                },
-                border = BorderStroke(
-                    1.dp,
-                    if (isFrozen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant
-                )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                maxItemsInEachRow = if (maxWidth.value < 276f * LocalDensity.current.fontScale) 1 else 2
             ) {
-                Row(
-                    modifier = Modifier
-                        .clickable(role = Role.Button) {
-                            if (isFrozen) container.unfreezeDiagnostics() else captureFreezeSnapshot()
+                if (!permissions.cameraGranted) {
+                    Button(
+                        onClick = onRequestCamera,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text("先授予相机权限", maxLines = 1, softWrap = false)
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            container.stateMachine.clearDebugPreview()
+                            container.runDebugCapture()
+                        },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .heightIn(min = 48.dp)
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
                         }
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
+                        Text(
+                            text = if (busy) "三模型识别中..." else "立即诊断抓拍",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    color = if (isFrozen) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isFrozen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant
+                    )
                 ) {
-                    Icon(
-                        imageVector = if (isFrozen) Icons.Default.Close else Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = if (isFrozen) {
-                            MaterialTheme.colorScheme.onTertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        },
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (isFrozen) "解除冻结" else "冻结当前页",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isFrozen) {
-                            MaterialTheme.colorScheme.onTertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        },
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    Row(
+                        modifier = Modifier
+                            .clickable(role = Role.Button) {
+                                if (isFrozen) container.unfreezeDiagnostics() else captureFreezeSnapshot()
+                            }
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isFrozen) Icons.Default.Close else Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = if (isFrozen) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isFrozen) "解除冻结" else "冻结当前页",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isFrozen) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }
@@ -403,16 +434,18 @@ fun DebugDiagnosticScreen(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                // Fixed 32dp header row: title + mode badge on left, labeled Refresh on right (live only)
+                // Keep refresh reachable when larger fonts compete with the section title.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(32.dp),
+                        .heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = "实时姿态与能效",
+                        modifier = Modifier.weight(1f),
+                        overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -432,7 +465,6 @@ fun DebugDiagnosticScreen(
                             MaterialTheme.colorScheme.onPrimaryContainer
                         }
                     )
-                    Spacer(modifier = Modifier.weight(1f))
                     if (!isFrozen) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -444,9 +476,8 @@ fun DebugDiagnosticScreen(
                                     .clickable(role = Role.Button) {
                                         onRefreshPermissions()
                                         diagRefreshTick++
-                                        livePostureTick++
                                     }
-                                    .height(30.dp)
+                                    .heightIn(min = 48.dp)
                                     .padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -478,7 +509,8 @@ fun DebugDiagnosticScreen(
                     }
                 }
 
-                // Row 1 of Fixed 3x3 HUD: Physical Posture (strict fixed 44dp height, maxLines=1)
+                val posture = frozenSnapshot?.postureTelemetry ?: livePosture
+                val powerEff = frozenSnapshot?.powerEfficiency ?: livePower
                 val screenShort = compactOriLabel(displayGeo.currentOrientation, displayGeo.isNaturalLandscape)
                 val gravityShort = if (posture.isFlat) {
                     "平放"
@@ -494,32 +526,6 @@ fun DebugDiagnosticScreen(
                 }
                 val postureScene = frozenSnapshot?.sceneTag ?: classifyPostureShort(posture, displayGeo.currentOrientation)
                 val pitchShortText = "uZ${"%+.2f".format(Locale.US, posture.unitZ)} · $postureScene"
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FixedHudCell(
-                        label = "屏幕 / 重力",
-                        value = "$screenShort / $gravityShort",
-                        valueColor = if (!posture.isFlat && posture.proposedGravity != null && posture.proposedGravity != displayGeo.currentOrientation) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    FixedHudCell(
-                        label = "偏角 / 航向",
-                        value = tiltHeadingText,
-                        modifier = Modifier.weight(1f)
-                    )
-                    FixedHudCell(
-                        label = "俯仰 / 姿态",
-                        value = pitchShortText,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
 
                 // Row 2 of Fixed 3x3 HUD: System Settings & Control/Guard Status
                 val controlSlot: Triple<String, Color, Color> = when {
@@ -581,36 +587,6 @@ fun DebugDiagnosticScreen(
                 val writeMark = if (sysRotSnapshot.canWrite) "写✓" else "写✗"
                 val sysRotValue = "A=${sysRotSnapshot.accelerometerRotation ?: "?"} · U=${sysRotSnapshot.userRotation ?: "?"}"
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FixedHudCell(
-                        label = "系统 ($writeMark)",
-                        value = sysRotValue,
-                        valueColor = if (sysRotSnapshot.canWrite) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.error
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    FixedHudCell(
-                        label = "控制状态",
-                        value = controlSlot.first,
-                        containerColor = controlSlot.second,
-                        valueColor = controlSlot.third,
-                        modifier = Modifier.weight(1f)
-                    )
-                    FixedHudCell(
-                        label = "护锁 / 兜底",
-                        value = guardSlot.first,
-                        containerColor = guardSlot.second,
-                        valueColor = guardSlot.third,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
                 // Row 3 of Fixed 3x3 HUD: Live OEM Power Efficiency (Sensor Hub L1/L2, Camera Opens, A11y/ML)
                 val sensorTierValue = when (powerEff.sensorTier) {
                     dev.rotateyes.sensor.SensorPowerTier.L1_ACCEL_CRUISE ->
@@ -635,27 +611,76 @@ fun DebugDiagnosticScreen(
                 val camOpensValue = "${powerEff.sessionCameraOpens}次 · 补${powerEff.sessionDarkBursts}"
                 val a11yMlValue = "${powerEff.a11yMode.shortLabelZh} · ${if (powerEff.modelsResident) "热" else "释"}"
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FixedHudCell(
-                        label = "传感 / 休眠占比",
-                        value = sensorTierValue,
-                        containerColor = sensorTierBg,
-                        valueColor = sensorTierFg,
-                        modifier = Modifier.weight(1f)
-                    )
-                    FixedHudCell(
-                        label = "本次自动开镜",
-                        value = camOpensValue,
-                        modifier = Modifier.weight(1f)
-                    )
-                    FixedHudCell(
-                        label = "无障碍 / 模型",
-                        value = a11yMlValue,
-                        modifier = Modifier.weight(1f)
-                    )
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val columns = AdaptiveContentPolicy.diagnosticColumns(maxWidth.value, LocalDensity.current.fontScale)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        maxItemsInEachRow = columns,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        FixedHudCell(
+                            label = "屏幕 / 重力",
+                            value = "$screenShort / $gravityShort",
+                            valueColor = if (!posture.isFlat && posture.proposedGravity != null && posture.proposedGravity != displayGeo.currentOrientation) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "偏角 / 航向",
+                            value = tiltHeadingText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "俯仰 / 姿态",
+                            value = pitchShortText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "系统 ($writeMark)",
+                            value = sysRotValue,
+                            valueColor = if (sysRotSnapshot.canWrite) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "控制状态",
+                            value = controlSlot.first,
+                            containerColor = controlSlot.second,
+                            valueColor = controlSlot.third,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "护锁 / 兜底",
+                            value = guardSlot.first,
+                            containerColor = guardSlot.second,
+                            valueColor = guardSlot.third,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "传感 / 休眠占比",
+                            value = sensorTierValue,
+                            containerColor = sensorTierBg,
+                            valueColor = sensorTierFg,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "本次自动开镜",
+                            value = camOpensValue,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FixedHudCell(
+                            label = "无障碍 / 模型",
+                            value = a11yMlValue,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 // Row 4: Fixed single-line static device & policy summary (never wraps)
@@ -791,6 +816,7 @@ fun DebugDiagnosticScreen(
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
                                 },
+                                minLines = 2,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -812,10 +838,7 @@ fun DebugDiagnosticScreen(
                         is ProbeOutcome.DisallowedOrientation -> o.detectedOrientation
                         else -> null
                     }
-                    val hasPreview = report.debugRgbaBytes != null &&
-                        report.debugWidth > 0 &&
-                        report.debugHeight > 0 &&
-                        report.debugRgbaBytes.size == report.debugWidth * report.debugHeight * 4
+                    val hasPreview = hasPreviewPixels(report.debugRgbaBytes, report.debugWidth, report.debugHeight)
 
                     val onClearPreview: () -> Unit = {
                         if (isFrozen) container.clearFrozenPreview()
@@ -949,11 +972,11 @@ fun DebugDiagnosticScreen(
                     currentOrientation = displayGeo.currentOrientation,
                     onSelectOrientation = { target ->
                         container.applyDiagnosticOrientation(target)
-                        scheduleDiagRefresh(350L)
+                        if (!isFrozen) scheduleDiagRefresh(350L)
                     },
                     onYield = {
                         container.yieldDiagnosticRotation()
-                        scheduleDiagRefresh(250L)
+                        if (!isFrozen) scheduleDiagRefresh(250L)
                     }
                 )
 
@@ -962,8 +985,8 @@ fun DebugDiagnosticScreen(
                 if (frontCameras.isEmpty()) {
                     Text(
                         text = when {
-                            !permissions.loaded -> "正在读取前摄权限..."
-                            !permissions.cameraGranted -> "请先允许相机权限以检测前置摄像头"
+                            cameraPermission == null -> "正在读取前摄权限..."
+                            !cameraPermission -> "请先允许相机权限以检测前置摄像头"
                             else -> "未发现可用前置摄像头"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -1036,15 +1059,6 @@ fun DebugDiagnosticScreen(
                     fontWeight = FontWeight.Bold
                 )
 
-                val overlayGranted = permissions.overlayGranted
-                val hasActiveAppRules = settings.perAppRules.values.any { rules ->
-                    if (isFoldable) rules.outer != AppRotationRule.DEFAULT || rules.inner != AppRotationRule.DEFAULT
-                    else if (isTablet) rules.inner != AppRotationRule.DEFAULT
-                    else rules.outer != AppRotationRule.DEFAULT
-                }
-                val overlayNeeded = (!isTablet && settings.outerRotationEngine == OuterRotationEngine.OVERLAY_APP_ONLY) ||
-                    hasActiveAppRules
-
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -1081,7 +1095,7 @@ fun DebugDiagnosticScreen(
                         SubtleDivider()
                         FlatKeyValueRow(
                             label = "无障碍窗口",
-                            value = if (accessibilityLive) "${powerEff.a11yMode.shortLabelZh} · $lastWindowDiag" else "未开启"
+                            value = if (accessibilityLive) "${a11yPowerMode.shortLabelZh} · $lastWindowDiag" else "未开启"
                         )
                         SubtleDivider()
                         FlatKeyValueRow(
@@ -1096,13 +1110,14 @@ fun DebugDiagnosticScreen(
                     }
                 }
 
-                DiagnosticBlock(label = "传感流与休眠明细", value = sensorDiag)
+                DiagnosticBlock(label = "传感流与休眠明细", value = frozenSnapshot?.sensorDiag ?: liveSensorDiag)
                 DiagnosticBlock(label = "最近应用规则", value = ruleTraceDetails)
                 DiagnosticBlock(label = "自启与恢复诊断", value = recoveryTrace, monospace = false)
             }
         }
     }
 
+    val scroll = rememberScrollState()
     BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -1113,7 +1128,7 @@ fun DebugDiagnosticScreen(
                 modifier = Modifier
                     .widthIn(max = 1160.dp)
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -1145,7 +1160,7 @@ fun DebugDiagnosticScreen(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1226,8 +1241,11 @@ private fun FixedHudCell(
     containerColor: Color = MaterialTheme.colorScheme.surface,
     valueColor: Color = MaterialTheme.colorScheme.onSurface
 ) {
+    // Convert the actual line height through Density (non-linear on Android 14+).
+    val lineHeight = MaterialTheme.typography.labelSmall.lineHeight
+    val slotHeight = with(LocalDensity.current) { maxOf(44.dp, lineHeight.toDp() * 2 + 10.dp) }
     Surface(
-        modifier = modifier.height(44.dp),
+        modifier = modifier.height(slotHeight),
         shape = RoundedCornerShape(10.dp),
         color = containerColor
     ) {
@@ -1259,6 +1277,32 @@ private fun FixedHudCell(
     }
 }
 
+private fun hasPreviewPixels(bytes: ByteArray?, width: Int, height: Int): Boolean =
+    bytes != null && width > 0 && height > 0 && width.toLong() * height * 4 == bytes.size.toLong()
+
+/** A render copy may be abandoned before a lifecycle observer is installed. */
+private class PreviewPixels(width: Int, height: Int, rgba: ByteArray) : RememberObserver {
+    private val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private var cleared = false
+    val image = try {
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+        bitmap.asImageBitmap()
+    } catch (failure: Throwable) {
+        clear()
+        throw failure
+    }
+
+    fun clear() {
+        if (cleared) return
+        bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+        cleared = true
+    }
+
+    override fun onRemembered() = Unit
+    override fun onForgotten() = clear()
+    override fun onAbandoned() = clear()
+}
+
 @Composable
 private fun FixedPreviewBox(
     report: ProbeReport,
@@ -1269,16 +1313,11 @@ private fun FixedPreviewBox(
     val rgba = report.debugRgbaBytes ?: return
     val imgW = report.debugWidth
     val imgH = report.debugHeight
-    if (imgW <= 0 || imgH <= 0 || rgba.size != imgW * imgH * 4) return
+    if (!hasPreviewPixels(rgba, imgW, imgH)) return
 
-    val bitmap = remember(rgba, imgW, imgH) {
-        Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).apply {
-            copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-        }
-    }
-    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
-    LifecycleStartEffect(bitmap) {
-        onStopOrDispose { bitmap.eraseColor(android.graphics.Color.TRANSPARENT) }
+    val pixels = remember(rgba, imgW, imgH) { PreviewPixels(imgW, imgH, rgba) }
+    LifecycleStartEffect(pixels) {
+        onStopOrDispose { pixels.clear() }
     }
 
     val detection: FaceDetection? = when (val o = report.outcome) {
@@ -1310,7 +1349,7 @@ private fun FixedPreviewBox(
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    bitmap = imageBitmap,
+                    bitmap = pixels.image,
                     contentDescription = "抓拍调试帧",
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.FillBounds
@@ -1528,7 +1567,7 @@ private fun SwissSpecTable(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(rowHeight)
+                        .heightIn(min = rowHeight)
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1654,7 +1693,7 @@ private fun FourWayScoreboardTable(
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(27.dp),
+                                    .heightIn(min = 27.dp),
                                 shape = RoundedCornerShape(6.dp),
                                 color = if (isWin) {
                                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
@@ -1778,6 +1817,7 @@ private fun StatusBadge(
             color = contentColor,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
@@ -2069,7 +2109,7 @@ private fun DirectionChannelButton(
         Box(
             modifier = Modifier
                 .clickable(role = Role.Button, onClick = onClick)
-                .heightIn(min = 36.dp)
+                .heightIn(min = 48.dp)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {

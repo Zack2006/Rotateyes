@@ -11,6 +11,8 @@ import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
+import dev.rotateyes.core.model.PowerSaveModePolicy
+import dev.rotateyes.core.model.PowerSavePolicyResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -150,5 +152,20 @@ class AccessibilityEventGatePolicyTest {
                 settings = defaultActive
             )
         )
+    }
+
+    @Test fun pauseGlobalInBatterySaverOnlySilencesUnusedSubscriptions() {
+        val raw = AppSettings(serviceDesiredEnabled = true, powerSaveModePolicy = PowerSaveModePolicy.PAUSE_GLOBAL)
+        fun mode(s: AppSettings, saving: Boolean) = AccessibilityEventGatePolicy.resolveMode(
+            true, true, true, WindowCategory.NORMAL_APP, false,
+            PowerSavePolicyResolver.resolve(s, saving).effectiveSettings
+        )
+        assertEquals(A11yPowerMode.NORMAL_APP_GATED, mode(raw, false))
+        assertEquals(A11yPowerMode.IDLE_MINIMAL, mode(raw, true))
+        for (rule in listOf(AppRotationRule.FOLLOW_ROTATEYES, AppRotationRule.FORCE_LANDSCAPE_RIGHT)) {
+            val configured = raw.copy(perAppRules = mapOf("player" to AppScreenRules(rule)))
+            assertEquals(A11yPowerMode.FULL_WATCH, mode(configured, true))
+            assertEquals(A11yPowerMode.FULL_WATCH, mode(configured, false))
+        }
     }
 }

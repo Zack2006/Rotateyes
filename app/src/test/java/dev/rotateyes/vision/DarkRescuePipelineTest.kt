@@ -1296,4 +1296,58 @@ class DarkRescuePipelineTest {
         assertNotNull(landscapeCard.rollDeg)
         assertEquals(expectedRoll, landscapeCard.rollDeg!!, 0.05f)
     }
+
+    @Test
+    fun onlyMatchingPhysicalViewsCanParticipateInBurstFusion() = runTest {
+        for (known in listOf(true, false)) {
+            val fused = mutableListOf<Int>()
+            val detector = TestDetector().apply {
+                onRestore = { fused.add(it) }
+                face = { _, tag -> tag == 72 }
+            }
+            val single = dim().copy(activePhysicalCameraId = if (known) "A" else null)
+            val burst = listOf(
+                dim().copy(activePhysicalCameraId = "A", exposureTimeNs = 10_000_000L, iso = 400),
+                dim().copy(activePhysicalCameraId = "B", exposureTimeNs = 80_000_000L, iso = 3200),
+                dim().copy(activePhysicalCameraId = "A", exposureTimeNs = 20_000_000L, iso = 800),
+                dim().copy(activePhysicalCameraId = "A", sensorOrientationDeg = 90)
+            )
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close -> close(); single }, detector = detector,
+                captureDarkRescueBurst = { _, _, _, close ->
+                    close()
+                    CapturedYuvBurst(burst, 90, maxIso = 3200, maxExposureTimeNs = 80_000_000L)
+                }
+            ).execute(normalRequest)
+            assertEquals(listOf(1, 2), fused)
+            assertTrue(result.outcome is ProbeOutcome.FaceMatched)
+            assertEquals(2, result.darkRescueFrames)
+            assertEquals(800, result.darkRescueIso)
+            assertEquals(20f, result.darkRescueExposureMs)
+            assertTrue(single.cleared() && burst.all { it.cleared() })
+            detector.assertClean()
+        }
+    }
+
+    @Test
+    fun exactBlackPedestalCanSkipScansButOneVisibleSampleStillGetsFullArbitration() = runTest {
+        for (signal in listOf("none", "y", "u", "v", "debug")) {
+            var scans = 0
+            val detector = TestDetector().apply { onScan = { scans++ } }
+            val raw = solidYuvFrame(yValue = 16)
+            when (signal) {
+                "y" -> raw.yPlane[raw.yPlane.lastIndex] = 17
+                "u" -> raw.uPlane[raw.uPlane.lastIndex] = 127
+                "v" -> raw.vPlane[raw.vPlane.lastIndex] = 127
+            }
+            val result = OrientationProbePipeline.createForTest(
+                captureFrame = { _, close -> close(); raw }, detector = detector
+            ).execute(normalRequest.copy(includeDebugImage = signal == "debug", rescueConsumed = true))
+            if (signal == "none") assertTrue(scans <= 1) else assertEquals(signal, 16, scans)
+            assertEquals(16f, result.meanLuma, 0f)
+            assertTrue(raw.cleared())
+            result.debugRgbaBytes?.fill(0)
+            detector.assertClean()
+        }
+    }
 }

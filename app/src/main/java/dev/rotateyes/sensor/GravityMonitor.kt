@@ -41,8 +41,7 @@ data class SensorPowerSnapshot(
 )
 
 /**
- * Pure-Kotlin physics decision policy for OEM-grade L1 (accelerometer-only + Sensor Hub FIFO,
- * physical MEMS gyroscope powered off) <-> L2 (full 6-DoF gravity + quaternion + gyro) switching.
+ * Decide when to request accelerometer-only cruise and when to resume full motion sensing.
  */
 internal object SensorSleepPolicy {
     // cos(2.5°) — matches MotionSettlementTracker.GYRO_DRIFT_MAX_GRAVITY_DEG
@@ -96,6 +95,12 @@ internal object SensorSleepPolicy {
         return WakeReason.NONE
     }
 
+    // This conflict previously woke the gyro on every first cruise sample. A short
+    // nudge can finish before the first two gyro samples if we simply suppress it.
+    fun needsConflictGyro(
+        proposed: ScreenOrientation?, current: ScreenOrientation, tilt: Float, nudgeEnabled: Boolean
+    ): Boolean = nudgeEnabled && proposed != null && proposed != current && tilt >= PASS_THROUGH_WAKE_TILT_DEG
+
     fun evaluateFilteredL1Wake(
         filteredUx: Float,
         filteredUy: Float,
@@ -106,7 +111,8 @@ internal object SensorSleepPolicy {
         passThroughActive: Boolean,
         tiltFromCurrentDeg: Float,
         proposedGravity: ScreenOrientation?,
-        currentOrientation: ScreenOrientation
+        currentOrientation: ScreenOrientation,
+        unchangedMismatch: Boolean = false
     ): WakeReason {
         if (abs(filteredUz) >= WAKE_FLAT_Z_RATIO) return WakeReason.NEAR_FLAT
         val dot = filteredUx * anchorUgX + filteredUy * anchorUgY + filteredUz * anchorUgZ
@@ -119,7 +125,7 @@ internal object SensorSleepPolicy {
         ) {
             return WakeReason.PASS_THROUGH_BOUNDARY
         }
-        if (!passThroughActive &&
+        if (!passThroughActive && !unchangedMismatch &&
             tiltFromCurrentDeg >= PASS_THROUGH_WAKE_TILT_DEG &&
             proposedGravity != null &&
             proposedGravity != currentOrientation
@@ -153,15 +159,9 @@ internal object SensorSleepPolicy {
 }
 
 /**
- * OEM-grade 3-tier (L0 / L1 / L2) 3D posture & motion-settlement monitor running on the Android Sensor Hub.
- *
- * - **L0 (Screen Off / Suspended)**: All sensors unregistered (0 mA, 0 wakeups).
- * - **L1 (Stationary Cruise)**: Unregisters `TYPE_GRAVITY`, `TYPE_GAME_ROTATION_VECTOR`, and `TYPE_GYROSCOPE`
- *   so the Sensor Hub physically powers down the MEMS gyroscope (~1.5–4.0 mA -> 0.00 mA), leaving only
- *   `TYPE_ACCELEROMETER` (12.5 Hz) with hardware FIFO batching (`160 ms`) and seamless LPF seeding.
- * - **L2 (Active 6-DoF)**: Wakes immediately (<5 ms on tilt >= 2.5°, pickup/nudge impulse >= 1.15 m/s²,
- *   flat-desk `|uZ| >= 0.84`, pass-through proximity, fold/unlock/app-switch, or Tier 5 EXTREME) with
- *   zero-blind-gap FIFO tail continuity and clean quaternion epoch handoff.
+ * Registration, handovers and event processing share the service main looper (no custom
+ * Handler). Releasing gyro-dependent subscriptions permits hardware sleep; other apps and
+ * the device HAL determine actual power use and delivery latency.
  */
 class GravityMonitor(
     context: Context,
@@ -176,7 +176,7 @@ class GravityMonitor(
     private val onLiveGravitySample: GravitySampleListener = GravitySampleListener { _, _, _, _, _ -> },
     private val onRestart: () -> Unit = {},
     private val onMotionEvent: (MotionEvent) -> Unit
-) : SensorEventListener {
+) {
 
     // Primitive callback signatures avoid boxing the threshold and tilt at each sample.
     fun interface SwitchThresholdProvider {
@@ -219,7 +219,14 @@ class GravityMonitor(
         private set
 
     private var usingRawAccel = false
-    private var awaitingFirstL2Gravity = false
+    // Separate listener identities make handovers transactional even on accelerometer-only
+    // devices. A queued callback from a retired registration cannot enter a new session.
+    private var activeFeed: Feed? = null
+    private var bridgeFeed: Feed? = null
+    private var bridgeDeadlineMs = 0L
+    private var retryWakeAtMs = 0L
+    private var sleepOrientation: ScreenOrientation? = null
+    private var sleepProposal: ScreenOrientation? = null
     private var hasRotationSensorRegistered = false
     private var startedAtWallMs = 0L
     private var l2WarmupUntilWallMs = 0L
@@ -283,7 +290,7 @@ class GravityMonitor(
         val gyroPeriodUs = if (lowPower) LOW_POWER_GYRO_SAMPLE_PERIOD_US else GYRO_SAMPLE_PERIOD_US
 
         hasFilterInit = false
-        awaitingFirstL2Gravity = false
+        retryWakeAtMs = 0L
         hasQuat = false
         hasGyro = false
         gyroWindow.resetAll()
@@ -305,37 +312,56 @@ class GravityMonitor(
         deskEvidence.reset()
 
         // Gravity is required. A working gyroscope alone cannot drive the tracker.
-        usingRawAccel = !register(gravitySensor, gravityPeriodUs)
-        if (usingRawAccel && !register(accelSensor, gravityPeriodUs)) return
+        val feed = Feed()
+        usingRawAccel = !feed.register(gravitySensor, gravityPeriodUs)
+        if (usingRawAccel && !feed.register(accelSensor, gravityPeriodUs)) return
+        activeFeed = feed
         isRegistered = true
         activePowerTier = SensorPowerTier.L2_ACTIVE_6DOF
-        hasRotationSensorRegistered = register(gameRotationSensor, rotationPeriodUs) ||
-            register(rotationSensor, rotationPeriodUs)
-        register(gyroSensor, gyroPeriodUs)
+        hasRotationSensorRegistered = feed.register(gameRotationSensor, rotationPeriodUs) ||
+            feed.register(rotationSensor, rotationPeriodUs)
+        feed.register(gyroSensor, gyroPeriodUs)
     }
 
-    private fun register(sensor: Sensor?, periodUs: Int, maxReportLatencyUs: Int = 0): Boolean {
-        if (sensor == null) return false
-        val effectiveLatency = if (maxReportLatencyUs > 0 && sensor.fifoMaxEventCount > 0) maxReportLatencyUs else 0
-        if (effectiveLatency > 0) {
-            val batched = try {
-                sensorManager.registerListener(this, sensor, periodUs, effectiveLatency)
+    private inner class Feed : SensorEventListener {
+        var latencyMs = 0L
+            private set
+
+        fun register(sensor: Sensor?, periodUs: Int, maxReportLatencyUs: Int = 0): Boolean {
+            if (sensor == null) return false
+            if (maxReportLatencyUs > 0 && sensor.fifoMaxEventCount > 0) {
+                val batched = try {
+                    sensorManager.registerListener(this, sensor, periodUs, maxReportLatencyUs)
+                } catch (_: RuntimeException) {
+                    false
+                }
+                if (batched) {
+                    latencyMs = maxReportLatencyUs / 1_000L
+                    return true
+                }
+            }
+            return try {
+                sensorManager.registerListener(this, sensor, periodUs)
             } catch (_: RuntimeException) {
                 false
             }
-            if (batched) return true
         }
-        return try {
-            sensorManager.registerListener(this, sensor, periodUs)
-        } catch (_: RuntimeException) {
-            // Some vendor HALs reject optional sensors. Keep gravity and its fallback usable.
-            false
+
+        fun close() {
+            runCatching { sensorManager.unregisterListener(this) }
         }
+
+        override fun onSensorChanged(event: SensorEvent) {
+            if (this === activeFeed || this === bridgeFeed) processEvent(this, event)
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
-    private fun unregisterSensor(sensor: Sensor?) {
-        if (sensor == null) return
-        runCatching { sensorManager.unregisterListener(this, sensor) }
+    private fun finishBridge() {
+        val old = bridgeFeed ?: return
+        bridgeFeed = null
+        old.close()
     }
 
     fun stop() {
@@ -344,8 +370,10 @@ class GravityMonitor(
         isRegistered = false
         activePowerTier = SensorPowerTier.OFF
         activeBatchLatencyMs = 0L
-        awaitingFirstL2Gravity = false
-        runCatching { sensorManager.unregisterListener(this) }
+        finishBridge()
+        val old = activeFeed
+        activeFeed = null
+        old?.close()
         hasRotationSensorRegistered = false
         hasQuat = false
         hasGyro = false
@@ -443,34 +471,27 @@ class GravityMonitor(
         powerAccountingSinceWallMs = nowWallMs
     }
 
-    private fun enterL1Cruise(wallNowMs: Long, unitX: Float, unitY: Float, unitZ: Float, mag: Float) {
+    private fun enterL1Cruise(
+        wallNowMs: Long, unitX: Float, unitY: Float, unitZ: Float, mag: Float,
+        orientation: ScreenOrientation
+    ) {
         if (!isRegistered || activePowerTier != SensorPowerTier.L2_ACTIVE_6DOF) return
         val accel = accelSensor ?: return
-        val batchLatencyUs = if (accel.fifoMaxEventCount > 0) L1_FIFO_MAX_LATENCY_US else 0
-        // If already running on raw accel (device without TYPE_GRAVITY), re-register with FIFO batching;
-        // otherwise register TYPE_ACCELEROMETER BEFORE unregistering L2 sensors so the stream never drops.
-        if (usingRawAccel) {
-            unregisterSensor(accel)
-        }
-        if (!register(accel, L1_ACCEL_SAMPLE_PERIOD_US, batchLatencyUs)) {
-            if (usingRawAccel) {
-                val period = if (activeLowPowerCadence) LOW_POWER_GRAVITY_SAMPLE_PERIOD_US else GRAVITY_SAMPLE_PERIOD_US
-                register(accel, period)
-            }
+        val next = Feed()
+        if (!next.register(accel, L1_ACCEL_SAMPLE_PERIOD_US, L1_FIFO_MAX_LATENCY_US)) {
+            // Do not retry a rejected registration every sample or lose a raw-only stream.
+            l2WarmupUntilWallMs = wallNowMs + L2_WAKE_HOLD_MS
             return
         }
-
-        // Unregister all gyroscope-dependent virtual & physical sensors so Sensor Hub powers off MEMS gyro.
-        if (!usingRawAccel) unregisterSensor(gravitySensor)
-        unregisterSensor(gameRotationSensor)
-        unregisterSensor(rotationSensor)
-        unregisterSensor(gyroSensor)
-
+        val old = activeFeed
+        activeFeed = next
+        old?.close()
         accumulatePowerDuration(wallNowMs)
         activePowerTier = SensorPowerTier.L1_ACCEL_CRUISE
-        activeBatchLatencyMs = if (batchLatencyUs > 0) batchLatencyUs / 1000L else 0L
-        awaitingFirstL2Gravity = false
+        activeBatchLatencyMs = next.latencyMs
         hasRotationSensorRegistered = false
+        sleepOrientation = orientation
+        sleepProposal = latestProposedOrientation
 
         // Seamless LPF seeding from exact current gravity prevents any step jump on the first accel sample.
         filteredX = lastGx
@@ -493,7 +514,6 @@ class GravityMonitor(
         quatClock.reset()
         tracker.onGyroGap()
         tracker.clearQuaternionReference()
-        if (!usingRawAccel) gravityClock.markSourceSwitch()
     }
 
     private fun wakeFromL1ToL2(wallNowMs: Long) {
@@ -503,30 +523,47 @@ class GravityMonitor(
         val rotationPeriodUs = if (lowPower) LOW_POWER_ROTATION_SAMPLE_PERIOD_US else ROTATION_SAMPLE_PERIOD_US
         val gyroPeriodUs = if (lowPower) LOW_POWER_GYRO_SAMPLE_PERIOD_US else GYRO_SAMPLE_PERIOD_US
 
+        if (wallNowMs < retryWakeAtMs) return
+        val next = Feed()
+        val gravityReady = next.register(gravitySensor, gravityPeriodUs)
+        if (!gravityReady && !next.register(accelSensor, gravityPeriodUs)) {
+            // Keep the last working source. The next eligible sample retries the transition.
+            retryWakeAtMs = wallNowMs + HANDOVER_TIMEOUT_MS
+            l2WarmupUntilWallMs = maxOf(l2WarmupUntilWallMs, wallNowMs + L2_WAKE_HOLD_MS)
+            return
+        }
+        retryWakeAtMs = 0L
         accumulatePowerDuration(wallNowMs)
         activePowerTier = SensorPowerTier.L2_ACTIVE_6DOF
         activeBatchLatencyMs = 0L
         l1WakeCount++
         l2WarmupUntilWallMs = maxOf(l2WarmupUntilWallMs, wallNowMs + L2_WAKE_HOLD_MS)
 
-        // Register TYPE_GRAVITY before unregistering TYPE_ACCELEROMETER; keep accepting queued FIFO tail
-        // accel samples via awaitingFirstL2Gravity until the first real TYPE_GRAVITY tick arrives.
-        val gravityReady = register(gravitySensor, gravityPeriodUs)
+        val old = activeFeed
+        activeFeed = next
+        usingRawAccel = !gravityReady
         if (gravityReady) {
-            usingRawAccel = false
-            awaitingFirstL2Gravity = true
-            unregisterSensor(accelSensor)
-            gravityClock.markSourceSwitch()
+            // Keep the accelerometer (including queued FIFO samples) until usable gravity.
+            bridgeFeed = old
+            bridgeDeadlineMs = wallNowMs + HANDOVER_TIMEOUT_MS
         } else {
-            // Device lacks TYPE_GRAVITY: switch TYPE_ACCELEROMETER back to unbatched immediate delivery.
-            usingRawAccel = true
-            awaitingFirstL2Gravity = false
-            unregisterSensor(accelSensor)
-            register(accelSensor, gravityPeriodUs, maxReportLatencyUs = 0)
+            old?.close()
         }
-        hasRotationSensorRegistered = register(gameRotationSensor, rotationPeriodUs) ||
-            register(rotationSensor, rotationPeriodUs)
-        register(gyroSensor, gyroPeriodUs)
+        hasRotationSensorRegistered = next.register(gameRotationSensor, rotationPeriodUs) ||
+            next.register(rotationSensor, rotationPeriodUs)
+        next.register(gyroSensor, gyroPeriodUs)
+    }
+
+    private fun recoverMissingGravity(wallNowMs: Long) {
+        val feed = activeFeed ?: return
+        val period = if (activeLowPowerCadence) LOW_POWER_GRAVITY_SAMPLE_PERIOD_US else GRAVITY_SAMPLE_PERIOD_US
+        if (feed.register(accelSensor, period)) {
+            usingRawAccel = true
+            gravitySensor?.let { runCatching { sensorManager.unregisterListener(feed, it) } }
+            finishBridge()
+        } else {
+            bridgeDeadlineMs = wallNowMs + L2_WAKE_HOLD_MS
+        }
     }
 
     fun diagnosticSummary(): String {
@@ -545,7 +582,7 @@ class GravityMonitor(
         return "$liveTag($rateTag·巡航${snap.l1CruisePercent}%) · $qTag · $gTag · $flatTag · Δ3D=${"%.0f".format(java.util.Locale.US, tracker.lastObservedDelta3DDeg)}° · 水平=${"%.0f".format(java.util.Locale.US, tracker.lastObservedYawDeg)}°"
     }
 
-    override fun onSensorChanged(event: SensorEvent) {
+    private fun processEvent(feed: Feed, event: SensorEvent) {
         if (!isRegistered) return
         val type = event.sensor.type
         if (event.values.size < 3 ||
@@ -567,16 +604,27 @@ class GravityMonitor(
         when (type) {
             Sensor.TYPE_GRAVITY -> {
                 if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE || usingRawAccel) return
-                if (!gravityClock.advance(event.timestamp, wallNowMs)) return
-                awaitingFirstL2Gravity = false
-                lastGx = event.values[0]
-                lastGy = event.values[1]
-                lastGz = event.values[2]
+                val gx = event.values[0]
+                val gy = event.values[1]
+                val gz = event.values[2]
+                val normSq = gx * gx + gy * gy + gz * gz
+                if (!normSq.isFinite() || normSq < 1e-6f) {
+                    deskEvidence.reset()
+                    return
+                }
+                if (!gravityClock.advance(event.timestamp, wallNowMs, source = type)) return
+                if (bridgeFeed != null) finishBridge()
+                lastGx = gx
+                lastGy = gy
+                lastGz = gz
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 val acceptAccel = activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE ||
-                    usingRawAccel || awaitingFirstL2Gravity
-                if (!acceptAccel) return
+                    usingRawAccel || feed === bridgeFeed
+                if (!acceptAccel || !gravityClock.advance(event.timestamp, wallNowMs, source = type)) return
+                if (feed === bridgeFeed && wallNowMs >= bridgeDeadlineMs) {
+                    recoverMissingGravity(wallNowMs)
+                }
 
                 // Evaluate raw pickup/flick/tilt/flat wake triggers BEFORE LPF and BEFORE minFeedIntervalMs!
                 if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
@@ -596,14 +644,13 @@ class GravityMonitor(
                     }
                 }
 
-                if (!gravityClock.advance(event.timestamp, wallNowMs)) return
                 val sampleTime = gravityClock.timeMs
                 if (!hasFilterInit) {
                     filteredX = event.values[0]
                     filteredY = event.values[1]
                     filteredZ = event.values[2]
                     hasFilterInit = true
-                } else if (!wokeByLinearImpulse || gravitySensor == null) {
+                } else if (!wokeByLinearImpulse || usingRawAccel) {
                     // dt-aware low-pass filter keeps cutoff frequency invariant even when another app
                     // raises accelerometer delivery to 200-400 Hz. Skip corrupting LPF on transient
                     // shock samples when TYPE_GRAVITY is waking immediately to take over.
@@ -710,6 +757,13 @@ class GravityMonitor(
         val unitZ = (lastGz / mag).coerceIn(-1f, 1f)
         val passThroughActive = passThroughActiveProvider()
 
+        fun preserveGesture(): Boolean = gyroSensor != null &&
+            gravityScratch.proposedOrientation != curOrient &&
+            SensorSleepPolicy.needsConflictGyro(
+                gravityScratch.proposedOrientation, curOrient, gravityScratch.tiltFromCurrentDeg,
+                settlementConfigProvider().pitchNudge.enabled
+            )
+
         // Secondary L1 wake check on filtered posture & pass-through proximity before feeding FSM.
         if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
             val filteredWake = SensorSleepPolicy.evaluateFilteredL1Wake(
@@ -722,13 +776,18 @@ class GravityMonitor(
                 passThroughActive = passThroughActive,
                 tiltFromCurrentDeg = gravityScratch.tiltFromCurrentDeg,
                 proposedGravity = gravityScratch.proposedOrientation,
-                currentOrientation = curOrient
+                currentOrientation = curOrient,
+                // An intentional face lock can disagree with gravity for the entire rest.
+                // Wake on a new conflict, not the same one on every first cruise sample.
+                unchangedMismatch = curOrient == sleepOrientation &&
+                    gravityScratch.proposedOrientation == sleepProposal && !preserveGesture()
             )
             if (filteredWake != SensorSleepPolicy.WakeReason.NONE) {
                 wakeFromL1ToL2(wallNowMs)
             }
         }
 
+        val currentFeed = activeFeed
         onLiveGravitySample.onSample(
             gravityScratch.tiltFromCurrentDeg,
             gravityScratch.isFlat,
@@ -736,6 +795,9 @@ class GravityMonitor(
             gravityScratch.continuousCcwDeg,
             unitZ
         )
+
+        // A synchronous state transition can stop/restart the monitor during the callback.
+        if (!isRegistered || activeFeed !== currentFeed) return
 
         // Wait briefly for the first quaternion sample ONLY on cold start (never after L1 -> L2 wake).
         if (hasRotationSensorRegistered && !hasQuat && (wallNowMs - startedAtWallMs) < QUAT_WARMUP_MS) {
@@ -784,7 +846,7 @@ class GravityMonitor(
         // Drop cleanly into L1 stationary cruise (powering down MEMS gyroscope) once the device
         // has rested steadily in a non-flat posture outside warmup and active FSM guards.
         if (activePowerTier == SensorPowerTier.L2_ACTIVE_6DOF &&
-            accelSensor != null &&
+            bridgeFeed == null && accelSensor != null &&
             SensorSleepPolicy.canEnterL1Sleep(
                 allowL1Sleep = allowL1SleepProvider(),
                 keepAwake = keepAwakeProvider(),
@@ -793,15 +855,14 @@ class GravityMonitor(
                 unitZ = unitZ,
                 passThroughActive = passThroughActive,
                 tiltFromCurrentDeg = gravityScratch.tiltFromCurrentDeg
-            )
+            ) && !preserveGesture()
         ) {
-            enterL1Cruise(wallNowMs, unitX, unitY, unitZ, mag)
+            enterL1Cruise(wallNowMs, unitX, unitY, unitZ, mag, curOrient)
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-
     companion object {
+        private const val HANDOVER_TIMEOUT_MS = 500L
         private const val GRAVITY_SAMPLE_PERIOD_US = 50_000 // 20 Hz for instant tilt pre-lock
         private const val GYRO_SAMPLE_PERIOD_US = 50_000 // 20 Hz for crisp flat-desk yaw integration
         private const val ROTATION_SAMPLE_PERIOD_US = 50_000 // 20 Hz aligned with gravity/gyro to eliminate settle tail lag
@@ -984,27 +1045,24 @@ internal class SensorSampleClock {
     private var previousRawMs = -1L
     private var previousWallMs = 0L
     private var usingHardware = false
-    private var sourceSwitchPending = false
+    private var previousSource = 0
 
     fun reset() {
         timeMs = 0L
         previousRawMs = -1L
-        sourceSwitchPending = false
+        previousSource = 0
     }
 
-    /** Marks a transition between TYPE_GRAVITY and TYPE_ACCELEROMETER to bridge disjoint HAL clock offsets. */
-    fun markSourceSwitch() {
-        if (previousRawMs >= 0L) sourceSwitchPending = true
-    }
-
-    fun advance(timestampNs: Long, wallMs: Long, minIntervalMs: Long = 0L): Boolean {
+    // Only an accepted sample can switch clock domains. Registration can precede delivery
+    // by several buffered samples from the previous source, including the wake trigger.
+    fun advance(timestampNs: Long, wallMs: Long, minIntervalMs: Long = 0L, source: Int = 0): Boolean {
         val hardware = timestampNs > 0L
         val raw = GravityMonitor.resolveSampleTimestampMs(timestampNs, wallMs)
         if (previousRawMs < 0L) {
             timeMs = raw
         } else if (hardware != usingHardware) {
             timeMs += (wallMs - previousWallMs).coerceAtLeast(1L)
-        } else if (sourceSwitchPending) {
+        } else if (previousSource != source) {
             val delta = raw - previousRawMs
             if (delta in 1L..2_000L) {
                 if (delta < minIntervalMs) return false
@@ -1019,7 +1077,7 @@ internal class SensorSampleClock {
             if (delta <= 0L || delta < minIntervalMs) return false
             timeMs += delta
         }
-        sourceSwitchPending = false
+        previousSource = source
         usingHardware = hardware
         previousRawMs = raw
         previousWallMs = wallMs
