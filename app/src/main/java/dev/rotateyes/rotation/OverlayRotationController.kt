@@ -75,9 +75,7 @@ class OverlayRotationController(
         if (!hasPermission()) return false
         if (forceFixed) return true
         if (geometry.isLargeScreen) return false
-        if (canWrite && (geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED ||
-                target == ScreenOrientation.PORTRAIT)
-        ) {
+        if (canWrite && geometry.foldProfile == DisplayFoldProfile.INNER_UNFOLDED) {
             return false
         }
         return true

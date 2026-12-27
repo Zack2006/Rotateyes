@@ -8,5 +8,5 @@
     <string name="notif_channel_alert_name">Service recovery alerts</string>
     <string name="notif_channel_alert_desc">Only active when live status notification is enabled, offering one-tap restart if background recovery fails.</string>
     <string name="accessibility_launcher_guard_label">Rotateyes Window Observer</string>
-    <string name="accessibility_launcher_guard_desc">Matches per-app rotation rules using window package and class names, and reads launcher/SystemUI event hints only to distinguish Home from Recents. Never inspects the view tree, stores hint text, or accesses the network.</string>
+    <string name="accessibility_launcher_guard_desc">Reads window package/class names and top-level window bounds (to separate fullscreen apps from floating mini-windows, split-screen, and PiP), using launcher/SystemUI hints only for Home vs Recents. Never traverses the view tree, reads UI text or passwords, stores logs, or accesses the network.</string>
 </resources>

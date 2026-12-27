@@ -16,8 +16,8 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk">Download 64-bit APK (arm64-v8a)</a> ·
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk">32-bit (armeabi-v7a)</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-arm64-v8a-release.apk">Download 64-bit APK (arm64-v8a)</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-armeabi-v7a-release.apk">32-bit (armeabi-v7a)</a> ·
     <a href="#download">Download</a> ·
     <a href="#sensitivity-tiers">Sensitivity Tiers</a> ·
     <a href="CHANGELOG.md">Changelog</a> ·
@@ -35,7 +35,7 @@ Android's built-in auto-rotate only follows gravity — not **how you are actual
 - **Force any app to rotate on your terms (Dynamic & Fixed)**: Unconfigured apps stay on the zero-overlay native channel to respect their own UI; whenever you want to **force a portrait-locked or landscape-locked app (such as WeChat, video players, or games)** to strictly obey your chosen rule, configure it under **App Rules** using either **Dynamic** (`Follow Rotateyes` / `Follow Control Center` / `Follow Gravity Sensor`) or **Fixed 4-way** directions — Rotateyes overrides the app's orientation lock via a 1×1 transparent overlay (withdrawn instantly on Home/Recents) and works even with global Smart Rotation off.
 
 > [!NOTE]
-> **[Latest Stable Release v1.0.0](https://github.com/Zack2006/Rotateyes/releases/tag/v1.0.0)** (Dual-ABI Split APKs · Full Chinese & English UI) · [Changelog](CHANGELOG.md)
+> **[Latest Stable Release v1.0.1](https://github.com/Zack2006/Rotateyes/releases/tag/v1.0.1)** (Dual-ABI Split APKs · Full Chinese & English UI) · [Changelog](CHANGELOG.md)
 
 ## How It Works
 
@@ -94,7 +94,7 @@ Choose from **5 sensitivity tiers** on the main screen (default: **Tier 3 · Sma
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Camera foreground service on Android 11+ (typed on Android 14+) | Smart Rotation |
 | `WRITE_SETTINGS` | Read, write, and restore system auto-rotate & `USER_ROTATION` | Native channel, large screens & video pass-through |
 | `SYSTEM_ALERT_WINDOW` | Forces per-app custom rules (both Dynamic and Fixed) to override app locks; auto-withdrawn on Home/Recents | Required for forced per-app rules (optional globally) |
-| `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"` — uses window events, package and class names, plus launcher and system UI announcements for Recents. No view-tree inspection | Per-app rules & launcher protection |
+| `BIND_ACCESSIBILITY_SERVICE` | Uses `flagRetrieveInteractiveWindows` strictly for top-level window bounds (`AccessibilityWindowInfo`), package/class names, and launcher/SystemUI announcements to separate fullscreen apps from floating mini-windows, PiP, split-screen, and Recents — **zero child view-tree traversal and zero text/password reads** | Per-app rules, multi-window isolation & launcher protection |
 | `RECEIVE_BOOT_COMPLETED` | Triggers auto-recovery or a 1-tap resume notification after reboot or self-update | Normal permission (auto-recovery) |
 | `POST_NOTIFICATIONS` | Only used when "Live Status Notification" is enabled; foreground service runs normally with zero notification clutter when not granted | Optional |
 | Battery optimization / Auto-start | Prevents aggressive OEM ROMs from killing the background service | Optional |
@@ -138,8 +138,8 @@ Requires **JDK 17**, **Android SDK 35**, **Build Tools 35.0.0** (or 34.0.0), **N
 | Resource | Link | Details |
 | :--- | :--- | :--- |
 | **Latest Release Page** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | Always points to the newest release & release notes |
-| **64-bit APK (Recommended)** | [Rotateyes-v1.0.0-arm64-v8a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk.sha256) | Modern 64-bit Android 10+ devices (slim single-ABI APK) |
-| **32-bit APK** | [Rotateyes-v1.0.0-armeabi-v7a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk.sha256) | Legacy 32-bit ARM devices |
+| **64-bit APK (Recommended)** | [Rotateyes-v1.0.1-arm64-v8a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-arm64-v8a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-arm64-v8a-release.apk.sha256) | Modern 64-bit Android 10+ devices (slim single-ABI APK) |
+| **32-bit APK** | [Rotateyes-v1.0.1-armeabi-v7a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-armeabi-v7a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-armeabi-v7a-release.apk.sha256) | Legacy 32-bit ARM devices |
 | **All Releases** | [Releases Archive](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | Previous versions & full changelog |
 
 > **Upgrade Note**: Both split APKs share the same permanent RSA-4096 signing key and unified `versionCode` for seamless in-place upgrades over previous universal builds without uninstalling or losing rules.

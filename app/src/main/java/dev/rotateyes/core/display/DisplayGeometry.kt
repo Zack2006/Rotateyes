@@ -300,7 +300,16 @@ object LauncherGuardPolicy {
                 lower.endsWith(".recents")) && isRecentsClass(simple)
         ) return WindowCategory.RECENTS_OVERVIEW
 
-        if (cls.contains("popupwindow")) return WindowCategory.IGNORE
+        if (cls.contains("popupwindow") ||
+            cls.contains("freeformcaption") ||
+            cls.contains("miui.freeform") ||
+            simple.contains("pipmenu") ||
+            simple.contains("pipwindow") ||
+            simple.contains("pipactivity") ||
+            simple.contains("bubblebar") ||
+            simple.contains("floatball") ||
+            simple.contains("sidebardock")
+        ) return WindowCategory.IGNORE
         return WindowCategory.NORMAL_APP
     }
 

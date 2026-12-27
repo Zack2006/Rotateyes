@@ -12,18 +12,27 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Point
+import android.graphics.Rect
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.LruCache
+import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
 import dev.rotateyes.app.RotateyesApplication
 import dev.rotateyes.core.display.ActivityOrientationPolicy
 import dev.rotateyes.core.display.ForegroundWindowTracker
 import dev.rotateyes.core.display.ManifestOrientationClass
+import dev.rotateyes.core.display.WindowBox
+import dev.rotateyes.core.display.WindowBoxType
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.WindowSignal
+import dev.rotateyes.core.display.WindowStackPolicy
+import dev.rotateyes.core.display.WindowStackResolution
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.InnerLauncherPolicy
 import dev.rotateyes.core.model.OuterLauncherRecentsPolicy
@@ -49,14 +58,14 @@ enum class A11yPowerMode(val labelZh: String, val shortLabelZh: String) {
 
 /**
  * Pure-Kotlin event-mask gate policy that slashes cross-process Binder IPC without ever regressing
- * HyperOS QuickStep Recents (`RecentsView` CONTENT) or per-app rule game resumes:
- * - Screen off: drops CONTENT, VIEW_FOCUSED, and ANNOUNCEMENT (0 screen-off AoD/clock IPC).
- * - Idle (global OFF & no per-app rules): drops CONTENT, VIEW_FOCUSED, and ANNOUNCEMENT.
- * - Settled in a normal third-party app under default zero-overlay config (`perAppRules` empty,
- *   `SYSTEM_COHERENT`, and neither outer nor inner Recents locking): drops CONTENT (eliminates
- *   25 Hz scroll/video/chat Binder IPC with zero Recents or game-resume regression).
+ * HyperOS QuickStep Recents (`RecentsView` CONTENT), freeform/mini-window geometry changes, or
+ * per-app rule game resumes:
+ * - Screen off: drops CONTENT, VIEW_FOCUSED, ANNOUNCEMENT, and WINDOWS_CHANGED (0 screen-off IPC).
+ * - Idle (global OFF & no per-app rules): drops CONTENT, VIEW_FOCUSED, ANNOUNCEMENT, and WINDOWS_CHANGED.
+ * - Settled in a normal third-party app under default zero-overlay config: drops 25 Hz CONTENT while
+ *   keeping low-frequency WINDOWS_CHANGED for freeform/split-screen/PiP awareness.
  * - Otherwise (cold start, Home/Recents, own app, or active per-app rules / overlay / Recents lock):
- *   keeps full 4-event watch, backed by zero-allocation same-app CONTENT rejection in-process.
+ *   keeps full event watch, backed by zero-allocation same-app CONTENT rejection in-process.
  */
 internal object AccessibilityEventGatePolicy {
     fun resolveMode(
@@ -92,19 +101,22 @@ internal object AccessibilityEventGatePolicy {
         A11yPowerMode.IDLE_MINIMAL -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         A11yPowerMode.NORMAL_APP_GATED -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
             AccessibilityEvent.TYPE_VIEW_FOCUSED or
-            AccessibilityEvent.TYPE_ANNOUNCEMENT
+            AccessibilityEvent.TYPE_ANNOUNCEMENT or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED
         A11yPowerMode.FULL_WATCH -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
             AccessibilityEvent.TYPE_VIEW_FOCUSED or
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
-            AccessibilityEvent.TYPE_ANNOUNCEMENT
+            AccessibilityEvent.TYPE_ANNOUNCEMENT or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED
     }
 }
 
 /**
- * Optional ultra-lightweight foreground App & Launcher/Recents detector.
+ * Optional lightweight foreground App, Multi-Window & Launcher/Recents observer.
  *
- * Does not request the view tree. Reads package and class names, and uses event hints
- * only from the launcher and system UI to distinguish Recents. Never stores hint text.
+ * Inspects package/class names and top-level window bounds (`AccessibilityWindowInfo`) to separate
+ * true fullscreen apps from floating freeform/mini-windows, PiP, and split-screen. Never traverses
+ * child view trees, never reads UI text/passwords, and uses launcher/SystemUI hints only for Recents.
  */
 class LauncherGuardAccessibilityService : AccessibilityService() {
 
@@ -112,10 +124,17 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private var homePackages: Set<String> = DEFAULT_HOME_PACKAGES
 
     private val activityOrientationCache = LruCache<String, Int>(ACTIVITY_ORIENTATION_CACHE_SIZE)
+    private val windowPackageCache = object : LinkedHashMap<Int, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+            size > WINDOW_PACKAGE_CACHE_SIZE
+    }
+    private val windowBoundsScratch = Rect()
+    private val displayPointScratch = Point()
     private var activeNormalAppPkg: String = ""
     private var activeActivityManifestOrientation: ManifestOrientationClass = ManifestOrientationClass.FLEXIBLE
     private var currentWindowCategory: WindowCategory? = null
     private var currentForegroundPkg: String = ""
+    private var multiWindowSuspended: Boolean = false
 
     private var tracker: ForegroundWindowTracker? = null
     private var connectionJob: Job? = null
@@ -132,6 +151,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
     private fun isCurrentConnection(gen: Long = connectionGen): Boolean =
         gen > 0L && gen == activeConnectionGen && liveServiceRef?.get() === this
 
+    private fun cacheWindowPackage(windowId: Int, pkg: String) {
+        if (windowId >= 0 && pkg.isNotEmpty()) {
+            windowPackageCache[windowId] = pkg
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         delayedContent?.cancel()
@@ -145,10 +170,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         lastAppliedEventTypes = -1
         refreshHomePackages()
         activityOrientationCache.evictAll()
+        windowPackageCache.clear()
         activeNormalAppPkg = ""
         activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
         currentWindowCategory = null
         currentForegroundPkg = ""
+        multiWindowSuspended = false
         tracker = ForegroundWindowTracker(
             ownPackage = packageName,
             overlayViewClass = dev.rotateyes.rotation.OverlayRotationController.OVERLAY_VIEW_CLASS_NAME,
@@ -226,7 +253,8 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     /**
      * Re-applies non-default event subscription and dynamic power gating so:
-     * 1) In-place APK upgrades on HyperOS/Android never retain a stale XML `flagDefault`.
+     * 1) In-place APK upgrades on HyperOS/Android never retain a stale XML `flagDefault` while
+     *    keeping `FLAG_RETRIEVE_INTERACTIVE_WINDOWS` enabled for multi-window bounds detection.
      * 2) Screen-off, idle, and default-config settled normal apps drop unnecessary IPC events.
      */
     private fun syncEventSubscription() {
@@ -253,15 +281,16 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         lastAppliedEventTypes = -1
         runCatching {
             val info = serviceInfo ?: return
-            val cleanedFlags = info.flags and AccessibilityServiceInfo.DEFAULT.inv()
+            val desiredFlags = (info.flags and AccessibilityServiceInfo.DEFAULT.inv()) or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             if (retry || info.eventTypes != desiredEvents ||
-                info.flags != cleanedFlags ||
+                info.flags != desiredFlags ||
                 info.feedbackType != AccessibilityServiceInfo.FEEDBACK_GENERIC ||
                 info.notificationTimeout != 40L ||
                 info.packageNames != null
             ) {
                 info.eventTypes = desiredEvents
-                info.flags = cleanedFlags
+                info.flags = desiredFlags
                 info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 info.notificationTimeout = 40L
                 info.packageNames = null
@@ -285,9 +314,194 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun currentDisplayBoundsPx(): Pair<Int, Int> {
+        val wm = getSystemService(WindowManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val bounds = wm.currentWindowMetrics.bounds
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        @Suppress("DEPRECATION")
+        val display = wm?.defaultDisplay
+        if (display != null) {
+            @Suppress("DEPRECATION")
+            display.getRealSize(displayPointScratch)
+            if (displayPointScratch.x > 0 && displayPointScratch.y > 0) {
+                return displayPointScratch.x to displayPointScratch.y
+            }
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    /**
+     * Reads ONLY the root node's `packageName` when `windowId` has not yet been observed in an
+     * `AccessibilityEvent`. Never traverses child nodes or reads any text/passwords/input values.
+     */
+    private fun readWindowRootPackageName(win: AccessibilityWindowInfo): String? = runCatching {
+        val root = win.root ?: return null
+        try {
+            root.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        } finally {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                @Suppress("DEPRECATION")
+                root.recycle()
+            }
+        }
+    }.getOrNull()
+
+    private fun inspectWindowStack(): WindowStackResolution {
+        val (displayW, displayH) = currentDisplayBoundsPx()
+        if (displayW <= 0 || displayH <= 0) return WindowStackResolution.Unavailable
+        val rawWindows = runCatching { windows }.getOrNull() ?: return WindowStackResolution.Unavailable
+        if (rawWindows.isEmpty()) return WindowStackResolution.Unavailable
+
+        val boxes = ArrayList<WindowBox>(rawWindows.size)
+        for (win in rawWindows) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                win.displayId != Display.DEFAULT_DISPLAY
+            ) {
+                continue
+            }
+            val boxType = when (win.type) {
+                AccessibilityWindowInfo.TYPE_APPLICATION -> WindowBoxType.APPLICATION
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowBoxType.SPLIT_SCREEN_DIVIDER
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> WindowBoxType.INPUT_METHOD
+                else -> WindowBoxType.SYSTEM_OR_OTHER
+            }
+            win.getBoundsInScreen(windowBoundsScratch)
+            val id = win.id
+            val pkg = if (boxType == WindowBoxType.APPLICATION) {
+                windowPackageCache[id] ?: readWindowRootPackageName(win)?.also { resolved ->
+                    cacheWindowPackage(id, resolved)
+                }
+            } else {
+                null
+            }
+            boxes += WindowBox(
+                id = id,
+                type = boxType,
+                layer = win.layer,
+                left = windowBoundsScratch.left,
+                top = windowBoundsScratch.top,
+                right = windowBoundsScratch.right,
+                bottom = windowBoundsScratch.bottom,
+                isInPip = win.isInPictureInPictureMode,
+                isFocused = win.isFocused,
+                isActive = win.isActive,
+                packageName = pkg
+            )
+        }
+        return WindowStackPolicy.resolve(boxes, displayW, displayH, ownPackage = packageName)
+    }
+
+    private fun applyMultiWindowSuspended(
+        app: RotateyesApplication,
+        eventTime: Long,
+        reasonLabel: String
+    ) {
+        if (multiWindowSuspended && currentForegroundPkg.isEmpty() && currentWindowCategory == WindowCategory.NORMAL_APP) {
+            return
+        }
+        multiWindowSuspended = true
+        activeNormalAppPkg = ""
+        activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
+        hasAcceptedTransition = true
+        currentWindowCategory = WindowCategory.NORMAL_APP
+        currentForegroundPkg = ""
+        tracker?.clearForMultiWindow(eventTime)
+        syncEventSubscription()
+        _lastWindowDiagnostic.value = reasonLabel
+        app.container.onForegroundAppChanged(
+            packageName = "",
+            windowCategory = WindowCategory.NORMAL_APP,
+            confirmed = true,
+            manifestOrientation = ManifestOrientationClass.FLEXIBLE
+        )
+    }
+
+    private fun adoptFullscreenBackdrop(
+        app: RotateyesApplication,
+        eventTime: Long,
+        windowId: Int,
+        backdropPkg: String,
+        note: String
+    ) {
+        val category = if (backdropPkg in homePackages) WindowCategory.HOME_DESKTOP else WindowCategory.NORMAL_APP
+        if (!multiWindowSuspended && currentForegroundPkg == backdropPkg) {
+            // Never downgrade RECENTS_OVERVIEW hosted by Launcher back to HOME_DESKTOP via TYPE_WINDOWS_CHANGED.
+            if (category == WindowCategory.HOME_DESKTOP && currentWindowCategory == WindowCategory.RECENTS_OVERVIEW) {
+                return
+            }
+            if (currentWindowCategory == category) return
+        }
+        multiWindowSuspended = false
+        if (category != WindowCategory.NORMAL_APP) {
+            activeNormalAppPkg = ""
+            activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
+        } else if (backdropPkg != activeNormalAppPkg) {
+            activeNormalAppPkg = backdropPkg
+            activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
+        }
+        hasAcceptedTransition = true
+        currentWindowCategory = category
+        currentForegroundPkg = backdropPkg
+        tracker?.adoptResolvedWindow(eventTime, windowId, backdropPkg, category)
+        syncEventSubscription()
+        val catLabel = if (category == WindowCategory.HOME_DESKTOP) "系统桌面" else "普通应用"
+        _lastWindowDiagnostic.value = "$backdropPkg → $catLabel（$note）"
+        app.container.onForegroundAppChanged(
+            packageName = backdropPkg,
+            windowCategory = category,
+            confirmed = true,
+            manifestOrientation = activeActivityManifestOrientation
+        )
+        if (app.container.needsAutoRecoveryFastCheck()) {
+            app.container.attemptAutoRecovery(reason = "accessibility_window")
+        }
+    }
+
+    private fun handleWindowsChanged(app: RotateyesApplication, event: AccessibilityEvent) {
+        if (!isScreenInteractive) return
+        // During Recents swipe-up animations (or on ROMs where SystemUI Recents is TYPE_SYSTEM),
+        // the previous app can remain the sole fullscreen APPLICATION window; never let a layout
+        // animation snap RECENTS_OVERVIEW back to the previous app before a real exit event arrives.
+        if (currentWindowCategory == WindowCategory.RECENTS_OVERVIEW) return
+        val changes = event.windowChanges
+        if (changes != 0 && (changes and RELEVANT_WINDOW_CHANGES) == 0) return
+        val stack = inspectWindowStack()
+        val time = event.eventTime
+        when (stack) {
+            WindowStackResolution.Unavailable -> return
+            is WindowStackResolution.SplitScreen -> {
+                applyMultiWindowSuspended(app, time, "分屏模式 → 暂停单应用锁定")
+            }
+            WindowStackResolution.FreeformOnlyNoBackdrop -> {
+                if (currentWindowCategory?.isHomeOrRecents() == true) return
+                applyMultiWindowSuspended(app, time, "自由小窗模式 → 暂停单应用锁定")
+            }
+            is WindowStackResolution.PrimaryFullscreen -> {
+                val backdropPkg = stack.packageName ?: return
+                if (backdropPkg == "android" || backdropPkg == "com.android.systemui") return
+                val note = if (stack.hasFloatingOrPipOverlay) "全屏底层·已忽略小窗" else "窗口栈切回全屏"
+                adoptFullscreenBackdrop(app, time, stack.windowId, backdropPkg, note)
+            }
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val gen = connectionGen
         if (event == null || !isCurrentConnection(gen)) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val displayId = event.displayId
+            if (displayId != Display.DEFAULT_DISPLAY && displayId != Display.INVALID_DISPLAY) return
+        }
+        val app = application as? RotateyesApplication ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            handleWindowsChanged(app, event)
+            return
+        }
         val signal = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> WindowSignal.STATE
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> WindowSignal.FOCUS
@@ -307,16 +521,54 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             syncEventSubscription()
         }
         val rawPkg = event.packageName ?: return
-        if (tracker?.canSkip(signal, rawPkg, homePackages) == true) return
-        val app = application as? RotateyesApplication ?: return
+        if (!multiWindowSuspended && tracker?.canSkip(signal, rawPkg, homePackages) == true) return
         val pkg = rawPkg.toString().trim()
         if (pkg.isEmpty()) return
+        cacheWindowPackage(event.windowId, pkg)
         rawEventCount++
         if (!hasAcceptedTransition && (rawEventCount <= 5L || pkg != lastRawPkg)) {
             lastRawPkg = pkg
             val shortCls = event.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "?"
             _lastWindowDiagnostic.value = "已收 ${rawEventCount} 条事件，待切换（最近: $pkg/$shortCls）"
         }
+
+        val isSystemOrHome = pkg == "android" || pkg == "com.android.systemui" || pkg in homePackages
+        if (!isSystemOrHome && (signal == WindowSignal.STATE || signal == WindowSignal.FOCUS ||
+                (signal == WindowSignal.CONTENT && (currentWindowCategory?.isHomeOrRecents() == true ||
+                    multiWindowSuspended || currentForegroundPkg == packageName || currentForegroundPkg.isEmpty())))
+        ) {
+            when (val stack = inspectWindowStack()) {
+                is WindowStackResolution.SplitScreen -> {
+                    applyMultiWindowSuspended(app, event.eventTime, "分屏模式 → 暂停单应用锁定")
+                    return
+                }
+                WindowStackResolution.FreeformOnlyNoBackdrop -> {
+                    if (currentWindowCategory?.isHomeOrRecents() != true) {
+                        applyMultiWindowSuspended(app, event.eventTime, "自由小窗模式 → 暂停单应用锁定")
+                    }
+                    return
+                }
+                is WindowStackResolution.PrimaryFullscreen -> {
+                    val backdropPkg = stack.packageName
+                    if (backdropPkg != null && backdropPkg != pkg && event.windowId != stack.windowId) {
+                        // Event originated from a floating freeform / mini-window / PiP overlay
+                        // sitting over a DIFFERENT fullscreen backdrop — never let it hijack the screen!
+                        if (backdropPkg != "android" && backdropPkg != "com.android.systemui") {
+                            adoptFullscreenBackdrop(
+                                app = app,
+                                eventTime = event.eventTime,
+                                windowId = stack.windowId,
+                                backdropPkg = backdropPkg,
+                                note = "全屏底层·已忽略小窗 $pkg"
+                            )
+                        }
+                        return
+                    }
+                }
+                WindowStackResolution.Unavailable -> Unit
+            }
+        }
+
         if (signal == WindowSignal.CONTENT && !app.container.hasLoadedSettings) {
             // Do not let background SystemUI/clock ticks clobber a real foreground app's delayed hint.
             if (pkg == "android" || pkg == "com.android.systemui") return
@@ -361,6 +613,7 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
             }
         } ?: return
 
+        multiWindowSuspended = false
         if (category != WindowCategory.NORMAL_APP) {
             activeNormalAppPkg = ""
             activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
@@ -465,10 +718,12 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
         homeRefreshJob?.cancel()
         homeRefreshJob = null
         tracker = null
+        windowPackageCache.clear()
         activeNormalAppPkg = ""
         activeActivityManifestOrientation = ManifestOrientationClass.FLEXIBLE
         currentWindowCategory = null
         currentForegroundPkg = ""
+        multiWindowSuspended = false
         lastAppliedEventTypes = -1
         activityOrientationCache.evictAll()
         // onDestroy may follow onUnbind, or arrive after a replacement has connected.
@@ -514,6 +769,15 @@ class LauncherGuardAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val ACTIVITY_ORIENTATION_CACHE_SIZE = 64
+        private const val WINDOW_PACKAGE_CACHE_SIZE = 64
+        private const val RELEVANT_WINDOW_CHANGES =
+            AccessibilityEvent.WINDOWS_CHANGE_ADDED or
+                AccessibilityEvent.WINDOWS_CHANGE_REMOVED or
+                AccessibilityEvent.WINDOWS_CHANGE_BOUNDS or
+                AccessibilityEvent.WINDOWS_CHANGE_LAYER or
+                AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or
+                AccessibilityEvent.WINDOWS_CHANGE_FOCUSED or
+                AccessibilityEvent.WINDOWS_CHANGE_PIP
         private val DEFAULT_HOME_PACKAGES = setOf("com.miui.home", "com.mi.android.globallauncher")
 
         @Volatile

@@ -141,11 +141,27 @@ class RotationStateMachineTest {
                 override fun isKeyguardLocked(): Boolean { queries++; return false }
                 override fun isFrontCameraAvailable() = true
             }
+            var probeCall = 0
             val fsm = RotationStateMachine(this, {
-                matched().copy(outcome = ProbeOutcome.NoFaceFound(isDark = true), meanLuma = 4f)
+                if (probeCall++ == 0) {
+                    matched(ScreenOrientation.LANDSCAPE)
+                } else {
+                    matched().copy(outcome = ProbeOutcome.NoFaceFound(isDark = true), meanLuma = 4f)
+                }
             }, applier(), pre, { testScheduler.currentTime }, { ScreenOrientation.LANDSCAPE })
-            fsm.updateSettings(AppSettings(postSettleRecheckEnabled = false, cooldownMs = 500L, pitchNudgeEnabled = gestures))
+            fsm.updateSettings(
+                AppSettings(
+                    fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+                    postSettleRecheckEnabled = false,
+                    cooldownMs = 500L,
+                    pitchNudgeEnabled = gestures
+                )
+            )
             fsm.start(ScreenOrientation.LANDSCAPE)
+            // First establish a Rotateyes-owned LANDSCAPE lock, then miss in pitch dark under KEEP_CURRENT.
+            fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, bypassCooldown = true)
+            runCurrent()
+            advanceTimeBy(1_000L)
             fsm.onMotionEvent(MotionEvent.Settled(
                 ScreenOrientation.PORTRAIT, 40f, 40f, 10f, true, false, false, false
             ))
@@ -169,6 +185,7 @@ class RotationStateMachineTest {
             assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
             repeat(6) { advanceTimeBy(200); sample(5f) }
             assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+            assertFalse(fsm.isGravityPassThroughActive.value)
             assertFalse(fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
             fsm.stop()
         }
@@ -817,16 +834,24 @@ class RotationStateMachineTest {
             }
             sleepAndWake()
             if (!explicit) {
-                assertTrue(fsm.isGravityPassThroughActive.value)
-                assertEquals(listOf("auto", "withdraw"), actions)
-                fsm.onLiveGravitySample(28f, false, portrait)
+                // Sleep pre-locks active AUTO=1 pass-through to AUTO=0 so waking sideways in bed
+                // or folding while asleep never flashes Landscape or leaks AUTO=1 to the posture.
                 assertFalse(fsm.isGravityPassThroughActive.value)
-                sleepAndWake()
-                assertEquals(listOf("auto", "withdraw", "lock", "withdraw"), actions)
+                assertEquals(listOf("auto", "lock", "withdraw"), actions)
+                // Settling upright resumes native pass-through cleanly with 0 camera probes!
                 fsm.onMotionEvent(MotionEvent.Settled(portrait, 4f, 12f, 2f, false, false, false, false))
                 advanceTimeBy(8_000)
                 assertTrue(fsm.isGravityPassThroughActive.value)
-                assertEquals(listOf("auto", "withdraw", "lock", "withdraw", "auto"), actions)
+                assertEquals(listOf("auto", "lock", "withdraw", "auto"), actions)
+                fsm.onLiveGravitySample(28f, false, portrait)
+                assertFalse(fsm.isGravityPassThroughActive.value)
+                sleepAndWake()
+                assertEquals(listOf("auto", "lock", "withdraw", "auto", "lock", "withdraw"), actions)
+                fsm.onLiveGravitySample(4f, false, portrait, continuousCcwDeg = 4f)
+                fsm.onMotionEvent(MotionEvent.Settled(portrait, 4f, 12f, 2f, false, false, false, false))
+                advanceTimeBy(8_000)
+                assertTrue(fsm.isGravityPassThroughActive.value)
+                assertEquals(listOf("auto", "lock", "withdraw", "auto", "lock", "withdraw", "auto"), actions)
             } else {
                 // Explicit FOLLOW_ROTATEYES never drops to gravity pass-through, withdraws overlay
                 // on screen off, and re-applies forced overlay cleanly on unlock.
@@ -1390,7 +1415,9 @@ class RotationStateMachineTest {
             override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
             override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { passThrough++ }
         }, FakePreconditions())
-        fsm.start(ScreenOrientation.PORTRAIT)
+        // On a compact screen, switching to OVERLAY_APP_ONLY must exit native AUTO=1 pass-through
+        // and lock via overlay instead of tearing down overlay enforcement.
+        fsm.start(ScreenOrientation.PORTRAIT, DisplayFoldProfile.OUTER_OR_SLAB, initialIsLargeScreen = false)
         fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.LANDSCAPE)
         runCurrent()
         assertEquals(1, passThrough)
@@ -1398,7 +1425,25 @@ class RotationStateMachineTest {
             outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY,
             cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION
         ))
+        assertEquals(1, passThrough)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
+
+        // Switching back to SYSTEM_COHERENT replays the locked orientation; next probe re-enters pass-through,
+        // and KEEP_LAST_ORIENTATION seals AUTO=1 on camera busy.
+        locks.clear()
+        fsm.updateSettings(AppSettings(
+            outerRotationEngine = OuterRotationEngine.SYSTEM_COHERENT,
+            cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION
+        ))
+        assertEquals(1, passThrough)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
+        locks.clear()
+        advanceTimeBy(1_000L)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, ScreenOrientation.LANDSCAPE)
+        runCurrent()
         assertEquals(2, passThrough)
+        assertTrue(fsm.isGravityPassThroughActive.value)
         fsm.onExternalCameraBusyChanged(true)
         assertFalse(fsm.isGravityPassThroughActive.value)
         assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
@@ -1570,10 +1615,13 @@ class RotationStateMachineTest {
         fsm.onGravityCandidate(ScreenOrientation.LANDSCAPE)
         advanceTimeBy(200L)
         runCurrent()
-        assertTrue(applied.isEmpty())
+        // KEEP_CURRENT must actively hold PORTRAIT (even before the first face lock) rather than letting AUTO=1 flip to LANDSCAPE.
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), applied)
 
         advanceTimeBy(500L)
         runCurrent()
+        applied.clear()
         fsm.updateSettings(AppSettings(debounceMs = 200L, cooldownMs = 500L, fallbackPolicy = FallbackPolicy.FALLBACK_TO_GRAVITY))
         fsm.onGravityCandidate(ScreenOrientation.LANDSCAPE)
         advanceTimeBy(200L)
@@ -7244,92 +7292,117 @@ class RotationStateMachineTest {
 
     @Test
     fun v094_zeroCameraSteadyUprightSelfRescue_recoversStuckSidewaysWithoutCameraAndRespectsTiltBedFlatGuards() = runTest {
-        for (policy in listOf(FallbackPolicy.YIELD_TO_SYSTEM, FallbackPolicy.KEEP_CURRENT)) {
-            var probeCount = 0
-            val applied = mutableListOf<ScreenOrientation>()
-            var liveDisplay = ScreenOrientation.LANDSCAPE
+        var probeCount = 0
+        var passThroughCalls = 0
+        val applied = mutableListOf<ScreenOrientation>()
+        var liveDisplay = ScreenOrientation.LANDSCAPE
 
-            val fsm = RotationStateMachine(
-                scope = this,
-                probeExecutor = { _ ->
-                    probeCount++
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { _ ->
+                probeCount++
+                if (probeCount == 1) {
+                    matched(ScreenOrientation.LANDSCAPE)
+                } else {
                     ProbeExecutionResult(
                         sensorOrientationDeg = 270, captureMs = 100L, inferMs = 30L,
                         totalPasses = 4, meanLuma = 5f, usedLowLightBoost = true,
                         outcome = ProbeOutcome.NoFaceFound(isDark = true)
                     )
-                },
-                rotationApplier = applier(
-                    onApply = { applied += it; liveDisplay = it }
-                ),
-                preconditions = FakePreconditions(),
-                clockMs = { testScheduler.currentTime },
-                displayOrientationProvider = { liveDisplay }
+                }
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {
+                    applied += orientation
+                    liveDisplay = orientation
+                }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                    passThroughCalls++
+                    liveDisplay = alignedOrientation
+                }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.BALANCED,
+                fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
             )
-            fsm.updateSettings(
-                AppSettings(
-                    sensitivityProfile = SensitivityProfile.BALANCED,
-                    fallbackPolicy = policy,
-                    postSettleRecheckEnabled = false,
-                    cooldownMs = 500L
-                )
+        )
+        fsm.start(ScreenOrientation.LANDSCAPE)
+        // 1. Rotateyes takes active LANDSCAPE control, then dark miss happens under KEEP_CURRENT.
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, bypassCooldown = true)
+        runCurrent()
+        advanceTimeBy(1_000L)
+        passThroughCalls = 0
+
+        // Dark NoFaceFound while Rotateyes holds LANDSCAPE lock -> arms upright rescue.
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 40f,
+                peakExcursionDeg = 40f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = true,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
             )
-            fsm.start(ScreenOrientation.LANDSCAPE)
+        )
+        runCurrent()
+        val probesAfterMiss = probeCount
+        assertTrue("KEEP_CURRENT must arm upright rescue when Rotateyes holds LANDSCAPE lock",
+            fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
 
-            // Dark NoFaceFound while display is stuck in LANDSCAPE -> arms low-confidence rescue.
-            fsm.onMotionEvent(
-                MotionEvent.Settled(
-                    proposedGravity = ScreenOrientation.PORTRAIT,
-                    delta3DDeg = 40f,
-                    peakExcursionDeg = 40f,
-                    pitchDeltaDeg = 10f,
-                    gravityBucketChanged = true,
-                    isFaceUpFlat = false,
-                    isFaceDownFlat = false,
-                    isBedPosture = false
-                )
-            )
-            runCurrent()
-            val probesAfterMiss = probeCount
-            assertTrue("[$policy] Must arm low-confidence rescue after genuine dark miss",
-                fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
-
-            // Guard 1: Tilted 32° -> must NOT rescue
-            repeat(10) {
-                advanceTimeBy(200L)
-                fsm.onLiveGravitySample(58f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 32f, unitZ = 0.25f)
-            }
-            assertEquals("[$policy] 32° tilt must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
-
-            // Guard 2: Bed-lying (unitZ = -0.45) even at 4° -> must NOT rescue
-            repeat(10) {
-                advanceTimeBy(200L)
-                fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 4f, unitZ = -0.45f)
-            }
-            assertEquals("[$policy] Bed-lying posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
-
-            // Guard 3: Flat on table -> must NOT rescue
-            repeat(10) {
-                advanceTimeBy(200L)
-                fsm.onLiveGravitySample(0f, isFlat = true, proposedGravity = null, continuousCcwDeg = Float.NaN, unitZ = 0.96f)
-            }
-            assertEquals("[$policy] Flat posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
-
-            // Steady unmistakable upright PORTRAIT (ccw=5°, unitZ=+0.25) for >= 1.2s (>= 6 samples):
-            // MUST rescue cleanly back to PORTRAIT with ZERO extra camera opens!
-            repeat(8) {
-                advanceTimeBy(200L)
-                fsm.onLiveGravitySample(85f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 5f, unitZ = 0.25f)
-            }
-            runCurrent()
-            assertEquals("[$policy] Must rescue stuck LANDSCAPE back to upright PORTRAIT", ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
-            assertEquals("[$policy] Zero-camera rescue must open camera 0 additional times", probesAfterMiss, probeCount)
-            assertFalse("[$policy] Dark backoff must be cleared after upright rescue",
-                fsm.currentLivePostureTelemetry().inDarkBackoff)
-            assertFalse("[$policy] Rescue armed flag must reset after recovery",
-                fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
-            fsm.stop()
+        // Guard 1: Tilted 32° -> must NOT rescue
+        repeat(10) {
+            advanceTimeBy(200L)
+            fsm.onLiveGravitySample(58f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 32f, unitZ = 0.25f)
         }
+        assertEquals("32° tilt must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Guard 2: Bed-lying (unitZ = -0.45) even at 4° -> must NOT rescue
+        repeat(10) {
+            advanceTimeBy(200L)
+            fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 4f, unitZ = -0.45f)
+        }
+        assertEquals("Bed-lying posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Guard 3: Flat on table -> must NOT rescue
+        repeat(10) {
+            advanceTimeBy(200L)
+            fsm.onLiveGravitySample(0f, isFlat = true, proposedGravity = null, continuousCcwDeg = Float.NaN, unitZ = 0.96f)
+        }
+        assertEquals("Flat posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Guard 4: Sideways 270° gravity -> must NEVER rescue into sideways!
+        repeat(10) {
+            advanceTimeBy(200L)
+            fsm.onLiveGravitySample(180f, isFlat = false, proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE, continuousCcwDeg = 270f, unitZ = 0.05f)
+        }
+        assertEquals("Sideways 270° gravity must never trigger upright rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Steady unmistakable upright PORTRAIT (ccw=5°, unitZ=+0.25) for >= 1.2s (>= 6 samples):
+        // MUST rescue cleanly back to locked PORTRAIT with ZERO extra camera opens and ZERO AUTO=1 pass-through!
+        repeat(8) {
+            advanceTimeBy(200L)
+            fsm.onLiveGravitySample(85f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 5f, unitZ = 0.25f)
+        }
+        runCurrent()
+        assertEquals("Must rescue stuck LANDSCAPE back to upright PORTRAIT", ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals("Zero-camera rescue must open camera 0 additional times", probesAfterMiss, probeCount)
+        assertEquals("Zero-camera rescue must NEVER force AUTO=1 pass-through without a face", 0, passThroughCalls)
+        assertFalse("Zero-camera rescue must leave passThrough inactive", fsm.isGravityPassThroughActive.value)
+        assertFalse("Dark backoff must be cleared after upright rescue",
+            fsm.currentLivePostureTelemetry().inDarkBackoff)
+        assertFalse("Rescue armed flag must reset after recovery",
+            fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+        fsm.stop()
     }
 
     @Test
@@ -7621,6 +7694,635 @@ class RotationStateMachineTest {
         )
         fsm.stop()
     }
+
+    @Test
+    fun v101_sideLyingWithSystemPortraitLockAndFaceMiss_neverFlipsLandscapeOrAutoRotate() = runTest {
+        // Exact real-world scenario: System Rotation Lock ON (AUTO=0, USER=0 Portrait),
+        // default Tier 3 (RESPONSIVE) + YIELD_TO_SYSTEM + gravityAlignedPassThroughEnabled = true.
+        // User starts upright (or directly side-lying), rolls onto side (270° REVERSE_LANDSCAPE),
+        // dark face recognition gets NoFaceFound -> yields to system (restores AUTO=0, USER=0).
+        // Sustained 270° sideways gravity MUST NEVER trigger upright rescue, force Landscape,
+        // or enable AUTO=1 pass-through!
+        for (startWithUprightMatch in listOf(false, true)) {
+            var systemAuto = 0
+            var systemUser = 0 // Portrait lock
+            var origAuto: Int? = null
+            var origUser: Int? = null
+            var probeIdx = 0
+
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = { _ ->
+                    probeIdx++
+                    if (startWithUprightMatch && probeIdx == 1) {
+                        matched(ScreenOrientation.PORTRAIT)
+                    } else {
+                        ProbeExecutionResult(
+                            sensorOrientationDeg = 270, captureMs = 100L, inferMs = 30L,
+                            totalPasses = 4, meanLuma = 4f, usedLowLightBoost = true,
+                            outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                        )
+                    }
+                },
+                rotationApplier = object : RotationApplier {
+                    private fun acquire() {
+                        if (origAuto == null) {
+                            origAuto = systemAuto
+                            origUser = systemUser
+                        }
+                    }
+                    override fun applyOrientation(orientation: ScreenOrientation) {
+                        acquire()
+                        systemAuto = 0
+                        systemUser = orientation.surfaceRotation
+                    }
+                    override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) {
+                        acquire()
+                        systemUser = alignedOrientation.surfaceRotation
+                        systemAuto = 1
+                    }
+                    override fun yieldToSystem() {
+                        origAuto?.let { systemAuto = it }
+                        origUser?.let { systemUser = it }
+                        origAuto = null
+                        origUser = null
+                    }
+                },
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime },
+                displayOrientationProvider = {
+                    if (systemAuto == 0) {
+                        ScreenOrientation.fromSurfaceRotation(systemUser)
+                    } else {
+                        ScreenOrientation.REVERSE_LANDSCAPE
+                    }
+                }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                    fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                    gravityAlignedPassThroughEnabled = true,
+                    postSettleRecheckEnabled = false,
+                    cooldownMs = 500L
+                )
+            )
+            fsm.start(ScreenOrientation.PORTRAIT)
+
+            if (startWithUprightMatch) {
+                // Upright match enters PassThrough (AUTO=1), then tilting sideways pre-locks Portrait (AUTO=0, USER=0).
+                fsm.onLiveGravitySample(3f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 3f, unitZ = 0.2f)
+                fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+                runCurrent()
+                assertTrue(fsm.isGravityPassThroughActive.value)
+                assertEquals(1, systemAuto)
+                advanceTimeBy(1_000L)
+                fsm.onLiveGravitySample(35f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 35f, unitZ = 0.1f)
+                assertEquals(0, systemAuto)
+                assertEquals(0, systemUser)
+            }
+
+            // Now phone settles sideways (270° REVERSE_LANDSCAPE) while user lies on their side -> dark NoFaceFound!
+            fsm.onMotionEvent(
+                MotionEvent.Settled(
+                    proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                    delta3DDeg = 85f,
+                    peakExcursionDeg = 85f,
+                    pitchDeltaDeg = 5f,
+                    gravityBucketChanged = true,
+                    isFaceUpFlat = false,
+                    isFaceDownFlat = false,
+                    isBedPosture = false
+                )
+            )
+            runCurrent()
+            assertTrue("Face miss must yield cleanly to system", fsm.isYieldedToSystem.value)
+            assertEquals("System Rotation Lock AUTO=0 must be restored", 0, systemAuto)
+            assertEquals("System Portrait lock USER=0 must be restored", 0, systemUser)
+            assertFalse("Yielded state must NEVER arm lowConfidenceRescue",
+                fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+
+            // Stream 10 full seconds (50 samples) of steady 270° sideways gravity with unitZ=0.05 (horizontal side-lying).
+            repeat(50) {
+                advanceTimeBy(200L)
+                fsm.onLiveGravitySample(
+                    tiltFromCurrentDeg = 88f,
+                    isFlat = false,
+                    proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                    continuousCcwDeg = 272f,
+                    unitZ = 0.05f
+                )
+            }
+            runCurrent()
+            assertEquals("Must NEVER override System Rotation Lock AUTO=0", 0, systemAuto)
+            assertEquals("Must NEVER rotate side-lying Portrait lock to Landscape", 0, systemUser)
+            assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+            assertTrue(fsm.isYieldedToSystem.value)
+            assertFalse("Must NEVER turn on native pass-through after face miss", fsm.isGravityPassThroughActive.value)
+            assertFalse("Must allow L1 sensor sleep while yielded", fsm.shouldKeepHighRateSensorsAwake())
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v101_stuckLandscapeWhileHoldingUpright_yieldsToSystemInsteadOfStationarySideLyingGuard() = runTest {
+        var probeIdx = 0
+        var yieldCount = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { _ ->
+                probeIdx++
+                if (probeIdx == 1) {
+                    matched(ScreenOrientation.LANDSCAPE)
+                } else {
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270, captureMs = 100L, inferMs = 30L,
+                        totalPasses = 4, meanLuma = 4f, usedLowLightBoost = true,
+                        outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                    )
+                }
+            },
+            rotationApplier = applier(onYield = { yieldCount++ }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { ScreenOrientation.LANDSCAPE }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        // Suppose a wrong dark read locked LANDSCAPE while phone is held upright (PORTRAIT, !isBedPosture).
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+
+        // Small upright adjustment -> dark NoFaceFound (gravityBucketChanged=false, proposedGravity=PORTRAIT, !isBedPosture).
+        // MUST NOT be falsely protected as a "side-lying Portrait lock"; must yield cleanly back to system!
+        advanceTimeBy(1_000L)
+        fsm.onMotionEvent(
+            MotionEvent.Settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 32f,
+                peakExcursionDeg = 32f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = false,
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("Stuck Landscape while holding phone upright must yield cleanly to system", 1, yieldCount)
+        assertTrue(fsm.isYieldedToSystem.value)
+        fsm.stop()
+    }
+
+    @Test
+    fun v101_keepOnlySealsPassThroughAcrossAmbiguousFailedAndNoFaceFound() = runTest {
+        val outcomes = listOf(
+            ProbeOutcome.Ambiguous180(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT, 0.72f, 0.70f),
+            ProbeOutcome.Failed("camera_timeout"),
+            ProbeOutcome.NoFaceFound(isDark = true)
+        )
+        for (secondOutcome in outcomes) {
+            var idx = 0
+            val locks = mutableListOf<ScreenOrientation>()
+            var passThroughCount = 0
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = {
+                    idx++
+                    if (idx == 1) matched(ScreenOrientation.PORTRAIT)
+                    else ProbeExecutionResult(
+                        sensorOrientationDeg = 270, captureMs = 80L, inferMs = 20L,
+                        totalPasses = 4, meanLuma = 12f, usedLowLightBoost = false,
+                        outcome = secondOutcome
+                    )
+                },
+                rotationApplier = object : RotationApplier {
+                    override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
+                    override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { passThroughCount++ }
+                },
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                    fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+                    gravityAlignedPassThroughEnabled = true,
+                    postSettleRecheckEnabled = false,
+                    cooldownMs = 500L
+                )
+            )
+            fsm.start(ScreenOrientation.PORTRAIT)
+            fsm.onLiveGravitySample(3f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 3f, unitZ = 0.2f)
+            fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+            runCurrent()
+            assertEquals("Expected pass-through on upright face match", 1, passThroughCount)
+            assertTrue(fsm.isGravityPassThroughActive.value)
+            locks.clear()
+
+            advanceTimeBy(1_000L)
+            fsm.onMotionEvent(
+                MotionEvent.Settled(
+                    proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE,
+                    delta3DDeg = 80f,
+                    peakExcursionDeg = 80f,
+                    pitchDeltaDeg = 5f,
+                    gravityBucketChanged = true,
+                    isFaceUpFlat = false,
+                    isFaceDownFlat = false,
+                    isBedPosture = false
+                )
+            )
+            runCurrent()
+            assertFalse("KeepOnly on $secondOutcome must seal active AUTO=1 pass-through", fsm.isGravityPassThroughActive.value)
+            assertEquals("KeepOnly on $secondOutcome must explicitly lock current orientation", listOf(ScreenOrientation.PORTRAIT), locks)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v101_nonFaceVerifiedControlNeverReenablesPassThroughOnSettingToggleOrLiveSample() = runTest {
+        val locks = mutableListOf<ScreenOrientation>()
+        var passThroughCount = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                ProbeExecutionResult(
+                    sensorOrientationDeg = 270, captureMs = 80L, inferMs = 20L,
+                    totalPasses = 4, meanLuma = 5f, usedLowLightBoost = false,
+                    outcome = ProbeOutcome.NoFaceFound(isDark = true)
+                )
+            },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { passThroughCount++ }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                fallbackPolicy = FallbackPolicy.FALLBACK_TO_GRAVITY,
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onLiveGravitySample(2f, isFlat = false, proposedGravity = ScreenOrientation.LANDSCAPE, continuousCcwDeg = 90f, unitZ = 0.1f)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.LANDSCAPE, bypassCooldown = true)
+        runCurrent()
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
+        assertEquals(0, passThroughCount)
+
+        // Enabling gravityAlignedPassThroughEnabled after a gravity-only fallback must NOT turn on AUTO=1 without a verified face.
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                fallbackPolicy = FallbackPolicy.FALLBACK_TO_GRAVITY,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.onLiveGravitySample(1f, isFlat = false, proposedGravity = ScreenOrientation.LANDSCAPE, continuousCcwDeg = 90f, unitZ = 0.1f)
+        runCurrent()
+        assertEquals("Non-face lock must never enable AUTO=1 pass-through", 0, passThroughCount)
+        assertFalse(fsm.isGravityPassThroughActive.value)
+        fsm.stop()
+    }
+
+    @Test
+    fun v101_passThroughBlockedOnHomeDesktopAndNaturalLandscapeUpsideDown90() = runTest {
+        var passThroughCount = 0
+        val locks = mutableListOf<ScreenOrientation>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { locks += orientation }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { passThroughCount++ }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        // Natural-landscape tablet: LANDSCAPE (90°) is 180° from REVERSE_LANDSCAPE natural upside-down (mUpsideDownRotation).
+        fsm.start(
+            initialOrientation = ScreenOrientation.LANDSCAPE,
+            initialFoldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+            initialIsLargeScreen = true,
+            initialIsNaturalLandscape = true
+        )
+        fsm.onLiveGravitySample(2f, isFlat = false, proposedGravity = ScreenOrientation.LANDSCAPE, continuousCcwDeg = 90f, unitZ = 0.1f)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.LANDSCAPE, bypassCooldown = true)
+        runCurrent()
+        assertEquals("Landscape-natural tablet must not enable AUTO=1 pass-through at 90°", 0, passThroughCount)
+        assertEquals(listOf(ScreenOrientation.LANDSCAPE), locks)
+        fsm.stop()
+
+        // Home Desktop on large screen with ALLOW_ROTATE must never enable AUTO=1 pass-through.
+        var homePassThrough = 0
+        val homeLocks = mutableListOf<ScreenOrientation>()
+        val homeFsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.PORTRAIT) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) { homeLocks += orientation }
+                override fun enableGravityAlignedPassThrough(alignedOrientation: ScreenOrientation) { homePassThrough++ }
+            },
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        homeFsm.updateSettings(
+            AppSettings(
+                innerLauncherPolicy = dev.rotateyes.core.model.InnerLauncherPolicy.ALLOW_ROTATE,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        homeFsm.start(
+            initialOrientation = ScreenOrientation.PORTRAIT,
+            initialFoldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+            initialIsLargeScreen = true,
+            initialIsNaturalLandscape = false
+        )
+        homeFsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        homeFsm.onLiveGravitySample(2f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = 0.1f)
+        homeFsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        assertEquals("Home Desktop must never enable AUTO=1 pass-through", 0, homePassThrough)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), homeLocks)
+        homeFsm.stop()
+    }
+
+    @Test
+    fun v101_fallbackToGravityHonorsAllowReversePortraitOffAndHandlesAmbiguousAndFailed() = runTest {
+        val outcomes = listOf(
+            ProbeOutcome.Ambiguous180(ScreenOrientation.PORTRAIT, ScreenOrientation.REVERSE_PORTRAIT, 0.72f, 0.70f),
+            ProbeOutcome.Failed("camera_error"),
+            ProbeOutcome.NoFaceFound(isDark = true)
+        )
+        for (outcome in outcomes) {
+            val locks = mutableListOf<ScreenOrientation>()
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = {
+                    ProbeExecutionResult(
+                        sensorOrientationDeg = 270, captureMs = 80L, inferMs = 20L,
+                        totalPasses = 4, meanLuma = 5f, usedLowLightBoost = false,
+                        outcome = outcome
+                    )
+                },
+                rotationApplier = applier(onApply = { locks += it }),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    fallbackPolicy = FallbackPolicy.FALLBACK_TO_GRAVITY,
+                    allowReversePortrait = false,
+                    postSettleRecheckEnabled = false,
+                    cooldownMs = 500L
+                )
+            )
+            fsm.start(ScreenOrientation.PORTRAIT, DisplayFoldProfile.OUTER_OR_SLAB)
+            // Gravity is REVERSE_PORTRAIT, but allowReversePortrait is OFF -> must NOT rotate to 180°.
+            fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.REVERSE_PORTRAIT, bypassCooldown = true)
+            runCurrent()
+            assertFalse("Must never lock 180° when allowReversePortrait=false ($outcome)", ScreenOrientation.REVERSE_PORTRAIT in locks)
+
+            // Gravity is LANDSCAPE -> FALLBACK_TO_GRAVITY must follow LANDSCAPE across all 3 miss/failure outcomes.
+            locks.clear()
+            advanceTimeBy(1_000L)
+            fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, proposedGravity = ScreenOrientation.LANDSCAPE, bypassCooldown = true)
+            runCurrent()
+            assertEquals("FALLBACK_TO_GRAVITY must follow gravity on $outcome", listOf(ScreenOrientation.LANDSCAPE), locks)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v101_cameraBusyStillWithdrawsForcedOverlayOnHomeAndUnlockIntoBusyCameraYieldsAfterGrace() = runTest {
+        var forcedOverlayWithdraws = 0
+        var launcherSuspends = 0
+        val pre = FakePreconditions()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = object : RotationApplier {
+                override fun applyOrientation(orientation: ScreenOrientation) {}
+                override fun withdrawForcedOverlay() { forcedOverlayWithdraws++ }
+                override fun suspendForLauncher(lockNatural: Boolean, coherentOrientation: ScreenOrientation?) {
+                    launcherSuspends++
+                }
+            },
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                outerRotationEngine = OuterRotationEngine.OVERLAY_APP_ONLY,
+                outerLauncherPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                cameraBusyPolicy = CameraBusyPolicy.KEEP_LAST_ORIENTATION,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("com.video.call", WindowCategory.NORMAL_APP)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.LANDSCAPE, bypassCooldown = true)
+        runCurrent()
+        // Video call opens front camera while user goes to Home Desktop (PiP call).
+        pre.cameraAvailable = false
+        fsm.onExternalCameraBusyChanged(true)
+        forcedOverlayWithdraws = 0
+        launcherSuspends = 0
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        assertTrue(
+            "Leaving to Home during externalCameraBusy must still withdraw forced overlay (withdraws=$forcedOverlayWithdraws, suspends=$launcherSuspends)",
+            forcedOverlayWithdraws > 0 || launcherSuspends > 0
+        )
+        fsm.stop()
+
+        // Unlock into a busy camera under YIELD_TO_SYSTEM yields cleanly after 500ms grace without clobbering lastReport.
+        var yieldCount = 0
+        val preUnlock = FakePreconditions()
+        val unlockFsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = applier(onYield = { yieldCount++ }),
+            preconditions = preUnlock,
+            clockMs = { testScheduler.currentTime }
+        )
+        unlockFsm.updateSettings(
+            AppSettings(
+                cameraBusyPolicy = CameraBusyPolicy.YIELD_TO_SYSTEM,
+                recheckOnUnlock = false,
+                postSettleRecheckEnabled = false
+            )
+        )
+        unlockFsm.start(ScreenOrientation.PORTRAIT)
+        unlockFsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.LANDSCAPE, bypassCooldown = true)
+        runCurrent()
+        val reportBeforeSleep = unlockFsm.lastReport.value
+        assertTrue(reportBeforeSleep?.outcome is ProbeOutcome.FaceMatched)
+        unlockFsm.onScreenOff()
+        preUnlock.cameraAvailable = false
+        unlockFsm.onScreenUnlocked(ScreenOrientation.LANDSCAPE)
+        runCurrent()
+        assertEquals("Grace window should not yield immediately at 0ms", 0, yieldCount)
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals("Sustained busy camera on unlock must yield after 500ms grace", 1, yieldCount)
+        assertTrue(unlockFsm.isYieldedToSystem.value)
+        assertEquals("Unlock busy-camera yield must not clobber lastReport", reportBeforeSleep, unlockFsm.lastReport.value)
+        unlockFsm.stop()
+    }
+
+    @Test
+    fun v101_foldOuterHomeToInnerHomeDoesNotHijackInnerSettingsBeforeFace() = runTest {
+        val locks = mutableListOf<ScreenOrientation>()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.LANDSCAPE) },
+            rotationApplier = applier(onApply = { locks += it }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                outerLauncherPolicy = OuterLauncherRecentsPolicy.COHERENT_NATIVE,
+                innerLauncherPolicy = dev.rotateyes.core.model.InnerLauncherPolicy.ALLOW_ROTATE,
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, DisplayFoldProfile.OUTER_OR_SLAB, initialIsLargeScreen = false)
+        fsm.onForegroundAppChanged("com.miui.home", WindowCategory.HOME_DESKTOP)
+        locks.clear()
+
+        // Unfolding directly on Home Desktop (Outer Home -> Inner Home ALLOW_ROTATE) must NOT write a stale lock before first face!
+        fsm.onFoldProfileChanged(
+            newProfile = DisplayFoldProfile.INNER_UNFOLDED,
+            liveOrientation = ScreenOrientation.PORTRAIT,
+            proposedGravity = ScreenOrientation.PORTRAIT,
+            isLargeScreen = true,
+            incoming = ForegroundWindow("com.miui.home", WindowCategory.HOME_DESKTOP)
+        )
+        assertTrue("Unfolding Outer Home -> Inner Home must not write stale orientation before probe", locks.isEmpty())
+        fsm.stop()
+    }
+
+    @Test
+    fun v101_allowReversePortraitToggledOffExits180AndPitchNudgeDisabledIgnoresNudge() = runTest {
+        val locks = mutableListOf<ScreenOrientation>()
+        var probes = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probes++
+                matched(ScreenOrientation.REVERSE_PORTRAIT)
+            },
+            rotationApplier = applier(onApply = { locks += it }),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                allowReversePortrait = true,
+                pitchNudgeEnabled = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT, DisplayFoldProfile.OUTER_OR_SLAB)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, ScreenOrientation.REVERSE_PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, fsm.currentOrientation.value)
+        assertEquals(1, probes)
+
+        // Pitch nudge while disabled must be ignored completely.
+        advanceTimeBy(1_000L)
+        fsm.onMotionEvent(
+            MotionEvent.PitchNudge(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                detection = PitchNudgeDetection(
+                    axis = PitchNudgeAxis.X_POS,
+                    pitchAngleDeg = 18f,
+                    peakSpeedDegPerSec = 140f,
+                    offAxisDeg = 3f,
+                    axisPurity = 0.92f
+                ),
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = false
+            )
+        )
+        runCurrent()
+        assertEquals("PitchNudge must be ignored when pitchNudgeEnabled=false", 1, probes)
+
+        // Disabling allowReversePortrait while currently locked at 180° must immediately exit to PORTRAIT.
+        locks.clear()
+        fsm.updateSettings(
+            AppSettings(
+                allowReversePortrait = false,
+                pitchNudgeEnabled = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L
+            )
+        )
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals(listOf(ScreenOrientation.PORTRAIT), locks)
+        fsm.stop()
+    }
+
+    @Test
+    fun v101_multiWindowSuspensionClearsForceFixedGameAndRestoresCleanControl() = runTest {
+        val recentsApplier = RecentsApplier()
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = { matched(ScreenOrientation.PORTRAIT) },
+            rotationApplier = recentsApplier,
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                perAppRules = mapOf("com.game.foo" to AppScreenRules(AppRotationRule.FORCE_LANDSCAPE_RIGHT)),
+                postSettleRecheckEnabled = false
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.onForegroundAppChanged("com.game.foo", WindowCategory.NORMAL_APP)
+        assertEquals(listOf("fixed-270"), recentsApplier.actions)
+        assertEquals(EffectiveForegroundOverride.ForceFixed(ScreenOrientation.REVERSE_LANDSCAPE), fsm.activeForegroundOverride.value)
+
+        // Game enters Split-Screen or Freeform-only mode -> Accessibility emits packageName = "" (multi-window suspended).
+        recentsApplier.actions.clear()
+        fsm.onForegroundAppChanged("", WindowCategory.NORMAL_APP)
+        assertEquals(EffectiveForegroundOverride.None, fsm.activeForegroundOverride.value)
+        assertTrue(
+            "Suspending ForceFixed for multi-window must release/withdraw the fixed game lock: ${recentsApplier.actions}",
+            recentsApplier.actions.contains("release")
+        )
+        fsm.stop()
+    }
 }
+
 
 

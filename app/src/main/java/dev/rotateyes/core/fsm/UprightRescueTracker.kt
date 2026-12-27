@@ -67,19 +67,21 @@ internal class UprightRescueTracker(
         fallbackPolicy: FallbackPolicy,
         proposedGravity: ScreenOrientation
     ): Boolean {
-        if (!currentIsNaturalLandscape &&
-            curOrient == ScreenOrientation.PORTRAIT &&
-            hasAppliedControl &&
-            !isYieldedToSystem &&
-            proposedGravity != ScreenOrientation.PORTRAIT
-        ) {
+        // Never hijack control back from Android once Rotateyes has yielded to system settings
+        // (e.g. System Rotation Lock AUTO=0 Portrait must remain strictly respected on face miss).
+        if (!hasAppliedControl || isYieldedToSystem) {
             return true
         }
-        if (fallbackPolicy == FallbackPolicy.KEEP_CURRENT &&
-            hasAppliedControl &&
-            !isYieldedToSystem &&
-            (currentIsNaturalLandscape || proposedGravity != ScreenOrientation.PORTRAIT)
-        ) {
+        // Only rescue stuck Rotateyes locks under KEEP_CURRENT; YIELD_TO_SYSTEM already hands
+        // rotation back to Android and FALLBACK_TO_GRAVITY applies gravity directly.
+        if (fallbackPolicy != FallbackPolicy.KEEP_CURRENT) {
+            return true
+        }
+        // Physically, gravity 90°/270° with unitZ ≈ 0 is indistinguishable between a sitting
+        // landscape user and a side-lying portrait reader. Zero-camera upright rescue may ONLY
+        // recover a stuck non-portrait Rotateyes lock back to strictly upright PORTRAIT (0°) on
+        // portrait-natural screens, never push a screen sideways or upside-down.
+        if (currentIsNaturalLandscape || proposedGravity != ScreenOrientation.PORTRAIT) {
             return true
         }
         return false
@@ -96,7 +98,15 @@ internal class UprightRescueTracker(
         isYieldedToSystem: Boolean,
         settings: AppSettings
     ): Boolean {
-        if (!armed) return false
+        if (!armed ||
+            !hasAppliedControl ||
+            isYieldedToSystem ||
+            currentIsNaturalLandscape ||
+            settings.fallbackPolicy != FallbackPolicy.KEEP_CURRENT ||
+            curOrient == ScreenOrientation.PORTRAIT
+        ) {
+            return false
+        }
         val gravityTarget = posture.lastKnownGravity
         if (gravityTarget != null && isBlockedByPolicy(
                 currentIsNaturalLandscape = currentIsNaturalLandscape,
@@ -115,7 +125,6 @@ internal class UprightRescueTracker(
         val preserveNudge = hasGravityConflict && settings.pitchNudgeEnabled && settings.sensitivityProfile.preserveConflictGyro
         if (preserveNudge || target != null || !posture.lastKnownGravityCcwDeg.isFinite()) return true
         if (gravityTarget == null) return true
-        if (!hasGravityConflict && !hasAppliedControl) return false
         return posture.lastKnownUnitZ >= UPRIGHT_RESCUE_MIN_UNIT_Z - 0.10f &&
             posture.lastKnownUnitZ <= UPRIGHT_RESCUE_MAX_UNIT_Z + 0.10f &&
             ScreenOrientation.angularDistance(posture.lastKnownGravityCcwDeg, gravityTarget.degrees.toFloat()) <=
@@ -131,6 +140,7 @@ internal class UprightRescueTracker(
         isDeviceMoving: Boolean,
         externalCameraBusy: Boolean,
         suspendsFaceProbes: Boolean,
+        hasActiveFollowUp: Boolean,
         isFlat: Boolean,
         proposedGravity: ScreenOrientation?,
         continuousCcwDeg: Float,
@@ -145,7 +155,7 @@ internal class UprightRescueTracker(
         liveDisplayProvider: (() -> ScreenOrientation)?
     ): UprightRescueTrigger? {
         if (!armed) return null
-        if (!isActiveIdle || isDeviceMoving || externalCameraBusy || suspendsFaceProbes) {
+        if (!isActiveIdle || isDeviceMoving || externalCameraBusy || suspendsFaceProbes || hasActiveFollowUp) {
             resetProgress()
             return null
         }

@@ -16,8 +16,8 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk">下载 64 位 APK (arm64-v8a 推荐)</a> ·
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk">32 位 (armeabi-v7a)</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-arm64-v8a-release.apk">下载 64 位 APK (arm64-v8a 推荐)</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-armeabi-v7a-release.apk">32 位 (armeabi-v7a)</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#灵敏度档位">灵敏度档位</a> ·
     <a href="CHANGELOG.md">更新日志</a> ·
@@ -35,7 +35,7 @@
 - **按应用强行控屏（动态 & 固定全强控）**：未配置的应用默认走原生连贯通道，尊重应用自身布局；如果希望**强行让某个锁死竖屏/横屏的 App（如微信、视频软件、游戏）严格按实际情况旋转**，只需在「应用规则」中为其按需选择**动态强控**（`依据 Rotateyes` / `依据系统控制中心` / `依据重力传感器`）或**固定四向**（如游戏固定右横/左横/倒立），即可通过悬浮窗强力覆盖应用自身限制，离开应用或回桌面时自动撤除，且关闭全局智能旋转也能独立生效。
 
 > [!NOTE]
-> **[最新正式版 v1.0.0](https://github.com/Zack2006/Rotateyes/releases/tag/v1.0.0)**（双 ABI 独立瘦身分包 · 支持中英双语）· [更新日志](CHANGELOG.md)
+> **[最新正式版 v1.0.1](https://github.com/Zack2006/Rotateyes/releases/tag/v1.0.1)**（双 ABI 独立瘦身分包 · 支持中英双语）· [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
@@ -94,7 +94,7 @@ flowchart LR
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CAMERA` | Android 11+ 相机前台服务及 Android 14+ 专用类型声明 | 智能旋转必需 |
 | `WRITE_SETTINGS` | 写入并还原系统自动旋转开关与锁定角度 | 原生连贯通道、大屏及同向放行必需 |
 | `SYSTEM_ALERT_WINDOW` | 应用规则强控（动态与固定规则覆盖应用自身方向锁，进桌面自动撤除） | 应用规则强控必需（全局原生可选） |
-| `BIND_ACCESSIBILITY_SERVICE` | `canRetrieveWindowContent="false"`，使用窗口事件、包名和类名，仅读取桌面与系统界面的播报提示以区分多任务，不读取视图树 | 应用规则、桌面保护必需 |
+| `BIND_ACCESSIBILITY_SERVICE` | 启用 `flagRetrieveInteractiveWindows` 仅读取顶层窗口几何边界与包名/类名以区分全屏、悬浮小窗、画中画与分屏（另仅读桌面/系统界面播报提示区分多任务），**不遍历视图树、不读取任何界面文本或密码** | 应用规则、多窗口隔离与桌面保护必需 |
 | `RECEIVE_BOOT_COMPLETED` | 开机重启或覆盖更新后触发自启恢复或发送一键恢复提醒 | 普通权限（自动恢复） |
 | `POST_NOTIFICATIONS` | 仅在开启「实时状态通知」时使用；未授权时前台服务同样正常运行且通知栏零打扰 | 可选 |
 | 系统电池优化 / 自启动 | 减少国产 ROM 杀后台导致的服务中断 | 可选 |
@@ -125,6 +125,7 @@ flowchart LR
 
 ## 版本演进
 
+- **1.0.1**：全链路根治系统方向锁覆盖与策略边界缺陷（交还系统/未持控严禁武装零前摄自救、严格限定仅救回正立竖屏且绝不误开 `AUTO=1`、全路径封死 `KeepOnly` 与熄屏原生放行预锁、仅人脸校验锁控允许进入同向放行、实时同步控制中心与导航栏手动切锁偏好、折叠屏内外屏独立快照防跨屏串写）；新增 `WindowStackPolicy` 底层窗口几何裁决器，彻底隔离悬浮小窗/迷你小窗/画中画/分屏（锁横屏游戏挂小窗不再导致桌面强转横屏与反复抽搐，全屏游戏上方小窗回复不破坏底层锁屏）；补齐 `OVERLAY_APP_ONLY` 强制竖屏、原生放行 0 ms FIFO 即时预锁与竖屏自然态平板 180° 选项。
 - **1.0.0**：首个正式大版本——重构独立「光学瓷白 / 阳极曜石」双色质感设计体系、零重启中英双语切换（同步 Android 13+ 系统应用语言、通知与控制中心磁贴）与三页重组隔离架构；状态机与容器模块化拆解并修复静置高频传感、状态残留、冷启动静默重力回退、折叠屏同屏改分辨率与原子单应用规则保存等问题；C++ 视觉内核实现方向无关精确可见亮区统计、16×16 分块旋转与单 BGR 复用及严格顺序无关反 180° 仲裁；首次启用 `arm64-v8a` / `armeabi-v7a` 双 ABI 独立瘦身分包（统一 `versionCode = 38` 免卸载无缝覆盖升级）。
 - **0.9.7-beta**：根治 `0.9.6-beta` 主控页启动闪退（以零固有查询单槽位 `ResponsiveTwoColumnLayout` 与 `AdaptiveTrailingRow` 取代加权 `FlowRow` 与权限行子组合布局，同时保留折展/旋屏状态），恢复诊断页等宽分块 `Row` 零跳动网格与确定性操作栏，完善侧栏全高滚动、规则搜索焦点保持与回收图标防御并新增 `ComposeLayoutContractTest` 自动门禁；五档全栈贯通 L1 入眠/FIFO/抗微震唤醒门限、侧躺陀螺策略、同向超清免二次复拍、暗光融合帧数预算（3/4/5 帧）、模型息屏热保持与看门狗周期（5 档解放全 4 向三模型强制仲裁、原生 320 px 输入与前台优先级推理）；息屏同步注销折叠屏铰链角传感器与双路径 `DisplayListener` 实现零传感零 AoD 唤醒，并补齐策略拦截态零高频 IPC 空转、内存高压空闲模型释放、16 帧多镜头补拍元数据保真与双前摄 `Y=16` 黑帧识别。
 - **0.9.6-beta** 减少静置时的传感器反复切换，改善传感器交接和折叠屏多镜头取图，完善大字布局、页面状态保留和诊断冻结。
@@ -181,8 +182,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **64 位正式包（推荐）** | [Rotateyes-v1.0.0-arm64-v8a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-arm64-v8a-release.apk.sha256) | 绝大多数现代 64 位 Android 10+ 机型（独立瘦身包） |
-| **32 位正式包** | [Rotateyes-v1.0.0-armeabi-v7a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.0/Rotateyes-v1.0.0-armeabi-v7a-release.apk.sha256) | 旧款 32 位 ARM 机型专用 |
+| **64 位正式包（推荐）** | [Rotateyes-v1.0.1-arm64-v8a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-arm64-v8a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-arm64-v8a-release.apk.sha256) | 绝大多数现代 64 位 Android 10+ 机型（独立瘦身包） |
+| **32 位正式包** | [Rotateyes-v1.0.1-armeabi-v7a-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-armeabi-v7a-release.apk) · [SHA-256](https://github.com/Zack2006/Rotateyes/releases/download/v1.0.1/Rotateyes-v1.0.1-armeabi-v7a-release.apk.sha256) | 旧款 32 位 ARM 机型专用 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：两套独立分包与历代公开版本均使用同一永久正式签名密钥与连贯版本码，从旧版通用包直接覆盖安装**无需卸载、完整保留全部设置与双屏规则**。

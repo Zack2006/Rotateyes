@@ -28,6 +28,7 @@ import dev.rotateyes.core.display.EffectiveForegroundOverride
 import dev.rotateyes.core.display.FaceServiceMode
 import dev.rotateyes.core.display.ForegroundRuleSession
 import dev.rotateyes.core.display.ForegroundWindow
+import dev.rotateyes.core.display.LauncherGuardPolicy
 import dev.rotateyes.core.display.ManifestOrientationClass
 import dev.rotateyes.core.display.WindowCategory
 import dev.rotateyes.core.display.needsRulePanelSample
@@ -395,7 +396,7 @@ class AppContainer(private val appContext: Context) {
         currentLiveDisplayGeometry = ::currentLiveDisplayGeometry,
         currentDisplayOrientation = ::currentDisplayOrientation,
         isPanelChanged = ::changedPanel,
-        onFoldProfileChanged = { geometry -> onFoldProfileChanged(geometry) },
+        onFoldProfileChanged = { geometry, resume -> onFoldProfileChanged(geometry, resumeStandalone = resume) },
         onSamePanelGeometryRefreshed = ::onSamePanelGeometryRefreshed,
         onDisplayConfigResume = ::onDisplayConfigurationChanged,
         endDiagnosticSession = ::endDiagnosticSession,
@@ -621,6 +622,7 @@ class AppContainer(private val appContext: Context) {
     }
 
     init {
+        systemSettingsController.syncCurrentProfile(controllerDisplay.foldProfile)
         stateMachine.foregroundRuleProvider = ruleSession::overrideFor
         observeFixedSettings()
         powerSaveCoordinator.registerBroadcastReceiver { reason ->
@@ -886,7 +888,29 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
+    internal fun mayMonitorMotionAfterUnlock(geometry: DisplayGeometry): Boolean {
+        val eff = effectiveSettings.value
+        val pkgRule = eff.perAppRules[lastForegroundPackage]?.ruleFor(geometry.foldProfile)
+        return when {
+            pkgRule == AppRotationRule.FOLLOW_ROTATEYES -> true
+            pkgRule != null && pkgRule != AppRotationRule.DEFAULT -> false
+            !eff.serviceDesiredEnabled -> false
+            lastForegroundCategory.isHomeOrRecents() -> {
+                !LauncherGuardPolicy.resolveForegroundOverride(
+                    rule = AppRotationRule.DEFAULT,
+                    windowCategory = lastForegroundCategory,
+                    outerPolicy = eff.outerLauncherPolicy,
+                    innerPolicy = eff.innerLauncherPolicy,
+                    foldProfile = geometry.foldProfile,
+                    isNaturalLandscape = geometry.isNaturalLandscape
+                ).suspendsFaceProbes()
+            }
+            else -> true
+        }
+    }
+
     fun attachRotationController(initial: DisplayGeometry) {
+        systemSettingsController.syncCurrentProfile(initial.foldProfile)
         if (changedPanel(initial)) onFoldProfileChanged(initial, resumeStandalone = false)
         else onSamePanelGeometryRefreshed(initial)
         endDiagnosticSession()
@@ -1013,7 +1037,9 @@ class AppContainer(private val appContext: Context) {
         // delivery on foldables. Never restore the old panel's snapshot on the new one.
         val active = isServiceActive()
         val rules = settings.value.perAppRules
-        val checkPanel = needsRulePanelSample(previous.pkg, packageName, rules, active, standaloneRules.controller != null)
+        val mayFold = hasHardwareHingeFeature || hasHardwareHingeSensor || hasObservedFoldTransition
+        val checkPanel = needsRulePanelSample(previous.pkg, packageName, rules, active, standaloneRules.controller != null) ||
+            (mayFold && active && (stateMachine.activeForegroundOverride.value.isLauncherGuard() || windowCategory.isHomeOrRecents()))
         val geometry = if (checkPanel) currentLiveDisplayGeometry() else null
         val panelChanged = geometry != null && changedPanel(geometry)
         val session = monitoringSession
@@ -1085,12 +1111,15 @@ class AppContainer(private val appContext: Context) {
         if (activeController != desired) {
             val activeOv = stateMachine.activeForegroundOverride.value
             val hasExplicitForcedRule = activeOv is EffectiveForegroundOverride.ForceFixed ||
+                activeOv == EffectiveForegroundOverride.LockCurrent ||
                 activeOv == EffectiveForegroundOverride.ForceSystemControl ||
                 activeOv == EffectiveForegroundOverride.ForceSystemAutoRotate ||
                 stateMachine.isExplicitFaceRuleActive
-            if (!hasExplicitForcedRule) {
+            if (!hasExplicitForcedRule && desired !== overlayController) {
+                // Both SYSTEM_COHERENT and OVERLAY_APP_ONLY share systemSettingsController's
+                // underlying snapshot. Only withdraw the 1x1 overlay when leaving overlayController
+                // so switching engines mid-session never drops the snapshot or flashes AUTO=1.
                 overlayController.withdrawOverlayIfAttached()
-                activeController?.release()
             }
             activeController = desired
             desired.attach(stateMachine.currentOrientation.value)
@@ -1124,6 +1153,7 @@ class AppContainer(private val appContext: Context) {
 
     fun yieldDiagnosticRotation() {
         stateMachine.onDiagnosticYieldedToSystem()
+        overlayController.withdrawOverlayIfAttached()
         (activeController ?: standaloneRules.controller ?: diagnosticController)?.yieldToSystem()
         endDiagnosticSession()
     }

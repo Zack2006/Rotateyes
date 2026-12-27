@@ -273,9 +273,18 @@ class SmartRotateService : Service() {
             initialIsNaturalLandscape = initialGeometry.isNaturalLandscape,
             initialIsLargeScreen = initialGeometry.isLargeScreen
         )
-        // Guard against a standalone overlay transferred right as the screen locked.
+        // Guard against a standalone overlay or Settings snapshot transferred right as the screen locked.
         if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
             container.overlayController.withdrawOverlayIfAttached()
+            if (container.systemSettingsController.holdsSnapshot) {
+                val liveGeo = container.currentLiveDisplayGeometry()
+                if (liveGeo != null && displayGeometry.isPanelSwap(liveGeo)) {
+                    displayGeometry = liveGeo
+                    container.onFoldProfileChanged(liveGeo, resumeStandalone = false)
+                } else {
+                    container.systemSettingsController.yieldToSystem()
+                }
+            }
         }
 
         val gMon = GravityMonitor(
@@ -354,8 +363,27 @@ class SmartRotateService : Service() {
                 pauseMotionMonitoring()
                 hingeAngleMonitor?.stop()
                 unregisterDisplayWatch()
-                container.systemSettingsController.onScreenOff()
+                // Fold-to-screen-off can swap DisplayManager to the cover screen before SCREEN_OFF fires.
+                // Reconcile panel change FIRST so stateMachine.onScreenOff() never pre-locks or yields
+                // the departed panel's state onto the newly active cover screen.
+                val liveGeo = container.currentLiveDisplayGeometry()
+                if (liveGeo != null && displayGeometry.isPanelSwap(liveGeo)) {
+                    displayGeometry = liveGeo
+                    container.onFoldProfileChanged(liveGeo, resumeStandalone = false)
+                    container.stateMachine.onFoldProfileChanged(
+                        newProfile = liveGeo.foldProfile,
+                        liveOrientation = liveGeo.currentOrientation,
+                        proposedGravity = null,
+                        isNaturalLandscape = liveGeo.isNaturalLandscape,
+                        isLargeScreen = liveGeo.isLargeScreen,
+                        incoming = null
+                    )
+                }
+                // Run stateMachine.onScreenOff() BEFORE systemSettingsController.onScreenOff() so any
+                // synchronous AUTO 1 -> 0 sleep pre-lock cancels its 120ms delayed verify immediately
+                // and never writes onto the Keyguard while asleep.
                 container.stateMachine.onScreenOff()
+                container.systemSettingsController.onScreenOff()
                 modelRelease.screenOff()
             },
             onScreenUnlocked = {
@@ -568,13 +596,22 @@ class SmartRotateService : Service() {
             // screen scope before letting the old cover-screen lock write anything.
             checkForFoldTransition(forcedByHinge = false)
             val deferMs = container.effectiveSettings.value.sensitivityProfile.unlockSettleCheckMs
+            hingeAngleMonitor?.start()
+            registerDisplayWatch()
+            // Start GravityMonitor BEFORE onScreenUnlocked() when AI monitoring is expected so
+            // live gravity / desk-evidence streams are live immediately (especially on Tier 5
+            // EXTREME where deferMs == 0 and UNLOCK_RECHECK launches synchronously).
+            if (container.mayMonitorMotionAfterUnlock(displayGeometry)) {
+                syncMotionMonitoring(knownAwakeUnlocked = true, allowPreUnlockStart = true)
+            }
             fsm.onScreenUnlocked(deferIfMovingDelayMs = deferMs)
+            syncMotionMonitoring(knownAwakeUnlocked = true)
         } else {
             fsm.checkHealthSelfHeal()
+            hingeAngleMonitor?.start()
+            registerDisplayWatch()
+            syncMotionMonitoring(knownAwakeUnlocked = true)
         }
-        hingeAngleMonitor?.start()
-        registerDisplayWatch()
-        syncMotionMonitoring(knownAwakeUnlocked = true)
     }
 
     private fun shouldMonitorMotion(): Boolean {
@@ -589,10 +626,14 @@ class SmartRotateService : Service() {
         gravityMonitor?.stop()
     }
 
-    private fun syncMotionMonitoring(knownAwakeUnlocked: Boolean = false) {
+    private fun syncMotionMonitoring(
+        knownAwakeUnlocked: Boolean = false,
+        allowPreUnlockStart: Boolean = false
+    ) {
         val monitor = gravityMonitor ?: return
         val fsm = container.stateMachine
-        if (!startedForeground || fsm.state.value == ServiceState.PAUSED_SCREEN_OFF ||
+        if (!startedForeground ||
+            (!allowPreUnlockStart && fsm.state.value == ServiceState.PAUSED_SCREEN_OFF) ||
             !shouldMonitorMotion()
         ) {
             pauseMotionMonitoring()

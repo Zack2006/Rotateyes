@@ -45,9 +45,11 @@ internal class LivePostureCache {
     }
 
     fun resetOnScreenOff() {
+        lastKnownIsFlat = false
         lastKnownTiltFromCurrentDeg = Float.NaN
         lastKnownGravityCcwDeg = Float.NaN
         lastKnownUnitZ = 0f
+        awaitingFreshGravityHeading = false
     }
 
     fun resetOnFold(proposedGravity: ScreenOrientation?, clearGravityAndFlat: Boolean) {
@@ -58,12 +60,16 @@ internal class LivePostureCache {
         lastKnownTiltFromCurrentDeg = Float.NaN
         lastKnownGravityCcwDeg = Float.NaN
         lastKnownUnitZ = 0f
-        awaitingFreshGravityHeading = true
+        awaitingFreshGravityHeading = false
     }
 
     fun clearSuspendedMotion() {
         lastKnownGravity = null
         lastKnownIsFlat = false
+        lastKnownTiltFromCurrentDeg = Float.NaN
+        lastKnownGravityCcwDeg = Float.NaN
+        lastKnownUnitZ = 0f
+        awaitingFreshGravityHeading = false
     }
 
     fun updateLiveSample(
@@ -97,8 +103,14 @@ internal class LivePostureCache {
         lastKnownIsFlat = isFlat
         if (isFlat) {
             lastKnownGravity = null
+            lastKnownTiltFromCurrentDeg = Float.NaN
+            lastKnownGravityCcwDeg = Float.NaN
+            awaitingFreshGravityHeading = true
         } else if (proposedGravity != null) {
             lastKnownGravity = proposedGravity
+            if (lastKnownGravityCcwDeg.isNaN()) {
+                lastKnownTiltFromCurrentDeg = Float.NaN
+            }
         }
     }
 }
@@ -127,19 +139,10 @@ internal class PassThroughGuard {
     fun clear() = setMode(PassThroughMode.INACTIVE)
 
     /**
-     * Checks whether Gravity-Aligned Native Auto-Rotate Pass-Through (`ACCELEROMETER_ROTATION = 1`)
-     * is safe and coherent for [targetOrientation]:
-     * - Toggle enabled (default ON; OFF restores pure AUTO=0 lock),
-     * - No launcher hard-lock or explicit per-app custom rule (including `FOLLOW_ROTATEYES`) active,
-     * - Device is NOT flat (avoiding flat-table / ceiling-gazing gravity jitter),
-     * - Resolved Earth gravity strictly equals the face-verified [targetOrientation],
-     * - Avoids 180° pass-through on portrait-natural outer screens where OS AUTO=1 ignores 180°.
-     */
-    /**
      * Returns true only when pass-through is allowed by user policy, foreground rule, display
-     * natural orientation, and WRITE_SETTINGS permission (independent of momentary tilt/flatness).
-     * Used so policy-prohibited modes (e.g. explicit `FOLLOW_ROTATEYES`) never enter [PassThroughMode.PRE_LOCKED]
-     * and permanently veto L1 low-power sensor cruise.
+     * natural orientation, engine mode, and WRITE_SETTINGS permission (independent of momentary
+     * tilt/flatness). Used so policy-prohibited modes (e.g. explicit `FOLLOW_ROTATEYES` or compact
+     * `OVERLAY_APP_ONLY`) never enter [PassThroughMode.PRE_LOCKED] or tear down forced overlays.
      */
     fun isPolicyPermitted(
         targetOrientation: ScreenOrientation,
@@ -147,21 +150,36 @@ internal class PassThroughGuard {
         isExplicitFaceRuleActive: Boolean,
         activeOverride: EffectiveForegroundOverride,
         currentIsNaturalLandscape: Boolean,
-        canEnableSystemAutoRotate: Boolean
+        canEnableSystemAutoRotate: Boolean,
+        currentIsLargeScreen: Boolean = false,
+        isHomeDesktop: Boolean = false
     ): Boolean {
         if (!activeSettings.gravityAlignedPassThroughEnabled) return false
         // Explicit per-app FOLLOW_ROTATEYES rules must strictly enforce via overlay so locked apps
         // (WeChat, Bilibili, Genshin, etc.) never snap back when releasing to native AUTO=1.
         if (isExplicitFaceRuleActive) return false
+        // OVERLAY_APP_ONLY on compact displays explicitly requests 1x1 overlay enforcement over
+        // locked apps; enabling native AUTO=1 would remove the overlay and snap apps back.
+        if (activeSettings.outerRotationEngine == dev.rotateyes.core.model.OuterRotationEngine.OVERLAY_APP_ONLY &&
+            !currentIsLargeScreen
+        ) {
+            return false
+        }
+        // Never enable AUTO=1 on Home Desktop.
+        if (isHomeDesktop) return false
         if (activeOverride != EffectiveForegroundOverride.None &&
             activeOverride != EffectiveForegroundOverride.LauncherWithdrawOverlayOnly
         ) {
             return false
         }
-        // Portrait-natural displays (including portrait-natural wide foldables like 1280x1809 inner
-        // screens) often reject 180° in OS AUTO=1 (WindowOrientationListener jumps to 0°/90°), so
-        // only allow 180° native pass-through on true landscape-natural panels.
-        if (targetOrientation == ScreenOrientation.REVERSE_PORTRAIT && !currentIsNaturalLandscape) {
+        // Android WindowOrientationListener rejects mUpsideDownRotation under native AUTO=1
+        // (ROTATION_180 on portrait-natural screens, ROTATION_90 on landscape-natural screens).
+        val isUpsideDown = if (currentIsNaturalLandscape) {
+            targetOrientation == ScreenOrientation.LANDSCAPE
+        } else {
+            targetOrientation == ScreenOrientation.REVERSE_PORTRAIT
+        }
+        if (isUpsideDown) {
             return false
         }
         // Overlay-only access cannot enable native auto-rotate. Do not report a
@@ -180,7 +198,9 @@ internal class PassThroughGuard {
         activeOverride: EffectiveForegroundOverride,
         currentIsNaturalLandscape: Boolean,
         canEnableSystemAutoRotate: Boolean,
-        isBedOrHighPitch: Boolean = false
+        isBedOrHighPitch: Boolean = false,
+        currentIsLargeScreen: Boolean = false,
+        isHomeDesktop: Boolean = false
     ): Boolean {
         if (!isPolicyPermitted(
                 targetOrientation = targetOrientation,
@@ -188,7 +208,9 @@ internal class PassThroughGuard {
                 isExplicitFaceRuleActive = isExplicitFaceRuleActive,
                 activeOverride = activeOverride,
                 currentIsNaturalLandscape = currentIsNaturalLandscape,
-                canEnableSystemAutoRotate = canEnableSystemAutoRotate
+                canEnableSystemAutoRotate = canEnableSystemAutoRotate,
+                currentIsLargeScreen = currentIsLargeScreen,
+                isHomeDesktop = isHomeDesktop
             )
         ) {
             return false
@@ -200,14 +222,15 @@ internal class PassThroughGuard {
             return false
         }
         if (proposedGravity == null || proposedGravity != targetOrientation) return false
-        // Never enable native AUTO=1 when the phone is tilted sideways (e.g. 45° side-lying in bed,
-        // where proposedGravity still equals targetOrientation under 55° hysteresis, yet Android's
-        // WindowOrientationListener would immediately rotate 90° and ping-pong with our 26° pre-lock!).
+        // Never enable native AUTO=1 when the phone is tilted sideways or when only a tilt
+        // reading from a DIFFERENT orientation exists without a continuous CCW heading.
         val tiltFromTargetDeg = when {
             posture.lastKnownGravityCcwDeg.isFinite() ->
                 ScreenOrientation.angularDistance(posture.lastKnownGravityCcwDeg, targetOrientation.degrees.toFloat())
             targetOrientation == currentOrientation && posture.lastKnownTiltFromCurrentDeg.isFinite() ->
                 posture.lastKnownTiltFromCurrentDeg
+            posture.lastKnownTiltFromCurrentDeg.isFinite() ->
+                Float.POSITIVE_INFINITY
             else -> 0f
         }
         return tiltFromTargetDeg < PASS_THROUGH_RESUME_MAX_TILT_DEG

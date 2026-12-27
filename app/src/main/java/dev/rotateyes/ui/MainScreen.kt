@@ -1481,16 +1481,17 @@ private fun MainControlScreen(
 
             SectionDivider()
 
+            val effectiveProfile = powerState.effectiveSettings.sensitivityProfile
             SettingToggleRow(
                 title = strings.recheckTitle,
-                subtitle = when (settings.sensitivityProfile.confirmMode) {
+                subtitle = when (effectiveProfile.confirmMode) {
                     ConfirmMode.NONE -> strings.recheckDescNone
                     ConfirmMode.BORDERLINE_ONLY -> strings.recheckDescBorderline
                     ConfirmMode.HIGH_RISK_ONLY -> strings.recheckDescHighRisk
                     ConfirmMode.FULL -> strings.recheckDescFull
                 },
-                enabled = settings.sensitivityProfile.allowConfirmRecheck,
-                checked = settings.postSettleRecheckEnabled && settings.sensitivityProfile.allowConfirmRecheck,
+                enabled = effectiveProfile.allowConfirmRecheck,
+                checked = settings.postSettleRecheckEnabled && effectiveProfile.allowConfirmRecheck,
                 onCheckedChange = { container.saveSetting { setPostSettleRecheckEnabled(it) } }
             )
 
@@ -1520,7 +1521,7 @@ private fun MainControlScreen(
                 onCheckedChange = { container.saveSetting { setRecheckOnUnlock(it) } }
             )
 
-            if (!isTablet) {
+            if (!(isTablet && displayGeometry.isNaturalLandscape)) {
                 SettingToggleRow(
                     title = if (isFoldable) strings.reversePortraitFoldableTitle else strings.reversePortraitStandardTitle,
                     subtitle = if (isFoldable) strings.reversePortraitFoldableSubtitle else strings.reversePortraitStandardSubtitle,

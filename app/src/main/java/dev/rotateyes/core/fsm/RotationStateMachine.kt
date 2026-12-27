@@ -12,6 +12,7 @@ import dev.rotateyes.core.model.AppRotationRule
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.CameraBusyPolicy
 import dev.rotateyes.core.model.DisplayFoldProfile
+import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.OuterRotationEngine
 import dev.rotateyes.core.model.ProbeOutcome
 import dev.rotateyes.core.model.ProbeReport
@@ -121,9 +122,14 @@ class RotationStateMachine(
     // to drain the latest gesture/settlement after camera cleanup.
     private var probeWork: Job? = null
     private var rescueWork: Job? = null
+    private var unlockCameraBusyCheckJob: Job? = null
     private class ReplacedByGesture : CancellationException("New calibration requested")
 
-    private data class PreviousControl(val orientation: ScreenOrientation, val yielded: Boolean)
+    private data class PreviousControl(
+        val orientation: ScreenOrientation,
+        val yielded: Boolean,
+        val faceVerified: Boolean
+    )
     private var beforeFixed: PreviousControl? = null
     private val holdingFixedInRecents: Boolean
         get() = beforeFixed != null &&
@@ -136,6 +142,7 @@ class RotationStateMachine(
     private var motionGeneration: Long = 0L
     private var isDeviceMoving: Boolean = false
     private var hasAppliedControl: Boolean = false
+    private var hasFaceVerifiedControl: Boolean = false
     private var probeStartedAtMs: Long? = null
     @Volatile private var currentFoldProfile: DisplayFoldProfile = DisplayFoldProfile.OUTER_OR_SLAB
     @Volatile private var currentIsNaturalLandscape: Boolean = false
@@ -332,19 +339,41 @@ class RotationStateMachine(
         // Changing the engine releases the old controller. Replay the verified state on
         // the new one unless a simultaneous override change already restored it above.
         val replay = engineChanged && hasAppliedControl && previousOverride == currentOverride
-        if (prevPassThroughPref && !newSettings.gravityAlignedPassThroughEnabled) {
+        if (hasAppliedControl &&
+            _currentOrientation.value == ScreenOrientation.REVERSE_PORTRAIT &&
+            !isRotation180Allowed()
+        ) {
+            passThrough.clear()
+            hasFaceVerifiedControl = false
+            _currentOrientation.value = ScreenOrientation.PORTRAIT
+            applyVerifiedLock()
+            return
+        }
+        val passNowPermitted = passThrough.isPolicyPermitted(
+            targetOrientation = _currentOrientation.value,
+            activeSettings = newSettings,
+            isExplicitFaceRuleActive = isExplicitFaceRuleActive,
+            activeOverride = _activeForegroundOverride.value,
+            currentIsNaturalLandscape = currentIsNaturalLandscape,
+            canEnableSystemAutoRotate = preconditions.canEnableSystemAutoRotate(),
+            currentIsLargeScreen = currentIsLargeScreen,
+            isHomeDesktop = currentWindowCategory == WindowCategory.HOME_DESKTOP
+        )
+        if ((prevPassThroughPref && !newSettings.gravityAlignedPassThroughEnabled) || !passNowPermitted) {
             val wasPassing = passThrough.isActive || passThrough.isPreLocked
             passThrough.clear()
             if (wasPassing || replay) applyVerifiedLock()
             return
         }
         if (!prevPassThroughPref && newSettings.gravityAlignedPassThroughEnabled &&
-            hasAppliedControl && !isDeviceMoving
+            hasAppliedControl && hasFaceVerifiedControl && !isDeviceMoving
         ) {
+            val cur = _currentOrientation.value
+            val liveMatches = displayOrientationProvider?.invoke()?.let { it == cur } != false
             if (posture.lastKnownIsFlat) {
                 passThrough.setMode(PassThroughMode.WITHHELD_FLAT)
-            } else if (canUseGravityAlignedPassThrough(
-                    targetOrientation = _currentOrientation.value,
+            } else if (liveMatches && canUseGravityAlignedPassThrough(
+                    targetOrientation = cur,
                     proposedGravity = posture.lastKnownGravity,
                     isFlatPosture = false,
                     activeSettings = newSettings
@@ -352,15 +381,17 @@ class RotationStateMachine(
             ) {
                 passThrough.setMode(PassThroughMode.ACTIVE)
                 reapplyWatchdog.clear()
-                rotationApplier.enableGravityAlignedPassThrough(_currentOrientation.value)
+                rotationApplier.enableGravityAlignedPassThrough(cur)
                 return
             } else {
                 passThrough.clear()
             }
         }
         if (replay) {
-            if (passThrough.isActive && preconditions.canEnableSystemAutoRotate()) {
-                rotationApplier.enableGravityAlignedPassThrough(_currentOrientation.value)
+            val cur = _currentOrientation.value
+            val liveMatches = displayOrientationProvider?.invoke()?.let { it == cur } != false
+            if (passThrough.isActive && hasFaceVerifiedControl && liveMatches && passNowPermitted) {
+                rotationApplier.enableGravityAlignedPassThrough(cur)
             } else {
                 passThrough.clear()
                 applyVerifiedLock()
@@ -458,6 +489,7 @@ class RotationStateMachine(
         passThrough.clear()
         setActiveForegroundOverride(EffectiveForegroundOverride.None)
         hasAppliedControl = false
+        hasFaceVerifiedControl = false
         cameraGuard.resetAll()
         clearDarkBackoff()
         uprightRescue.disarm()
@@ -511,12 +543,17 @@ class RotationStateMachine(
             rotationApplier.yieldToSystem()
             passThrough.clear()
             hasAppliedControl = false
+            hasFaceVerifiedControl = false
+        } else if (passThrough.isActive) {
+            // Never leave AUTO=1 pass-through live across sleep while sensors are unregistered:
+            // pre-lock AUTO=0 at the verified orientation so waking sideways in bed or folding
+            // while asleep can never flash Landscape or persist AUTO=1 to the posture setting.
+            passThrough.setMode(PassThroughMode.PRE_LOCKED)
+            applyVerifiedLock()
         }
         // Always idempotently withdraw any forced overlay so standalone handoff (transfer=true),
         // FOLLOW_ROTATEYES, or OVERLAY_APP_ONLY never leaves a 1x1 overlay over the Lockscreen.
         rotationApplier.withdrawForcedOverlay()
-        // Ordinary face control still owns its system snapshot. Preserve both AUTO=1
-        // and its temporary pre-lock so the first fresh sample can guard or resume it.
         posture.resetOnScreenOff()
         cameraGuard.resetOnScreenOff()
         clearDarkBackoff()
@@ -535,19 +572,23 @@ class RotationStateMachine(
         if (!preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()) return
         clearDarkBackoff()
         followUpScheduler.cancelUnlockDeferral()
+        unlockCameraBusyCheckJob?.cancel()
+        unlockCameraBusyCheckJob = null
         cameraGuard.clearRecovery()
         isDeviceMoving = false
         posture.lastKnownGravity = proposedGravity
-        // If Android rotated the display while asleep/unlocked (e.g. during AUTO=1 pass-through,
-        // before first lock, or while yielded), sync _currentOrientation to reality so an immediate
-        // tilt pre-lock never slams the phone back to a stale pre-sleep direction.
-        if (!hasAppliedControl || _isYieldedToSystem.value || passThrough.isActive) {
+        // If Android rotated the display while asleep/unlocked (e.g. before first lock, while
+        // yielded, or during sleep pre-lock), sync _currentOrientation to reality and clear stale pass-through.
+        if (!hasAppliedControl || _isYieldedToSystem.value || passThrough.isActive || passThrough.isPreLocked) {
             val liveDisplay = displayOrientationProvider?.invoke()
             if (liveDisplay != null && liveDisplay != _currentOrientation.value) {
+                val wasPassing = passThrough.isActive || passThrough.isPreLocked
                 _currentOrientation.value = liveDisplay
-                if (passThrough.isActive) {
+                if (wasPassing) {
                     passThrough.clear()
                     hasAppliedControl = false
+                    hasFaceVerifiedControl = false
+                    rotationApplier.yieldToSystem()
                 }
             }
         }
@@ -581,6 +622,41 @@ class RotationStateMachine(
             applyVerifiedLock()
         }
         cameraGuard.externalCameraBusy = preconditions.hasCameraPermission() && !preconditions.isFrontCameraAvailable()
+        if (cameraGuard.externalCameraBusy &&
+            hasAppliedControl &&
+            !_isYieldedToSystem.value &&
+            settings.cameraBusyPolicy == CameraBusyPolicy.YIELD_TO_SYSTEM
+        ) {
+            // Distinguish brief lockscreen Face-Unlock HAL teardown (<400ms) from unlocking directly
+            // into a Camera app or incoming video call: if the front camera is still busy after the
+            // grace window, honor CameraBusyPolicy.YIELD_TO_SYSTEM cleanly without clobbering lastReport.
+            unlockCameraBusyCheckJob = scope.launch {
+                delay(UNLOCK_CAMERA_BUSY_YIELD_GRACE_MS)
+                unlockCameraBusyCheckJob = null
+                if (!isServiceRunningActive() ||
+                    _activeForegroundOverride.value.suspendsFaceProbes() ||
+                    !preconditions.isScreenInteractive() ||
+                    preconditions.isKeyguardLocked()
+                ) {
+                    return@launch
+                }
+                if (preconditions.hasCameraPermission() && !preconditions.isFrontCameraAvailable()) {
+                    cameraGuard.externalCameraBusy = true
+                    cameraGuard.movedDuringExternalCameraBusy = true
+                    if (hasAppliedControl && !_isYieldedToSystem.value &&
+                        settings.cameraBusyPolicy == CameraBusyPolicy.YIELD_TO_SYSTEM
+                    ) {
+                        reapplyWatchdog.clear()
+                        passThrough.clear()
+                        rotationApplier.yieldToSystem()
+                        _isYieldedToSystem.value = true
+                        hasAppliedControl = false
+                        hasFaceVerifiedControl = false
+                        displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
+                    }
+                }
+            }
+        }
         if (pendingFoldRecheck) {
             // Defer screen-off fold recalibration by FOLD_TRANSITION_RECHECK_DELAY_MS so the inner/outer
             // display, front camera HAL, and GravityMonitor finish switching before the probe fires.
@@ -699,6 +775,7 @@ class RotationStateMachine(
             // If the new panel is ruled, calibration waits. Its lock-screen orientation
             // must not inherit the previous panel's verified AI status on rule exit.
             hasAppliedControl = false
+            hasFaceVerifiedControl = false
             _isYieldedToSystem.value = false
             passThrough.clear()
             cameraGuard.externalCameraBusy = false
@@ -714,11 +791,15 @@ class RotationStateMachine(
         _state.value = ServiceState.IDLE_MONITORING
         posture.resetOnFold(proposedGravity = proposedGravity, clearGravityAndFlat = true)
         hasAppliedControl = false
+        hasFaceVerifiedControl = false
         // A busy old panel must not suppress the new one. Only inspect the camera
         // inventory after the new panel's rules have allowed face probes.
         cameraGuard.externalCameraBusy = false
         _isYieldedToSystem.value = false
         passThrough.clear()
+        // Reset departed panel's foreground override BEFORE re-evaluating on the new panel so
+        // unfolding from Outer Home to Inner Home never masquerades as leaving a launcher guard.
+        setActiveForegroundOverride(EffectiveForegroundOverride.None)
         _currentOrientation.value = liveOrientation
         syncForegroundOverrideState(forceReapplyCurrentOverride = true, calibrateFaceEntry = false)
 
@@ -739,13 +820,17 @@ class RotationStateMachine(
 
     /**
      * Lightweight fold-recalibration trigger for early hardware hinge hints before DisplayManager
-     * has actually swapped panels: schedules a clean recalibration WITHOUT wiping active
-     * pass-through/controller ownership or leaking AUTO=1.
+     * has actually swapped panels: pre-locks active AUTO=1 pass-through so the departing posture
+     * does not persist AUTO=1 during the hinge transition, then schedules a clean recalibration.
      */
     internal fun requestFoldRecalibration(proposedGravity: ScreenOrientation? = null) {
         val st = _state.value
         if (st == ServiceState.STOPPED || st == ServiceState.DEGRADED) return
         if (_activeForegroundOverride.value.suspendsFaceProbes()) return
+        if (passThrough.isActive && hasAppliedControl && !_isYieldedToSystem.value) {
+            passThrough.setMode(PassThroughMode.PRE_LOCKED)
+            applyVerifiedLock()
+        }
         pendingFoldRecheck = true
         pendingFoldGravity = proposedGravity ?: posture.lastKnownGravity
         if (st == ServiceState.PAUSED_SCREEN_OFF ||
@@ -770,6 +855,7 @@ class RotationStateMachine(
         _currentOrientation.value = target
         // Manual debug buttons do not represent verified face evidence.
         hasAppliedControl = false
+        hasFaceVerifiedControl = false
         _isYieldedToSystem.value = false
         passThrough.clear()
         reapplyWatchdog.clear()
@@ -783,6 +869,7 @@ class RotationStateMachine(
         if (st == ServiceState.RECHECKING) _state.value = ServiceState.IDLE_MONITORING
         uprightRescue.disarm()
         hasAppliedControl = false
+        hasFaceVerifiedControl = false
         _isYieldedToSystem.value = true
         passThrough.clear()
         reapplyWatchdog.clear()
@@ -927,7 +1014,8 @@ class RotationStateMachine(
         val desiredOverride = when {
             restrictToFaceRules && (!ordinaryApp || rule == AppRotationRule.DEFAULT) && !keepFixedRecents ->
                 EffectiveForegroundOverride.SystemNative
-            explicitFace && !canUseFaceRule -> EffectiveForegroundOverride.SystemNative
+            explicitFace && !canUseFaceRule ->
+                if (restrictToFaceRules) EffectiveForegroundOverride.SystemNative else EffectiveForegroundOverride.None
             else -> resolvedPolicyOverride
         }
         val prevOverride = _activeForegroundOverride.value
@@ -1004,7 +1092,10 @@ class RotationStateMachine(
                 if (desiredOverride == EffectiveForegroundOverride.None && prevOverride == EffectiveForegroundOverride.None) {
                     if (hasAppliedControl && !_isYieldedToSystem.value && !cameraGuard.externalCameraBusy) {
                         val desired = _currentOrientation.value
-                        if (!isDeviceMoving &&
+                        val liveMatches = displayOrientationProvider?.invoke()?.let { it == desired } != false
+                        if (hasFaceVerifiedControl &&
+                            liveMatches &&
+                            !isDeviceMoving &&
                             canUseGravityAlignedPassThrough(
                                 targetOrientation = desired,
                                 proposedGravity = posture.lastKnownGravity,
@@ -1073,6 +1164,7 @@ class RotationStateMachine(
         passThrough.clear()
         _isYieldedToSystem.value = false
         hasAppliedControl = false
+        hasFaceVerifiedControl = false
         if (desiredOverride == EffectiveForegroundOverride.None) {
             if (releasePrevious) rotationApplier.yieldToSystem()
             displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
@@ -1098,12 +1190,19 @@ class RotationStateMachine(
                 if (prevOverride != EffectiveForegroundOverride.None &&
                     !_isYieldedToSystem.value && !cameraGuard.externalCameraBusy
                 ) {
-                    if (hasAppliedControl || (prevOverride.isLauncherGuard() && !retained)) {
+                    if (hasAppliedControl ||
+                        (prevOverride == EffectiveForegroundOverride.LauncherNaturalLock && !retained)
+                    ) {
                         // ZERO-FLASH GUARANTEE: Never yield back to ACCELEROMETER_ROTATION=1 when
-                        // transitioning from Home/Recents into a launching App (even before the first
-                        // visual probe finishes), UNLESS Face == Gravity pass-through is already verified.
+                        // leaving LauncherNaturalLock or active verified control into an App, UNLESS
+                        // Face == Gravity pass-through is affirmatively face-verified.
+                        // Never hijack Settings.System when exiting LauncherWithdrawOverlayOnly before
+                        // any face probe has ever taken control (!hasAppliedControl).
                         val desired = _currentOrientation.value
+                        val liveMatches = displayOrientationProvider?.invoke()?.let { it == desired } != false
                         if (hasAppliedControl &&
+                            hasFaceVerifiedControl &&
+                            liveMatches &&
                             !isDeviceMoving &&
                             canUseGravityAlignedPassThrough(
                                 targetOrientation = desired,
@@ -1122,9 +1221,9 @@ class RotationStateMachine(
                                 startPendingReapplyWatchdog(desired)
                             }
                         }
-                    } else {
-                        // Exiting a non-launcher per-app rule (e.g. ForceFixed / ForceSystemControl) before
-                        // AI has ever taken control -> cleanly restore OS control and sync display orientation.
+                    } else if (leavingRule || prevOverride != EffectiveForegroundOverride.LauncherWithdrawOverlayOnly) {
+                        // Exiting a non-launcher per-app rule (including ForceFixed held coherently
+                        // through Recents) before AI has ever taken control -> cleanly restore OS control.
                         passThrough.clear()
                         rotationApplier.yieldToSystem()
                         displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
@@ -1134,10 +1233,17 @@ class RotationStateMachine(
 
             EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
                 reapplyWatchdog.clear()
-                if (!_isYieldedToSystem.value && !cameraGuard.externalCameraBusy) {
+                if (currentWindowCategory == WindowCategory.HOME_DESKTOP && passThrough.isActive) {
+                    passThrough.setMode(PassThroughMode.PRE_LOCKED)
+                    applyVerifiedLock()
+                }
+                if (cameraGuard.externalCameraBusy) {
+                    // HARD INVARIANT: Never leave a 1x1 overlay on Home/Recents during PiP video calls.
+                    rotationApplier.withdrawForcedOverlay()
+                } else if (!_isYieldedToSystem.value) {
                     // Withdraw any Layer-1 overlay IMMEDIATELY while preserving coherent USER_ROTATION
-                    // (or active Face==Gravity pass-through) so Landscape App -> Recents stays natively
-                    // Landscape and Landscape App -> outer Home plays Android's native reverse animation!
+                    // so Landscape App -> Recents stays natively Landscape and Landscape App -> outer
+                    // Home plays Android's native reverse animation!
                     if (leavingRule && !hasAppliedControl) {
                         rotationApplier.yieldToSystem()
                     } else {
@@ -1152,7 +1258,9 @@ class RotationStateMachine(
             EffectiveForegroundOverride.LauncherNaturalLock -> {
                 reapplyWatchdog.clear()
                 passThrough.clear()
-                if (!_isYieldedToSystem.value && !cameraGuard.externalCameraBusy) {
+                if (cameraGuard.externalCameraBusy) {
+                    rotationApplier.withdrawForcedOverlay()
+                } else if (!_isYieldedToSystem.value) {
                     rotationApplier.suspendForLauncher(lockNatural = true, coherentOrientation = ScreenOrientation.PORTRAIT)
                 }
             }
@@ -1160,6 +1268,7 @@ class RotationStateMachine(
             EffectiveForegroundOverride.SystemNative -> {
                 if (restrictToFaceRules) {
                     hasAppliedControl = false
+                    hasFaceVerifiedControl = false
                     _isYieldedToSystem.value = false
                 }
                 rotationApplier.yieldToSystem()
@@ -1183,7 +1292,11 @@ class RotationStateMachine(
                 val target = desiredOverride.orientation
                 // Show the requested rule in the UI/tile, retaining the AI result only for exit.
                 if (beforeFixed == null) {
-                    beforeFixed = PreviousControl(_currentOrientation.value, _isYieldedToSystem.value)
+                    beforeFixed = PreviousControl(
+                        orientation = _currentOrientation.value,
+                        yielded = _isYieldedToSystem.value,
+                        faceVerified = hasFaceVerifiedControl
+                    )
                 }
                 _currentOrientation.value = target
                 _isYieldedToSystem.value = false
@@ -1216,6 +1329,7 @@ class RotationStateMachine(
         beforeFixed = null
         _currentOrientation.value = previous.orientation
         _isYieldedToSystem.value = previous.yielded
+        hasFaceVerifiedControl = previous.faceVerified
     }
 
     // Sensors can be parked for the entire rule. Neither old samples nor queued callbacks
@@ -1278,7 +1392,9 @@ class RotationStateMachine(
         activeOverride = _activeForegroundOverride.value,
         currentIsNaturalLandscape = currentIsNaturalLandscape,
         canEnableSystemAutoRotate = preconditions.canEnableSystemAutoRotate(),
-        isBedOrHighPitch = isBedOrHighPitch
+        isBedOrHighPitch = isBedOrHighPitch,
+        currentIsLargeScreen = currentIsLargeScreen,
+        isHomeDesktop = currentWindowCategory == WindowCategory.HOME_DESKTOP
     )
 
     /**
@@ -1315,6 +1431,7 @@ class RotationStateMachine(
                 isDeviceMoving = isDeviceMoving,
                 externalCameraBusy = cameraGuard.externalCameraBusy,
                 suspendsFaceProbes = _activeForegroundOverride.value.suspendsFaceProbes(),
+                hasActiveFollowUp = followUpScheduler.isFollowUpActive,
                 isFlat = isFlat,
                 proposedGravity = proposedGravity,
                 continuousCcwDeg = continuousCcwDeg,
@@ -1345,41 +1462,30 @@ class RotationStateMachine(
     }
 
     private fun applyUprightRescue(trigger: UprightRescueTrigger) {
-        // Sustained steady upright posture confirmed over multiple samples — rescue with ZERO camera opens!
+        // Sustained steady upright posture confirmed over multiple samples — rescue a stuck
+        // Rotateyes-owned non-portrait lock back to upright PORTRAIT with ZERO camera opens.
+        // Never enable native AUTO=1 pass-through here without a verified face, so System Rotation
+        // Lock preferences and subsequent side-lying tilts are never flashed sideways.
         val proposedGravity = trigger.target
         clearDarkBackoff()
         followUpScheduler.cancelFollowUp()
         val prevOrient = _currentOrientation.value
-        val activeSettings = settings
         val activeOv = _activeForegroundOverride.value
-        val usePassThrough = canUseGravityAlignedPassThrough(
-            targetOrientation = proposedGravity,
-            proposedGravity = proposedGravity,
-            isFlatPosture = false,
-            activeSettings = activeSettings,
-            isBedOrHighPitch = false
-        )
         _currentOrientation.value = proposedGravity
         hasAppliedControl = true
+        hasFaceVerifiedControl = false
         _isYieldedToSystem.value = false
-        when {
-            activeOv == EffectiveForegroundOverride.LauncherNaturalLock -> {
-                passThrough.clear()
+        passThrough.clear()
+        when (activeOv) {
+            EffectiveForegroundOverride.LauncherNaturalLock -> {
                 reapplyWatchdog.clear()
                 rotationApplier.suspendForLauncher(lockNatural = true, coherentOrientation = ScreenOrientation.PORTRAIT)
             }
-            usePassThrough -> {
-                passThrough.setMode(PassThroughMode.ACTIVE)
-                reapplyWatchdog.clear()
-                rotationApplier.enableGravityAlignedPassThrough(proposedGravity)
-            }
-            activeOv == EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
-                passThrough.clear()
+            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
                 reapplyWatchdog.clear()
                 rotationApplier.suspendForLauncher(lockNatural = false, coherentOrientation = proposedGravity)
             }
             else -> {
-                passThrough.clear()
                 val liveDisplay = trigger.liveDisplay
                 if (liveDisplay != null && liveDisplay != proposedGravity && prevOrient == proposedGravity) {
                     reapplyActiveFaceOrientation(liveDisplay, proposedGravity)
@@ -1428,6 +1534,16 @@ class RotationStateMachine(
             }
             else -> Unit
         }
+        // Keep _currentOrientation synchronized with Android whenever Android is in charge
+        // (yielded to system, uncontrolled, or native pass-through) so GravityMonitor hysteresis
+        // and UI status never lag behind reality.
+        if (_isYieldedToSystem.value || !hasAppliedControl || passThrough.isActive) {
+            displayOrientationProvider?.invoke()?.let { live ->
+                if (live != _currentOrientation.value) {
+                    _currentOrientation.value = live
+                }
+            }
+        }
         reapplyWatchdog.checkOnDisplayHint(
             displayOrientationProvider = displayOrientationProvider,
             isEligible = ::isWatchdogEligible,
@@ -1456,6 +1572,8 @@ class RotationStateMachine(
         val activeSettings = settings
 
         if (busy) {
+            unlockCameraBusyCheckJob?.cancel()
+            unlockCameraBusyCheckJob = null
             cameraGuard.snapshotOnBusy(posture)
             cancelPendingWork(preserveUnlock = true)
             _state.value = ServiceState.IDLE_MONITORING
@@ -1475,9 +1593,14 @@ class RotationStateMachine(
                 rotationApplier.yieldToSystem()
                 _isYieldedToSystem.value = true
                 hasAppliedControl = false
+                hasFaceVerifiedControl = false
+                displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
                 "前摄正被其他应用占用（自拍/刷脸/通话），已避让并交还系统原生控制"
             } else {
-                if (wasPassThrough) applyVerifiedLock()
+                if (wasPassThrough || (!hasAppliedControl && !_isYieldedToSystem.value)) {
+                    applyVerifiedLock()
+                    hasAppliedControl = true
+                }
                 "前摄正被其他应用占用（自拍/刷脸/通话），已避让并保持 ${curOrient.shortLabelForDisplay(currentIsNaturalLandscape)}"
             }
 
@@ -1485,11 +1608,13 @@ class RotationStateMachine(
                 triggerReason = TriggerReason.POSTURE_SETTLED,
                 proposedGravity = proposedGravity,
                 previousOrientation = curOrient,
-                appliedOrientation = curOrient,
+                appliedOrientation = _currentOrientation.value,
                 summary = summary,
                 yieldedToSystem = _isYieldedToSystem.value
             )
         } else {
+            unlockCameraBusyCheckJob?.cancel()
+            unlockCameraBusyCheckJob = null
             val effectiveGravityNow = proposedGravity ?: posture.lastKnownGravity
             val drift = cameraGuard.consumeReleaseDrift(effectiveGravityNow, posture)
             // External app released front camera -> schedule a single clean recovery probe after 450ms
@@ -1513,6 +1638,7 @@ class RotationStateMachine(
                 !needsActiveFaceReassert(curOrient)
             if (canSkipStationaryRecovery) {
                 if (!passThrough.isActive &&
+                    hasFaceVerifiedControl &&
                     canUseGravityAlignedPassThrough(
                         targetOrientation = curOrient,
                         proposedGravity = effectiveGravityNow,
@@ -1558,7 +1684,10 @@ class RotationStateMachine(
         var healed = false
         if (currentState == ServiceState.PAUSED_SCREEN_OFF) {
             return if (preconditions.isScreenInteractive() && !preconditions.isKeyguardLocked()) {
-                onScreenUnlocked(proposedGravity = posture.lastKnownGravity)
+                onScreenUnlocked(
+                    proposedGravity = posture.lastKnownGravity,
+                    deferIfMovingDelayMs = settings.sensitivityProfile.unlockSettleCheckMs
+                )
                 true
             } else {
                 false
@@ -1638,6 +1767,7 @@ class RotationStateMachine(
     }
 
     private fun handlePitchNudge(event: MotionEvent.PitchNudge, currentState: ServiceState) {
+        if (!settings.pitchNudgeEnabled) return
         clearDarkBackoff()
         uprightRescue.disarm()
         followUpScheduler.cancelUnlockDeferral()
@@ -1794,6 +1924,9 @@ class RotationStateMachine(
             // 2) Phone was previously verified flat on a desk (WITHHELD_FLAT)
             //    and user gently lifted/propped it up so Bilibili/video auto-rotate works again!
             if (passThrough.canResumeOnSettle &&
+                hasAppliedControl &&
+                hasFaceVerifiedControl &&
+                !isInDarkBackoff() &&
                 !_isYieldedToSystem.value &&
                 !isDeviceMoving &&
                 liveDisplayOrient == curOrient &&
@@ -2126,17 +2259,20 @@ class RotationStateMachine(
 
                 // A settings change during inference (e.g. disabling pass-through) takes effect now.
                 val activeSettings = settings
+                val evalIsFlat = contextAtStart?.isFaceUpFlat == true || posture.lastKnownIsFlat
+                val evalProposedGravity = if (evalIsFlat) null else (proposedGravity ?: posture.lastKnownGravity)
                 val eval = ProbeDecisionPolicy.evaluate(
                     reason = reason,
                     isDebug = isDebug,
                     execResult = execResult,
                     curOrientation = curOrientation,
-                    proposedGravity = proposedGravity,
+                    proposedGravity = evalProposedGravity,
                     activeSettings = activeSettings,
                     contextAtStart = contextAtStart,
                     hasAppliedControl = hasAppliedControl,
                     isYieldedToSystem = _isYieldedToSystem.value,
-                    currentIsNaturalLandscape = execResult.isNaturalLandscape
+                    currentIsNaturalLandscape = execResult.isNaturalLandscape,
+                    isRotation180Allowed = isRotation180Allowed()
                 )
                 val decision = eval.action
                 val (yieldedNow, finalSummary) = applyProbeDecision(
@@ -2145,9 +2281,10 @@ class RotationStateMachine(
                     isDebug = isDebug,
                     execResult = execResult,
                     curOrientation = curOrientation,
-                    proposedGravity = proposedGravity,
+                    proposedGravity = evalProposedGravity,
                     activeSettings = activeSettings,
-                    contextAtStart = contextAtStart
+                    contextAtStart = contextAtStart,
+                    eval = eval
                 )
                 updatePostProbeTrackers(
                     isDebug = isDebug,
@@ -2320,26 +2457,49 @@ class RotationStateMachine(
             pendingFoldRecheck = true
             pendingFoldGravity = proposedGravity ?: pendingFoldGravity
         }
-        val effectiveReason = if (cameraBusyOnly &&
-            !isTransientSystemHandoff &&
-            requestSettings.cameraBusyPolicy == CameraBusyPolicy.YIELD_TO_SYSTEM
-        ) {
-            reapplyWatchdog.clear()
-            passThrough.clear()
-            beforeFixed = if (holdingFixedInRecents) beforeFixed?.copy(yielded = true) else null
-            rotationApplier.yieldToSystem()
-            _isYieldedToSystem.value = true
-            hasAppliedControl = false
-            "前摄正被其他应用占用（自拍/刷脸/通话），已避让并交还系统原生控制"
-        } else {
-            skipReason
+        val effectiveReason = when {
+            !permitted -> {
+                if (hasAppliedControl || passThrough.isActive) {
+                    reapplyWatchdog.clear()
+                    passThrough.clear()
+                    rotationApplier.yieldToSystem()
+                    hasAppliedControl = false
+                    hasFaceVerifiedControl = false
+                    _isYieldedToSystem.value = true
+                }
+                skipReason
+            }
+            cameraBusyOnly &&
+                !isTransientSystemHandoff &&
+                requestSettings.cameraBusyPolicy == CameraBusyPolicy.YIELD_TO_SYSTEM -> {
+                reapplyWatchdog.clear()
+                passThrough.clear()
+                beforeFixed = if (holdingFixedInRecents) beforeFixed?.copy(yielded = true) else null
+                rotationApplier.yieldToSystem()
+                _isYieldedToSystem.value = true
+                hasAppliedControl = false
+                hasFaceVerifiedControl = false
+                displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
+                "前摄正被其他应用占用（自拍/刷脸/通话），已避让并交还系统原生控制"
+            }
+            cameraBusyOnly &&
+                !isTransientSystemHandoff &&
+                requestSettings.cameraBusyPolicy == CameraBusyPolicy.KEEP_LAST_ORIENTATION -> {
+                if (passThrough.isActive) {
+                    passThrough.clear()
+                    applyVerifiedLock()
+                    hasAppliedControl = true
+                }
+                skipReason
+            }
+            else -> skipReason
         }
         val skippedOutcome = ProbeOutcome.Skipped(effectiveReason)
         publishSkipReport(
             triggerReason = reason,
             proposedGravity = proposedGravity,
             previousOrientation = curOrientation,
-            appliedOrientation = curOrientation,
+            appliedOrientation = _currentOrientation.value,
             summary = effectiveReason,
             yieldedToSystem = _isYieldedToSystem.value
         )
@@ -2352,10 +2512,9 @@ class RotationStateMachine(
             staleProbe?.cancel()
         }
         // For brief unlock face-auth handoff, foldable camera swap, or our own slow-HAL
-        // handoff, allow a gentle retry; for sustained external usage, release wakes us.
+        // handoff, allow a gentle hardware recovery retry even when posture confirmation is OFF.
         if (cameraBusyOnly &&
             isTransientSystemHandoff &&
-            requestSettings.postSettleRecheckEnabled &&
             settleContext != null
         ) {
             val plan = ProbeDecisionPolicy.computeFollowUpPlan(
@@ -2481,7 +2640,8 @@ class RotationStateMachine(
         curOrientation: ScreenOrientation,
         proposedGravity: ScreenOrientation?,
         activeSettings: AppSettings,
-        contextAtStart: SettleContext?
+        contextAtStart: SettleContext?,
+        eval: DecisionEvaluation
     ): Pair<Boolean, String> {
         var yieldedNow = _isYieldedToSystem.value
         var finalSummary = if (isDebug && decision is DecisionAction.Apply && decision.targetOrientation != curOrientation) {
@@ -2510,7 +2670,9 @@ class RotationStateMachine(
                     isExplicitFaceRuleActive = isExplicitFaceRuleActive,
                     activeOverride = activeOv,
                     currentIsNaturalLandscape = currentIsNaturalLandscape,
-                    canEnableSystemAutoRotate = preconditions.canEnableSystemAutoRotate()
+                    canEnableSystemAutoRotate = preconditions.canEnableSystemAutoRotate(),
+                    currentIsLargeScreen = currentIsLargeScreen,
+                    isHomeDesktop = currentWindowCategory == WindowCategory.HOME_DESKTOP
                 )
                 val usePassThrough = isFaceMatch &&
                     !isDeviceMoving &&
@@ -2533,9 +2695,10 @@ class RotationStateMachine(
                         // applies it in <10ms, while holding Home/Recents strictly upright 0°.
                         _currentOrientation.value = decision.targetOrientation
                         hasAppliedControl = true
+                        hasFaceVerifiedControl = isFaceMatch
                         _isYieldedToSystem.value = false
                         passThrough.setMode(
-                            if (isFaceMatch && effectiveIsFlat && activeSettings.gravityAlignedPassThroughEnabled) {
+                            if (isFaceMatch && effectiveIsFlat && passPolicyPermitted) {
                                 PassThroughMode.WITHHELD_FLAT
                             } else {
                                 PassThroughMode.INACTIVE
@@ -2556,6 +2719,7 @@ class RotationStateMachine(
                         // auto-exit fullscreen naturally!
                         _currentOrientation.value = decision.targetOrientation
                         hasAppliedControl = true
+                        hasFaceVerifiedControl = true
                         _isYieldedToSystem.value = false
                         passThrough.setMode(PassThroughMode.ACTIVE)
                         yieldedNow = false
@@ -2569,6 +2733,7 @@ class RotationStateMachine(
                         // while newly launched rotatable apps open straight in verified orientation!
                         _currentOrientation.value = decision.targetOrientation
                         hasAppliedControl = true
+                        hasFaceVerifiedControl = isFaceMatch
                         _isYieldedToSystem.value = false
                         passThrough.setMode(flatWithheldMode)
                         yieldedNow = false
@@ -2593,7 +2758,8 @@ class RotationStateMachine(
                         }
                         passThrough.setMode(nextPassMode)
 
-                        val orientationChanged = decision.targetOrientation != curOrientation
+                        val orientationChanged = decision.targetOrientation != curOrientation ||
+                            decision.targetOrientation != _currentOrientation.value
                         val liveDisplayNow = displayOrientationProvider?.invoke()
                         val actualMismatch = liveDisplayNow != null && liveDisplayNow != decision.targetOrientation
                         val controllerNeedsReassert = needsActiveFaceReassert(decision.targetOrientation)
@@ -2616,6 +2782,7 @@ class RotationStateMachine(
                                 applyActiveFaceOrientation(decision.targetOrientation)
                             }
                             hasAppliedControl = true
+                            hasFaceVerifiedControl = isFaceMatch
                             appliedNow = true
                         } else if (!hasAppliedControl && isFaceMatch) {
                             val gravityDisagrees = effectiveGravity != null && effectiveGravity != decision.targetOrientation
@@ -2634,8 +2801,11 @@ class RotationStateMachine(
                             ) {
                                 applyActiveFaceOrientation(decision.targetOrientation)
                                 hasAppliedControl = true
+                                hasFaceVerifiedControl = true
                                 appliedNow = true
                             }
+                        } else if (hasAppliedControl) {
+                            hasFaceVerifiedControl = isFaceMatch
                         }
                         _isYieldedToSystem.value = false
                         yieldedNow = false
@@ -2655,49 +2825,74 @@ class RotationStateMachine(
                 rotationApplier.yieldToSystem()
                 _isYieldedToSystem.value = true
                 hasAppliedControl = false
+                hasFaceVerifiedControl = false
+                displayOrientationProvider?.invoke()?.let { _currentOrientation.value = it }
                 yieldedNow = true
             }
 
             is DecisionAction.KeepOnly -> {
-                // A tilted face in the roll deadzone must NEVER remain under native AUTO=1
-                // pass-through (which would immediately flip the display sideways), nor be left
-                // uncontrolled when matching curOrientation before Rotateyes has locked.
-                if (execResult.outcome is ProbeOutcome.InRollDeadzone &&
-                    (passThrough.isActive ||
-                        (execResult.outcome.candidateOrientation == curOrientation &&
-                            (!hasAppliedControl || _isYieldedToSystem.value)))
-                ) {
-                    beforeFixed = null
-                    _currentOrientation.value = curOrientation
+                val out = execResult.outcome
+                val isFlatNow = posture.lastKnownIsFlat || (contextAtStart?.isFaceUpFlat == true)
+                if (out is ProbeOutcome.Skipped) {
+                    // Handled by checkProbePreconditions.
+                } else if (eval.isInconclusiveConfirm && hasFaceVerifiedControl && !isFlatNow) {
+                    // An inconclusive POST_SETTLE_CONFIRM keeps the already-verified orientation
+                    // (including active pass-through if still upright aligned); do not disturb it.
+                } else {
+                    // Seal all non-match KeepOnly paths (KEEP_CURRENT miss, DisallowedOrientation,
+                    // Ambiguous180, Failed, flat NoFaceFound, InRollDeadzone, bright retry, side-lying
+                    // miss): NEVER leak AUTO=1 pass-through or stale PRE_LOCKED/WITHHELD_FLAT resume.
+                    val wasPassThrough = passThrough.isActive
                     passThrough.clear()
-                    when (_activeForegroundOverride.value) {
-                        EffectiveForegroundOverride.LauncherNaturalLock -> {
-                            reapplyWatchdog.clear()
-                            rotationApplier.suspendForLauncher(
-                                lockNatural = true,
-                                coherentOrientation = ScreenOrientation.PORTRAIT
-                            )
-                        }
-                        EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
-                            reapplyWatchdog.clear()
-                            rotationApplier.suspendForLauncher(
-                                lockNatural = false,
-                                coherentOrientation = curOrientation
-                            )
-                        }
-                        EffectiveForegroundOverride.None -> {
-                            applyActiveFaceOrientation(curOrientation)
-                            if (displayOrientationProvider != null) {
-                                startPendingReapplyWatchdog(curOrientation)
-                            } else {
+
+                    val scene = currentForegroundScene()
+                    val deadzoneTakeover = out is ProbeOutcome.InRollDeadzone &&
+                        out.candidateOrientation == curOrientation &&
+                        (!hasAppliedControl || _isYieldedToSystem.value) &&
+                        !_activeForegroundOverride.value.isLauncherGuard() &&
+                        scene != ForegroundScene.PORTRAIT_DECLARED_APP &&
+                        scene != ForegroundScene.LANDSCAPE_ONLY_GAME
+                    val keepCurrentUncontrolled = activeSettings.fallbackPolicy == FallbackPolicy.KEEP_CURRENT &&
+                        (!hasAppliedControl || _isYieldedToSystem.value) &&
+                        (out is ProbeOutcome.NoFaceFound ||
+                            out is ProbeOutcome.Ambiguous180 ||
+                            out is ProbeOutcome.Failed)
+
+                    if (wasPassThrough || deadzoneTakeover || keepCurrentUncontrolled) {
+                        beforeFixed = null
+                        _currentOrientation.value = curOrientation
+                        when (_activeForegroundOverride.value) {
+                            EffectiveForegroundOverride.LauncherNaturalLock -> {
                                 reapplyWatchdog.clear()
+                                rotationApplier.suspendForLauncher(
+                                    lockNatural = true,
+                                    coherentOrientation = ScreenOrientation.PORTRAIT
+                                )
                             }
+                            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
+                                reapplyWatchdog.clear()
+                                rotationApplier.suspendForLauncher(
+                                    lockNatural = false,
+                                    coherentOrientation = curOrientation
+                                )
+                            }
+                            EffectiveForegroundOverride.None -> {
+                                applyActiveFaceOrientation(curOrientation)
+                                if (displayOrientationProvider != null) {
+                                    startPendingReapplyWatchdog(curOrientation)
+                                } else {
+                                    reapplyWatchdog.clear()
+                                }
+                            }
+                            else -> Unit
                         }
-                        else -> Unit
+                        if (!hasAppliedControl) {
+                            hasFaceVerifiedControl = false
+                        }
+                        hasAppliedControl = true
+                        _isYieldedToSystem.value = false
+                        yieldedNow = false
                     }
-                    hasAppliedControl = true
-                    _isYieldedToSystem.value = false
-                    yieldedNow = false
                 }
             }
         }
@@ -2728,12 +2923,22 @@ class RotationStateMachine(
                 else -> Unit
             }
         }
-        when (execResult.outcome) {
+        when (val out = execResult.outcome) {
             is ProbeOutcome.FaceMatched,
             is ProbeOutcome.InRollDeadzone -> uprightRescue.disarm()
             is ProbeOutcome.NoFaceFound,
             is ProbeOutcome.Ambiguous180 -> {
-                if (eval.isVerifiedAxisAmbiguous180 || eval.isStationarySideLyingMiss || eval.isInconclusiveConfirm) {
+                val isBrightNoFace = out is ProbeOutcome.NoFaceFound && !out.isDark
+                if (eval.isVerifiedAxisAmbiguous180 ||
+                    eval.isStationarySideLyingMiss ||
+                    eval.isInconclusiveConfirm ||
+                    eval.willRetryBrightNoFace ||
+                    isBrightNoFace ||
+                    _isYieldedToSystem.value ||
+                    !hasAppliedControl ||
+                    activeSettings.fallbackPolicy != FallbackPolicy.KEEP_CURRENT ||
+                    currentIsNaturalLandscape
+                ) {
                     uprightRescue.disarm()
                 } else if (contextAtStart?.isFaceUpFlat != true) {
                     uprightRescue.arm()
@@ -2903,6 +3108,8 @@ class RotationStateMachine(
 
     private fun cancelPendingWork(preserveUnlock: Boolean = false) {
         if (!preserveUnlock) followUpScheduler.cancelUnlockDeferral()
+        unlockCameraBusyCheckJob?.cancel()
+        unlockCameraBusyCheckJob = null
         cameraGuard.clearRecovery()
         pendingNudge = null
         debouncer.cancel()
@@ -2922,6 +3129,7 @@ class RotationStateMachine(
 
     companion object {
         private const val FOLD_TRANSITION_RECHECK_DELAY_MS = 550L
+        private const val UNLOCK_CAMERA_BUSY_YIELD_GRACE_MS = 500L
         private const val DARK_ROOM_MEMORY_WINDOW_MS = 60_000L
         private const val DARK_ROOM_MEMORY_MIN_LUMA = 1.2f
         private const val DARK_ROOM_MEMORY_MAX_LUMA = 22f

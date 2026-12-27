@@ -283,6 +283,7 @@ class GravityMonitor(
 
     private val quatBuf = FloatArray(4) // [w, x, y, z] from SensorManager.getQuaternionFromVector
     private val gravityScratch = CoordinateMapper.MutableGravityReading()
+    private val rawImpulseScratch = CoordinateMapper.MutableGravityReading()
     private var lastQx = 0f
     private var lastQy = 0f
     private var lastQz = 0f
@@ -480,8 +481,9 @@ class GravityMonitor(
             return
         }
         if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
-            val expectedLatencyMs = if (profile.l1FifoMaxLatencyUs > 0 && (accelSensor?.fifoMaxEventCount ?: 0) > 0) {
-                profile.l1FifoMaxLatencyUs / 1_000L
+            val targetFifoUs = if (passThroughActiveProvider()) 0 else profile.l1FifoMaxLatencyUs
+            val expectedLatencyMs = if (targetFifoUs > 0 && (accelSensor?.fifoMaxEventCount ?: 0) > 0) {
+                targetFifoUs / 1_000L
             } else {
                 0L
             }
@@ -550,7 +552,10 @@ class GravityMonitor(
         if (!isRegistered || activePowerTier != SensorPowerTier.L2_ACTIVE_6DOF) return
         val accel = accelSensor ?: return
         val next = Feed()
-        if (!next.register(accel, L1_ACCEL_SAMPLE_PERIOD_US, profile.l1FifoMaxLatencyUs)) {
+        // Never batch L1 accelerometer samples in hardware FIFO while native AUTO=1 pass-through
+        // is active: 160-240ms batching lag directly delays tilt pre-lock against WindowManager.
+        val requestedFifoUs = if (passThroughActiveProvider()) 0 else profile.l1FifoMaxLatencyUs
+        if (!next.register(accel, L1_ACCEL_SAMPLE_PERIOD_US, requestedFifoUs)) {
             // Do not retry a rejected registration every sample or lose a raw-only stream.
             l2WarmupUntilWallMs = wallNowMs + profile.l2WakeHoldMs.coerceAtLeast(1_500L)
             return
@@ -562,7 +567,7 @@ class GravityMonitor(
         accumulatePowerDuration(wallNowMs)
         activePowerTier = SensorPowerTier.L1_ACCEL_CRUISE
         activeBatchLatencyMs = next.latencyMs
-        lastL1FifoAccepted = profile.l1FifoMaxLatencyUs <= 0 || next.latencyMs > 0L
+        lastL1FifoAccepted = requestedFifoUs <= 0 || next.latencyMs > 0L
         hasRotationSensorRegistered = false
         sleepOrientation = orientation
         sleepProposal = latestProposedOrientation
@@ -691,6 +696,9 @@ class GravityMonitor(
         //   CLOCK_BOOTTIME after deep sleep!
         val wallNowMs = SystemClock.elapsedRealtime()
         var wokeByLinearImpulse = false
+        var rawImpulseAx = 0f
+        var rawImpulseAy = 0f
+        var rawImpulseAz = 0f
         when (type) {
             Sensor.TYPE_GRAVITY -> {
                 if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE || usingRawAccel) return
@@ -722,7 +730,8 @@ class GravityMonitor(
                     val wakeProfile = sleepProfileProvider()
                     val rawWake = SensorSleepPolicy.evaluateRawL1Wake(
                         forceAwake = !allowL1SleepProvider() || !wakeProfile.allowL1SensorSleep ||
-                            keepAwakeProvider() || wallNowMs < l2WarmupUntilWallMs,
+                            keepAwakeProvider() || wallNowMs < l2WarmupUntilWallMs ||
+                            (passThroughActiveProvider() && activeBatchLatencyMs > 0L),
                         rawAx = event.values[0],
                         rawAy = event.values[1],
                         rawAz = event.values[2],
@@ -735,6 +744,11 @@ class GravityMonitor(
                     )
                     if (rawWake != SensorSleepPolicy.WakeReason.NONE) {
                         wokeByLinearImpulse = rawWake == SensorSleepPolicy.WakeReason.LINEAR_IMPULSE
+                        if (wokeByLinearImpulse) {
+                            rawImpulseAx = event.values[0]
+                            rawImpulseAy = event.values[1]
+                            rawImpulseAz = event.values[2]
+                        }
                         wakeFromL1ToL2(wallNowMs)
                     }
                 }
@@ -817,6 +831,29 @@ class GravityMonitor(
         val sampleMs = gravityClock.timeMs
         lastSensorEventAtMs = wallNowMs
 
+        fun dispatchRawImpulsePassThroughSample(curOrient: ScreenOrientation): Boolean {
+            val rawMagSq = rawImpulseAx * rawImpulseAx + rawImpulseAy * rawImpulseAy + rawImpulseAz * rawImpulseAz
+            if (!rawMagSq.isFinite() || rawMagSq < 1e-4f) return false
+            val rawMag = sqrt(rawMagSq)
+            CoordinateMapper.computeGravityOrientationInto(
+                gx = rawImpulseAx,
+                gy = rawImpulseAy,
+                gz = rawImpulseAz,
+                currentOrientation = curOrient,
+                allowReversePortrait = allowReversePortraitProvider.asBoolean,
+                out = rawImpulseScratch,
+                switchThresholdDeg = switchThresholdProvider.degrees()
+            )
+            onLiveGravitySample.onSample(
+                rawImpulseScratch.tiltFromCurrentDeg,
+                rawImpulseScratch.isFlat,
+                rawImpulseScratch.proposedOrientation,
+                rawImpulseScratch.continuousCcwDeg,
+                (rawImpulseAz / rawMag).coerceIn(-1f, 1f)
+            )
+            return true
+        }
+
         // Pre-throttle BEFORE orientation math & FSM callback so 100-400 Hz co-subscribers
         // cannot multiply CPU wakeups or main-thread work.
         val minFeedIntervalMs = if (activeLowPowerCadence || activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
@@ -825,6 +862,9 @@ class GravityMonitor(
             MIN_FEED_INTERVAL_MS
         }
         if (lastFeedMs != 0L && (sampleMs - lastFeedMs) < minFeedIntervalMs) {
+            if (wokeByLinearImpulse && passThroughActiveProvider()) {
+                dispatchRawImpulsePassThroughSample(currentOrientationProvider())
+            }
             return
         }
 
@@ -888,13 +928,17 @@ class GravityMonitor(
         }
 
         val currentFeed = activeFeed
-        onLiveGravitySample.onSample(
-            gravityScratch.tiltFromCurrentDeg,
-            gravityScratch.isFlat,
-            gravityScratch.proposedOrientation,
-            gravityScratch.continuousCcwDeg,
-            unitZ
-        )
+        val dispatchedImpulse = wokeByLinearImpulse && passThroughActive &&
+            dispatchRawImpulsePassThroughSample(curOrient)
+        if (!dispatchedImpulse) {
+            onLiveGravitySample.onSample(
+                gravityScratch.tiltFromCurrentDeg,
+                gravityScratch.isFlat,
+                gravityScratch.proposedOrientation,
+                gravityScratch.continuousCcwDeg,
+                unitZ
+            )
+        }
 
         // A synchronous state transition can stop/restart the monitor during the callback.
         if (!isRegistered || activeFeed !== currentFeed) return
@@ -978,7 +1022,7 @@ class GravityMonitor(
         private const val RAW_ACCEL_LPF_TAU_MS = 180f
         private const val GYRO_MAX_AGE_MS = 180L
         private const val QUAT_MAX_AGE_MS = 1_200L
-        private const val QUAT_WARMUP_MS = 300L
+        private const val QUAT_WARMUP_MS = 120L
         private const val SENSOR_STALE_MS = 4_500L
 
         internal fun resolveSampleTimestampMs(eventTimestampNs: Long, wallFallbackMs: Long): Long =

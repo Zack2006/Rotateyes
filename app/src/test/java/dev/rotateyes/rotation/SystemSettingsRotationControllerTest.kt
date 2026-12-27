@@ -329,5 +329,131 @@ class SystemSettingsRotationControllerTest {
         controller.yieldToSystem()
         assertEquals(saved, store.read())
     }
+
+    @Test fun externalControlCenterToggleIsRespectedOnYieldAndRefreshesOriginalSnapshot() {
+        // Case 1: User starts with AUTO=1, Rotateyes enables pass-through (lastWrittenAuto=1),
+        // then user manually locks Portrait in Control Center (AUTO=0, USER=0).
+        // yieldToSystem() MUST NOT revert AUTO back to 1!
+        store.auto = 1
+        store.rotation = 0
+        controller.enableGravityAlignedPassThrough(PORTRAIT)
+        store.auto = 0
+        store.rotation = 0
+        store.writes.clear()
+        controller.yieldToSystem()
+        assertTrue("yieldToSystem must not overwrite manual Control Center lock: ${store.writes}", store.writes.isEmpty())
+        assertEquals(0, store.auto)
+        assertEquals(0, store.rotation)
+
+        // Case 2: If Rotateyes next applies LANDSCAPE after user toggled AUTO=0 in Control Center
+        // while Rotateyes held an older AUTO=1 snapshot, acquire() refreshes original -> yieldToSystem()
+        // restores the user's new AUTO=0, USER=0 lock instead of stale AUTO=1.
+        store.auto = 1
+        store.rotation = 0
+        controller.enableGravityAlignedPassThrough(PORTRAIT)
+        store.auto = 0
+        store.rotation = 0
+        controller.applyOrientation(LANDSCAPE)
+        assertEquals(1, store.rotation)
+        controller.yieldToSystem()
+        assertEquals(0, store.auto)
+        assertEquals(0, store.rotation)
+    }
+
+    @Test fun manualNavbarRotationSuggestionWhileLockedIsPreservedOnYieldAndRefreshedOnAcquire() {
+        // User starts locked to Portrait (AUTO=0, USER=0), Rotateyes locks LANDSCAPE (USER=1, settled),
+        // then user taps Android's navbar Rotation Suggestion button (USER=3 while AUTO stays 0).
+        store.auto = 0
+        store.rotation = 0
+        controller.applyOrientation(LANDSCAPE)
+        assertEquals(0, store.auto)
+        assertEquals(1, store.rotation)
+
+        // Simulate user manual navbar Rotation Suggestion edit to REVERSE_LANDSCAPE (3).
+        store.rotation = 3
+        store.writes.clear()
+        controller.yieldToSystem()
+        assertTrue("yieldToSystem must preserve manual USER_ROTATION edit: ${store.writes}", store.writes.isEmpty())
+        assertEquals(0, store.auto)
+        assertEquals(3, store.rotation)
+
+        // If Rotateyes next applies PORTRAIT after a manual USER=3 edit, acquire refreshes original ->
+        // subsequent yieldToSystem restores USER=3 (the user's latest lock), not stale USER=0.
+        store.auto = 0
+        store.rotation = 0
+        controller.applyOrientation(LANDSCAPE)
+        store.rotation = 3
+        controller.applyOrientation(PORTRAIT)
+        assertEquals(0, store.rotation)
+        controller.yieldToSystem()
+        assertEquals(0, store.auto)
+        assertEquals(3, store.rotation)
+    }
+
+    @Test fun osBounceDuringUnverifiedAutoTransitionDoesNotCorruptSnapshotOrBlockRestore() {
+        // User starts with AUTO=1, USER=0. Rotateyes locks LANDSCAPE (AUTO 1 -> 0, pendingVerify active).
+        // Before 120ms verify fires, OEM bounces USER_ROTATION to 3. yieldToSystem MUST still restore AUTO=1, USER=0!
+        store.auto = 1
+        store.rotation = 0
+        val saved = store.read()
+        controller.applyOrientation(LANDSCAPE)
+        assertNotNull(store.pending)
+        store.rotation = 3 // Unverified OS bounce during AUTO 1 -> 0 transition.
+        controller.yieldToSystem()
+        assertEquals(saved, store.read())
+    }
+
+    @Test fun foldablePerPostureStashRestoresOuterOriginalOnReturnWithoutPoisoningInner() {
+        // Simulate Android 13-17 per-posture Settings storage (separate AUTO/USER for Outer vs Inner).
+        var outerAuto = 0
+        var outerRot = 0
+        var innerAuto = 1
+        var innerRot = 0
+        fun loadOuter() { store.auto = outerAuto; store.rotation = outerRot }
+        fun saveOuter() { outerAuto = store.auto; outerRot = store.rotation ?: 0 }
+        fun loadInner() { store.auto = innerAuto; store.rotation = innerRot }
+        fun saveInner() { innerAuto = store.auto; innerRot = store.rotation ?: 0 }
+
+        controller.syncCurrentProfile(DisplayFoldProfile.OUTER_OR_SLAB)
+        loadOuter()
+        // On Outer screen (user locked Portrait AUTO=0, USER=0), Rotateyes turns on pass-through (AUTO=1, USER=1).
+        controller.enableGravityAlignedPassThrough(LANDSCAPE)
+        assertEquals(1, store.auto)
+        assertEquals(1, store.rotation)
+        saveOuter() // Android persists Rotateyes's dirty write onto Outer's DEVICE_STATE_ROTATION_LOCK!
+
+        // User unfolds to Inner screen -> Android swaps Settings to Inner (AUTO=1, USER=0).
+        loadInner()
+        store.writes.clear()
+        controller.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED)
+        assertTrue("Unfolding to Inner must NOT write Outer's snapshot onto Inner: ${store.writes}", store.writes.isEmpty())
+        assertEquals(1, store.auto)
+        assertEquals(0, store.rotation)
+        // Duplicate fan-out call for same INNER_UNFOLDED transition is an idempotent no-op.
+        controller.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED)
+        assertTrue(store.writes.isEmpty())
+
+        // Rotateyes locks Reverse Landscape on Inner screen.
+        controller.applyOrientation(REVERSE_LANDSCAPE)
+        store.pending?.run()
+        saveInner()
+
+        // User folds BACK to Outer screen -> Android loads Outer's dirty (AUTO=1, USER=1).
+        loadOuter()
+        store.writes.clear()
+        controller.onFoldProfileChanged(DisplayFoldProfile.OUTER_OR_SLAB)
+        // Controller MUST immediately restore Outer's stashed original (AUTO=0, USER=0)!
+        assertEquals(0, store.auto)
+        assertEquals(0, store.rotation)
+        saveOuter()
+
+        // Unfolding back to Inner restores Inner's stashed original (AUTO=1, USER=0)!
+        loadInner()
+        controller.onFoldProfileChanged(DisplayFoldProfile.INNER_UNFOLDED)
+        assertEquals(1, store.auto)
+        assertEquals(0, store.rotation)
+    }
 }
+
+
 

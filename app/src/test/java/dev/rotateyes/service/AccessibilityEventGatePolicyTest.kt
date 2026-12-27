@@ -37,6 +37,7 @@ class AccessibilityEventGatePolicyTest {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEventGatePolicy.eventTypesFor(mode)
         )
+        assertEquals(0, AccessibilityEventGatePolicy.eventTypesFor(mode) and AccessibilityEvent.TYPE_WINDOWS_CHANGED)
     }
 
     @Test
@@ -54,6 +55,7 @@ class AccessibilityEventGatePolicyTest {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEventGatePolicy.eventTypesFor(mode)
         )
+        assertEquals(0, AccessibilityEventGatePolicy.eventTypesFor(mode) and AccessibilityEvent.TYPE_WINDOWS_CHANGED)
     }
 
     @Test
@@ -78,6 +80,7 @@ class AccessibilityEventGatePolicyTest {
         assertTrue((mask and AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) != 0)
         assertTrue((mask and AccessibilityEvent.TYPE_VIEW_FOCUSED) != 0)
         assertTrue((mask and AccessibilityEvent.TYPE_ANNOUNCEMENT) != 0)
+        assertTrue((mask and AccessibilityEvent.TYPE_WINDOWS_CHANGED) != 0)
         assertEquals(0, mask and AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
     }
 

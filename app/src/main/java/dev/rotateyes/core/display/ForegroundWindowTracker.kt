@@ -37,6 +37,39 @@ internal class ForegroundWindowTracker(
     private var needsConfirmation = false
 
     /**
+     * Synchronizes tracker state when `TYPE_WINDOWS_CHANGED` detects a fullscreen owner transition
+     * (e.g. a fullscreen game shrinking into a floating mini-window over Home Desktop, or a
+     * mini-window expanding back to fullscreen) without a paired Activity STATE event.
+     */
+    fun adoptResolvedWindow(
+        eventTime: Long,
+        windowId: Int,
+        pkg: String,
+        category: WindowCategory
+    ) {
+        if (eventTime > 0L && (lastEventTime == 0L || eventTime >= lastEventTime)) {
+            lastEventTime = eventTime
+        }
+        lastPackage = pkg
+        lastCategory = category
+        lastWindowId = windowId
+        lastActivityClass = null
+        needsConfirmation = false
+    }
+
+    /** Clears single-app ownership while Split-Screen or Freeform-only mode suspends per-app locks. */
+    fun clearForMultiWindow(eventTime: Long) {
+        if (eventTime > 0L && (lastEventTime == 0L || eventTime >= lastEventTime)) {
+            lastEventTime = eventTime
+        }
+        lastPackage = ""
+        lastCategory = WindowCategory.NORMAL_APP
+        lastWindowId = -1
+        lastActivityClass = null
+        needsConfirmation = false
+    }
+
+    /**
      * Fast path before reading event text, class, window ID or a rules snapshot.
      * A launcher CONTENT hint is meaningful even while the current app has no rule.
      */

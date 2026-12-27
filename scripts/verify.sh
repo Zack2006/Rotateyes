@@ -138,12 +138,16 @@ check_apk() {
     echo "Missing accessibilityEventTypes in $xml_path ($apk)" >&2
     exit 1
   }
-  grep -Fq 'android:canRetrieveWindowContent(0x01010385)=false' <<<"$xml_tree" || {
-    echo "Expected canRetrieveWindowContent=false in $xml_path ($apk)" >&2
+  grep -Fq 'android:canRetrieveWindowContent(0x01010385)=true' <<<"$xml_tree" || {
+    echo "Expected canRetrieveWindowContent=true (for top-level window bounds) in $xml_path ($apk)" >&2
     exit 1
   }
-  if grep -Fq 'accessibilityFlags' <<<"$xml_tree"; then
-    echo "Unexpected accessibilityFlags (e.g. flagDefault) in $xml_path ($apk)" >&2
+  grep -Eq 'android:accessibilityFlags\([^)]+\)=0x0*40([[:space:]]|$)' <<<"$xml_tree" || {
+    echo "Expected exact accessibilityFlags=0x40 (flagRetrieveInteractiveWindows only) in $xml_path ($apk)" >&2
+    exit 1
+  }
+  if grep -Eq 'canPerformGestures\([^)]+\)=true|canTakeScreenshot\([^)]+\)=true' <<<"$xml_tree"; then
+    echo "Unexpected invasive accessibility capability in $xml_path ($apk)" >&2
     exit 1
   fi
   python3 scripts/check_apk_alignment.py "$apk" --abi "$expected_abi"

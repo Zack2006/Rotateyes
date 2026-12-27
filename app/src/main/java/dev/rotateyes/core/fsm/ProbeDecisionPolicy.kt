@@ -16,7 +16,8 @@ internal data class DecisionEvaluation(
     val isInconclusiveConfirm: Boolean,
     val preserveRescuedReport: Boolean,
     val isVerifiedAxisAmbiguous180: Boolean,
-    val isStationarySideLyingMiss: Boolean
+    val isStationarySideLyingMiss: Boolean,
+    val willRetryBrightNoFace: Boolean
 )
 
 /**
@@ -38,7 +39,8 @@ internal object ProbeDecisionPolicy {
         contextAtStart: SettleContext?,
         hasAppliedControl: Boolean,
         isYieldedToSystem: Boolean,
-        currentIsNaturalLandscape: Boolean
+        currentIsNaturalLandscape: Boolean,
+        isRotation180Allowed: Boolean = true
     ): DecisionEvaluation {
         // An inconclusive POST_SETTLE_CONFIRM (dark OR bright!) has zero affirmative evidence
         // contradicting the verified orientation from ~1.65s ago — never strip control or yield
@@ -75,8 +77,8 @@ internal object ProbeDecisionPolicy {
         // Protect a face-verified side-lying lock from being violently slammed into Landscape by
         // yieldToSystem() (AUTO=1) when the user barely moved (no gravity bucket change):
         // 1) Ambiguous180 on the verified 0°/180° axis proves the face is NOT 90° sideways;
-        // 2) Dark/dim NoFaceFound while holding the exact same side-lying posture (Face != Gravity)
-        //    has zero evidence of a posture change.
+        // 2) NoFaceFound while holding the exact same side-lying posture (natural 0° or bed posture
+        //    disagreeing with gravity) has zero evidence of a posture change.
         val isVerifiedAxisAmbiguous180 = !isDebug &&
             hasAppliedControl &&
             !isYieldedToSystem &&
@@ -94,7 +96,8 @@ internal object ProbeDecisionPolicy {
             !contextAtStart.gravityBucketChanged &&
             !contextAtStart.isFaceUpFlat &&
             proposedGravity != null &&
-            proposedGravity != curOrientation
+            proposedGravity != curOrientation &&
+            (curOrientation == ScreenOrientation.PORTRAIT || contextAtStart.isBedPosture)
 
         val curLabel = curOrientation.shortLabelForDisplay(currentIsNaturalLandscape)
         val action = when {
@@ -112,7 +115,11 @@ internal object ProbeDecisionPolicy {
             )
             isStationarySideLyingMiss -> DecisionAction.KeepOnly(
                 curOrientation,
-                "暗光未见清晰人脸且握持方向未变，保持侧躺已锁定的 $curLabel"
+                if ((execResult.outcome as ProbeOutcome.NoFaceFound).isDark) {
+                    "暗光未见清晰人脸且握持方向未变，保持侧躺已锁定的 $curLabel"
+                } else {
+                    "未检测到清晰人脸且握持方向未变，保持侧躺已锁定的 $curLabel"
+                }
             )
             willRetryBrightNoFace -> DecisionAction.KeepOnly(
                 curOrientation,
@@ -125,7 +132,8 @@ internal object ProbeDecisionPolicy {
                 policy = activeSettings.fallbackPolicy,
                 isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
                 usedTwoModelFastPath = execResult.usedTwoModelFastPath,
-                isNaturalLandscape = currentIsNaturalLandscape
+                isNaturalLandscape = currentIsNaturalLandscape,
+                isRotation180Allowed = isRotation180Allowed
             )
         }
 
@@ -134,8 +142,22 @@ internal object ProbeDecisionPolicy {
             isInconclusiveConfirm = isInconclusiveConfirm,
             preserveRescuedReport = preserveRescuedReport,
             isVerifiedAxisAmbiguous180 = isVerifiedAxisAmbiguous180,
-            isStationarySideLyingMiss = isStationarySideLyingMiss
+            isStationarySideLyingMiss = isStationarySideLyingMiss,
+            willRetryBrightNoFace = willRetryBrightNoFace
         )
+    }
+
+    private fun resolveAllowedGravityTarget(
+        proposedGravity: ScreenOrientation?,
+        currentOrientation: ScreenOrientation,
+        isRotation180Allowed: Boolean
+    ): ScreenOrientation {
+        val grav = proposedGravity ?: return currentOrientation
+        return if (grav == ScreenOrientation.REVERSE_PORTRAIT && !isRotation180Allowed) {
+            currentOrientation
+        } else {
+            grav
+        }
     }
 
     fun resolveDecision(
@@ -145,7 +167,8 @@ internal object ProbeDecisionPolicy {
         policy: FallbackPolicy,
         isFaceUpFlat: Boolean = false,
         usedTwoModelFastPath: Boolean = false,
-        isNaturalLandscape: Boolean = false
+        isNaturalLandscape: Boolean = false,
+        isRotation180Allowed: Boolean = true
     ): DecisionAction {
         val curLabel = currentOrientation.shortLabelForDisplay(isNaturalLandscape)
         return when (outcome) {
@@ -174,13 +197,24 @@ internal object ProbeDecisionPolicy {
                 val bestLabel = outcome.bestOrientation.shortLabelForDisplay(isNaturalLandscape)
                 val oppLabel = outcome.oppositeOrientation.shortLabelForDisplay(isNaturalLandscape)
                 val detail = "正反置信度过低 ($bestLabel ${"%.2f".format(outcome.bestFusedScore)} vs $oppLabel ${"%.2f".format(outcome.oppositeFusedScore)})"
-                if (policy == FallbackPolicy.YIELD_TO_SYSTEM) {
-                    DecisionAction.YieldToSystem(
+                when (policy) {
+                    FallbackPolicy.YIELD_TO_SYSTEM -> DecisionAction.YieldToSystem(
                         targetOrientation = currentOrientation,
                         summary = "$detail，已交还系统原生决定"
                     )
-                } else {
-                    DecisionAction.KeepOnly(
+                    FallbackPolicy.FALLBACK_TO_GRAVITY -> if (isFaceUpFlat || proposedGravity == null) {
+                        DecisionAction.KeepOnly(
+                            targetOrientation = currentOrientation,
+                            summary = "$detail，防误翻保持 $curLabel"
+                        )
+                    } else {
+                        val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed)
+                        DecisionAction.Apply(
+                            targetOrientation = grav,
+                            summary = "$detail，按兜底策略回退重力方向 ${grav.shortLabelForDisplay(isNaturalLandscape)}"
+                        )
+                    }
+                    FallbackPolicy.KEEP_CURRENT -> DecisionAction.KeepOnly(
                         targetOrientation = currentOrientation,
                         summary = "$detail，防误翻保持 $curLabel"
                     )
@@ -211,7 +245,7 @@ internal object ProbeDecisionPolicy {
                         summary = "$prefix，按兜底策略保持 $curLabel"
                     )
                     FallbackPolicy.FALLBACK_TO_GRAVITY -> {
-                        val grav = proposedGravity ?: currentOrientation
+                        val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed)
                         DecisionAction.Apply(
                             targetOrientation = grav,
                             summary = "$prefix，按兜底策略回退重力方向 ${grav.shortLabelForDisplay(isNaturalLandscape)}"
@@ -220,18 +254,27 @@ internal object ProbeDecisionPolicy {
                 }
             }
             is ProbeOutcome.Skipped -> DecisionAction.KeepOnly(currentOrientation, outcome.reason)
-            is ProbeOutcome.Failed -> {
-                if (policy == FallbackPolicy.YIELD_TO_SYSTEM) {
-                    DecisionAction.YieldToSystem(
-                        targetOrientation = currentOrientation,
-                        summary = "探测异常（${outcome.error}），已交还系统原生控制"
-                    )
-                } else {
+            is ProbeOutcome.Failed -> when (policy) {
+                FallbackPolicy.YIELD_TO_SYSTEM -> DecisionAction.YieldToSystem(
+                    targetOrientation = currentOrientation,
+                    summary = "探测异常（${outcome.error}），已交还系统原生控制"
+                )
+                FallbackPolicy.FALLBACK_TO_GRAVITY -> if (isFaceUpFlat || proposedGravity == null) {
                     DecisionAction.KeepOnly(
                         targetOrientation = currentOrientation,
                         summary = "探测失败（${outcome.error}），保持 $curLabel"
                     )
+                } else {
+                    val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed)
+                    DecisionAction.Apply(
+                        targetOrientation = grav,
+                        summary = "探测异常（${outcome.error}），按兜底策略回退重力方向 ${grav.shortLabelForDisplay(isNaturalLandscape)}"
+                    )
                 }
+                FallbackPolicy.KEEP_CURRENT -> DecisionAction.KeepOnly(
+                    targetOrientation = currentOrientation,
+                    summary = "探测失败（${outcome.error}），保持 $curLabel"
+                )
             }
         }
     }

@@ -49,7 +49,7 @@ internal class StandaloneRuleController(
     private val currentLiveDisplayGeometry: () -> DisplayGeometry?,
     private val currentDisplayOrientation: () -> ScreenOrientation,
     private val isPanelChanged: (DisplayGeometry) -> Boolean,
-    private val onFoldProfileChanged: (DisplayGeometry) -> Unit,
+    private val onFoldProfileChanged: (DisplayGeometry, Boolean) -> Unit,
     private val onSamePanelGeometryRefreshed: (DisplayGeometry) -> Unit,
     private val onDisplayConfigResume: () -> Unit,
     private val endDiagnosticSession: () -> Unit,
@@ -68,6 +68,7 @@ internal class StandaloneRuleController(
     private var screenMonitor: ScreenStateMonitor? = null
     private var displayRegistered = false
     private var lastObservedOrientation: ScreenOrientation? = null
+    private var holdingFixedInRecents = false
 
     private val _activeOverride = MutableStateFlow<EffectiveForegroundOverride>(EffectiveForegroundOverride.None)
     val activeOverride: StateFlow<EffectiveForegroundOverride> = _activeOverride.asStateFlow()
@@ -89,6 +90,7 @@ internal class StandaloneRuleController(
     }
 
     fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
+        holdingFixedInRecents = false
         guard.clear()
         controller?.onFoldProfileChanged(newProfile)
     }
@@ -111,10 +113,13 @@ internal class StandaloneRuleController(
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId != Display.DEFAULT_DISPLAY || isServiceActive() || screenMonitor?.refresh() != true) return
+            if (displayId != Display.DEFAULT_DISPLAY || isServiceActive()) return
+            // ScreenStateMonitor.refresh() invokes onScreenOff (which reconciles fold-to-sleep
+            // panel swaps before touching Settings.System). Proceed only while awake & unlocked.
+            if (screenMonitor?.refresh() != true) return
             val geometry = currentLiveDisplayGeometry() ?: return
             if (isPanelChanged(geometry)) {
-                onFoldProfileChanged(geometry)
+                onFoldProfileChanged(geometry, true)
             } else {
                 onSamePanelGeometryRefreshed(geometry)
                 if (geometry.currentOrientation != lastObservedOrientation) {
@@ -137,8 +142,16 @@ internal class StandaloneRuleController(
             onScreenOff = {
                 unregisterDisplay()
                 guard.clear()
+                holdingFixedInRecents = false
                 _activeOverride.value = EffectiveForegroundOverride.None
-                controller?.yieldToSystem()
+                // Reconcile panel swap BEFORE yieldToSystem() so fold-to-screen-off never restores
+                // the departed panel's Settings snapshot onto the newly active cover screen.
+                val liveGeo = currentLiveDisplayGeometry()
+                if (liveGeo != null && isPanelChanged(liveGeo)) {
+                    onFoldProfileChanged(liveGeo, false)
+                } else {
+                    controller?.yieldToSystem()
+                }
             },
             onScreenUnlocked = {
                 if (!isServiceActive() && screenMonitor != null) {
@@ -172,6 +185,28 @@ internal class StandaloneRuleController(
         newWindowReassert: Boolean = false
     ) {
         val activeSettings = currentSettings()
+        if (windowCategory == WindowCategory.RECENTS_OVERVIEW &&
+            controller != null &&
+            (_activeOverride.value is EffectiveForegroundOverride.ForceFixed || holdingFixedInRecents)
+        ) {
+            val geometry = sample ?: currentDisplayGeometry()
+            val recentsPolicy = LauncherGuardPolicy.resolveForegroundOverride(
+                rule = AppRotationRule.DEFAULT,
+                windowCategory = WindowCategory.RECENTS_OVERVIEW,
+                outerPolicy = activeSettings.outerLauncherPolicy,
+                innerPolicy = activeSettings.innerLauncherPolicy,
+                foldProfile = geometry.foldProfile,
+                isNaturalLandscape = geometry.isNaturalLandscape
+            )
+            if (recentsPolicy != EffectiveForegroundOverride.LauncherNaturalLock) {
+                holdingFixedInRecents = true
+                guard.clear()
+                overlayController.suspendForLauncher(lockNatural = false, coherentOrientation = null)
+                _activeOverride.value = EffectiveForegroundOverride.None
+                return
+            }
+        }
+        holdingFixedInRecents = false
         val saved = activeSettings.perAppRules[packageName]
         if (saved == null || packageName.isEmpty() || windowCategory != WindowCategory.NORMAL_APP) {
             release()
@@ -263,6 +298,7 @@ internal class StandaloneRuleController(
     }
 
     fun release(transfer: Boolean = false, keepPanelWatch: Boolean = false) {
+        holdingFixedInRecents = false
         if (keepPanelWatch) guard.clear() else stopWatchingDisplay()
         val active = controller ?: return
         if (!transfer) active.release()

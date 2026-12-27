@@ -77,6 +77,13 @@ class SystemSettingsRotationController internal constructor(
         displayOrientationProvider: (() -> ScreenOrientation)? = null
     ) : this(AndroidRotationSettings(context), verificationDisplay, displayOrientationProvider)
 
+    private data class StashedPostureSnapshot(
+        val original: SystemRotationSnapshot,
+        val lastWrittenAuto: Int?,
+        val lastWrittenRotation: Int?,
+        val autoLockSettled: Boolean
+    )
+
     private var original: SystemRotationSnapshot? = null
     internal val holdsSnapshot: Boolean get() = original != null
     private var desiredOrientation: ScreenOrientation? = null
@@ -87,11 +94,18 @@ class SystemSettingsRotationController internal constructor(
     private var controlGeneration: Long = 0L
     private var lastWrittenAuto: Int? = null
     private var lastWrittenRotation: Int? = null
+    private var autoLockSettled = true
+    private var activeProfile: DisplayFoldProfile? = null
+    private val stashedByProfile = mutableMapOf<DisplayFoldProfile, StashedPostureSnapshot>()
 
     override fun hasPermission() = settings.canWrite()
 
     // Capture lazily on the first write. The user may change settings after service startup.
     override fun attach(initialOrientation: ScreenOrientation) = Unit
+
+    internal fun syncCurrentProfile(profile: DisplayFoldProfile) {
+        if (activeProfile == null) activeProfile = profile
+    }
 
     fun readLiveSnapshot() = settings.read()
 
@@ -103,6 +117,20 @@ class SystemSettingsRotationController internal constructor(
         return live.accelerometerRotation != 0 || live.userRotation != desiredOrientation.surfaceRotation
     }
 
+    private fun hasExternalUserEdit(
+        live: SystemRotationSnapshot,
+        expectedAuto: Int?,
+        expectedRotation: Int?,
+        lockSettled: Boolean
+    ): Boolean {
+        if (!lockSettled) return false
+        val liveAuto = live.accelerometerRotation ?: return false
+        if (expectedAuto != null && liveAuto != expectedAuto) return true
+        val liveRot = live.userRotation ?: return false
+        return expectedAuto == 0 && liveAuto == 0 &&
+            expectedRotation != null && liveRot != expectedRotation
+    }
+
     private fun acquire(): SystemRotationSnapshot? {
         val live = settings.read()
         if (!live.canWrite || live.accelerometerRotation == null || live.userRotation == null) return null
@@ -112,6 +140,15 @@ class SystemSettingsRotationController internal constructor(
             original = live
             lastWrittenAuto = live.accelerometerRotation
             lastWrittenRotation = live.userRotation
+            autoLockSettled = true
+        } else if (hasExternalUserEdit(live, lastWrittenAuto, lastWrittenRotation, autoLockSettled)) {
+            // The user toggled Android's Control Center Auto-Rotate / Rotation Lock tile or
+            // tapped the navbar Rotation Suggestion button while Rotateyes held a settled control
+            // interval. Refresh original so future yieldToSystem() respects their latest choice.
+            original = live
+            lastWrittenAuto = live.accelerometerRotation
+            lastWrittenRotation = live.userRotation
+            autoLockSettled = true
         }
         return live
     }
@@ -168,6 +205,7 @@ class SystemSettingsRotationController internal constructor(
             return
         }
 
+        autoLockSettled = false
         if (!writeRotationTracked(target) || !writeAutoTracked(0) || !writeRotationTracked(target)) {
             yieldToSystem()
             return
@@ -196,8 +234,10 @@ class SystemSettingsRotationController internal constructor(
                         !writeRotationTracked(target.surfaceRotation)
                     ) {
                         yieldToSystem()
+                        return
                     }
                 }
+                autoLockSettled = true
             }
         }
         pendingVerify = verify
@@ -249,6 +289,7 @@ class SystemSettingsRotationController internal constructor(
         desiredOrientation = aligned
         passThroughActive = aligned != null
         hasPulsedForTarget = false
+        autoLockSettled = true
         if (aligned != null && live.userRotation != aligned.surfaceRotation &&
             !writeRotationTracked(aligned.surfaceRotation)
         ) {
@@ -259,11 +300,61 @@ class SystemSettingsRotationController internal constructor(
     }
 
     override fun onFoldProfileChanged(newProfile: DisplayFoldProfile) {
+        // Deduplicate fan-out notifications (overlayController / activeController / standaloneRules)
+        // for the same panel transition so a returning restore retry is never cancelled prematurely.
+        if (activeProfile == newProfile && original == null && pendingVerify == null) {
+            return
+        }
+        val departingProfile = activeProfile ?: if (newProfile == DisplayFoldProfile.INNER_UNFOLDED) {
+            DisplayFoldProfile.OUTER_OR_SLAB
+        } else {
+            DisplayFoldProfile.INNER_UNFOLDED
+        }
+        val departingOriginal = original
+        if (departingOriginal != null && departingProfile != newProfile) {
+            stashedByProfile[departingProfile] = StashedPostureSnapshot(
+                original = departingOriginal,
+                lastWrittenAuto = lastWrittenAuto,
+                lastWrittenRotation = lastWrittenRotation,
+                autoLockSettled = autoLockSettled
+            )
+        }
+        activeProfile = newProfile
         // Android maintains independent settings per posture. Never restore an outer snapshot
         // onto the new inner screen or let the old delayed verification/restore write to it.
-        controlGeneration++
+        val restoreGen = ++controlGeneration
         cancelPendingRestore()
         clearControl()
+
+        // When returning to a posture whose Settings still hold Rotateyes's pre-fold override,
+        // restore THAT posture's stashed original cleanly so Android 13–17 per-posture rotation
+        // locks are never permanently poisoned across fold/unfold cycles.
+        val returning = stashedByProfile.remove(newProfile) ?: return
+        if (!settings.canWrite()) return
+        val live = settings.read()
+        if (live.accelerometerRotation == returning.original.accelerometerRotation &&
+            live.userRotation == returning.original.userRotation
+        ) {
+            return
+        }
+        val autoMatchesWritten = returning.lastWrittenAuto == null ||
+            live.accelerometerRotation == returning.lastWrittenAuto
+        val rotMatchesWritten = !returning.autoLockSettled ||
+            returning.lastWrittenAuto != 0 ||
+            returning.lastWrittenRotation == null ||
+            live.userRotation == returning.lastWrittenRotation
+        if (!autoMatchesWritten || !rotMatchesWritten) {
+            return
+        }
+        if (!attemptRestoreWrites(returning.original)) {
+            scheduleRestoreRetry(
+                saved = returning.original,
+                restoreGen = restoreGen,
+                expectedAuto = returning.lastWrittenAuto,
+                expectedRotation = returning.lastWrittenRotation,
+                attempt = 1
+            )
+        }
     }
 
     /** A face lock can own its snapshot across sleep, never a delayed write to keyguard. */
@@ -293,6 +384,7 @@ class SystemSettingsRotationController internal constructor(
         hasPulsedForTarget = false
         lastWrittenAuto = null
         lastWrittenRotation = null
+        autoLockSettled = true
     }
 
     private fun attemptRestoreWrites(saved: SystemRotationSnapshot): Boolean {
@@ -356,16 +448,26 @@ class SystemSettingsRotationController internal constructor(
         val saved = original
         val expectedAuto = lastWrittenAuto
         val expectedRotation = lastWrittenRotation
+        val wasSettled = autoLockSettled
         val restoreGen = ++controlGeneration
         cancelPendingRestore()
         clearControl()
         if (saved == null || !settings.canWrite()) return
+        val live = settings.read()
+        // If the user explicitly toggled Control Center Auto-Rotate / Rotation Lock or tapped
+        // the navbar Rotation Suggestion button after our write settled, preserve their choice.
+        if (hasExternalUserEdit(live, expectedAuto, expectedRotation, wasSettled)) {
+            return
+        }
         if (!attemptRestoreWrites(saved)) {
             scheduleRestoreRetry(saved, restoreGen, expectedAuto, expectedRotation, attempt = 1)
         }
     }
 
-    override fun release() = yieldToSystem()
+    override fun release() {
+        stashedByProfile.clear()
+        yieldToSystem()
+    }
 
     override fun activeBackendLabel(): String = activeBackendLabel(english = false)
 

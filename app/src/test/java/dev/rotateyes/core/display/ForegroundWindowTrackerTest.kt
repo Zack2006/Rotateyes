@@ -311,6 +311,42 @@ class ForegroundWindowTrackerTest {
         assertTrue(!tracker.canSkip(WindowSignal.STATE, game, homes))
     }
 
+    @Test
+    fun adoptResolvedWindowAndClearForMultiWindowKeepTrackerConsistent() {
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "GameActivity", 10, time = 100L))
+        // Game shrinks into a floating mini-window over Home Desktop -> tracker adopts Home backdrop.
+        tracker.adoptResolvedWindow(eventTime = 200L, windowId = 1, pkg = home, category = WindowCategory.HOME_DESKTOP)
+        assertTrue(!tracker.canSkip(WindowSignal.CONTENT, game, setOf(home)))
+        assertNull("Already on Home Desktop: duplicate Home STATE is ignored", report(home, "Launcher", 1, time = 210L))
+
+        // Entering Split-Screen clears single-app ownership so returning to game later re-triggers transition.
+        tracker.clearForMultiWindow(eventTime = 300L)
+        assertEquals(WindowCategory.NORMAL_APP, report(game, "GameActivity", 10, time = 400L))
+    }
+
+    @Test
+    fun oemFreeformAndPipShellChromeClassifiedAsIgnore() {
+        val chromeClasses = listOf(
+            "com.miui.freeform.MiuiFreeformCaptionView",
+            "com.android.wm.shell.pip.phone.PipMenuActivity",
+            "com.android.wm.shell.bubbles.BubbleBarView",
+            "com.miui.securitycenter.SidebarDockView",
+            "com.oem.FloatBallOverlay"
+        )
+        for (cls in chromeClasses) {
+            assertEquals(
+                "Expected $cls to be ignored as shell chrome",
+                WindowCategory.IGNORE,
+                LauncherGuardPolicy.classifyWindow("com.android.systemui", cls, setOf(home))
+            )
+            assertEquals(
+                "Expected $cls under OEM helper package to be ignored",
+                WindowCategory.IGNORE,
+                LauncherGuardPolicy.classifyWindow("com.miui.freeform", cls, setOf(home))
+            )
+        }
+    }
+
     @Test fun skipOnlyEventsThatCannotChangeTheTrackedWindow() {
         val homes = setOf(home)
         for ((source, cls) in listOf(game to "GameActivity", own to main, home to "Launcher",

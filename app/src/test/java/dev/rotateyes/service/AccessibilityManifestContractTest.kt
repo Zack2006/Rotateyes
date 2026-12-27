@@ -63,7 +63,7 @@ class AccessibilityManifestContractTest {
     }
 
     @Test
-    fun accessibilityXmlSubscribesToWindowEventsWithoutFlagDefaultOrViewTreeAccess() {
+    fun accessibilityXmlSubscribesToInteractiveWindowBoundsWithoutFlagDefaultOrInvasiveCapabilities() {
         val xml = resolveMainFile("res/xml/launcher_guard_accessibility.xml")
         val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
             .newDocumentBuilder().parse(xml)
@@ -74,9 +74,15 @@ class AccessibilityManifestContractTest {
         assertTrue(eventTypes.contains("typeWindowStateChanged"))
         assertTrue(eventTypes.contains("typeViewFocused"))
         assertTrue(eventTypes.contains("typeWindowContentChanged"))
+        assertTrue(eventTypes.contains("typeWindowsChanged"))
         assertEquals("feedbackGeneric", root.getAttributeNS(androidNs, "accessibilityFeedbackType"))
-        assertEquals("false", root.getAttributeNS(androidNs, "canRetrieveWindowContent"))
+        assertEquals("true", root.getAttributeNS(androidNs, "canRetrieveWindowContent"))
         val flags = root.getAttributeNS(androidNs, "accessibilityFlags")
+        assertTrue("Interactive window bounds are required for freeform/mini-window/split-screen detection", flags.contains("flagRetrieveInteractiveWindows"))
         assertFalse("flagDefault starves events when any other accessibility service is active", flags.contains("flagDefault"))
+        assertFalse("Must not request view resource IDs", flags.contains("flagReportViewIds"))
+        assertFalse("Must not inspect non-important views", flags.contains("flagIncludeNotImportantViews"))
+        assertFalse("Must not request gesture injection", root.getAttributeNS(androidNs, "canPerformGestures") == "true")
+        assertFalse("Must not request screen capture", root.getAttributeNS(androidNs, "canTakeScreenshot") == "true")
     }
 }
