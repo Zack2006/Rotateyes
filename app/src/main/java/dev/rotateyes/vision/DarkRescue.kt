@@ -97,9 +97,13 @@ internal fun List<CapturedYuvFrame>.sameViewAs(raw: CapturedYuvFrame): List<Capt
 }
 
 /** Local deadline, including dispatch, camera teardown, fusion and model calls. */
-internal class RescueAttempt(private val now: () -> Long) {
+internal class RescueAttempt(
+    private val now: () -> Long,
+    private val totalBudgetMs: Long
+) {
+    constructor(now: () -> Long) : this(now, OrientationProbePipeline.TOTAL_DARK_RESCUE_BUDGET_MS)
     private val started = now()
-    val remainingMs get() = OrientationProbePipeline.TOTAL_DARK_RESCUE_BUDGET_MS - (now() - started)
+    val remainingMs get() = totalBudgetMs - (now() - started)
     var passes = 0
     private var fullFrameMs = 0L
 

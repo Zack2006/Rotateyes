@@ -897,4 +897,115 @@ class MotionTriggerPolicyTest {
         )
         assertFalse("Gentle flat pickup into matching verified orientation must skip camera", gentleFlatPickup.shouldTrigger)
     }
+
+    @Test
+    fun v097_clearSameOrientationConfirmSkip_cutsBedDoubleFlashesWithoutCompromisingTransitionsOrTier5() {
+        val clearStraight = faceMatch(ScreenOrientation.PORTRAIT, rollDeg = 6f).copy(marginVsOpposite = 0.62f)
+        val tiltedFace = faceMatch(ScreenOrientation.PORTRAIT, rollDeg = 16f).copy(marginVsOpposite = 0.62f)
+        val lowMarginFace = faceMatch(ScreenOrientation.PORTRAIT, rollDeg = 5f).copy(marginVsOpposite = 0.25f)
+        val partialFace = clearStraight.copy(usedPartialFaceExpansion = true)
+        val rescueFace = clearStraight.copy(usedDarkRescue = true)
+
+        for (tier in listOf(
+            SensitivityProfile.BALANCED,
+            SensitivityProfile.RESPONSIVE,
+            SensitivityProfile.ULTRA_RESPONSIVE
+        )) {
+            // Already locked PORTRAIT + Shot #1 clearly re-confirms PORTRAIT straight-on -> skip redundant 2nd flash!
+            assertFalse(
+                "Tier $tier should skip redundant bed confirmation when already verified and crystal-clear",
+                MotionTriggerPolicy.shouldScheduleConfirmation(
+                    profile = tier,
+                    outcome = clearStraight,
+                    appliedOrientation = ScreenOrientation.PORTRAIT,
+                    proposedGravity = ScreenOrientation.LANDSCAPE,
+                    delta3DDeg = 32f,
+                    pitchDeltaDeg = 8f,
+                    isBedPosture = true,
+                    isFaceUpFlat = false,
+                    alreadyVerifiedSameOrientation = true
+                )
+            )
+            // Orientation changed / first verification -> MUST still confirm!
+            assertTrue(
+                "Tier $tier must still confirm when orientation changed or first lock",
+                MotionTriggerPolicy.shouldScheduleConfirmation(
+                    profile = tier,
+                    outcome = clearStraight,
+                    appliedOrientation = ScreenOrientation.PORTRAIT,
+                    proposedGravity = ScreenOrientation.LANDSCAPE,
+                    delta3DDeg = 32f,
+                    pitchDeltaDeg = 8f,
+                    isBedPosture = true,
+                    isFaceUpFlat = false,
+                    alreadyVerifiedSameOrientation = false
+                )
+            )
+            // Tilted, low-margin, partial-face, or 4A rescue -> MUST still confirm!
+            for (risky in listOf(tiltedFace, lowMarginFace, partialFace, rescueFace)) {
+                assertTrue(
+                    "Tier $tier must confirm risky bed outcome $risky",
+                    MotionTriggerPolicy.shouldScheduleConfirmation(
+                        profile = tier,
+                        outcome = risky,
+                        appliedOrientation = ScreenOrientation.PORTRAIT,
+                        proposedGravity = ScreenOrientation.LANDSCAPE,
+                        delta3DDeg = 32f,
+                        pitchDeltaDeg = 8f,
+                        isBedPosture = true,
+                        isFaceUpFlat = false,
+                        alreadyVerifiedSameOrientation = true
+                    )
+                )
+            }
+        }
+
+        // Tier 5 EXTREME (ConfirmMode.FULL) NEVER skips confirmation
+        assertTrue(
+            MotionTriggerPolicy.shouldScheduleConfirmation(
+                profile = SensitivityProfile.EXTREME,
+                outcome = clearStraight,
+                appliedOrientation = ScreenOrientation.PORTRAIT,
+                proposedGravity = ScreenOrientation.LANDSCAPE,
+                delta3DDeg = 32f,
+                pitchDeltaDeg = 8f,
+                isBedPosture = true,
+                isFaceUpFlat = false,
+                alreadyVerifiedSameOrientation = true
+            )
+        )
+    }
+
+    @Test
+    fun v097_fiveTierFullStackMatrix_isStrictlyMonotonicFromPowerSaverToExtreme() {
+        val tiers = SensitivityProfile.entries
+        assertEquals(5, tiers.size)
+        for (i in 0 until tiers.lastIndex) {
+            val lo = tiers[i]
+            val hi = tiers[i + 1]
+            assertTrue("stillnessWindowMs ${lo.name} >= ${hi.name}", lo.stillnessWindowMs >= hi.stillnessWindowMs)
+            assertTrue("cooldownMs ${lo.name} >= ${hi.name}", lo.cooldownMs >= hi.cooldownMs)
+            assertTrue("unlockSettleCheckMs ${lo.name} >= ${hi.name}", lo.unlockSettleCheckMs >= hi.unlockSettleCheckMs)
+            assertTrue("l1EnterStillMs ${lo.name} <= ${hi.name}", lo.l1EnterStillMs <= hi.l1EnterStillMs)
+            assertTrue("l1FifoMaxLatencyUs ${lo.name} >= ${hi.name}", lo.l1FifoMaxLatencyUs >= hi.l1FifoMaxLatencyUs)
+            assertTrue("l1WakeTiltCosThreshold ${lo.name} <= ${hi.name}", lo.l1WakeTiltCosThreshold <= hi.l1WakeTiltCosThreshold)
+            assertTrue("l1WakeLinearImpulseMps2 ${lo.name} >= ${hi.name}", lo.l1WakeLinearImpulseMps2 >= hi.l1WakeLinearImpulseMps2)
+            assertTrue("screenOffModelKeepAliveMs ${lo.name} <= ${hi.name}", lo.screenOffModelKeepAliveMs <= hi.screenOffModelKeepAliveMs)
+            assertTrue("screenOffRapidCycleKeepAliveMs ${lo.name} <= ${hi.name}", lo.screenOffRapidCycleKeepAliveMs <= hi.screenOffRapidCycleKeepAliveMs)
+            assertTrue("interactiveWatchdogIntervalMs ${lo.name} >= ${hi.name}", lo.interactiveWatchdogIntervalMs >= hi.interactiveWatchdogIntervalMs)
+            assertTrue("uprightRescueHoldMs ${lo.name} >= ${hi.name}", lo.uprightRescueHoldMs >= hi.uprightRescueHoldMs)
+            assertTrue("darkRescueBudgetMs ${lo.name} <= ${hi.name}", lo.darkRescueBudgetMs <= hi.darkRescueBudgetMs)
+            assertTrue("darkRescueBurstTargetFrames ${lo.name} <= ${hi.name}", lo.darkRescueBurstTargetFrames <= hi.darkRescueBurstTargetFrames)
+            assertTrue("yuNetFullFrameMaxLongEdge ${lo.name} <= ${hi.name}", lo.yuNetFullFrameMaxLongEdge <= hi.yuNetFullFrameMaxLongEdge)
+        }
+        assertEquals(3, SensitivityProfile.POWER_SAVER.darkRescueBurstTargetFrames)
+        assertEquals(4, SensitivityProfile.RESPONSIVE.darkRescueBurstTargetFrames)
+        assertEquals(5, SensitivityProfile.EXTREME.darkRescueBurstTargetFrames)
+        assertEquals(320, SensitivityProfile.EXTREME.yuNetFullFrameMaxLongEdge)
+        assertTrue(SensitivityProfile.EXTREME.disableOppositeShortCircuit)
+        assertTrue(SensitivityProfile.EXTREME.preferPerformanceInferThread)
+        assertTrue(SensitivityProfile.EXTREME.allowDarkBurstOnConfirm)
+        assertFalse(SensitivityProfile.ULTRA_RESPONSIVE.disableOppositeShortCircuit)
+        assertEquals(0, SensitivityProfile.ULTRA_RESPONSIVE.l1FifoMaxLatencyUs)
+    }
 }

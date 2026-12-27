@@ -127,6 +127,8 @@ class OrientationProbePipeline private constructor(
     private val captureDarkRescueBurst: (suspend (
         cameraId: String,
         displayProfile: DisplayFoldProfile,
+        targetFrames: Int,
+        maxFrames: Int,
         totalBudgetMs: Long,
         watchdogTimeoutMs: Long,
         baselineMeanLuma: Float,
@@ -146,6 +148,7 @@ class OrientationProbePipeline private constructor(
     private val canRunDiagnostic: () -> Boolean,
     private val ioDispatcher: CoroutineDispatcher,
     private val inferDispatcher: CoroutineDispatcher,
+    private val performanceInferDispatcher: (() -> CoroutineDispatcher)?,
     private val elapsedRealtimeMs: () -> Long
 ) : ProbeExecutor {
 
@@ -166,11 +169,13 @@ class OrientationProbePipeline private constructor(
                 onCameraClosed = onClosed
             )
         },
-        captureDarkRescueBurst = { camId, profile, totalBudgetMs, watchdogMs, baselineMeanLuma, priorReleaseWaitMs, onOpened, onClosed ->
+        captureDarkRescueBurst = { camId, profile, targetFrames, maxFrames, totalBudgetMs, watchdogMs, baselineMeanLuma, priorReleaseWaitMs, onOpened, onClosed ->
             cameraCapture.captureDarkRescueBurst(
                 targetCameraId = camId,
                 displayProfile = profile,
                 watchdogTimeoutMs = watchdogMs,
+                targetFrames = targetFrames,
+                maxFrames = maxFrames,
                 totalBudgetMs = totalBudgetMs,
                 baselineMeanLuma = baselineMeanLuma,
                 priorReleaseWaitMs = priorReleaseWaitMs,
@@ -190,8 +195,16 @@ class OrientationProbePipeline private constructor(
         canRunDiagnostic = canRunDiagnostic,
         ioDispatcher = Dispatchers.IO,
         inferDispatcher = EFFICIENCY_INFER_DISPATCHER,
+        performanceInferDispatcher = { PERFORMANCE_INFER_DISPATCHER },
         elapsedRealtimeMs = SystemClock::elapsedRealtime
     )
+
+    private fun inferDispatcherFor(request: ProbeRequest): CoroutineDispatcher =
+        if (request.settings.sensitivityProfile.preferPerformanceInferThread) {
+            performanceInferDispatcher?.invoke() ?: inferDispatcher
+        } else {
+            inferDispatcher
+        }
 
     private val engineLifecycleMutex = Mutex()
     private val activeProbes = AtomicInteger(0)
@@ -327,6 +340,7 @@ class OrientationProbePipeline private constructor(
             }
 
             var firstResult: ProbeExecutionResult? = null
+            var firstCoveredCamera = false
             var lastError: Throwable? = null
             var lastVerifierReady = anatomyVerifier?.isInitialized() == true
 
@@ -354,6 +368,7 @@ class OrientationProbePipeline private constructor(
                     }
                 }
 
+                var currentBlackPedestal = false
                 val result = try {
                     val detOk = detInit?.await() ?: detector.isInitialized()
                     if (!detOk) {
@@ -372,7 +387,7 @@ class OrientationProbePipeline private constructor(
                     val verifierReady = verInit?.await() ?: (anatomyVerifier?.isInitialized() == true)
                     lastVerifierReady = verifierReady
 
-                    withContext(inferDispatcher) {
+                    withContext(inferDispatcherFor(request)) {
                         try {
                             evaluateCapturedFrame(
                                 frame = frame,
@@ -381,6 +396,9 @@ class OrientationProbePipeline private constructor(
                                 displayProfile = displayProfile,
                                 images = images
                             ).also { result ->
+                                currentBlackPedestal = result.meanLuma == 16f &&
+                                    !result.outcome.sawDefiniteFace() &&
+                                    frame.isBlackPedestal()
                                 val next = request.rescueCandidate(frame, result)
                                 if (next != null && next.preferredOver(images.pending)) {
                                     images.pending?.frame?.clear()
@@ -395,13 +413,18 @@ class OrientationProbePipeline private constructor(
                     if (images.pending?.frame !== frame) frame.clear()
                 }
 
+                val currentCovered = result.meanLuma < PITCH_BLACK_LUMA_THRESHOLD || currentBlackPedestal
                 val first = firstResult
                 val definite = result.outcome.sawDefiniteFace()
-                val selection = if (first == null) result else {
+                val selection = if (first == null) {
+                    firstCoveredCamera = currentCovered
+                    result
+                } else {
                     // Keep the fallback, preview and rescue telemetry on the same lens.
-                    val replaceCovered = first.meanLuma < PITCH_BLACK_LUMA_THRESHOLD &&
-                        result.meanLuma >= PITCH_BLACK_LUMA_THRESHOLD && result.outcome !is ProbeOutcome.Failed
+                    val replaceCovered = firstCoveredCamera &&
+                        !currentCovered && result.outcome !is ProbeOutcome.Failed
                     val useNext = definite || images.pending?.frame === frame || replaceCovered
+                    if (useNext) firstCoveredCamera = currentCovered
                     val selected = if (useNext) result else first
                     images.discard(if (useNext) first.debugRgbaBytes else result.debugRgbaBytes)
                     selected.copy(
@@ -461,12 +484,14 @@ class OrientationProbePipeline private constructor(
         images: ProbeImages
     ): ProbeExecutionResult {
         val profile = original.displayProfile
+        val sensitivityProfile = request.settings.sensitivityProfile
+        val activeInferDispatcher = inferDispatcherFor(request)
         suspend fun current(): Boolean {
             authorizedDisplay(request.reason, profile)
             return request.isRescueCurrent?.invoke() != false
         }
         if (!current()) return original
-        val attempt = RescueAttempt(elapsedRealtimeMs)
+        val attempt = RescueAttempt(elapsedRealtimeMs, sensitivityProfile.darkRescueBudgetMs)
         val raw = source.frame
 
         suspend fun fuse(frames: List<CapturedYuvFrame>): FusedDarkFrameResult? {
@@ -474,7 +499,7 @@ class OrientationProbePipeline private constructor(
             // cancelled during native work. Retain ownership across that handoff.
             var pending: FusedDarkFrameResult? = null
             try {
-                withContext(inferDispatcher) {
+                withContext(activeInferDispatcher) {
                     attempt.checkBudget()
                     pending = detector.fuseAndRestoreDarkBurst(frames)
                 }
@@ -488,7 +513,7 @@ class OrientationProbePipeline private constructor(
             fused: FusedDarkFrameResult,
             burst: Boolean,
             mode: RescueEvalMode
-        ): ProbeExecutionResult = withContext(inferDispatcher) {
+        ): ProbeExecutionResult = withContext(activeInferDispatcher) {
             try {
                 currentCoroutineContext().ensureActive()
                 attempt.checkBudget()
@@ -591,10 +616,13 @@ class OrientationProbePipeline private constructor(
                     var received = false
                     attempt.burstAttempted = true
                     attempt.aligned = 0
+                    val targetFrames = sensitivityProfile.darkRescueBurstTargetFrames
                     val burst = try {
                         burstCapture.invoke(
                             raw.cameraId,
                             profile,
+                            targetFrames,
+                            targetFrames + 1,
                             remaining - reserve,
                             remaining,
                             source.baselineLuma,
@@ -700,7 +728,7 @@ class OrientationProbePipeline private constructor(
             val isPartialMode = canvasExpandMode != CanvasExpandMode.NONE
             val isMirroredCanvas = canvasExpandMode == CanvasExpandMode.MIRROR_SIDES
             val maxLongEdge = when (canvasExpandMode) {
-                CanvasExpandMode.NONE -> 256
+                CanvasExpandMode.NONE -> request.settings.sensitivityProfile.yuNetFullFrameMaxLongEdge
                 CanvasExpandMode.NEUTRAL_BORDER -> 224
                 CanvasExpandMode.MIRROR_SIDES -> 176
             }
@@ -809,7 +837,8 @@ class OrientationProbePipeline private constructor(
             }
 
             val allowShortcut = !request.includeDebugImage && !isPartialMode &&
-                !enhanceLowLight && !preEnhancedRescue && verifierReady && orientations.size == 4
+                !enhanceLowLight && !preEnhancedRescue && verifierReady && orientations.size == 4 &&
+                !request.settings.sensitivityProfile.disableOppositeShortCircuit
 
             fun pairAgrees(probe: RawOrientationProbe): Boolean {
                 val opposite = perOrientation[probe.orientation.opposite()] ?: return false
@@ -1376,6 +1405,23 @@ class OrientationProbePipeline private constructor(
             executor.asCoroutineDispatcher()
         }
 
+        // Foreground-priority pool lazily initialized ONLY when Tier 5 (EXTREME) executes a probe,
+        // allowing Linux EAS to schedule on big/prime cores without impacting Tiers 1-4.
+        private val PERFORMANCE_INFER_DISPATCHER: CoroutineDispatcher by lazy {
+            val counter = AtomicInteger(1)
+            val executor = java.util.concurrent.Executors.newFixedThreadPool(2) { runnable ->
+                Thread({
+                    runCatching {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT)
+                    }
+                    runnable.run()
+                }, "rotateyes-infer-perf-${counter.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            }
+            executor.asCoroutineDispatcher()
+        }
+
         internal fun createForTest(
             captureFrame: suspend (cameraId: String, onCameraClosed: () -> Unit) -> CapturedYuvFrame,
             detector: FaceOrientationDetector,
@@ -1401,15 +1447,20 @@ class OrientationProbePipeline private constructor(
             canRunDiagnostic: () -> Boolean = { true },
             ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
             inferDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+            performanceInferDispatcher: (() -> CoroutineDispatcher)? = null,
             elapsedRealtimeMs: () -> Long = { 0L },
-            onCapturePreferLowLight: ((Boolean) -> Unit)? = null
+            onCapturePreferLowLight: ((Boolean) -> Unit)? = null,
+            onBurstFramePlan: ((targetFrames: Int, maxFrames: Int) -> Unit)? = null
         ): OrientationProbePipeline = OrientationProbePipeline(
             captureFrame = { camId, _, preferLowLight, _, onClosed ->
                 onCapturePreferLowLight?.invoke(preferLowLight)
                 captureFrame(camId, onClosed)
             },
             captureDarkRescueBurst = captureDarkRescueBurst?.let { fn ->
-                { camId, _, budgetMs, watchdogMs, _, _, _, onClosed -> fn(camId, budgetMs, watchdogMs, onClosed) }
+                { camId, _, targetFrames, maxFrames, budgetMs, watchdogMs, _, _, _, onClosed ->
+                    onBurstFramePlan?.invoke(targetFrames, maxFrames)
+                    fn(camId, budgetMs, watchdogMs, onClosed)
+                }
             },
             awaitRescueCamera = { _, settings -> isCameraAvailable(settings) },
             currentDisplayGeometry = displayGeometry,
@@ -1428,6 +1479,7 @@ class OrientationProbePipeline private constructor(
             canRunDiagnostic = canRunDiagnostic,
             ioDispatcher = ioDispatcher,
             inferDispatcher = inferDispatcher,
+            performanceInferDispatcher = performanceInferDispatcher,
             elapsedRealtimeMs = elapsedRealtimeMs
         )
     }

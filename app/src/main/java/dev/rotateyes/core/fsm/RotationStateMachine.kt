@@ -187,7 +187,8 @@ class RotationStateMachine(
         val rescueConsumed: Boolean = false,
         val confirmingRescuedFace: Boolean = false,
         val isHighPitch: Boolean = false,
-        val gravityBucketChanged: Boolean = false
+        val gravityBucketChanged: Boolean = false,
+        val alreadyVerifiedSameOrientation: Boolean = false
     )
 
     private data class FollowUpPlan(
@@ -386,6 +387,7 @@ class RotationStateMachine(
         }
     }
 
+    @Volatile
     private var cameraCounts = CameraCounts()
     val sessionCameraOpens: Int get() = cameraCounts.opens.get()
     val sessionDarkBursts: Int get() = cameraCounts.bursts.get()
@@ -396,7 +398,7 @@ class RotationStateMachine(
      * unlock/fold/camera-recovery checks, pass-through pre-lock, and low-confidence upright rescue.
      */
     fun shouldKeepHighRateSensorsAwake(): Boolean {
-        if (settings.sensitivityProfile == SensitivityProfile.EXTREME) return true
+        if (!settings.sensitivityProfile.allowL1SensorSleep) return true
         val st = _state.value
         if (st == ServiceState.DEBOUNCING ||
             st == ServiceState.CAPTURING ||
@@ -417,14 +419,46 @@ class RotationStateMachine(
             followUpJob?.isActive == true
     }
 
+    /**
+     * Pure in-memory guard mirroring policy vetoes in [evaluateZeroCameraUprightRescue] so
+     * blocked postures never spin on Binder/Display IPC or pin L2 sensors awake needlessly.
+     */
+    private fun isUprightRescueBlockedByPolicy(
+        curOrient: ScreenOrientation,
+        proposedGravity: ScreenOrientation
+    ): Boolean {
+        if (!currentIsNaturalLandscape &&
+            curOrient == ScreenOrientation.PORTRAIT &&
+            hasAppliedControl &&
+            !_isYieldedToSystem.value &&
+            proposedGravity != ScreenOrientation.PORTRAIT
+        ) {
+            return true
+        }
+        if (settings.fallbackPolicy == FallbackPolicy.KEEP_CURRENT &&
+            hasAppliedControl &&
+            !_isYieldedToSystem.value &&
+            (currentIsNaturalLandscape || proposedGravity != ScreenOrientation.PORTRAIT)
+        ) {
+            return true
+        }
+        return false
+    }
+
     // A miss can remain armed for minutes while reading at an angle. Keep the
     // original high-rate vote window and a margin wider than the L1 wake angle.
     // Only the monitor may actually enter cruise, after its own stillness checks.
     private fun needsUprightRescueSampling(): Boolean {
         if (!lowConfidenceRescueArmed) return false
-        // A pending recovery was always high-rate. Preserve its short gyro-only nudges.
-        if (settings.pitchNudgeEnabled || uprightRescueTarget != null || !lastKnownGravityCcwDeg.isFinite()) return true
-        val target = lastKnownGravity ?: return true
+        val target = lastKnownGravity
+        if (target != null && isUprightRescueBlockedByPolicy(_currentOrientation.value, target)) {
+            return false
+        }
+        // Tiers 3-5 preserve high-rate gyro continuity during armed recovery for short nudges;
+        // Tiers 1-2 prioritize gyro-off L1 cruise outside the upright rescue geometry band.
+        val preserveNudge = settings.pitchNudgeEnabled && settings.sensitivityProfile.preserveConflictGyro
+        if (preserveNudge || uprightRescueTarget != null || !lastKnownGravityCcwDeg.isFinite()) return true
+        if (target == null) return true
         return lastKnownUnitZ >= UPRIGHT_RESCUE_MIN_UNIT_Z - 0.10f &&
             lastKnownUnitZ <= UPRIGHT_RESCUE_MAX_UNIT_Z + 0.10f &&
             ScreenOrientation.angularDistance(lastKnownGravityCcwDeg, target.degrees.toFloat()) <=
@@ -1691,39 +1725,19 @@ class RotationStateMachine(
             return
         }
         val tiltFromTarget = ScreenOrientation.angularDistance(continuousCcwDeg, proposedGravity.degrees.toFloat())
-        // Reject ineligible samples before calling PowerManager, KeyguardManager or Display.
+        val curOrient = _currentOrientation.value
+        // Reject geometry- and policy-ineligible samples before calling PowerManager, KeyguardManager or Display.
         if (tiltFromTarget > UPRIGHT_RESCUE_MAX_TILT_DEG ||
+            isUprightRescueBlockedByPolicy(curOrient, proposedGravity) ||
             !preconditions.isScreenInteractive() || preconditions.isKeyguardLocked()
         ) {
             resetUprightRescueProgress()
             return
         }
         val liveDisplay = displayOrientationProvider?.invoke()
-        val curOrient = _currentOrientation.value
         val needsCorrection = curOrient != proposedGravity || (liveDisplay != null && liveDisplay != proposedGravity)
         if (!needsCorrection) {
             disarmLowConfidenceRescue()
-            return
-        }
-        // Protect face-locked Portrait (including dark-rescued side-lying Portrait!) from ever being
-        // pushed into Landscape by gravity alone when we have not yielded after a posture change.
-        if (!currentIsNaturalLandscape &&
-            curOrient == ScreenOrientation.PORTRAIT &&
-            hasAppliedControl &&
-            !_isYieldedToSystem.value &&
-            proposedGravity != ScreenOrientation.PORTRAIT
-        ) {
-            resetUprightRescueProgress()
-            return
-        }
-        // Under explicit KEEP_CURRENT, only rescue unverified states or stuck sideways screens back
-        // to natural upright Portrait — never override a deliberate verified orientation into Landscape.
-        if (settings.fallbackPolicy == FallbackPolicy.KEEP_CURRENT &&
-            hasAppliedControl &&
-            !_isYieldedToSystem.value &&
-            (currentIsNaturalLandscape || proposedGravity != ScreenOrientation.PORTRAIT)
-        ) {
-            resetUprightRescueProgress()
             return
         }
 
@@ -1737,8 +1751,10 @@ class RotationStateMachine(
             return
         }
         uprightRescueSampleCount++
-        if ((now - uprightRescueSinceMs) < UPRIGHT_RESCUE_HOLD_MS ||
-            uprightRescueSampleCount < UPRIGHT_RESCUE_MIN_SAMPLES
+        val holdMs = settings.sensitivityProfile.uprightRescueHoldMs
+        val minSamples = (holdMs / 200L).toInt().coerceAtLeast(4)
+        if ((now - uprightRescueSinceMs) < holdMs ||
+            uprightRescueSampleCount < minSamples
         ) {
             return
         }
@@ -2605,8 +2621,11 @@ class RotationStateMachine(
         ) settleContext.copy(isFaceUpFlat = true, proposedGravity = null) else settleContext
         // Only follow-ups of this particular settlement inherit its rescue attempt.
         // A new motion, camera release or fold has its own context.
+        // Confirmation checks skip Stage 4B camera reopens on Tiers 1-4 (zero-reopen Stage 4A still applies).
         val allowDarkRescueBurst = contextAtStart?.rescueConsumed != true &&
-            reason != TriggerReason.POST_SETTLE_RETRY
+            reason != TriggerReason.POST_SETTLE_RETRY &&
+            (reason != TriggerReason.POST_SETTLE_CONFIRM || requestSettings.sensitivityProfile.allowDarkBurstOnConfirm)
+        val wasVerifiedBeforeProbe = hasAppliedControl && !_isYieldedToSystem.value
         val startVisit = foregroundVisit
         if (reason == TriggerReason.UNLOCK_RECHECK) pendingUnlockRecheck = true
         val startMotionGen = motionGeneration
@@ -3157,12 +3176,15 @@ class RotationStateMachine(
                 motionGeneration == startMotionGen &&
                 !isDeviceMoving
             ) {
+                val baseContext = contextAtStart.copy(
+                    rescueConsumed = contextAtStart.rescueConsumed || execResult.usedDarkRescue,
+                    alreadyVerifiedSameOrientation = wasVerifiedBeforeProbe && decision.targetOrientation == curOrientation
+                )
                 computeFollowUpPlan(
                     outcome = execResult.outcome,
                     appliedOrientation = decision.targetOrientation,
                     meanLuma = execResult.meanLuma,
-                    context = if (execResult.usedDarkRescue) contextAtStart.copy(rescueConsumed = true)
-                        else contextAtStart,
+                    context = baseContext,
                     settings = activeSettings,
                     fusedMultipleFrames = execResult.darkBurstAttempted && execResult.darkRescueFrames >= 2
                 )
@@ -3231,7 +3253,8 @@ class RotationStateMachine(
             settings.sensitivityProfile, source,
             (source as? ProbeOutcome.FaceMatched)?.orientation ?: _currentOrientation.value,
             nextContext.proposedGravity, nextContext.delta3DDeg, nextContext.pitchDeltaDeg,
-            nextContext.isBedPosture, nextContext.isFaceUpFlat
+            nextContext.isBedPosture, nextContext.isFaceUpFlat,
+            nextContext.alreadyVerifiedSameOrientation
         )
     }
 
@@ -3339,7 +3362,8 @@ class RotationStateMachine(
                 delta3DDeg = context.delta3DDeg,
                 pitchDeltaDeg = context.pitchDeltaDeg,
                 isBedPosture = context.isBedPosture,
-                isFaceUpFlat = context.isFaceUpFlat
+                isFaceUpFlat = context.isFaceUpFlat,
+                alreadyVerifiedSameOrientation = context.alreadyVerifiedSameOrientation
             )
         ) {
             return FollowUpPlan(
@@ -3540,8 +3564,6 @@ class RotationStateMachine(
         private const val UPRIGHT_RESCUE_MAX_TILT_DEG = 18f
         private const val UPRIGHT_RESCUE_MIN_UNIT_Z = -0.22f
         private const val UPRIGHT_RESCUE_MAX_UNIT_Z = 0.62f
-        private const val UPRIGHT_RESCUE_HOLD_MS = 1_200L
-        private const val UPRIGHT_RESCUE_MIN_SAMPLES = 6
         // Exceeds two FIFO windows even at the slowest profile, but cannot
         // let a stalled stream count a second of silence as upright evidence.
         private const val UPRIGHT_RESCUE_MAX_GAP_MS = 500L

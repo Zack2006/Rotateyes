@@ -175,6 +175,73 @@ class RotationStateMachineTest {
     }
 
     @Test
+    fun policyBlockedUprightRescueSkipsIpcAndAllowsSensorSleep() = runTest {
+        var ipcQueries = 0
+        var displayQueries = 0
+        val pre = object : PreconditionChecker {
+            override fun isScreenInteractive(): Boolean { ipcQueries++; return true }
+            override fun isKeyguardLocked(): Boolean { ipcQueries++; return false }
+            override fun isFrontCameraAvailable() = true
+        }
+        var probeCall = 0
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                if (probeCall++ == 0) {
+                    // First probe locks Portrait with high confidence (side-lying Portrait user).
+                    matched(ScreenOrientation.PORTRAIT)
+                } else {
+                    // Subsequent dark miss arms lowConfidenceRescueArmed while still locked in Portrait.
+                    matched().copy(outcome = ProbeOutcome.NoFaceFound(isDark = true), meanLuma = 4f)
+                }
+            },
+            rotationApplier = applier(),
+            preconditions = pre,
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { displayQueries++; ScreenOrientation.PORTRAIT }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.POWER_SAVER,
+                fallbackPolicy = FallbackPolicy.KEEP_CURRENT,
+                gravityAlignedPassThroughEnabled = false,
+                postSettleRecheckEnabled = false,
+                cooldownMs = 500L,
+                pitchNudgeEnabled = true
+            )
+        )
+        fsm.start(ScreenOrientation.PORTRAIT)
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, bypassCooldown = true)
+        runCurrent()
+        advanceTimeBy(1_000L)
+
+        // Side-lying movement triggers dark miss -> rescue is armed, but Portrait lock vetoes gravity Landscape rescue.
+        fsm.onMotionEvent(
+            MotionEvent.Settled(ScreenOrientation.LANDSCAPE, 85f, 85f, 10f, true, false, false, false)
+        )
+        runCurrent()
+        advanceTimeBy(1_000L)
+        assertTrue(fsm.currentLivePostureTelemetry().lowConfidenceRescueArmed)
+
+        ipcQueries = 0
+        displayQueries = 0
+        repeat(60) {
+            advanceTimeBy(50L)
+            // Steady Landscape gravity within upright band (tilt=5° <= 18°, unitZ=0.10):
+            // Policy vetoes pushing face-locked Portrait into Landscape, so ZERO Binder/Display IPC may fire!
+            fsm.onLiveGravitySample(85f, false, ScreenOrientation.LANDSCAPE, 95f, 0.10f)
+        }
+        assertEquals(0, ipcQueries)
+        assertEquals(0, displayQueries)
+        assertFalse(
+            "Policy-blocked upright rescue must not keep L2 6-DoF sensors pinned awake",
+            fsm.shouldKeepHighRateSensorsAwake()
+        )
+        assertEquals(ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        fsm.stop()
+    }
+
+    @Test
     fun tabSwitchReevaluatesPendingMotionButBackgroundExitDoesNot() = runTest {
         for (switchingTabs in listOf(true, false)) {
             val requests = mutableListOf<TriggerReason>()

@@ -309,21 +309,20 @@ fun DebugDiagnosticScreen(
 
     val actionBarBlock: @Composable () -> Unit = {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                maxItemsInEachRow = if (maxWidth.value < 276f * LocalDensity.current.fontScale) 1 else 2
-            ) {
+            val stacked = maxWidth.value < 276f * LocalDensity.current.fontScale
+            val captureButton: @Composable (Modifier) -> Unit = { btnModifier ->
                 if (!permissions.cameraGranted) {
                     Button(
                         onClick = onRequestCamera,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .weight(1.25f)
-                            .heightIn(min = 48.dp)
+                        modifier = btnModifier.heightIn(min = 48.dp)
                     ) {
-                        Text("先授予相机权限", maxLines = 1, softWrap = false)
+                        Text(
+                            text = "先授予相机权限",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 } else {
                     Button(
@@ -333,9 +332,7 @@ fun DebugDiagnosticScreen(
                         },
                         enabled = !busy,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .weight(1.25f)
-                            .heightIn(min = 48.dp)
+                        modifier = btnModifier.heightIn(min = 48.dp)
                     ) {
                         if (busy) {
                             CircularProgressIndicator(
@@ -347,15 +344,15 @@ fun DebugDiagnosticScreen(
                         Text(
                             text = if (busy) "三模型识别中..." else "立即诊断抓拍",
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-
+            }
+            val freezeButton: @Composable (Modifier) -> Unit = { btnModifier ->
                 Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
+                    modifier = btnModifier.heightIn(min = 48.dp),
                     shape = RoundedCornerShape(22.dp),
                     color = if (isFrozen) {
                         MaterialTheme.colorScheme.tertiaryContainer
@@ -398,9 +395,29 @@ fun DebugDiagnosticScreen(
                                 MaterialTheme.colorScheme.onSecondaryContainer
                             },
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+            }
+
+            if (stacked) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    captureButton(Modifier.fillMaxWidth())
+                    freezeButton(Modifier.fillMaxWidth())
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    captureButton(Modifier.weight(1.25f))
+                    freezeButton(Modifier.weight(1f))
                 }
             }
         }
@@ -438,7 +455,7 @@ fun DebugDiagnosticScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 48.dp),
+                        .heightIn(min = 36.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -466,36 +483,40 @@ fun DebugDiagnosticScreen(
                         }
                     )
                     if (!isFrozen) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable(role = Role.Button) {
+                                    onRefreshPermissions()
+                                    diagRefreshTick++
+                                },
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .clickable(role = Role.Button) {
-                                        onRefreshPermissions()
-                                        diagRefreshTick++
-                                    }
-                                    .heightIn(min = 48.dp)
-                                    .padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "刷新",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "刷新",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -611,75 +632,61 @@ fun DebugDiagnosticScreen(
                 val camOpensValue = "${powerEff.sessionCameraOpens}次 · 补${powerEff.sessionDarkBursts}"
                 val a11yMlValue = "${powerEff.a11yMode.shortLabelZh} · ${if (powerEff.modelsResident) "热" else "释"}"
 
+                val defaultBg = MaterialTheme.colorScheme.surface
+                val defaultFg = MaterialTheme.colorScheme.onSurface
+                val hudCells = listOf(
+                    HudCellSpec(
+                        label = "屏幕 / 重力",
+                        value = "$screenShort / $gravityShort",
+                        containerColor = defaultBg,
+                        valueColor = if (!posture.isFlat && posture.proposedGravity != null && posture.proposedGravity != displayGeo.currentOrientation) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            defaultFg
+                        }
+                    ),
+                    HudCellSpec("偏角 / 航向", tiltHeadingText, defaultBg, defaultFg),
+                    HudCellSpec("俯仰 / 姿态", pitchShortText, defaultBg, defaultFg),
+                    HudCellSpec(
+                        label = "系统 ($writeMark)",
+                        value = sysRotValue,
+                        containerColor = defaultBg,
+                        valueColor = if (sysRotSnapshot.canWrite) defaultFg else MaterialTheme.colorScheme.error
+                    ),
+                    HudCellSpec("控制状态", controlSlot.first, controlSlot.second, controlSlot.third),
+                    HudCellSpec("护锁 / 兜底", guardSlot.first, guardSlot.second, guardSlot.third),
+                    HudCellSpec("传感 / 休眠占比", sensorTierValue, sensorTierBg, sensorTierFg),
+                    HudCellSpec("本次自动开镜", camOpensValue, defaultBg, defaultFg),
+                    HudCellSpec("无障碍 / 模型", a11yMlValue, defaultBg, defaultFg)
+                )
+
+                // Deterministic equal-width Row chunks guarantee zero row-wrap jitter as live telemetry
+                // strings change length (unlike FlowRow weighted items which wrap on untruncated intrinsics).
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val columns = AdaptiveContentPolicy.diagnosticColumns(maxWidth.value, LocalDensity.current.fontScale)
-                    FlowRow(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        maxItemsInEachRow = columns,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
-                        FixedHudCell(
-                            label = "屏幕 / 重力",
-                            value = "$screenShort / $gravityShort",
-                            valueColor = if (!posture.isFlat && posture.proposedGravity != null && posture.proposedGravity != displayGeo.currentOrientation) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "偏角 / 航向",
-                            value = tiltHeadingText,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "俯仰 / 姿态",
-                            value = pitchShortText,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "系统 ($writeMark)",
-                            value = sysRotValue,
-                            valueColor = if (sysRotSnapshot.canWrite) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "控制状态",
-                            value = controlSlot.first,
-                            containerColor = controlSlot.second,
-                            valueColor = controlSlot.third,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "护锁 / 兜底",
-                            value = guardSlot.first,
-                            containerColor = guardSlot.second,
-                            valueColor = guardSlot.third,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "传感 / 休眠占比",
-                            value = sensorTierValue,
-                            containerColor = sensorTierBg,
-                            valueColor = sensorTierFg,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "本次自动开镜",
-                            value = camOpensValue,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FixedHudCell(
-                            label = "无障碍 / 模型",
-                            value = a11yMlValue,
-                            modifier = Modifier.weight(1f)
-                        )
+                        hudCells.chunked(columns).forEach { rowCells ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rowCells.forEach { cell ->
+                                    FixedHudCell(
+                                        label = cell.label,
+                                        value = cell.value,
+                                        containerColor = cell.containerColor,
+                                        valueColor = cell.valueColor,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                repeat(columns - rowCells.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1232,6 +1239,13 @@ private fun shortDarkModeLabel(mode: DarkEnhancementMode): String = when (mode) 
     DarkEnhancementMode.LIGHT_BOOST_ONLY -> "暗光轻量"
     DarkEnhancementMode.OFF -> "暗光关闭"
 }
+
+private data class HudCellSpec(
+    val label: String,
+    val value: String,
+    val containerColor: Color,
+    val valueColor: Color
+)
 
 @Composable
 private fun FixedHudCell(

@@ -319,7 +319,8 @@ object MotionTriggerPolicy {
         delta3DDeg: Float,
         pitchDeltaDeg: Float,
         isBedPosture: Boolean,
-        isFaceUpFlat: Boolean
+        isFaceUpFlat: Boolean,
+        alreadyVerifiedSameOrientation: Boolean = false
     ): Boolean {
         if (outcome !is ProbeOutcome.FaceMatched && outcome !is ProbeOutcome.DisallowedOrientation) {
             return false
@@ -336,10 +337,21 @@ object MotionTriggerPolicy {
                 if (isFaceUpFlat) {
                     isDisallowed || absRoll >= HIGH_RISK_CONFIRM_ROLL_DEG
                 } else {
-                    isDisallowed ||
-                        isBedPosture ||
-                        gravityDisagrees ||
-                        absRoll >= HIGH_RISK_CONFIRM_ROLL_DEG
+                    val clearSameOrientationKeep = alreadyVerifiedSameOrientation &&
+                        outcome is ProbeOutcome.FaceMatched &&
+                        !outcome.usedPartialFaceExpansion &&
+                        !outcome.usedDarkRescue &&
+                        profile.clearSameOrientConfirmSkipMaxRollDeg > 0f &&
+                        absRoll <= profile.clearSameOrientConfirmSkipMaxRollDeg &&
+                        outcome.marginVsOpposite >= profile.clearSameOrientConfirmSkipMinMargin
+                    if (clearSameOrientationKeep) {
+                        false
+                    } else {
+                        isDisallowed ||
+                            isBedPosture ||
+                            gravityDisagrees ||
+                            absRoll >= HIGH_RISK_CONFIRM_ROLL_DEG
+                    }
                 }
             }
             ConfirmMode.FULL -> {

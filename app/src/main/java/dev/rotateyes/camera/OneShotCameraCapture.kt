@@ -146,8 +146,8 @@ internal class ExposureGeometryHistory(
         // No additional arrays for a camera that only reports its default geometry.
         if (history == null) {
             if (latest === base) return
-            history = arrayOfNulls(8)
-            stamps = LongArray(8)
+            history = arrayOfNulls(16)
+            stamps = LongArray(16)
         }
         history!![cursor] = latest
         stamps!![cursor] = timestamp
@@ -856,12 +856,13 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     protected abstract fun copyFrame(image: I, planes: P): CapturedYuvFrame?
 
     init {
-        require(targetFrames in 1..4 && maxFrames >= 2 && totalBudgetMs > 0)
+        require(targetFrames in 1..6 && maxFrames >= 2 && totalBudgetMs > 0)
     }
 
     private val tracker = TimestampedAeTracker()
     private val collected = ArrayList<CapturedYuvFrame>(targetFrames)
     private val stamps = LongArray(targetFrames)
+    private val exactMetadataAttached = BooleanArray(targetFrames)
     private var frameNumber = 0
     private var finished = false
     private var newestTimestamp = 0L
@@ -886,7 +887,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         }
     }
 
-    private fun attachMetadata(index: Int) {
+    private fun attachMetadata(index: Int, exactResultPresent: Boolean) {
         val stamp = stamps[index]
         val exposure = tracker.exposureForImage(stamp)
         val iso = tracker.isoForImage(stamp)
@@ -897,6 +898,9 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         frame = annotateFrameMetadata(frame, stamp)
         if (frame !== collected[index]) {
             collected[index] = frame
+        }
+        if (exactResultPresent) {
+            exactMetadataAttached[index] = true
         }
     }
 
@@ -925,11 +929,14 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
                 if (abortBlack || !black && blackOnly) clearCollected()
                 blackOnly = black
                 noiseFloorOnly = noiseFloorOnly && stats.p96Luma <= 2 && stats.meanLuma <= 2.2f
-                stamps[collected.size] = stamp
+                val slot = collected.size
+                stamps[slot] = stamp
+                exactMetadataAttached[slot] = false
                 collected.add(frame)
-                attachMetadata(collected.lastIndex)
+                val convergence = tracker.convergenceForImage(stamp)
+                attachMetadata(slot, exactResultPresent = stamp > 0L && convergence != null)
                 earlyStopCandidate = enoughLight(stats)
-                earlyStop = earlyStopCandidate && tracker.convergenceForImage(stamp) == true
+                earlyStop = earlyStopCandidate && convergence == true
             }
             lastTotalElapsedMs = totalElapsedMs
         } finally {
@@ -959,7 +966,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
         val settled = tracker.recordResult(sensorTimestampNs, aeState, exposureTimeNs, iso)
         for (index in collected.indices) {
             if (stamps[index] != sensorTimestampNs) continue
-            attachMetadata(index)
+            attachMetadata(index, exactResultPresent = true)
             if (index == collected.lastIndex && earlyStopCandidate && settled) {
                 return finish(totalElapsedMs)
             }
@@ -983,8 +990,10 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private fun finish(elapsedMs: Long, aborted: Boolean = false): CapturedYuvBurst? {
         if (finished || collected.isEmpty()) return null
         for (index in collected.indices) {
-            val annotated = annotateFrameMetadata(collected[index], stamps[index])
-            if (annotated !== collected[index]) collected[index] = annotated
+            if (!exactMetadataAttached[index]) {
+                val annotated = annotateFrameMetadata(collected[index], stamps[index])
+                if (annotated !== collected[index]) collected[index] = annotated
+            }
         }
         val result = CapturedYuvBurst(
             frames = collected.toList(),
@@ -1001,6 +1010,7 @@ internal abstract class DarkRescueBurstSelector<I : AutoCloseable, P : Any>(
     private fun clearCollected() {
         for (frame in collected) frame.clear()
         collected.clear()
+        exactMetadataAttached.fill(false)
         noiseFloorOnly = true
     }
 

@@ -21,11 +21,16 @@ class SensorSleepPolicyTest {
     @Test
     fun preserveShortNudgesAcrossIntentionalOrientationConflicts() {
         val locked = ScreenOrientation.LANDSCAPE
-        fun needsGyro(proposed: ScreenOrientation?, enabled: Boolean = true, tilt: Float = 90f) =
-            SensorSleepPolicy.needsConflictGyro(proposed, locked, tilt, enabled)
+        fun needsGyro(
+            proposed: ScreenOrientation?,
+            enabled: Boolean = true,
+            tilt: Float = 90f,
+            lowPowerCadence: Boolean = false
+        ) = SensorSleepPolicy.needsConflictGyro(proposed, locked, tilt, enabled, lowPowerCadence)
         assertTrue(needsGyro(ScreenOrientation.PORTRAIT))
         assertTrue(needsGyro(ScreenOrientation.PORTRAIT, tilt = 18f))
         assertFalse(needsGyro(ScreenOrientation.PORTRAIT, enabled = false))
+        assertFalse(needsGyro(ScreenOrientation.PORTRAIT, lowPowerCadence = true))
         assertFalse(needsGyro(ScreenOrientation.PORTRAIT, tilt = 17.9f))
         assertFalse(needsGyro(locked))
         assertFalse(needsGyro(null))
@@ -325,5 +330,72 @@ class SensorSleepPolicyTest {
         assertEquals(SensorSleepPolicy.WakeReason.FILTERED_TILT_DRIFT, wake(false, false))
         assertEquals(SensorSleepPolicy.WakeReason.FILTERED_TILT_DRIFT, wake(true, false, 0.1f, 0.995f))
         assertEquals(SensorSleepPolicy.WakeReason.PASS_THROUGH_BOUNDARY, wake(true, true))
+    }
+
+    @Test
+    fun fiveTierL1WakeThresholdsDifferentiateCommuteJitterFromHairTriggerWake() {
+        val t1 = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER
+        val t2 = dev.rotateyes.core.model.SensitivityProfile.BALANCED
+        val t3 = dev.rotateyes.core.model.SensitivityProfile.RESPONSIVE
+        val t4 = dev.rotateyes.core.model.SensitivityProfile.ULTRA_RESPONSIVE
+        val t5 = dev.rotateyes.core.model.SensitivityProfile.EXTREME
+
+        // 3.0° gentle commute micro-tilt stays asleep on Tier 1 (4.0°) & Tier 2 (3.2°), wakes Tier 3 (2.5°) & Tier 4 (2.0°)
+        val rad3 = 3.0 * PI / 180.0
+        val ax3 = (9.81 * sin(rad3)).toFloat()
+        val ay3 = (9.81 * cos(rad3)).toFloat()
+        assertEquals(
+            SensorSleepPolicy.WakeReason.NONE,
+            SensorSleepPolicy.evaluateRawL1Wake(
+                false, ax3, ay3, 0f, 0f, 1f, 0f, 9.81f,
+                t1.l1WakeTiltCosThreshold, t1.l1WakeLinearImpulseMps2
+            )
+        )
+        assertEquals(
+            SensorSleepPolicy.WakeReason.NONE,
+            SensorSleepPolicy.evaluateRawL1Wake(
+                false, ax3, ay3, 0f, 0f, 1f, 0f, 9.81f,
+                t2.l1WakeTiltCosThreshold, t2.l1WakeLinearImpulseMps2
+            )
+        )
+        assertEquals(
+            SensorSleepPolicy.WakeReason.RAW_TILT_DRIFT,
+            SensorSleepPolicy.evaluateRawL1Wake(
+                false, ax3, ay3, 0f, 0f, 1f, 0f, 9.81f,
+                t3.l1WakeTiltCosThreshold, t3.l1WakeLinearImpulseMps2
+            )
+        )
+        assertEquals(
+            SensorSleepPolicy.WakeReason.RAW_TILT_DRIFT,
+            SensorSleepPolicy.evaluateRawL1Wake(
+                false, ax3, ay3, 0f, 0f, 1f, 0f, 9.81f,
+                t4.l1WakeTiltCosThreshold, t4.l1WakeLinearImpulseMps2
+            )
+        )
+
+        // 1.05 m/s^2 subtle finger lift stays asleep on Tiers 1-3, wakes Tier 4 (0.95 m/s^2) immediately
+        assertEquals(
+            SensorSleepPolicy.WakeReason.NONE,
+            SensorSleepPolicy.evaluateRawL1Wake(
+                false, 0f, 10.86f, 0f, 0f, 1f, 0f, 9.81f,
+                t3.l1WakeTiltCosThreshold, t3.l1WakeLinearImpulseMps2
+            )
+        )
+        assertEquals(
+            SensorSleepPolicy.WakeReason.LINEAR_IMPULSE,
+            SensorSleepPolicy.evaluateRawL1Wake(
+                false, 0f, 10.86f, 0f, 0f, 1f, 0f, 9.81f,
+                t4.l1WakeTiltCosThreshold, t4.l1WakeLinearImpulseMps2
+            )
+        )
+
+        // Tiers 1-2 allow side-lying gyro sleep; Tiers 3-5 preserve conflict gyro; Tier 5 disables L1 sleep
+        assertFalse(t1.preserveConflictGyro)
+        assertFalse(t2.preserveConflictGyro)
+        assertTrue(t3.preserveConflictGyro)
+        assertTrue(t4.preserveConflictGyro)
+        assertTrue(t5.preserveConflictGyro)
+        assertTrue(t1.allowL1SensorSleep && t2.allowL1SensorSleep && t3.allowL1SensorSleep && t4.allowL1SensorSleep)
+        assertFalse(t5.allowL1SensorSleep)
     }
 }

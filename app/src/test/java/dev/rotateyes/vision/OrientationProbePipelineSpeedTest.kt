@@ -1282,6 +1282,122 @@ class OrientationProbePipelineSpeedTest {
         assertEquals("Geometrically rejected BlazeFace-only 180° box must be zeroed", 0f, revCard.blazeScore, 1e-4f)
         assertTrue("Anti-180° margin must stay wide (> 0.35), got ${matched.marginVsOpposite}", matched.marginVsOpposite > 0.35f)
     }
+
+    @Test
+    fun v097_extremeTierEnablesFullFourWayArbitrationNative320pxPerformanceDispatcherAndFiveFrameBurst() = runTest {
+        val observedLongEdges = mutableListOf<Int>()
+        val detector = object : FaceOrientationDetector {
+            override val engineName = "tier-probe"
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+            ): DetectorFrameResult = error("Should call CanvasExpandMode overload")
+
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
+            ): DetectorFrameResult {
+                observedLongEdges += maxLongEdge
+                val ori = ScreenOrientation.entries.first {
+                    CoordinateMapper.frontCameraCwRotationDeg(frame.sensorOrientationDeg, it) == cwRotateDeg
+                }
+                val bgr = ByteArray(256 * 192 * 3).also { it[0] = (ori.ordinal + 1).toByte() }
+                val dets = if (ori == ScreenOrientation.PORTRAIT) listOf(makeFace(score = 0.94f, rollDeg = 3f)) else emptyList()
+                return DetectorFrameResult(dets, 256, 192, meanLuma = 120f, bgr = bgr)
+            }
+        }
+        val verifier = FakeVerifier(
+            blazeScores = mapOf(
+                ScreenOrientation.PORTRAIT to 0.92f,
+                ScreenOrientation.LANDSCAPE to 0.05f,
+                ScreenOrientation.REVERSE_PORTRAIT to 0.05f,
+                ScreenOrientation.REVERSE_LANDSCAPE to 0.05f
+            ),
+            uprightOrientation = ScreenOrientation.PORTRAIT
+        )
+        var perfDispatcherUsed = 0
+        val pipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeFrame() },
+            detector = detector,
+            anatomyVerifier = verifier,
+            performanceInferDispatcher = {
+                perfDispatcherUsed++
+                kotlinx.coroutines.Dispatchers.Unconfined
+            }
+        )
+
+        // Tier 3 RESPONSIVE uses 256px, opposite-pair 2-pass fast path, and efficiency dispatcher
+        val t3Res = pipeline.execute(
+            makeRequest(current = ScreenOrientation.PORTRAIT, proposed = ScreenOrientation.PORTRAIT)
+                .copy(settings = AppSettings(sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.RESPONSIVE))
+        )
+        assertTrue(t3Res.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(2, t3Res.totalPasses)
+        assertEquals(0, perfDispatcherUsed)
+        assertTrue(observedLongEdges.all { it == 256 })
+
+        // Tier 5 EXTREME disables opposite-pair shortcut (runs all 4 passes + FaceMesh), uses 320px & performance dispatcher
+        observedLongEdges.clear()
+        val t5Res = pipeline.execute(
+            makeRequest(current = ScreenOrientation.PORTRAIT, proposed = ScreenOrientation.PORTRAIT)
+                .copy(settings = AppSettings(sensitivityProfile = dev.rotateyes.core.model.SensitivityProfile.EXTREME))
+        )
+        assertTrue(t5Res.outcome is ProbeOutcome.FaceMatched)
+        assertEquals(4, t5Res.totalPasses)
+        assertEquals(1, perfDispatcherUsed)
+        assertTrue("EXTREME full-frame pass must use native 320px, got $observedLongEdges", observedLongEdges.all { it == 320 })
+
+        // Verify tier-driven dark rescue burst frame targets: Tier 1 = 3, Tier 3 = 4, Tier 5 = 5
+        fun makeDimFrame(baseLuma: Int) = makeFrame().copy(
+            yPlane = ByteArray(320 * 240) { idx -> (baseLuma + (idx and 3)).toByte() }
+        )
+        val burstPlans = mutableListOf<Pair<Int, Int>>()
+        val darkDetector = object : FaceOrientationDetector {
+            override val engineName = "dark-miss"
+            override suspend fun initialize() = true
+            override fun isInitialized() = true
+            override fun close() = Unit
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, expandPartialFaceCanvas: Boolean
+            ): DetectorFrameResult = error("unused")
+
+            override fun detectFromYuv(
+                frame: CapturedYuvFrame, cwRotateDeg: Int, maxLongEdge: Int,
+                scoreThreshold: Float, nmsThreshold: Float, enhanceLowLight: Boolean,
+                returnBgr: Boolean, canvasExpandMode: CanvasExpandMode
+            ): DetectorFrameResult = DetectorFrameResult(emptyList(), 256, 192, meanLuma = 12f)
+
+            override fun fuseAndRestoreDarkBurst(frames: List<CapturedYuvFrame>): FusedDarkFrameResult =
+                FusedDarkFrameResult(frame = makeDimFrame(40), rawMeanLuma = 12f, alignedFrames = frames.size, droppedFrames = 0)
+        }
+        val darkPipeline = OrientationProbePipeline.createForTest(
+            captureFrame = { _, onClosed -> onClosed(); makeDimFrame(12) },
+            detector = darkDetector,
+            captureDarkRescueBurst = { _, _, _, onClosed ->
+                onClosed()
+                dev.rotateyes.camera.CapturedYuvBurst(listOf(makeDimFrame(16)), captureDurationMs = 100L)
+            },
+            onBurstFramePlan = { target, max -> burstPlans += target to max }
+        )
+        for (tier in listOf(
+            dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER,
+            dev.rotateyes.core.model.SensitivityProfile.RESPONSIVE,
+            dev.rotateyes.core.model.SensitivityProfile.EXTREME
+        )) {
+            darkPipeline.execute(
+                makeRequest(current = ScreenOrientation.PORTRAIT, proposed = ScreenOrientation.PORTRAIT)
+                    .copy(settings = AppSettings(sensitivityProfile = tier))
+            )
+        }
+        assertEquals(listOf(3 to 4, 4 to 5, 5 to 6), burstPlans)
+    }
 }
 
 

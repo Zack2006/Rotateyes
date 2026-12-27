@@ -71,6 +71,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -81,6 +82,8 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -207,11 +210,18 @@ fun RotateyesAppScaffold(
         Row(modifier = Modifier.fillMaxSize()) {
             if (useNavigationRail) {
                 NavigationRail(
-                    modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxHeight(),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
-                    header = if (heightDp >= 390f) {
-                        {
+                    windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
+                ) {
+                    val itemGap = if (compactLandscape) 4.dp else 8.dp
+                    Column(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        if (heightDp >= 390f) {
                             Surface(
                                 modifier = Modifier
                                     .padding(top = if (compactLandscape) 6.dp else 10.dp)
@@ -229,30 +239,28 @@ fun RotateyesAppScaffold(
                                 }
                             }
                         }
-                    } else null
-                ) {
-                    val itemGap = if (compactLandscape) 4.dp else 8.dp
-                    Spacer(modifier = Modifier.height(if (compactLandscape) 6.dp else 12.dp))
-                    NavigationRailItem(
-                        selected = selectedTab == AppTab.CONTROL,
-                        onClick = { onSelectTab(AppTab.CONTROL) },
-                        icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                        label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    )
-                    Spacer(modifier = Modifier.height(itemGap))
-                    NavigationRailItem(
-                        selected = selectedTab == AppTab.RULES,
-                        onClick = { onSelectTab(AppTab.RULES) },
-                        icon = appsIcon,
-                        label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    )
-                    Spacer(modifier = Modifier.height(itemGap))
-                    NavigationRailItem(
-                        selected = selectedTab == AppTab.DEBUG,
-                        onClick = { onSelectTab(AppTab.DEBUG) },
-                        icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
-                        label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    )
+                        Spacer(modifier = Modifier.height(if (compactLandscape) 6.dp else 12.dp))
+                        NavigationRailItem(
+                            selected = selectedTab == AppTab.CONTROL,
+                            onClick = { onSelectTab(AppTab.CONTROL) },
+                            icon = { Icon(Icons.Default.Home, contentDescription = null) },
+                            label = { Text("控制", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                        Spacer(modifier = Modifier.height(itemGap))
+                        NavigationRailItem(
+                            selected = selectedTab == AppTab.RULES,
+                            onClick = { onSelectTab(AppTab.RULES) },
+                            icon = appsIcon,
+                            label = { Text("应用规则", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                        Spacer(modifier = Modifier.height(itemGap))
+                        NavigationRailItem(
+                            selected = selectedTab == AppTab.DEBUG,
+                            onClick = { onSelectTab(AppTab.DEBUG) },
+                            icon = { Icon(painter = painterResource(R.drawable.ic_nav_diagnostics), contentDescription = null) },
+                            label = { Text("诊断", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                    }
                 }
             }
             val horizontal = if (useNavigationRail) WindowInsetsSides.End else WindowInsetsSides.Horizontal
@@ -477,6 +485,7 @@ private fun VersionPillBadge() {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
@@ -1133,28 +1142,96 @@ private fun MainControlScreen(
             }
     }
 
+    val scroll = rememberScrollState()
     BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
         val twoColumnDashboard = maxWidth >= 700.dp
         val spacing = if (twoColumnDashboard) 12.dp else 10.dp
-        // Keep scroll and expanded settings in the same composition across width changes.
-        FlowRow(
+        val maxContentWidth = if (twoColumnDashboard) 1080.dp else 720.dp
+        // Keep scroll position and expanded SettingsGroup state in the exact same composition slots
+        // across single/two-column width transitions without FlowRow intrinsic queries.
+        Column(
             modifier = Modifier
-                .widthIn(max = 1080.dp)
+                .widthIn(max = maxContentWidth)
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = spacing),
-            maxItemsInEachRow = if (twoColumnDashboard) 2 else 1,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(spacing)
+                .verticalScroll(scroll)
+                .padding(horizontal = 16.dp, vertical = spacing)
         ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(spacing)) {
-                primaryColumnCards()
+            ResponsiveTwoColumnLayout(
+                twoColumns = twoColumnDashboard,
+                columnSpacing = 12.dp,
+                rowSpacing = spacing,
+                modifier = Modifier.fillMaxWidth(),
+                first = {
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+                        primaryColumnCards()
+                    }
+                },
+                second = {
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+                        secondaryColumnCards()
+                    }
+                }
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun ResponsiveTwoColumnLayout(
+    twoColumns: Boolean,
+    columnSpacing: Dp,
+    rowSpacing: Dp,
+    modifier: Modifier = Modifier,
+    first: @Composable () -> Unit,
+    second: @Composable () -> Unit
+) {
+    Layout(
+        content = {
+            first()
+            second()
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val colGapPx = columnSpacing.roundToPx()
+        val rowGapPx = rowSpacing.roundToPx()
+        val maxW = constraints.maxWidth
+        if (twoColumns && measurables.size == 2 && maxW != Constraints.Infinity) {
+            val colW = ((maxW - colGapPx) / 2).coerceAtLeast(0)
+            val childConstraints = Constraints(
+                minWidth = colW,
+                maxWidth = colW,
+                minHeight = 0,
+                maxHeight = constraints.maxHeight
+            )
+            val left = measurables[0].measure(childConstraints)
+            val right = measurables[1].measure(childConstraints)
+            val totalHeight = maxOf(left.height, right.height).coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(maxW, totalHeight) {
+                left.placeRelative(0, 0)
+                right.placeRelative(colW + colGapPx, 0)
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(spacing)) {
-                secondaryColumnCards()
+        } else {
+            val childConstraints = Constraints(
+                minWidth = constraints.minWidth,
+                maxWidth = maxW,
+                minHeight = 0,
+                maxHeight = constraints.maxHeight
+            )
+            val placeables = measurables.map { it.measure(childConstraints) }
+            val totalWidth = placeables.maxOfOrNull { it.width }?.coerceIn(constraints.minWidth, maxW) ?: constraints.minWidth
+            val totalHeight = (placeables.sumOf { it.height } + rowGapPx * (placeables.size - 1).coerceAtLeast(0))
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(totalWidth, totalHeight) {
+                var y = 0
+                placeables.forEachIndexed { idx, placeable ->
+                    placeable.placeRelative(0, y)
+                    y += placeable.height
+                    if (idx < placeables.lastIndex) y += rowGapPx
+                }
             }
         }
     }
@@ -1570,19 +1647,61 @@ private fun PermissionRow(
         description(Modifier.fillMaxWidth())
         return
     }
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        // Keep the permission text readable in split screen or with enlarged system text.
-        if (maxWidth < (136 + 96 * LocalConfiguration.current.fontScale).dp) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                description(Modifier.fillMaxWidth())
-                OutlinedButton(onClick = onGrant, modifier = Modifier.align(Alignment.End)) {
-                    Text(actionLabel)
-                }
+    AdaptiveTrailingRow(
+        stackBelowWidth = (136 + 96 * LocalConfiguration.current.fontScale).dp,
+        modifier = Modifier.fillMaxWidth(),
+        leading = { description(Modifier.fillMaxWidth()) },
+        trailing = { OutlinedButton(onClick = onGrant) { Text(actionLabel) } }
+    )
+}
+
+@Composable
+private fun AdaptiveTrailingRow(
+    stackBelowWidth: Dp,
+    horizontalGap: Dp = 8.dp,
+    verticalGap: Dp = 4.dp,
+    modifier: Modifier = Modifier,
+    leading: @Composable () -> Unit,
+    trailing: @Composable () -> Unit
+) {
+    Layout(
+        content = {
+            Box { leading() }
+            Box { trailing() }
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth
+        val hGap = horizontalGap.roundToPx()
+        val vGap = verticalGap.roundToPx()
+        val stackThreshold = stackBelowWidth.roundToPx()
+        val loose = Constraints(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = constraints.maxHeight)
+        if (maxW != Constraints.Infinity && maxW < stackThreshold) {
+            val top = measurables[0].measure(
+                Constraints(minWidth = maxW, maxWidth = maxW, minHeight = 0, maxHeight = constraints.maxHeight)
+            )
+            val bottom = measurables[1].measure(loose)
+            val h = (top.height + vGap + bottom.height).coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(maxW, h) {
+                top.placeRelative(0, 0)
+                bottom.placeRelative((maxW - bottom.width).coerceAtLeast(0), top.height + vGap)
             }
         } else {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                description(Modifier.weight(1f))
-                OutlinedButton(onClick = onGrant) { Text(actionLabel) }
+            val right = measurables[1].measure(loose)
+            val leftMaxW = if (maxW == Constraints.Infinity) {
+                Constraints.Infinity
+            } else {
+                (maxW - right.width - hGap).coerceAtLeast(0)
+            }
+            val leftMinW = if (maxW == Constraints.Infinity) 0 else leftMaxW
+            val left = measurables[0].measure(
+                Constraints(minWidth = leftMinW, maxWidth = leftMaxW, minHeight = 0, maxHeight = constraints.maxHeight)
+            )
+            val w = if (maxW == Constraints.Infinity) left.width + hGap + right.width else maxW
+            val h = maxOf(left.height, right.height).coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(w, h) {
+                left.placeRelative(0, (h - left.height) / 2)
+                right.placeRelative((w - right.width).coerceAtLeast(0), (h - right.height) / 2)
             }
         }
     }

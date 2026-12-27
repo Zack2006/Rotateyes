@@ -82,6 +82,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -90,6 +91,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -302,21 +305,14 @@ fun AppRulesScreen(
             }
 
             item(key = "header_toolbar", span = { GridItemSpan(maxLineSpan) }) {
-                if (wideToolbar) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        searchField(Modifier.weight(1f))
-                        filterChips()
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        searchField(Modifier.fillMaxWidth())
-                        filterChips()
-                    }
-                }
+                ResponsiveToolbarLayout(
+                    sideBySide = wideToolbar,
+                    horizontalGap = 12.dp,
+                    verticalGap = 8.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                    search = { searchField(Modifier.fillMaxWidth()) },
+                    chips = { filterChips() }
+                )
             }
 
             if (loadFailed && !loadingApps) {
@@ -1009,10 +1005,62 @@ private fun PhoneOrientationDiagram(
     }
 }
 
+@Composable
+private fun ResponsiveToolbarLayout(
+    sideBySide: Boolean,
+    horizontalGap: Dp,
+    verticalGap: Dp,
+    modifier: Modifier = Modifier,
+    search: @Composable () -> Unit,
+    chips: @Composable () -> Unit
+) {
+    Layout(
+        content = {
+            Box { search() }
+            Box { chips() }
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth
+        val hGap = horizontalGap.roundToPx()
+        val vGap = verticalGap.roundToPx()
+        if (sideBySide && maxW != Constraints.Infinity) {
+            val chipsPlaceable = measurables[1].measure(
+                Constraints(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = constraints.maxHeight)
+            )
+            val searchW = (maxW - chipsPlaceable.width - hGap).coerceAtLeast(0)
+            val searchPlaceable = measurables[0].measure(
+                Constraints(minWidth = searchW, maxWidth = searchW, minHeight = 0, maxHeight = constraints.maxHeight)
+            )
+            val h = maxOf(searchPlaceable.height, chipsPlaceable.height)
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(maxW, h) {
+                searchPlaceable.placeRelative(0, (h - searchPlaceable.height) / 2)
+                chipsPlaceable.placeRelative(searchW + hGap, (h - chipsPlaceable.height) / 2)
+            }
+        } else {
+            val searchPlaceable = measurables[0].measure(
+                Constraints(minWidth = constraints.minWidth, maxWidth = maxW, minHeight = 0, maxHeight = constraints.maxHeight)
+            )
+            val chipsPlaceable = measurables[1].measure(
+                Constraints(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = constraints.maxHeight)
+            )
+            val w = maxOf(searchPlaceable.width, chipsPlaceable.width).coerceIn(constraints.minWidth, maxW)
+            val h = (searchPlaceable.height + vGap + chipsPlaceable.height)
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(w, h) {
+                searchPlaceable.placeRelative(0, 0)
+                chipsPlaceable.placeRelative(0, searchPlaceable.height + vGap)
+            }
+        }
+    }
+}
+
 private fun drawableToSmallBitmap(drawable: Drawable, sizePx: Int): Bitmap {
     if (drawable is BitmapDrawable) {
         val source = drawable.bitmap
-        if (source != null && source.width <= sizePx && source.height <= sizePx &&
+        if (source != null && !source.isRecycled && source.width > 0 && source.height > 0 &&
+            source.width <= sizePx && source.height <= sizePx &&
             source.allocationByteCount <= source.width * source.height * 4
         ) {
             return source

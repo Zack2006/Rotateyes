@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.9.6-beta/Rotateyes-v0.9.6-beta-release.apk">直接下载 APK</a> ·
+    <a href="https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk">直接下载 APK</a> ·
     <a href="#下载安装">下载与安装</a> ·
     <a href="#灵敏度档位">灵敏度档位</a> ·
     <a href="#核心特性">核心特性</a> ·
@@ -35,7 +35,7 @@
 - **按应用强行控屏（动态 & 固定全强控）**：未配置的应用默认走原生连贯通道，尊重应用自身布局；如果希望**强行让某个锁死竖屏/横屏的 App（如微信、视频软件、游戏）严格按实际情况旋转**，只需在「应用规则」中为其按需选择**动态强控**（`依据 Rotateyes` / `依据系统控制中心` / `依据重力传感器`）或**固定四向**（如游戏固定右横/左横/倒立），即可通过悬浮窗强力覆盖应用自身限制，离开应用或回桌面时自动撤除，且关闭全局智能旋转也能独立生效。
 
 > [!NOTE]
-> **[当前公开测试版 v0.9.6-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.9.6-beta)** · [更新日志](CHANGELOG.md)
+> **[当前公开测试版 v0.9.7-beta](https://github.com/Zack2006/Rotateyes/releases/tag/v0.9.7-beta)** · [更新日志](CHANGELOG.md)
 
 ## 工作原理
 
@@ -72,8 +72,8 @@ flowchart LR
 | :--- | :--- |
 | **零隐私隐患 · 离线可审计** | 显式移除 `INTERNET` 与 `ACCESS_NETWORK_STATE`，零存储权限、零 `QUERY_ALL_PACKAGES`；图像及 ncnn 中间张量仅在内存处理并用完即清零（无锁自擦除原生内存分配器），诊断页默认允许截屏以便反馈问题，同时在顶栏提供可选「防截屏」开关（`FLAG_SECURE`）。 |
 | **三模型防倒置 · 端到端快拍** | 端侧原生运行 **ncnn FP16 YuNet（5 点）** + **LiteRT BlazeFace（6 点）** + **FaceMesh（478 点）**，结合模型/相机并行冷启动、帧时间戳精准匹配硬件 AE 收敛、Android 12+ 显式禁用 HAL 自动旋裁（`SCALER_ROTATE_AND_CROP_NONE`）与物理镜头角度实时校验、暗室记忆首帧放宽曝光与极黑遮挡快速短路、YUV 拷完异步关机、候选方向与反向双模型比对、90° 相邻方向歪头迟滞保护、EAS 友好型微降优推理池与分模型线程上限（BlazeFace ≤2 / FaceMesh ≤3 / `openmp_blocktime=1`）。内置**两段式 Pass 3 局部五官补全**（先 3A 中性平滑外扩处理缺额头/缺下巴，未命中再进 3B 实画面校验镜像）与统一的三档**「暗光识别增强」**（默认深度兜底 / 仅轻度提亮 / 关闭）：仅在即将暗光或逆光回退时介入，支持高分辨率前置降采样、噪声自适应降噪、平滑有理暗部映射与暗光按需最多 4 帧对齐融合（含识别共用 850 ms 预算）。 |
-| **静置省电与动作唤醒** | 1–4 档在非平放且满足静止条件后，可切到 `12.5 Hz` 加速度计巡航，并在设备支持时请求最多 `160 ms` 的批处理。检测到姿态变化后恢复完整采样，有效重力数据到达前继续接收加速度。传感器实际功耗与首帧延迟由设备和其他使用传感器的应用共同决定。5 档在监测期间持续使用完整采样，适合频繁使用短促手势。 |
-| **窗口事件与闲置模型** | 息屏或无需方向控制时减少窗口事件，保留应用规则所需的多任务切换信号。锁屏后通常等待 15 秒释放闲置模型，非低内存设备在一分钟内再次锁屏时可延长到 45 秒。 |
+| **静置省电与息屏零唤醒** | 1–4 档按档位在静止 `2–5 s` 后物理断电 MEMS 陀螺并切至 `12.5 Hz` 加速度计巡航（1 档 `240 ms` / 2–3 档 `160 ms` 硬件 FIFO，4 档 `0 ms` 零批处理延迟，5 档常驻 6DoF）；息屏后彻底注销全部传感器（含折叠屏铰链角）与 `DisplayListener`（消除 AoD 回调），全链路零 `WakeLock`、零 `AlarmManager`。 |
+| **窗口事件与闲置模型** | 息屏或无需方向控制时减少窗口事件，保留应用规则所需的多任务切换信号。锁屏后按档位等待 `10–120 s`（高频亮灭 `20–180 s`，低内存设备统一 `≤ 15 s`）释放闲置离线模型，前台内存紧缺且空闲时亦自动释放防系统回收。 |
 | **系统连贯 · 视频自动全屏** | 默认走「系统原生连贯通道（`USER_ROTATION`，零悬浮窗）」，外屏桌面绝不横屏重叠，多任务动画自然连贯；同向且倾角 `< 20°` 时自动放行原生旋转（B站/YouTube 自动全屏、微信/QQ 看图自动横屏），倾斜 `≥ 26°` 或放平时提前预锁防 45° 侧躺闪屏。 |
 | **四态折叠屏原生自适应** | 零权限自动识别直板机 / 折叠屏 / 平板（直板机自动隐藏冗余选项）；支持多前摄动态枚举与记忆、三层折展重校准（`TYPE_HINGE_ANGLE` + `DisplayListener` + `Configuration`）；按 Material 3 规范精细适配外屏竖屏、外屏横屏、内屏竖屏、内屏横屏四态（内外屏横屏均用左侧色调 `NavigationRail` + 短高紧凑顶栏，宽屏双栏仪表盘、多列应用网格与双栏零跳动诊断舱）。 |
 | **按应用强控自定义规则** | 选择「无配置 / 动态 / 固定」。仅「无配置」沿用全局原生连贯逻辑；只要在自定义中选定任意**动态**（「依据系统控制中心」「依据 Rotateyes」「依据重力传感器」）或**固定四向**，均通过 1×1 透明悬浮窗强行覆盖应用自身方向限制，回桌面/多任务/息屏立即撤除（非 Rotateyes 规则前台期间自动停用全部姿态传感器与人脸识别）。折叠屏支持外屏与内屏分别设置，两屏均改为「无配置」即删除规则。 |
@@ -125,6 +125,7 @@ flowchart LR
 
 ## 版本演进
 
+- **0.9.7-beta**：根治 `0.9.6-beta` 主控页启动闪退（以零固有查询单槽位 `ResponsiveTwoColumnLayout` 与 `AdaptiveTrailingRow` 取代加权 `FlowRow` 与权限行子组合布局，同时保留折展/旋屏状态），恢复诊断页等宽分块 `Row` 零跳动网格与确定性操作栏，完善侧栏全高滚动、规则搜索焦点保持与回收图标防御并新增 `ComposeLayoutContractTest` 自动门禁；五档全栈贯通 L1 入眠/FIFO/抗微震唤醒门限、侧躺陀螺策略、同向超清免二次复拍、暗光融合帧数预算（3/4/5 帧）、模型息屏热保持与看门狗周期（5 档解放全 4 向三模型强制仲裁、原生 320 px 输入与前台优先级推理）；息屏同步注销折叠屏铰链角传感器与双路径 `DisplayListener` 实现零传感零 AoD 唤醒，并补齐策略拦截态零高频 IPC 空转、内存高压空闲模型释放、16 帧多镜头补拍元数据保真与双前摄 `Y=16` 黑帧识别。
 - **0.9.6-beta** 减少静置时的传感器反复切换，改善传感器交接和折叠屏多镜头取图，完善大字布局、页面状态保留和诊断冻结。
 - **0.9.5-beta**：系统内置级全天候能效架构与四态折叠屏 Material 3 自适应升级——新增 L0/L1/L2 三态 Sensor Hub 传感休眠驱动（静置 3 秒物理断电 MEMS 陀螺仪并切入 `12.5 Hz` 加速度计 + `160 ms` 硬件 FIFO 批处理，无缝 LPF 衔接与清零旧四元数航向纪元，倾角/脉冲/平放/折展/切应用零盲区秒醒）；无障碍动态事件门控（息屏/待机/默认常规应用退订 25 Hz 内容流并零分配快滤，完整保护澎湃 OS 多任务）；EAS 中核推理调优、分模型线程上限与 `openmp_blocktime=1`、25 秒低频活性看门狗及息屏 15 秒闲置模型自动释放；全四态折叠屏自适应（内外屏横屏均用左侧色调 `NavigationRail` + 短高紧凑顶栏，主页宽屏双栏仪表盘，应用规则 1/2/3 列自适应网格）；重构诊断页统一顶栏「防截屏」与零跳动 3×3 姿态/实时能效面板及横屏真双栏驾驶舱。
 - **0.9.4-beta**：专项攻克暗光偏紫漏识与误翻、侧躺暗光护锁被破坏以及低置信度卡死横屏——重写暗室色度抑制与多帧融合色度上限（消除高 ISO 暗电流偏紫与亮背景抢动态范围）；抬升 FaceMesh 正确认阈值至 `+1.5`、归零几何拒判纯 Blaze 噪声并拦截暗光镜像/深度负 logit 侧向伪检，补齐外扩画布下巴裁切三角兜底；侧躺暗光已验证护锁静止抖动/同轴歧义绝不交还 `AUTO=1` 且不被重力冲毁；新增低置信度失败后零相机稳态直立自救防烂尾；重构高信息密度单屏诊断总览（含实时重力/俯仰 `uZ`/场景判别与四向 `Roll°`）并新增仅驻内存、切页/退后台/锁屏自动清零的「冻结当前页」。
@@ -179,8 +180,8 @@ flowchart LR
 | 入口 | 链接 | 说明 |
 | :--- | :--- | :--- |
 | **最新版本页** | [GitHub Releases (Latest)](https://github.com/Zack2006/Rotateyes/releases/latest) | 始终指向最新公开发布版与完整更新说明 |
-| **直接下载安装包** | [Rotateyes-v0.9.6-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.6-beta/Rotateyes-v0.9.6-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
-| **SHA-256 校验** | [Rotateyes-v0.9.6-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.6-beta/Rotateyes-v0.9.6-beta-release.apk.sha256) | 用于核对安装包完整性 |
+| **直接下载安装包** | [Rotateyes-v0.9.7-beta-release.apk](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk) | Android 10+ · `arm64-v8a` / `armeabi-v7a` · 正式签名 |
+| **SHA-256 校验** | [Rotateyes-v0.9.7-beta-release.apk.sha256](https://github.com/Zack2006/Rotateyes/releases/download/v0.9.7-beta/Rotateyes-v0.9.7-beta-release.apk.sha256) | 用于核对安装包完整性 |
 | **历史版本** | [全部 Releases](https://github.com/Zack2006/Rotateyes/releases) · [CHANGELOG.md](CHANGELOG.md) | 历史版本归档与详细变更日志 |
 
 > **升级说明**：全部公开发布版本均使用同一永久正式签名密钥，后续新版本可直接覆盖升级。

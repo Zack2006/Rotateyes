@@ -1032,4 +1032,59 @@ class CameraCaptureTest {
             assertEquals(1, confirmed.closes)
         }
     }
+
+    @Test
+    fun darkRescueBurstSelector_preservesAlreadyExactFrameGeometryAfterRingEviction() {
+        val history = ExposureGeometryHistory(270) { id, _ -> if (id == "inner") 90 else 270 }
+        val selector = object : DarkRescueBurstSelector<TestImage, Unit>(
+            targetFrames = 2,
+            maxFrames = 5,
+            totalBudgetMs = 850L
+        ) {
+            override fun timestamp(image: TestImage) = image.stamp
+            override fun readPlanes(image: TestImage) = Unit
+            override fun sampleStats(image: TestImage, planes: Unit) =
+                YPlaneGridStats(meanLuma = image.luma, medianLuma = image.luma, p95Luma = 25, maxLuma = 45)
+            override fun annotateFrameMetadata(frame: CapturedYuvFrame, stamp: Long): CapturedYuvFrame =
+                history.at(stamp).annotate(frame)
+            override fun copyFrame(image: TestImage, planes: Unit) = CapturedYuvFrame(
+                cameraId = "0",
+                width = 4,
+                height = 4,
+                sensorOrientationDeg = 270,
+                yPlane = ByteArray(16) { 20 },
+                uPlane = ByteArray(4) { 128.toByte() },
+                vPlane = ByteArray(4) { 128.toByte() },
+                yRowStride = 4,
+                uvRowStride = 2,
+                uvPixelStride = 1,
+                captureDurationMs = 10L
+            )
+        }
+
+        // Warm-up frame #1
+        assertNull(selector.onImage(TestImage(stamp = 100L, luma = 18f), 20L, 20L))
+        // Frame #2 arrives and receives its exact physical lens ("inner", 90 deg)
+        assertNull(selector.onImage(TestImage(stamp = 200L, luma = 18f), 60L, 60L))
+        history.record(200L, "inner", HAL_ROTATE_AND_CROP_NONE)
+        assertNull(selector.onResult(sensorTimestampNs = 200L, aeState = null, exposureTimeNs = 40_000_000L, iso = 1600))
+
+        // 20 subsequent repeating results evict stamp=200L from the 16-slot ExposureGeometryHistory ring!
+        for (i in 1..20) {
+            val ts = 200L + i * 33L
+            history.record(ts, "outer", HAL_ROTATE_AND_CROP_180)
+            assertNull(selector.onResult(sensorTimestampNs = ts, aeState = null))
+        }
+
+        // Frame #3 completes the burst: frame #2 MUST retain its already-exact "inner"/90 deg geometry
+        // instead of being overwritten back to base (null/270 deg) inside finish().
+        val burst = selector.onImage(TestImage(stamp = 200L + 20 * 33L, luma = 18f), 400L, 400L)
+        assertNotNull(burst)
+        assertEquals(2, burst!!.frames.size)
+        assertEquals("inner", burst.frames[0].activePhysicalCameraId)
+        assertEquals(90, burst.frames[0].sensorOrientationDeg)
+        assertEquals("outer", burst.frames[1].activePhysicalCameraId)
+        assertEquals(90, burst.frames[1].sensorOrientationDeg) // 270 + 180 mod 360 = 90
+        selector.close()
+    }
 }

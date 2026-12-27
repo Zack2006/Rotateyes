@@ -69,12 +69,17 @@ class SmartRotateService : Service() {
     private var hingeAngleMonitor: HingeAngleMonitor? = null
     private var screenStateMonitor: ScreenStateMonitor? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
+    private var displayListenerRegistered = false
     private var interactiveWatchdogJob: kotlinx.coroutines.Job? = null
     private val modelRelease = ScreenOffModelRelease(
         scope = serviceScope,
         elapsedMs = android.os.SystemClock::elapsedRealtime,
         lowRam = { getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice != false },
         hasWorkOrModels = { container.hasVisionWorkOrModels() },
+        keepAliveTiming = {
+            val profile = container.effectiveSettings.value.sensitivityProfile
+            profile.screenOffModelKeepAliveMs to profile.screenOffRapidCycleKeepAliveMs
+        },
         release = { valid ->
             if (startedForeground && container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
                 container.releaseIdleVisionEnginesAsync(allowWhileScreenOff = true, stillValid = valid)
@@ -290,8 +295,10 @@ class SmartRotateService : Service() {
                 container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence
             },
             allowL1SleepProvider = {
-                container.effectiveSettings.value.sensitivityProfile !=
-                    dev.rotateyes.core.model.SensitivityProfile.EXTREME
+                container.effectiveSettings.value.sensitivityProfile.allowL1SensorSleep
+            },
+            sleepProfileProvider = {
+                container.effectiveSettings.value.sensitivityProfile
             },
             keepAwakeProvider = container.stateMachine::shouldKeepHighRateSensorsAwake,
             passThroughActiveProvider = { container.stateMachine.isGravityPassThroughActive.value },
@@ -316,7 +323,11 @@ class SmartRotateService : Service() {
             onPanelChange = { geometry, window ->
                 checkForFoldTransition(forcedByHinge = false, sample = geometry, incoming = window)
             },
-            onAppSwitched = { gravityMonitor?.wakeToActive(APP_SWITCH_L2_WARMUP_MS) },
+            onAppSwitched = {
+                if (shouldMonitorMotion()) {
+                    gravityMonitor?.wakeToActive(APP_SWITCH_L2_WARMUP_MS)
+                }
+            },
             shutdown = ::shutdownService
         )
         container.liveSensorPowerProvider = { gravityMonitor?.powerSnapshot() }
@@ -334,6 +345,8 @@ class SmartRotateService : Service() {
             onScreenOff = {
                 container.unfreezeDiagnostics()
                 pauseMotionMonitoring()
+                hingeAngleMonitor?.stop()
+                unregisterDisplayWatch()
                 container.systemSettingsController.onScreenOff()
                 container.stateMachine.onScreenOff()
                 modelRelease.screenOff()
@@ -343,27 +356,11 @@ class SmartRotateService : Service() {
             }
         )
         screenStateMonitor = sMon
-        sMon.start(initiallyUnlocked = container.stateMachine.state.value != ServiceState.PAUSED_SCREEN_OFF)
-        // A synchronous unlock can reconcile Battery Saver and tear down this session.
-        if (!startedForeground) return
+        val initiallyAwakeUnlocked = container.stateMachine.state.value != ServiceState.PAUSED_SCREEN_OFF
 
-        if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) modelRelease.screenOff()
-
-        // Stop the three high-rate streams together. The hinge and display listeners stay
-        // active so an app switch or a panel change can immediately resume normal sampling.
-        serviceScope.launch {
-            combine(
-                container.stateMachine.activeForegroundOverride,
-                container.effectiveSettings.map { it.serviceDesiredEnabled }.distinctUntilChanged()
-            ) { override, global ->
-                !override.suspendsFaceProbes() && (global || !override.isLauncherGuard())
-            }
-                .distinctUntilChanged()
-                .collect { syncMotionMonitoring() }
-        }
-
-        // Hardware on-change hinge sensor (API 30+ TYPE_HINGE_ANGLE, 0 polling): guarantees fold/unfold
-        // recalibration even if user's wrist posture doesn't rotate or DisplayListener lags behind.
+        // Hardware on-change hinge sensor (API 30+ TYPE_HINGE_ANGLE, 0 polling): active only while
+        // unlocked so screen-off achieves zero sensor registrations (fold/unfold while asleep is
+        // reconciled immediately by checkForFoldTransition on unlock).
         val hMon = HingeAngleMonitor(
             context = this,
             onFoldPostureChanged = { isUnfolded, _ ->
@@ -374,7 +371,57 @@ class SmartRotateService : Service() {
             }
         )
         hingeAngleMonitor = hMon
-        hMon.start()
+
+        val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {
+                val awakeUnlocked = screenStateMonitor?.refresh() == true
+                if (startedForeground && awakeUnlocked) checkForFoldTransition(forcedByHinge = false)
+            }
+            override fun onDisplayRemoved(displayId: Int) {
+                val awakeUnlocked = screenStateMonitor?.refresh() == true
+                if (startedForeground && awakeUnlocked) checkForFoldTransition(forcedByHinge = false)
+            }
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                    // Always reconcile keyguard/screen state before evaluating a fold or rotation change
+                    // so folding shut onto a lit lockscreen pauses immediately instead of probing on keyguard.
+                    val awakeUnlocked = screenStateMonitor?.refresh() == true
+                    if (!startedForeground || !awakeUnlocked) return
+                    val previous = displayGeometry.currentOrientation
+                    if (!checkForFoldTransition(forcedByHinge = false) &&
+                        displayGeometry.currentOrientation != previous
+                    ) {
+                        container.systemSettingsController.onDisplayObserved(displayGeometry.currentOrientation)
+                        container.stateMachine.onDisplayChangeHint()
+                    }
+                }
+            }
+        }
+        displayListener = dListener
+
+        sMon.start(initiallyUnlocked = initiallyAwakeUnlocked)
+        // A synchronous unlock can reconcile Battery Saver and tear down this session.
+        if (!startedForeground) return
+
+        if (container.stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) {
+            modelRelease.screenOff()
+        } else {
+            hMon.start()
+            registerDisplayWatch()
+        }
+
+        // Stop the high-rate motion streams together when rules suspend face probes. While awake,
+        // hinge and display listeners stay active so an app switch or panel change resumes immediately.
+        serviceScope.launch {
+            combine(
+                container.stateMachine.activeForegroundOverride,
+                container.effectiveSettings.map { it.serviceDesiredEnabled }.distinctUntilChanged()
+            ) { override, global ->
+                !override.suspendsFaceProbes() && (global || !override.isLauncherGuard())
+            }
+                .distinctUntilChanged()
+                .collect { syncMotionMonitoring() }
+        }
 
         // Reuse the same warm-up on cold startup and when enabling global recognition
         // from standby. A quick OFF cancels the delay. The FSM deduplicates explicit rules.
@@ -393,36 +440,6 @@ class SmartRotateService : Service() {
                 )
             }
         }
-
-        val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-        val dListener = object : android.hardware.display.DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) {
-                screenStateMonitor?.refresh()
-                if (startedForeground) checkForFoldTransition(forcedByHinge = false)
-            }
-            override fun onDisplayRemoved(displayId: Int) {
-                screenStateMonitor?.refresh()
-                if (startedForeground) checkForFoldTransition(forcedByHinge = false)
-            }
-            override fun onDisplayChanged(displayId: Int) {
-                if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                    // Always reconcile keyguard/screen state before evaluating a fold or rotation change
-                    // so folding shut onto a lit lockscreen pauses immediately instead of probing on keyguard.
-                    val awakeUnlocked = screenStateMonitor?.refresh() == true
-                    if (!startedForeground) return
-                    val previous = displayGeometry.currentOrientation
-                    if (!checkForFoldTransition(forcedByHinge = false) &&
-                        awakeUnlocked &&
-                        displayGeometry.currentOrientation != previous
-                    ) {
-                        container.systemSettingsController.onDisplayObserved(displayGeometry.currentOrientation)
-                        container.stateMachine.onDisplayChangeHint()
-                    }
-                }
-            }
-        }
-        displayListener = dListener
-        dm.registerDisplayListener(dListener, android.os.Handler(android.os.Looper.getMainLooper()))
 
         // The passive tile subscribes while visible. No per-rotation SystemUI IPC here.
         val fsm = container.stateMachine
@@ -468,14 +485,10 @@ class SmartRotateService : Service() {
 
         serviceScope.launch {
             container.effectiveSettings
-                .map {
-                    it.sensitivityProfile.lowPowerSensorCadence to
-                        (it.sensitivityProfile == dev.rotateyes.core.model.SensitivityProfile.EXTREME)
-                }
+                .map { it.sensitivityProfile }
                 .distinctUntilChanged()
-                .collect { (lowPower, isExtreme) ->
-                    gravityMonitor?.syncSensorCadence(lowPower)
-                    if (isExtreme) gravityMonitor?.wakeToActive()
+                .collect { profile ->
+                    gravityMonitor?.syncPowerProfile(profile)
                 }
         }
     }
@@ -488,6 +501,26 @@ class SmartRotateService : Service() {
      * Guarantees Rotateyes NEVER stays dead after screen-off wake, biometric fast-unlock, or long
      * idle HyperOS sensor-listener throttling.
      */
+    private fun registerDisplayWatch() {
+        val listener = displayListener ?: return
+        if (displayListenerRegistered) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+        if (runCatching {
+                dm.registerDisplayListener(listener, android.os.Handler(android.os.Looper.getMainLooper()))
+            }.isSuccess
+        ) {
+            displayListenerRegistered = true
+        }
+    }
+
+    private fun unregisterDisplayWatch() {
+        val listener = displayListener ?: return
+        if (!displayListenerRegistered) return
+        displayListenerRegistered = false
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+        runCatching { dm.unregisterDisplayListener(listener) }
+    }
+
     private fun ensureActiveAndHealthy(knownAwakeUnlocked: Boolean = false) {
         if (!startedForeground) return
         if (!knownAwakeUnlocked && screenStateMonitor?.refresh() != true) return
@@ -500,15 +533,13 @@ class SmartRotateService : Service() {
             // Unlock and a panel swap can arrive in the same frame. Resolve the new
             // screen scope before letting the old cover-screen lock write anything.
             checkForFoldTransition(forcedByHinge = false)
-            val deferMs = if (container.effectiveSettings.value.sensitivityProfile.lowPowerSensorCadence) {
-                UNLOCK_SETTLE_CHECK_LOW_POWER_MS
-            } else {
-                UNLOCK_SETTLE_CHECK_MS
-            }
+            val deferMs = container.effectiveSettings.value.sensitivityProfile.unlockSettleCheckMs
             fsm.onScreenUnlocked(deferIfMovingDelayMs = deferMs)
         } else {
             fsm.checkHealthSelfHeal()
         }
+        hingeAngleMonitor?.start()
+        registerDisplayWatch()
         syncMotionMonitoring(knownAwakeUnlocked = true)
     }
 
@@ -542,14 +573,16 @@ class SmartRotateService : Service() {
 
     /**
      * Ultra-lightweight interactive-only heartbeat (0 wakeups while screen is off).
-     * Verifies every 25s while awake that sensor callbacks remain alive and FSM isn't stalled,
-     * without waking L1 stationary sensor cruise.
+     * Verifies at the active tier's watchdog interval while awake that sensor callbacks remain alive
+     * and FSM isn't stalled, without waking L1 stationary sensor cruise.
      */
     private fun startInteractiveWatchdog() {
         if (interactiveWatchdogJob?.isActive == true) return
         interactiveWatchdogJob = serviceScope.launch {
             while (startedForeground) {
-                kotlinx.coroutines.delay(INTERACTIVE_WATCHDOG_INTERVAL_MS)
+                kotlinx.coroutines.delay(
+                    container.effectiveSettings.value.sensitivityProfile.interactiveWatchdogIntervalMs
+                )
                 // Pause on both a missed SCREEN_OFF and a lit keyguard. The screen
                 // monitor owns the bounded biometric watch and resumes the streams once.
                 ensureActiveAndHealthy()
@@ -656,10 +689,7 @@ class SmartRotateService : Service() {
         container.stateMachine.isFaceUpDesk = null
         container.cameraAvailabilityTracker.onExternalCameraBusyChanged = null
         container.cameraAvailabilityTracker.onCameraAvailableHint = null
-        displayListener?.let { listener ->
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-            runCatching { dm.unregisterDisplayListener(listener) }
-        }
+        unregisterDisplayWatch()
         displayListener = null
         gravityMonitor?.stop()
         gravityMonitor = null
@@ -817,12 +847,9 @@ class SmartRotateService : Service() {
         private const val NOTIF_ID_STATUS = 1003
         private const val NOTIF_ID_SILENT = 1004
         private const val STARTUP_CALIBRATION_DELAY_MS = 180L
-        private const val UNLOCK_SETTLE_CHECK_MS = 220L
-        private const val UNLOCK_SETTLE_CHECK_LOW_POWER_MS = 280L
         private const val PANEL_SWAP_DELTA_PX = 150
         private const val FOLD_TRIGGER_DEDUP_MS = 450L
         private const val HINGE_POST_DISPLAY_DEDUP_MS = 2_000L
-        private const val INTERACTIVE_WATCHDOG_INTERVAL_MS = 25_000L
         private const val FOLD_L2_WARMUP_MS = 4_000L
         private const val APP_SWITCH_L2_WARMUP_MS = 3_000L
 

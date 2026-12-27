@@ -14,6 +14,7 @@ internal class ScreenOffModelRelease(
     private val elapsedMs: () -> Long,
     private val lowRam: () -> Boolean,
     private val hasWorkOrModels: () -> Boolean,
+    private val keepAliveTiming: () -> Pair<Long, Long> = { 15_000L to 45_000L },
     private val release: (stillPaused: () -> Boolean) -> Unit
 ) {
     // The engine mutex can be acquired on IO after a later unlock and re-lock.
@@ -33,7 +34,12 @@ internal class ScreenOffModelRelease(
         val previous = lastPauseMs
         lastPauseMs = now
         val rapidCycle = previous != null && now - previous in 0L..60_000L
-        val delayMs = if (rapidCycle && !lowRam()) 45_000L else 15_000L
+        val (normalMs, rapidMs) = keepAliveTiming()
+        val delayMs = when {
+            lowRam() -> minOf(normalMs, 15_000L).coerceAtLeast(5_000L)
+            rapidCycle -> rapidMs.coerceAtLeast(normalMs)
+            else -> normalMs
+        }
         val current = Pause()
         pause = current
         timer = scope.launch {

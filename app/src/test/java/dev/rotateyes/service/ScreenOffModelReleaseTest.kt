@@ -66,4 +66,59 @@ class ScreenOffModelReleaseTest {
         advanceTimeBy(45_001)
         assertEquals(3, releases)
     }
+
+    @Test fun tierKeepAliveTimingAppliesPerProfileAndCapsLowRam() = runTest {
+        var profile = dev.rotateyes.core.model.SensitivityProfile.POWER_SAVER
+        var isLowRam = false
+        var releases = 0
+        val owner = ScreenOffModelRelease(
+            scope = this,
+            elapsedMs = { testScheduler.currentTime },
+            lowRam = { isLowRam },
+            hasWorkOrModels = { true },
+            keepAliveTiming = { profile.screenOffModelKeepAliveMs to profile.screenOffRapidCycleKeepAliveMs }
+        ) {
+            releases++
+        }
+
+        // Tier 1 POWER_SAVER releases after 10s normal, 20s rapid-cycle
+        owner.screenOff()
+        advanceTimeBy(9_999)
+        assertEquals(0, releases)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(1, releases)
+        owner.cancel()
+
+        // Tier 4 ULTRA_RESPONSIVE keeps models warm 45s normal (90s rapid-cycle within 60s)
+        advanceTimeBy(65_000)
+        profile = dev.rotateyes.core.model.SensitivityProfile.ULTRA_RESPONSIVE
+        owner.screenOff()
+        advanceTimeBy(44_999)
+        assertEquals(1, releases)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(2, releases)
+        owner.cancel()
+
+        // Tier 5 EXTREME stays warm 120s normal on standard RAM, but caps at 15s on low-RAM devices
+        advanceTimeBy(65_000)
+        profile = dev.rotateyes.core.model.SensitivityProfile.EXTREME
+        owner.screenOff()
+        advanceTimeBy(119_999)
+        assertEquals(2, releases)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(3, releases)
+        owner.cancel()
+
+        isLowRam = true
+        owner.screenOff()
+        advanceTimeBy(14_999)
+        assertEquals(3, releases)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(4, releases)
+        owner.cancel()
+    }
 }

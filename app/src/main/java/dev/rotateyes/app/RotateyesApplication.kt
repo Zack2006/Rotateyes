@@ -507,7 +507,21 @@ class AppContainer(private val appContext: Context) {
     private var lastStandaloneOrientation: ScreenOrientation? = null
     private val displays = appContext.getSystemService(DisplayManager::class.java)
     private var standaloneScreen: ScreenStateMonitor? = null
+    private var standaloneDisplayRegistered = false
     private var previousCheck: FixedRotationCheck? = null
+
+    private fun registerStandaloneDisplay() {
+        if (standaloneDisplayRegistered) return
+        if (runCatching { displays?.registerDisplayListener(standaloneDisplay, null) }.isSuccess && displays != null) {
+            standaloneDisplayRegistered = true
+        }
+    }
+
+    private fun unregisterStandaloneDisplay() {
+        if (!standaloneDisplayRegistered) return
+        standaloneDisplayRegistered = false
+        runCatching { displays?.unregisterDisplayListener(standaloneDisplay) }
+    }
 
     // A 90° -> 270° change is still landscape. Configuration callbacks alone can miss it.
     private val standaloneDisplay = object : DisplayManager.DisplayListener {
@@ -534,6 +548,7 @@ class AppContainer(private val appContext: Context) {
         val monitor = ScreenStateMonitor(
             appContext,
             onScreenOff = {
+                unregisterStandaloneDisplay()
                 standaloneGuard.clear()
                 standaloneFixed.value = false
                 standaloneSystemControl.value = false
@@ -542,6 +557,7 @@ class AppContainer(private val appContext: Context) {
             },
             onScreenUnlocked = {
                 if (!isServiceActive() && standaloneScreen != null) {
+                    registerStandaloneDisplay()
                     onDisplayConfigurationChanged()
                 }
             }
@@ -552,7 +568,7 @@ class AppContainer(private val appContext: Context) {
             releaseStandaloneController()
             return
         }
-        runCatching { displays?.registerDisplayListener(standaloneDisplay, null) }
+        if (monitor.refresh()) registerStandaloneDisplay()
     }
 
     private fun stopWatchingStandaloneDisplay() {
@@ -561,7 +577,7 @@ class AppContainer(private val appContext: Context) {
         standaloneScreen = null
         lastStandaloneOrientation = null
         monitor.stop()
-        runCatching { displays?.unregisterDisplayListener(standaloneDisplay) }
+        unregisterStandaloneDisplay()
     }
 
     private fun applyFixedRule(
@@ -1576,17 +1592,27 @@ class AppContainer(private val appContext: Context) {
     fun releaseIdleVisionEnginesAsync(
         deferIfBusy: Boolean = true,
         allowWhileScreenOff: Boolean = false,
+        allowWhileIdleAwake: Boolean = false,
         stillValid: () -> Boolean = { true }
     ) {
-        val pausedScreenOff = stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF
-        val busyOrLive = stateMachine.isDebugCaptureRunning.value ||
-            (isServiceActive() && !(allowWhileScreenOff && pausedScreenOff))
-        if (busyOrLive) return
+        fun canReleaseNow(): Boolean {
+            if (!stillValid() || stateMachine.isDebugCaptureRunning.value) return false
+            if (!isServiceActive()) return true
+            if (allowWhileScreenOff && stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF) return true
+            if (allowWhileIdleAwake && !probePipeline.isProbing()) {
+                val st = stateMachine.state.value
+                val suspended = stateMachine.activeForegroundOverride.value.suspendsFaceProbes()
+                if (suspended || st == ServiceState.IDLE_MONITORING || st == ServiceState.COOLDOWN) {
+                    return true
+                }
+            }
+            return false
+        }
+        if (!canReleaseNow()) return
         if (!hasVisionWorkOrModels()) return
         appScope.launch {
             probePipeline.releaseIdleEnginesIfInactive(deferIfBusy) {
-                !stillValid() || stateMachine.isDebugCaptureRunning.value ||
-                    (isServiceActive() && !(allowWhileScreenOff && stateMachine.state.value == ServiceState.PAUSED_SCREEN_OFF))
+                !canReleaseNow()
             }
         }
     }
@@ -1598,10 +1624,14 @@ class AppContainer(private val appContext: Context) {
             _catalog.value.icons.evictAll()
         }
         // UI_HIDDEN alone is a normal transition to background, not memory pressure.
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
-        ) {
-            releaseIdleVisionEnginesAsync(deferIfBusy = false, allowWhileScreenOff = true)
+        val criticalPressure = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (criticalPressure || level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            releaseIdleVisionEnginesAsync(
+                deferIfBusy = false,
+                allowWhileScreenOff = true,
+                allowWhileIdleAwake = criticalPressure
+            )
         }
     }
 }
