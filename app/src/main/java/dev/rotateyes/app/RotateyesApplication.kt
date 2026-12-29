@@ -167,6 +167,7 @@ class AppContainer(private val appContext: Context) {
 
     private var activeController: RotationController? = null
     private var diagnosticController: RotationController? = null
+    private var diagnosticAppliedViaActiveController: Boolean = false
 
     @Volatile private var foreground = ForegroundWindow()
     private val lastForegroundPackage get() = foreground.pkg
@@ -1141,7 +1142,13 @@ class AppContainer(private val appContext: Context) {
         // In rules-only standby the service exists but owns no direction on this page.
         val standby = !effectiveSettings.value.serviceDesiredEnabled &&
             stateMachine.activeForegroundOverride.value == EffectiveForegroundOverride.SystemNative
-        if (standaloneRules.controller == null && (activeController == null || standby)) diagnosticController = controller
+        if (standaloneRules.controller == null && (activeController == null || standby)) {
+            diagnosticController = controller
+            diagnosticAppliedViaActiveController = false
+        } else {
+            diagnosticAppliedViaActiveController =
+                diagnosticController == null && activeController != null && standaloneRules.controller == null
+        }
         overlayController.resetPulseForNewWindow()
         stateMachine.onDiagnosticOrientationApplied(target)
         if (current != target) {
@@ -1152,16 +1159,28 @@ class AppContainer(private val appContext: Context) {
     }
 
     fun yieldDiagnosticRotation() {
+        diagnosticAppliedViaActiveController = false
         stateMachine.onDiagnosticYieldedToSystem()
         overlayController.withdrawOverlayIfAttached()
         (activeController ?: standaloneRules.controller ?: diagnosticController)?.yieldToSystem()
         endDiagnosticSession()
     }
 
-    /** Restore a borrowed controller before a new window or rule takes ownership. */
+    /** Restore a borrowed controller (or unowned diagnostic test write) before a new window or rule takes ownership. */
     fun endDiagnosticSession() {
         diagnosticController?.release()
         diagnosticController = null
+        if (diagnosticAppliedViaActiveController) {
+            diagnosticAppliedViaActiveController = false
+            if (isServiceActive() &&
+                !stateMachine.hasActiveManagedControl() &&
+                standaloneRules.controller == null &&
+                !stateMachine.activeForegroundOverride.value.suspendsFaceProbes()
+            ) {
+                overlayController.withdrawOverlayIfAttached()
+                activeController?.yieldToSystem()
+            }
+        }
     }
 
     data class FrozenDiagnosticSnapshot(

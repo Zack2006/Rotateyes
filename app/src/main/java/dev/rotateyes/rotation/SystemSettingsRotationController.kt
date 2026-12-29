@@ -311,20 +311,38 @@ class SystemSettingsRotationController internal constructor(
             DisplayFoldProfile.INNER_UNFOLDED
         }
         val departingOriginal = original
+        val departingWrittenAuto = lastWrittenAuto
+        val departingWrittenRot = lastWrittenRotation
+        val departingSettled = autoLockSettled
         if (departingOriginal != null && departingProfile != newProfile) {
             stashedByProfile[departingProfile] = StashedPostureSnapshot(
                 original = departingOriginal,
-                lastWrittenAuto = lastWrittenAuto,
-                lastWrittenRotation = lastWrittenRotation,
-                autoLockSettled = autoLockSettled
+                lastWrittenAuto = departingWrittenAuto,
+                lastWrittenRotation = departingWrittenRot,
+                autoLockSettled = departingSettled
             )
         }
         activeProfile = newProfile
-        // Android maintains independent settings per posture. Never restore an outer snapshot
-        // onto the new inner screen or let the old delayed verification/restore write to it.
+        // Android stores ACCELEROMETER_ROTATION per fold posture via DEVICE_STATE_ROTATION_LOCK,
+        // while USER_ROTATION is a single global integer shared across both panels. Never write the
+        // departing panel's ACCELEROMETER_ROTATION onto the new panel, BUT do unwind a Rotateyes-
+        // written global USER_ROTATION (e.g. U=2) back to the departing original when it has not
+        // been edited externally so folding never leaks U=2 into a locked cover screen's snapshot!
         val restoreGen = ++controlGeneration
         cancelPendingRestore()
         clearControl()
+        if (departingOriginal != null &&
+            departingProfile != newProfile &&
+            settings.canWrite() &&
+            departingWrittenRot != null &&
+            departingOriginal.userRotation != null &&
+            departingWrittenRot != departingOriginal.userRotation
+        ) {
+            val liveAfterFold = settings.read()
+            if (liveAfterFold.userRotation == departingWrittenRot) {
+                settings.writeRotation(departingOriginal.userRotation)
+            }
+        }
 
         // When returning to a posture whose Settings still hold Rotateyes's pre-fold override,
         // restore THAT posture's stashed original cleanly so Android 13–17 per-posture rotation
@@ -342,7 +360,8 @@ class SystemSettingsRotationController internal constructor(
         val rotMatchesWritten = !returning.autoLockSettled ||
             returning.lastWrittenAuto != 0 ||
             returning.lastWrittenRotation == null ||
-            live.userRotation == returning.lastWrittenRotation
+            live.userRotation == returning.lastWrittenRotation ||
+            live.userRotation == returning.original.userRotation
         if (!autoMatchesWritten || !rotMatchesWritten) {
             return
         }
@@ -389,17 +408,20 @@ class SystemSettingsRotationController internal constructor(
 
     private fun attemptRestoreWrites(saved: SystemRotationSnapshot): Boolean {
         // Restore both values, including when yielding to a whitelisted app or in dim light.
-        // When restoring a locked snapshot (AUTO=0), pre-write USER_ROTATION before disabling AUTO
-        // so WindowManager never briefly observes a stale direction, then re-confirm after AUTO=0.
+        // - When restoring a locked snapshot (AUTO=0), pre-write USER_ROTATION before disabling AUTO
+        //   so WindowManager never briefly observes a stale direction, then re-confirm after AUTO=0.
+        // - When restoring AUTO=1, write USER_ROTATION BEFORE enabling AUTO=1 so DisplayRotation
+        //   immediately exits any stale Rotateyes lock (e.g. U=2) even if WindowOrientationListener
+        //   is momentarily in a bed/flat deadzone and emits no immediate sensor proposal.
         return if (saved.accelerometerRotation == 0) {
             val preRot = saved.userRotation?.let(settings::writeRotation) ?: true
             val autoOk = settings.writeAuto(0)
             val postRot = saved.userRotation?.let(settings::writeRotation) ?: true
             preRot && autoOk && postRot
         } else {
-            val autoOk = saved.accelerometerRotation?.let(settings::writeAuto) ?: true
             val rotOk = saved.userRotation?.let(settings::writeRotation) ?: true
-            autoOk && rotOk
+            val autoOk = saved.accelerometerRotation?.let(settings::writeAuto) ?: true
+            rotOk && autoOk
         }
     }
 

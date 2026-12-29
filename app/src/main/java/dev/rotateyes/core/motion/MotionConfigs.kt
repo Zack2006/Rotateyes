@@ -34,7 +34,13 @@ internal object MotionConfigs {
             motionEpisodeStartDeg = if (landscapeCoarse) {
                 ActivityOrientationPolicy.LANDSCAPE_COARSE_EPISODE_START_DEG
             } else {
-                10f
+                when (profile) {
+                    SensitivityProfile.POWER_SAVER -> 15f
+                    SensitivityProfile.BALANCED -> 14f
+                    SensitivityProfile.RESPONSIVE -> 13f
+                    SensitivityProfile.ULTRA_RESPONSIVE -> 11f
+                    SensitivityProfile.EXTREME -> 10f
+                }
             },
             maxMotionHoldMs = profile.maxMotionHoldMs,
             settleTrigger3DDeg = if (landscapeCoarse) {

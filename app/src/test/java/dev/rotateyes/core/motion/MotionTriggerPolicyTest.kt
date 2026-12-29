@@ -62,7 +62,9 @@ class MotionTriggerPolicyTest {
         wasFaceUpFlat: Boolean = false,
         wasBedPosture: Boolean = false,
         yawDeltaDeg: Float = 0f,
-        isHighPitch: Boolean = false
+        isHighPitch: Boolean = false,
+        isOverheadBed: Boolean = false,
+        wasOverheadBed: Boolean = false
     ) = MotionEvent.Settled(
         proposedGravity = proposedGravity,
         delta3DDeg = delta3DDeg,
@@ -75,7 +77,9 @@ class MotionTriggerPolicyTest {
         wasFaceUpFlat = wasFaceUpFlat,
         wasBedPosture = wasBedPosture,
         yawDeltaDeg = yawDeltaDeg,
-        isHighPitch = isHighPitch
+        isHighPitch = isHighPitch,
+        isOverheadBed = isOverheadBed,
+        wasOverheadBed = wasOverheadBed
     )
 
     @Test
@@ -1007,5 +1011,92 @@ class MotionTriggerPolicyTest {
         assertTrue(SensitivityProfile.EXTREME.allowDarkBurstOnConfirm)
         assertFalse(SensitivityProfile.ULTRA_RESPONSIVE.disableOppositeShortCircuit)
         assertEquals(0, SensitivityProfile.ULTRA_RESPONSIVE.l1FifoMaxLatencyUs)
+    }
+
+    @Test
+    fun v102_contradictingUprightBypassesBackoffAndBounce_whileReclinedUprightFiltersPitchAndSmallBedConfirms() {
+        val tier3 = AppSettings(sensitivityProfile = SensitivityProfile.RESPONSIVE)
+
+        // 1. Stuck 180° (REVERSE_PORTRAIT) while holding phone upright (PORTRAIT) under dark backoff:
+        //    even a modest 14° recovery gesture MUST break darkBackoff & bounceBack immediately!
+        val stuck180Recovery = MotionTriggerPolicy.evaluateSettled(
+            event = settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 14f,
+                peakExcursionDeg = 20f,
+                pitchDeltaDeg = 10f,
+                gravityBucketChanged = false,
+                isBedPosture = true
+            ),
+            scene = ForegroundScene.FREE_ROTATE,
+            settings = tier3,
+            currentOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+            liveDisplayOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+            hasAppliedControl = true,
+            isYieldedToSystem = false,
+            inDarkBackoff = true
+        )
+        assertTrue("Stuck 180° contradicting upright gravity must bypass darkBackoff & bounceBack", stuck180Recovery.shouldTrigger)
+
+        // 2. Normal reclined upright holding (isBedPosture=true, isOverheadBed=false) crossing uZ=-0.35 by 7°
+        //    MUST NOT trigger, and pure upright pitch adjustment (28° pitch) MUST filter quietly!
+        val mildBedNod = MotionTriggerPolicy.evaluateSettled(
+            event = settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 8f,
+                peakExcursionDeg = 12f,
+                pitchDeltaDeg = 8f,
+                isBedPosture = true,
+                wasBedPosture = false,
+                isOverheadBed = false,
+                wasOverheadBed = false
+            ),
+            scene = ForegroundScene.FREE_ROTATE,
+            settings = tier3,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            liveDisplayOrientation = ScreenOrientation.PORTRAIT,
+            hasAppliedControl = true,
+            isYieldedToSystem = false,
+            inDarkBackoff = false
+        )
+        assertFalse("Mild 8° nod across uZ=-0.35 must NOT wake camera", mildBedNod.shouldTrigger)
+
+        val reclinedPurePitch = MotionTriggerPolicy.evaluateSettled(
+            event = settled(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 28f,
+                peakExcursionDeg = 28f,
+                pitchDeltaDeg = 27f,
+                isBedPosture = true,
+                wasBedPosture = true,
+                isOverheadBed = false,
+                wasOverheadBed = false
+            ),
+            scene = ForegroundScene.FREE_ROTATE,
+            settings = tier3,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            liveDisplayOrientation = ScreenOrientation.PORTRAIT,
+            hasAppliedControl = true,
+            isYieldedToSystem = false,
+            inDarkBackoff = false
+        )
+        assertFalse("Reclined pure upright pitch shift must be filtered on Tier 3", reclinedPurePitch.shouldTrigger)
+        assertEquals(MotionFilterOutcome.SKIP_PURE_UPRIGHT_PITCH, reclinedPurePitch.outcome)
+
+        // 3. Minor reclined typing shift (delta3D=24°, pitch=8°, Face==Gravity, !isOverheadBed)
+        //    skips redundant 1.65s confirmation on Tier 3 HIGH_RISK_ONLY!
+        assertFalse(
+            MotionTriggerPolicy.shouldScheduleConfirmation(
+                profile = SensitivityProfile.RESPONSIVE,
+                outcome = faceMatch(ScreenOrientation.PORTRAIT, rollDeg = 4f),
+                appliedOrientation = ScreenOrientation.PORTRAIT,
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                delta3DDeg = 24f,
+                pitchDeltaDeg = 8f,
+                isBedPosture = true,
+                isFaceUpFlat = false,
+                isHighPitchOrOverhead = false
+            )
+        )
     }
 }

@@ -55,7 +55,9 @@ internal fun canShortCircuitOppositePair(
     oppositeFace: FaceDetection?,
     oppositeBlazeScore: Float,
     isDarkFrame: Boolean,
-    allowReversePortrait: Boolean
+    allowReversePortrait: Boolean,
+    isNaturalLandscape: Boolean = false,
+    proposedGravity: ScreenOrientation? = null
 ): Boolean {
     if (isDarkFrame) return false
     if (primaryFace == null || primaryFace.score !in 0.85f..1f) return false
@@ -64,7 +66,12 @@ internal fun canShortCircuitOppositePair(
     if (blazeScore !in 0.78f..1f) return false
     if (oppositeFace != null || !isCleanBlazeScore(oppositeBlazeScore)) return false
     if (imageWidth <= 0 || !primaryFace.width.isFinite() || primaryFace.width < imageWidth * 0.14f) return false
-    if (!allowReversePortrait && orientation == ScreenOrientation.REVERSE_PORTRAIT) return false
+    // Close-up selfies trigger strong multi-direction YuNet/BlazeFace canonical priors; require FaceMesh.
+    if (primaryFace.width > imageWidth * 0.44f) return false
+    // Never skip 478-pt FaceMesh when winning semantic upside-down portrait or contradicting gravity.
+    val upsideDown = DisplayGeometry.upsideDownPortrait(isNaturalLandscape)
+    if (orientation == upsideDown) return false
+    if (proposedGravity != null && orientation != proposedGravity) return false
     return true
 }
 
@@ -758,7 +765,6 @@ class OrientationProbePipeline private constructor(
         val context = currentCoroutineContext()
         val display = currentDisplayGeometry()
         if (display?.foldProfile != displayProfile) throw CancellationException("Display changed during capture")
-        val allow180 = display.shouldAllowRotation180(request.settings.allowReversePortrait)
         val inferStartMs = elapsedRealtimeMs()
         val orientations = CoordinateMapper.buildAllFourOrientations(
             proposedGravity = request.proposedGravityOrientation,
@@ -997,7 +1003,9 @@ class OrientationProbePipeline private constructor(
                         oppositeFace = opposite.primaryFace,
                         oppositeBlazeScore = opposite.blaze?.score ?: return false,
                         isDarkFrame = meanLuma < LOW_LIGHT_LUMA_THRESHOLD,
-                        allowReversePortrait = allow180
+                        allowReversePortrait = request.settings.allowReversePortrait,
+                        isNaturalLandscape = display.isNaturalLandscape,
+                        proposedGravity = request.proposedGravityOrientation
                     )
             }
 
@@ -1068,7 +1076,9 @@ class OrientationProbePipeline private constructor(
                     raw.rollEval?.verdict == RollVerdict.CONFIRMED_UPRIGHT &&
                     abs(raw.rollEval.residualRollDeg) <= 18f &&
                     raw.primaryFace.width >= raw.width * 0.14f &&
-                    (allow180 || first != ScreenOrientation.REVERSE_PORTRAIT)
+                    raw.primaryFace.width <= raw.width * 0.44f &&
+                    first != display.upsideDownPortrait &&
+                    (request.proposedGravityOrientation == null || first == request.proposedGravityOrientation)
                 ) {
                     val opposite = first.opposite()
                     val other = scanOrientation(opposite)
@@ -1150,9 +1160,18 @@ class OrientationProbePipeline private constructor(
                 for (ori in orientations) {
                     val probe = perOrientation.getValue(ori)
                     val blazeGeomValid = blazeRollEvals[ori]?.verdict != RollVerdict.REJECTED_GEOMETRY
-                    val face = probe.primaryFace
-                        ?: probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f && blazeGeomValid }
-                        ?: continue
+                    // When BlazeFace decoded a geometry-valid square box agreeing with YuNet's face
+                    // and landmarks, prefer BlazeFace's native MediaPipe box for FaceMesh ROI cropping
+                    // (avoids YuNet's tall chin/hair box inflating the crop & adding border artifacts).
+                    val face = if (probe.primaryFace != null) {
+                        val matchedBlaze = probe.matchingBlazeBox(probe.primaryFace)
+                        val blazeMatches = matchedBlaze != null &&
+                            blazeGeomValid &&
+                            boxesAndLandmarksAgree(probe.primaryFace, matchedBlaze)
+                        if (blazeMatches) matchedBlaze!! else probe.primaryFace
+                    } else {
+                        probe.blazeBox?.takeIf { probe.blazeScore >= 0.42f && blazeGeomValid }
+                    } ?: continue
                     directMeshBoxes[ori] = face
                 }
                 for ((ori, face) in directMeshBoxes) {
@@ -1215,13 +1234,23 @@ class OrientationProbePipeline private constructor(
                         )
                     }
                 }
-                val blazeOnlyRejectedGeometry = probe.primaryFace == null &&
+                val blazeBoxRejectedGeometry = matchedBlazeBox != null &&
                     blazeRollEval?.verdict == RollVerdict.REJECTED_GEOMETRY
+                val blazeLandmarksDisagree = probe.primaryFace != null &&
+                    matchedBlazeBox != null &&
+                    !boxesAndLandmarksAgree(probe.primaryFace, matchedBlazeBox)
+                val blazeRollDisagrees = probe.primaryFace != null &&
+                    probe.rollEval != null &&
+                    blazeRollEval != null &&
+                    blazeRollEval.verdict != RollVerdict.REJECTED_GEOMETRY &&
+                    ScreenOrientation.angularDistance(probe.rollEval.residualRollDeg, blazeRollEval.residualRollDeg) > 35f
                 val effectiveBlazeScore = when {
                     !probe.blazeScore.isFinite() -> probe.blazeScore
-                    blazeOnlyRejectedGeometry -> 0f
-                    probe.primaryFace != null && probe.blaze?.detections?.isNotEmpty() == true ->
+                    blazeBoxRejectedGeometry || blazeLandmarksDisagree || blazeRollDisagrees -> 0f
+                    probe.primaryFace != null && (probe.blaze?.detections?.isNotEmpty() == true || probe.blaze?.detection != null) ->
                         matchedBlazeBox?.score ?: 0f
+                    // Sub-decode (< 0.35) BlazeFace scores lack a decoded box for geometry verification.
+                    probe.primaryFace != null && probe.blazeScore < 0.35f -> 0f
                     else -> probe.blazeScore
                 }
 
@@ -1326,14 +1355,16 @@ class OrientationProbePipeline private constructor(
             val (winner, outcome) = CoordinateMapper.arbitrateFourWay(
                 candidates = candidates,
                 currentOrientation = request.currentOrientation,
-                allowReversePortrait = allow180,
+                allowReversePortrait = request.settings.allowReversePortrait,
                 isDarkFrame = isDark,
                 hasAnatomyVerifier = verifierReady,
                 partialFaceMode = isPartialMode,
                 confirmMaxRollDeg = request.settings.rollConfirmMaxDeg,
                 deadzoneMaxRollDeg = request.settings.rollDeadzoneMaxDeg,
                 currentOrientationVerified = request.currentOrientationVerified,
-                isMirroredCanvas = isMirroredCanvas
+                isMirroredCanvas = isMirroredCanvas,
+                proposedGravity = request.proposedGravityOrientation,
+                isNaturalLandscape = display.isNaturalLandscape
             )
 
             if (outcome is ProbeOutcome.Failed) {
@@ -1374,11 +1405,23 @@ class OrientationProbePipeline private constructor(
         var usedPartial = false
         var physicalMeanLuma = rawPhysicalMeanLuma
 
+        fun PassEvaluation.hasVerifiedMeshWinner(): Boolean {
+            val matchedOri = (outcome as? ProbeOutcome.FaceMatched)?.orientation ?: return false
+            return scoreCards.firstOrNull { it.orientation == matchedOri }?.anatomyOrderValid == true
+        }
+
+        fun PassEvaluation.ranMeshWithoutConfirm(): Boolean {
+            val matchedOri = (outcome as? ProbeOutcome.FaceMatched)?.orientation ?: return false
+            val card = scoreCards.firstOrNull { it.orientation == matchedOri } ?: return false
+            return card.meshLogit > -45f && !card.anatomyOrderValid
+        }
+
         fun runTwoStagePartialPass(
             enhanceLowLight: Boolean,
             preEnhancedRescue: Boolean,
             forceDarkFrame: Boolean,
-            allowMirrorFallback: () -> Boolean = { true }
+            allowMirrorFallback: () -> Boolean = { true },
+            requireVerifiedMesh: Boolean = false
         ): PassEvaluation {
             val neutralEval = evaluatePass(
                 enhanceLowLight = enhanceLowLight,
@@ -1386,7 +1429,12 @@ class OrientationProbePipeline private constructor(
                 preEnhancedRescue = preEnhancedRescue,
                 forceDarkFrame = forceDarkFrame
             )
-            if (neutralEval.outcome.sawDefiniteFace() || !allowMirrorFallback()) {
+            val neutralAccepted = if (requireVerifiedMesh) {
+                neutralEval.hasVerifiedMeshWinner()
+            } else {
+                neutralEval.outcome.sawDefiniteFace()
+            }
+            if (neutralAccepted || !allowMirrorFallback()) {
                 return neutralEval
             }
             if (rescue != null && rescue.remainingMs <= 0L) {
@@ -1398,7 +1446,12 @@ class OrientationProbePipeline private constructor(
                 preEnhancedRescue = preEnhancedRescue,
                 forceDarkFrame = forceDarkFrame
             )
-            return if (mirrorEval.outcome.sawDefiniteFace()) {
+            val mirrorAccepted = if (requireVerifiedMesh) {
+                mirrorEval.hasVerifiedMeshWinner()
+            } else {
+                mirrorEval.outcome.sawDefiniteFace()
+            }
+            return if (mirrorAccepted) {
                 images.discard(neutralEval.debugBgr)
                 mirrorEval
             } else {
@@ -1451,16 +1504,24 @@ class OrientationProbePipeline private constructor(
             physicalMeanLuma = eval.meanLuma
             val isPitchBlack = blackPedestal || eval.meanLuma < PITCH_BLACK_LUMA_THRESHOLD
 
-            // Pass 2: Adaptive dim-bedroom boost on full frame when Pass 1 was uncertain and scene is dim
-            // Skip in pitch-black / covered-lens frames (< 1.2 luma) where amplifying sensor noise wastes CPU.
+            // Pass 2: Adaptive dim-bedroom boost on full frame when Pass 1 was uncertain or ran
+            // FaceMesh without confirming anatomy in dim light. Fast-path & confirmed faces skip with 0 overhead.
+            val pass1UnverifiedMesh = verifierReady && eval.ranMeshWithoutConfirm()
             if (!isPitchBlack &&
-                (eval.outcome is ProbeOutcome.NoFaceFound || eval.outcome is ProbeOutcome.Ambiguous180) &&
+                (eval.outcome is ProbeOutcome.NoFaceFound ||
+                    eval.outcome is ProbeOutcome.Ambiguous180 ||
+                    pass1UnverifiedMesh) &&
                 request.settings.lowLightBoostEnabled &&
                 eval.isDark
             ) {
-                usedBoost = true
                 val boosted = evaluatePass(enhanceLowLight = true, canvasExpandMode = CanvasExpandMode.NONE)
-                if (boosted.outcome.sawDefiniteFace() || eval.outcome is ProbeOutcome.NoFaceFound) {
+                val shouldAcceptBoost = if (pass1UnverifiedMesh) {
+                    boosted.hasVerifiedMeshWinner()
+                } else {
+                    boosted.outcome.sawDefiniteFace() || eval.outcome is ProbeOutcome.NoFaceFound
+                }
+                if (shouldAcceptBoost) {
+                    usedBoost = true
                     images.discard(eval.debugBgr)
                     eval = boosted
                 } else {
@@ -1472,28 +1533,48 @@ class OrientationProbePipeline private constructor(
             // First try Pass 3A (NeutralBorder at 224px, zero mirroring, smooth 4-sided fade) for
             // missing-forehead / missing-chin vertical crops; only if 3A misses, fall back to
             // Pass 3B (MirrorSides at 176px with strict real-frame grounding) for side-cropped faces.
-            // Also allow Pass 3A (neutral border only) to upgrade a weak Pass-1 InRollDeadzone when
-            // the true edge-cropped upright face was missed on the tight frame.
+            // Also upgrade weak Pass-1 InRollDeadzone OR edge-cropped/multi-direction/gravity-contradicting
+            // unverified-Mesh Pass-1 matches when canvas expansion unlocks true 478-pt FaceMesh confirmation.
             val weakPass1Deadzone = (eval.outcome as? ProbeOutcome.InRollDeadzone)?.let { dz ->
                 eval.scoreCards.firstOrNull { it.orientation == dz.candidateOrientation }
                     ?.let { it.fusedScore < 0.55f && it.meshLogit < 5.0f } == true
             } == true
+            val stillUnverifiedMesh = verifierReady && eval.ranMeshWithoutConfirm()
+            val winnerMatched = eval.outcome as? ProbeOutcome.FaceMatched
+            val winnerEdgeCropped = winnerMatched?.let { fm ->
+                val d = fm.detection
+                val w = fm.rotatedWidth.toFloat()
+                val h = fm.rotatedHeight.toFloat()
+                w > 0f && h > 0f && (
+                    d.x <= w * 0.06f || d.y <= h * 0.06f ||
+                        (d.x + d.width) >= w * 0.94f || (d.y + d.height) >= h * 0.94f
+                    )
+            } == true
+            val competingYunet = eval.scoreCards.count { it.yunetScore >= 0.60f } >= 2
+            val unverifiedContradictingSwitch = stillUnverifiedMesh && winnerMatched != null &&
+                winnerMatched.orientation != request.currentOrientation &&
+                request.proposedGravityOrientation != null &&
+                winnerMatched.orientation != request.proposedGravityOrientation
+            val unverifiedNeedsPartialUpgrade = stillUnverifiedMesh &&
+                (winnerEdgeCropped || competingYunet || unverifiedContradictingSwitch)
             if (!isPitchBlack &&
                 (eval.outcome is ProbeOutcome.NoFaceFound ||
                     eval.outcome is ProbeOutcome.Ambiguous180 ||
-                    weakPass1Deadzone)
+                    weakPass1Deadzone ||
+                    unverifiedNeedsPartialUpgrade)
             ) {
                 val needPartialBoost = request.settings.lowLightBoostEnabled && (eval.isDark || eval.meanLuma < 85f)
                 val partialEval = runTwoStagePartialPass(
                     enhanceLowLight = needPartialBoost,
                     preEnhancedRescue = false,
                     forceDarkFrame = false,
-                    allowMirrorFallback = { !weakPass1Deadzone }
+                    allowMirrorFallback = { !weakPass1Deadzone },
+                    requireVerifiedMesh = unverifiedNeedsPartialUpgrade
                 )
-                val shouldAcceptPartial = if (weakPass1Deadzone) {
-                    partialEval.outcome is ProbeOutcome.FaceMatched
-                } else {
-                    partialEval.outcome.sawDefiniteFace()
+                val shouldAcceptPartial = when {
+                    unverifiedNeedsPartialUpgrade -> partialEval.hasVerifiedMeshWinner()
+                    weakPass1Deadzone -> partialEval.outcome is ProbeOutcome.FaceMatched
+                    else -> partialEval.outcome.sawDefiniteFace()
                 }
                 if (shouldAcceptPartial) {
                     images.discard(eval.debugBgr)
@@ -1502,6 +1583,36 @@ class OrientationProbePipeline private constructor(
                     if (needPartialBoost) usedBoost = true
                 } else {
                     images.discard(partialEval.debugBgr)
+                }
+            }
+
+            // Closure guard: if Pass 1→2→3 STILL failed to obtain 478-pt FaceMesh confirmation on
+            // a match that wants to switch AWAY from currentOrientation against live gravity with
+            // negative FaceMesh logit or multi-direction YuNet confusion, downgrade it instead of
+            // letting an unverified Pass-1 guess flip a stable screen (and allow Stage 4A/4B Dark
+            // Rescue to run cleanly in dim light!).
+            if (verifierReady && eval.ranMeshWithoutConfirm()) {
+                val fm = eval.outcome as ProbeOutcome.FaceMatched
+                val winCard = eval.scoreCards.firstOrNull { it.orientation == fm.orientation }
+                val oppCard = eval.scoreCards.firstOrNull { it.orientation == fm.orientation.opposite() }
+                val switchingAway = fm.orientation != request.currentOrientation
+                val disagreesWithGravity = request.proposedGravityOrientation != null &&
+                    fm.orientation != request.proposedGravityOrientation
+                val weakOrConfused = (winCard != null && winCard.meshLogit < 0f) ||
+                    eval.scoreCards.count { it.yunetScore >= 0.60f } >= 2 ||
+                    !eval.isDark
+                if (switchingAway && disagreesWithGravity && weakOrConfused) {
+                    val downgraded = if (oppCard != null && oppCard.yunetScore >= 0.55f && winCard != null) {
+                        ProbeOutcome.Ambiguous180(
+                            bestOrientation = fm.orientation,
+                            oppositeOrientation = oppCard.orientation,
+                            bestFusedScore = winCard.fusedScore,
+                            oppositeFusedScore = oppCard.fusedScore
+                        )
+                    } else {
+                        ProbeOutcome.NoFaceFound(isDark = eval.isDark)
+                    }
+                    eval = eval.copy(outcome = downgraded)
                 }
             }
         }
@@ -1569,7 +1680,8 @@ class OrientationProbePipeline private constructor(
             if (target == null) return blazeBox
             val list = blaze?.detections
             if (list.isNullOrEmpty()) return blazeBox?.takeIf { boxesAgree(target, it) }
-            return list.firstOrNull { boxesAgree(target, it) }
+            return list.firstOrNull { boxesAndLandmarksAgree(target, it) }
+                ?: list.firstOrNull { boxesAgree(target, it) }
         }
     }
 

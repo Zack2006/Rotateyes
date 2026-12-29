@@ -570,4 +570,50 @@ class DisplayGeometryTest {
         assertTrue("Outer -> Inner must trigger panel swap", outer.isPanelSwap(inner))
         assertTrue("Inner -> Outer must trigger panel swap", inner.isPanelSwap(outer))
     }
+
+    @Test
+    fun v102_semanticUpsideDownPortrait_tornPhysicalModeAndImeIgnore() {
+        // 1. Portrait-natural unfolded inner screen (1672x2364, isNaturalLandscape = false):
+        //    ROTATION_180 IS upside-down portrait and MUST honor allowReversePortrait=false!
+        val portraitInner = DisplayGeometry.fromMetrics(1672, 2364, 2.75f, surfaceRotation = 0)
+        assertEquals(DisplayFoldProfile.INNER_UNFOLDED, portraitInner.foldProfile)
+        assertFalse(portraitInner.isNaturalLandscape)
+        assertEquals(ScreenOrientation.PORTRAIT, portraitInner.naturalUprightPortrait)
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, portraitInner.upsideDownPortrait)
+        assertFalse(portraitInner.shouldAllowRotation180(allowReversePortraitSetting = false))
+        assertTrue(portraitInner.shouldAllowRotation180(allowReversePortraitSetting = true))
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, portraitInner.disallowedOrientation(false))
+        assertFalse(portraitInner.isOrientationAllowed(ScreenOrientation.REVERSE_PORTRAIT, false))
+        assertTrue(portraitInner.isOrientationAllowed(ScreenOrientation.LANDSCAPE, false))
+
+        // 2. Landscape-natural unfolded inner screen (2364x1672, isNaturalLandscape = true):
+        //    ROTATION_180 is normal reverse-landscape (ALWAYS allowed), while ROTATION_90 (LANDSCAPE)
+        //    is semantic upside-down portrait and honors allowReversePortrait=false!
+        val landscapeInner = DisplayGeometry.fromMetrics(2364, 1672, 2.75f, surfaceRotation = 0)
+        assertTrue(landscapeInner.isNaturalLandscape)
+        assertEquals(ScreenOrientation.REVERSE_LANDSCAPE, landscapeInner.naturalUprightPortrait)
+        assertEquals(ScreenOrientation.LANDSCAPE, landscapeInner.upsideDownPortrait)
+        assertTrue(landscapeInner.shouldAllowRotation180(allowReversePortraitSetting = false))
+        assertEquals(ScreenOrientation.LANDSCAPE, landscapeInner.disallowedOrientation(false))
+        assertFalse(landscapeInner.isOrientationAllowed(ScreenOrientation.LANDSCAPE, false))
+        assertTrue(landscapeInner.isOrientationAllowed(ScreenOrientation.REVERSE_PORTRAIT, false))
+
+        // 3. Torn IPC read during rotation (metrics still 1672x2364 while rotation just flipped to 90°):
+        //    physicalWidthPx/physicalHeightPx preserves true natural 1672x2364 without fabricating a panel swap!
+        val torn = DisplayGeometry.fromMetrics(
+            widthPx = 1672,
+            heightPx = 2364,
+            density = 2.75f,
+            surfaceRotation = 1,
+            physicalWidthPx = 1672,
+            physicalHeightPx = 2364
+        )
+        assertFalse("Torn rotation IPC with physical mode dimensions must not swap natural orientation", torn.isNaturalLandscape)
+        assertFalse("Torn rotation IPC must not trigger fake panel swap", portraitInner.isPanelSwap(torn))
+
+        // 4. Common third-party & OEM IMEs must stay classified as WindowCategory.IGNORE
+        for (ime in listOf("com.tencent.wetype", "com.samsung.android.honeyboard", "com.touchtype.swiftkey")) {
+            assertEquals(WindowCategory.IGNORE, LauncherGuardPolicy.classifyWindow(ime, "android.inputmethodservice.SoftInputWindow", emptySet()))
+        }
+    }
 }

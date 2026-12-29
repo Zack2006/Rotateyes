@@ -453,6 +453,43 @@ class SystemSettingsRotationControllerTest {
         assertEquals(1, store.auto)
         assertEquals(0, store.rotation)
     }
+
+    @Test fun v102_foldingUnwindsDirtyGlobalUserRotationAndRestoreWritesUserBeforeAuto1() {
+        // 1. User has AUTO=1, USER=0 on Inner screen. Rotateyes locks REVERSE_PORTRAIT (AUTO=0, USER=2).
+        //    When restoring (yieldToSystem), USER_ROTATION=0 MUST be written BEFORE ACCELEROMETER_ROTATION=1
+        //    so DisplayRotation immediately exits U=2 even in a bed deadzone!
+        store.auto = 1
+        store.rotation = 0
+        controller.syncCurrentProfile(DisplayFoldProfile.INNER_UNFOLDED)
+        controller.applyOrientation(dev.rotateyes.core.model.ScreenOrientation.REVERSE_PORTRAIT)
+        store.pending?.also { store.pending = null }?.run()
+        assertEquals(0, store.auto)
+        assertEquals(2, store.rotation)
+
+        store.writes.clear()
+        controller.yieldToSystem()
+        assertEquals(1, store.auto)
+        assertEquals(0, store.rotation)
+        val rotIdx = store.writes.indexOf("rotation=0")
+        val autoIdx = store.writes.indexOf("auto=1")
+        assertTrue("USER_ROTATION=0 must be written BEFORE ACCELEROMETER_ROTATION=1: ${store.writes}", rotIdx >= 0 && autoIdx > rotIdx)
+
+        // 2. Folding from Inner (where Rotateyes wrote global USER=2) to a locked Cover screen (AUTO=0,
+        //    shared global USER still 2): onFoldProfileChanged must unwind global USER back to 0 WITHOUT
+        //    clobbering Cover's AUTO=0!
+        store.auto = 1
+        store.rotation = 0
+        controller.applyOrientation(dev.rotateyes.core.model.ScreenOrientation.REVERSE_PORTRAIT)
+        store.pending?.also { store.pending = null }?.run()
+        // Simulate folding to Cover: OS switches per-posture AUTO to 0 while global USER_ROTATION stays 2!
+        store.auto = 0
+        store.rotation = 2
+        store.writes.clear()
+        controller.onFoldProfileChanged(DisplayFoldProfile.OUTER_OR_SLAB)
+        assertEquals("Global USER_ROTATION must unwind back to 0 on fold", 0, store.rotation)
+        assertEquals("Cover screen's per-posture AUTO=0 must never be overwritten", 0, store.auto)
+        assertTrue("Must not touch auto during fold unwind: ${store.writes}", store.writes.none { it.startsWith("auto=") })
+    }
 }
 
 

@@ -3,6 +3,7 @@
 
 package dev.rotateyes.core.fsm
 
+import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.ProbeOutcome
@@ -22,7 +23,9 @@ internal data class DecisionEvaluation(
 
 /**
  * Pure stateless decision & follow-up policy extracted from [RotationStateMachine].
- * Preserves the exact 4-guard side-lying / confirm / retry protection priority order.
+ * Preserves side-lying / confirm / retry protection while guaranteeing that a stale,
+ * unverified, or contradicting-upright lock (e.g. stuck 180° upside-down or sideways while
+ * holding the phone upright) can NEVER trap the user under KeepOnly.
  */
 internal object ProbeDecisionPolicy {
 
@@ -40,13 +43,30 @@ internal object ProbeDecisionPolicy {
         hasAppliedControl: Boolean,
         isYieldedToSystem: Boolean,
         currentIsNaturalLandscape: Boolean,
-        isRotation180Allowed: Boolean = true
+        isRotation180Allowed: Boolean = true,
+        hasFaceVerifiedControl: Boolean = hasAppliedControl
     ): DecisionEvaluation {
+        val uprightPortrait = DisplayGeometry.naturalUprightPortrait(currentIsNaturalLandscape)
+        val upsideDownPortrait = DisplayGeometry.upsideDownPortrait(currentIsNaturalLandscape)
+        val isOppositeOfGravity = proposedGravity != null && proposedGravity == curOrientation.opposite()
+        // Contradicting upright gravity covers BOTH 180°-opposite (e.g. stuck upside-down against
+        // upright 0°, or wrong landscape against opposite landscape) AND a non-upright screen
+        // (90°/180°/270°) while the user is clearly holding the phone upright in portrait!
+        // Note: true side-lying has curOrientation == uprightPortrait and proposedGravity == 90°/270°,
+        // which is NOT contradicting upright and remains 100% protected!
+        val isContradictingUpright = isOppositeOfGravity ||
+            (proposedGravity == uprightPortrait && curOrientation != uprightPortrait)
+        val mayProtectKeep = hasAppliedControl &&
+            hasFaceVerifiedControl &&
+            !isYieldedToSystem &&
+            !isContradictingUpright
+
         // An inconclusive POST_SETTLE_CONFIRM (dark OR bright!) has zero affirmative evidence
-        // contradicting the verified orientation from ~1.65s ago — never strip control or yield
-        // AUTO=1 and flash a side-lying user's screen to Landscape.
+        // contradicting a genuinely verified orientation from ~1.65s ago — hold it EXCEPT when
+        // the current lock contradicts upright gravity or was never face-verified!
         val isInconclusiveConfirm = reason == TriggerReason.POST_SETTLE_CONFIRM &&
-            (contextAtStart?.confirmingRescuedFace == true || (hasAppliedControl && !isYieldedToSystem)) &&
+            !isContradictingUpright &&
+            (contextAtStart?.confirmingRescuedFace == true || mayProtectKeep) &&
             when (execResult.outcome) {
                 is ProbeOutcome.NoFaceFound, is ProbeOutcome.Ambiguous180, is ProbeOutcome.Failed -> true
                 else -> false
@@ -55,10 +75,9 @@ internal object ProbeDecisionPolicy {
 
         // When already face-verified and a bright-room NoFaceFound will immediately schedule
         // a POST_SETTLE_RETRY in ~1.25s, hold the current orientation during the retry window
-        // instead of slamming AUTO=1 (which flashes Landscape -> Portrait on tilted bed postures).
+        // instead of slamming AUTO=1 — EXCEPT when contradicting upright gravity or unverified.
         val willRetryBrightNoFace = !isDebug &&
-            hasAppliedControl &&
-            !isYieldedToSystem &&
+            mayProtectKeep &&
             activeSettings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
             activeSettings.postSettleRecheckEnabled &&
             execResult.outcome is ProbeOutcome.NoFaceFound &&
@@ -76,20 +95,19 @@ internal object ProbeDecisionPolicy {
 
         // Protect a face-verified side-lying lock from being violently slammed into Landscape by
         // yieldToSystem() (AUTO=1) when the user barely moved (no gravity bucket change):
-        // 1) Ambiguous180 on the verified 0°/180° axis proves the face is NOT 90° sideways;
-        // 2) NoFaceFound while holding the exact same side-lying posture (natural 0° or bed posture
-        //    disagreeing with gravity) has zero evidence of a posture change.
+        // 1) Ambiguous180 on the verified axis proves the face is NOT 90° sideways —
+        //    EXCEPT when contradicting upright gravity or unverified, where gravity/system resolves it!
+        // 2) NoFaceFound while holding an ORTHOGONAL (90°) side-lying posture (upright portrait or
+        //    non-upside-down bed posture disagreeing 90° with gravity) has zero evidence of a change.
         val isVerifiedAxisAmbiguous180 = !isDebug &&
-            hasAppliedControl &&
-            !isYieldedToSystem &&
+            mayProtectKeep &&
             execResult.outcome is ProbeOutcome.Ambiguous180 &&
             (curOrientation == execResult.outcome.bestOrientation ||
                 curOrientation == execResult.outcome.oppositeOrientation) &&
             contextAtStart?.gravityBucketChanged != true
 
         val isStationarySideLyingMiss = !isDebug &&
-            hasAppliedControl &&
-            !isYieldedToSystem &&
+            mayProtectKeep &&
             activeSettings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
             execResult.outcome is ProbeOutcome.NoFaceFound &&
             contextAtStart != null &&
@@ -97,9 +115,12 @@ internal object ProbeDecisionPolicy {
             !contextAtStart.isFaceUpFlat &&
             proposedGravity != null &&
             proposedGravity != curOrientation &&
-            (curOrientation == ScreenOrientation.PORTRAIT || contextAtStart.isBedPosture)
+            (curOrientation == uprightPortrait ||
+                (contextAtStart.isBedPosture && curOrientation != upsideDownPortrait))
 
         val curLabel = curOrientation.shortLabelForDisplay(currentIsNaturalLandscape)
+        val allowReversePortraitEffective = activeSettings.allowReversePortrait ||
+            (isRotation180Allowed && !currentIsNaturalLandscape)
         val action = when {
             isInconclusiveConfirm -> DecisionAction.KeepOnly(
                 curOrientation,
@@ -133,7 +154,7 @@ internal object ProbeDecisionPolicy {
                 isFaceUpFlat = contextAtStart?.isFaceUpFlat == true,
                 usedTwoModelFastPath = execResult.usedTwoModelFastPath,
                 isNaturalLandscape = currentIsNaturalLandscape,
-                isRotation180Allowed = isRotation180Allowed
+                isRotation180Allowed = allowReversePortraitEffective
             )
         }
 
@@ -150,10 +171,15 @@ internal object ProbeDecisionPolicy {
     private fun resolveAllowedGravityTarget(
         proposedGravity: ScreenOrientation?,
         currentOrientation: ScreenOrientation,
-        isRotation180Allowed: Boolean
+        isRotation180Allowed: Boolean,
+        isNaturalLandscape: Boolean
     ): ScreenOrientation {
         val grav = proposedGravity ?: return currentOrientation
-        return if (grav == ScreenOrientation.REVERSE_PORTRAIT && !isRotation180Allowed) {
+        val disallowed = DisplayGeometry.disallowedOrientation(
+            allowReversePortraitSetting = isRotation180Allowed,
+            isNaturalLandscape = isNaturalLandscape
+        )
+        return if (grav == disallowed) {
             currentOrientation
         } else {
             grav
@@ -208,7 +234,7 @@ internal object ProbeDecisionPolicy {
                             summary = "$detail，防误翻保持 $curLabel"
                         )
                     } else {
-                        val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed)
+                        val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed, isNaturalLandscape)
                         DecisionAction.Apply(
                             targetOrientation = grav,
                             summary = "$detail，按兜底策略回退重力方向 ${grav.shortLabelForDisplay(isNaturalLandscape)}"
@@ -245,7 +271,7 @@ internal object ProbeDecisionPolicy {
                         summary = "$prefix，按兜底策略保持 $curLabel"
                     )
                     FallbackPolicy.FALLBACK_TO_GRAVITY -> {
-                        val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed)
+                        val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed, isNaturalLandscape)
                         DecisionAction.Apply(
                             targetOrientation = grav,
                             summary = "$prefix，按兜底策略回退重力方向 ${grav.shortLabelForDisplay(isNaturalLandscape)}"
@@ -265,7 +291,7 @@ internal object ProbeDecisionPolicy {
                         summary = "探测失败（${outcome.error}），保持 $curLabel"
                     )
                 } else {
-                    val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed)
+                    val grav = resolveAllowedGravityTarget(proposedGravity, currentOrientation, isRotation180Allowed, isNaturalLandscape)
                     DecisionAction.Apply(
                         targetOrientation = grav,
                         summary = "探测异常（${outcome.error}），按兜底策略回退重力方向 ${grav.shortLabelForDisplay(isNaturalLandscape)}"
@@ -350,7 +376,8 @@ internal object ProbeDecisionPolicy {
                 pitchDeltaDeg = context.pitchDeltaDeg,
                 isBedPosture = context.isBedPosture,
                 isFaceUpFlat = context.isFaceUpFlat,
-                alreadyVerifiedSameOrientation = context.alreadyVerifiedSameOrientation
+                alreadyVerifiedSameOrientation = context.alreadyVerifiedSameOrientation,
+                isHighPitchOrOverhead = context.isHighPitch || context.isOverheadBed
             )
         ) {
             return FollowUpPlan(
@@ -401,7 +428,8 @@ internal object ProbeDecisionPolicy {
             plan.nextContext.pitchDeltaDeg,
             plan.nextContext.isBedPosture,
             plan.nextContext.isFaceUpFlat,
-            plan.nextContext.alreadyVerifiedSameOrientation
+            plan.nextContext.alreadyVerifiedSameOrientation,
+            plan.nextContext.isHighPitch || plan.nextContext.isOverheadBed
         )
     }
 }

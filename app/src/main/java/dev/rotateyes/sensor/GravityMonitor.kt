@@ -51,11 +51,15 @@ internal object SensorSleepPolicy {
     const val WAKE_TILT_COS_THRESHOLD = 0.9990482f
     const val WAKE_LINEAR_IMPULSE_MPS2 = 1.15f
     const val WAKE_FLAT_Z_RATIO = 0.84f
-    const val PASS_THROUGH_WAKE_TILT_DEG = 18f
-    const val PASS_THROUGH_WAKE_ABS_Z = 0.65f
-    const val PASS_THROUGH_WAKE_BED_Z = -0.30f
+    // Aligned monotonically with PassThroughGuard (resume <20° / pre-lock >=26°, |uZ| <0.68 / >=0.72,
+    // bed >-0.65 / <=-0.72) so no posture band is ever trapped in a permanent 0% L1 deadzone.
+    const val PASS_THROUGH_WAKE_TILT_DEG = 24f
+    const val PASS_THROUGH_WAKE_ABS_Z = 0.70f
+    const val PASS_THROUGH_WAKE_BED_Z = -0.68f
     const val ANCHOR_MAG_MIN_MPS2 = 9.3f
     const val ANCHOR_MAG_MAX_MPS2 = 10.3f
+    const val INSTANT_WAKE_LINEAR_IMPULSE_MPS2 = 2.4f
+    const val INSTANT_WAKE_TILT_COS_THRESHOLD = 0.99254615f // cos(7.0°)
 
     enum class WakeReason {
         NONE,
@@ -98,6 +102,36 @@ internal object SensorSleepPolicy {
             return WakeReason.RAW_TILT_DRIFT
         }
         return WakeReason.NONE
+    }
+
+    /**
+     * Distinguishes strong physical maneuvers (picking up / flipping phone -> instant 1-sample wake)
+     * from brief single-sample keystroke micro-impulses (require 2 consecutive samples in L1 cruise).
+     */
+    fun isImmediateRawL1Wake(
+        reason: WakeReason,
+        rawAx: Float,
+        rawAy: Float,
+        rawAz: Float,
+        anchorUgX: Float,
+        anchorUgY: Float,
+        anchorUgZ: Float,
+        anchorMag: Float,
+        wakeLinearImpulseMps2: Float = WAKE_LINEAR_IMPULSE_MPS2
+    ): Boolean = when (reason) {
+        WakeReason.NONE -> false
+        WakeReason.FORCE_AWAKE, WakeReason.NEAR_FLAT, WakeReason.PASS_THROUGH_BOUNDARY,
+        WakeReason.FILTERED_TILT_DRIFT -> true
+        WakeReason.LINEAR_IMPULSE -> {
+            val rawMag = sqrt((rawAx * rawAx + rawAy * rawAy + rawAz * rawAz).coerceAtLeast(1e-4f))
+            val refMag = anchorMag.coerceIn(ANCHOR_MAG_MIN_MPS2, ANCHOR_MAG_MAX_MPS2)
+            abs(rawMag - refMag) >= maxOf(wakeLinearImpulseMps2 * 1.85f, INSTANT_WAKE_LINEAR_IMPULSE_MPS2)
+        }
+        WakeReason.RAW_TILT_DRIFT -> {
+            val rawMag = sqrt((rawAx * rawAx + rawAy * rawAy + rawAz * rawAz).coerceAtLeast(1e-4f))
+            val dot = (rawAx / rawMag) * anchorUgX + (rawAy / rawMag) * anchorUgY + (rawAz / rawMag) * anchorUgZ
+            dot <= INSTANT_WAKE_TILT_COS_THRESHOLD
+        }
     }
 
     // This conflict previously woke the gyro on every first cruise sample. A short
@@ -192,6 +226,7 @@ class GravityMonitor(
     private val passThroughActiveProvider: () -> Boolean = { false },
     private val onLiveGravitySample: GravitySampleListener = GravitySampleListener { _, _, _, _, _ -> },
     private val onRestart: () -> Unit = {},
+    private val disallowedOrientationProvider: (() -> ScreenOrientation?)? = null,
     private val onMotionEvent: (MotionEvent) -> Unit
 ) {
 
@@ -253,6 +288,9 @@ class GravityMonitor(
     private var startedAtWallMs = 0L
     private var l2WarmupUntilWallMs = 0L
     private var activeBatchLatencyMs = 0L
+    private var lastRawL1MicroWakeWallMs = 0L
+    private var conflictGyroHoldSinceWallMs = 0L
+    private var lastLiveFlatState = false
 
     // L1 sleep anchor (unit gravity + local calibrated magnitude)
     private var sleepAnchorUgX = 0f
@@ -335,6 +373,9 @@ class GravityMonitor(
         lastFeedMs = 0L
         lastSensorEventAtMs = 0L
         latestProposedOrientation = null
+        lastRawL1MicroWakeWallMs = 0L
+        conflictGyroHoldSinceWallMs = 0L
+        lastLiveFlatState = false
         val nowWall = SystemClock.elapsedRealtime()
         startedAtWallMs = nowWall
         l2WarmupUntilWallMs = nowWall + L2_STARTUP_WARMUP_MS
@@ -439,11 +480,30 @@ class GravityMonitor(
         lastGyroWallMs = 0L
         lastSensorEventAtMs = 0L
         latestProposedOrientation = null
+        lastRawL1MicroWakeWallMs = 0L
+        conflictGyroHoldSinceWallMs = 0L
+        lastLiveFlatState = false
         tracker.reset()
         deskEvidence.reset()
     }
 
-    fun hasFreshFaceUpDesk(): Boolean = isRegistered && deskEvidence.isFresh(SystemClock.elapsedRealtime())
+    /**
+     * Resets LPF, motion tracker, and posture latches when a foldable swaps physical panels
+     * so OEM Sensor HAL axis flips (outer <-> inner) never inject a fake 90°–180° motion spike.
+     */
+    fun onPanelSwapped() {
+        hasFilterInit = false
+        lastLiveFlatState = false
+        lastRawL1MicroWakeWallMs = 0L
+        conflictGyroHoldSinceWallMs = 0L
+        gyroWindow.resetAll()
+        latestProposedOrientation = null
+        tracker.reset()
+        deskEvidence.reset()
+    }
+
+    fun hasFreshFaceUpDesk(): Boolean = isRegistered &&
+        deskEvidence.isFresh(SystemClock.elapsedRealtime(), maxAgeMs = activeBatchLatencyMs + DESK_EVIDENCE_EXTRA_AGE_MS)
 
     fun clearDeskEvidence() = deskEvidence.reset()
 
@@ -726,6 +786,9 @@ class GravityMonitor(
                 }
 
                 // Evaluate raw pickup/flick/tilt/flat wake triggers BEFORE LPF and BEFORE minFeedIntervalMs!
+                // Distinguish strong physical maneuvers (instant 1-sample wake) from brief single-sample
+                // keystroke micro-impulses (require 2 consecutive samples within 320ms) so typing on a
+                // wide foldable no longer collapses L1 cruise to 2%.
                 if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
                     val wakeProfile = sleepProfileProvider()
                     val rawWake = SensorSleepPolicy.evaluateRawL1Wake(
@@ -743,13 +806,35 @@ class GravityMonitor(
                         wakeLinearImpulseMps2 = wakeProfile.l1WakeLinearImpulseMps2
                     )
                     if (rawWake != SensorSleepPolicy.WakeReason.NONE) {
-                        wokeByLinearImpulse = rawWake == SensorSleepPolicy.WakeReason.LINEAR_IMPULSE
-                        if (wokeByLinearImpulse) {
-                            rawImpulseAx = event.values[0]
-                            rawImpulseAy = event.values[1]
-                            rawImpulseAz = event.values[2]
+                        val immediate = SensorSleepPolicy.isImmediateRawL1Wake(
+                            reason = rawWake,
+                            rawAx = event.values[0],
+                            rawAy = event.values[1],
+                            rawAz = event.values[2],
+                            anchorUgX = sleepAnchorUgX,
+                            anchorUgY = sleepAnchorUgY,
+                            anchorUgZ = sleepAnchorUgZ,
+                            anchorMag = sleepAnchorMag,
+                            wakeLinearImpulseMps2 = wakeProfile.l1WakeLinearImpulseMps2
+                        )
+                        val confirmed = immediate || (lastRawL1MicroWakeWallMs > 0L &&
+                            (wallNowMs - lastRawL1MicroWakeWallMs) in 1L..L1_MICRO_WAKE_CONFIRM_WINDOW_MS)
+                        if (confirmed) {
+                            lastRawL1MicroWakeWallMs = 0L
+                            wokeByLinearImpulse = rawWake == SensorSleepPolicy.WakeReason.LINEAR_IMPULSE
+                            if (wokeByLinearImpulse) {
+                                rawImpulseAx = event.values[0]
+                                rawImpulseAy = event.values[1]
+                                rawImpulseAz = event.values[2]
+                            }
+                            wakeFromL1ToL2(wallNowMs)
+                        } else {
+                            lastRawL1MicroWakeWallMs = wallNowMs
                         }
-                        wakeFromL1ToL2(wallNowMs)
+                    } else if (lastRawL1MicroWakeWallMs > 0L &&
+                        (wallNowMs - lastRawL1MicroWakeWallMs) > L1_MICRO_WAKE_CONFIRM_WINDOW_MS
+                    ) {
+                        lastRawL1MicroWakeWallMs = 0L
                     }
                 }
 
@@ -831,18 +916,30 @@ class GravityMonitor(
         val sampleMs = gravityClock.timeMs
         lastSensorEventAtMs = wallNowMs
 
+        fun resolveDisallowedOrientation(): ScreenOrientation? =
+            if (disallowedOrientationProvider != null) {
+                disallowedOrientationProvider.invoke()
+            } else if (!allowReversePortraitProvider.asBoolean) {
+                ScreenOrientation.REVERSE_PORTRAIT
+            } else {
+                null
+            }
+
         fun dispatchRawImpulsePassThroughSample(curOrient: ScreenOrientation): Boolean {
             val rawMagSq = rawImpulseAx * rawImpulseAx + rawImpulseAy * rawImpulseAy + rawImpulseAz * rawImpulseAz
             if (!rawMagSq.isFinite() || rawMagSq < 1e-4f) return false
             val rawMag = sqrt(rawMagSq)
+            val disallowed = resolveDisallowedOrientation()
             CoordinateMapper.computeGravityOrientationInto(
                 gx = rawImpulseAx,
                 gy = rawImpulseAy,
                 gz = rawImpulseAz,
                 currentOrientation = curOrient,
-                allowReversePortrait = allowReversePortraitProvider.asBoolean,
+                allowReversePortrait = disallowed == null,
                 out = rawImpulseScratch,
-                switchThresholdDeg = switchThresholdProvider.degrees()
+                switchThresholdDeg = switchThresholdProvider.degrees(),
+                wasFlat = lastLiveFlatState,
+                disallowedOrientation = disallowed
             )
             onLiveGravitySample.onSample(
                 rawImpulseScratch.tiltFromCurrentDeg,
@@ -875,17 +972,26 @@ class GravityMonitor(
         }
 
         val curOrient = currentOrientationProvider()
+        val disallowedOrientation = resolveDisallowedOrientation()
         CoordinateMapper.computeGravityOrientationInto(
             gx = lastGx,
             gy = lastGy,
             gz = lastGz,
             currentOrientation = curOrient,
-            allowReversePortrait = allowReversePortraitProvider.asBoolean,
+            allowReversePortrait = disallowedOrientation == null,
             out = gravityScratch,
-            switchThresholdDeg = switchThresholdProvider.degrees()
+            switchThresholdDeg = switchThresholdProvider.degrees(),
+            wasFlat = lastLiveFlatState,
+            disallowedOrientation = disallowedOrientation
         )
+        lastLiveFlatState = gravityScratch.isFlat
         latestProposedOrientation = gravityScratch.proposedOrientation
-        deskEvidence.accept(wallNowMs, gravityScratch.isFlat, lastGz)
+        deskEvidence.accept(
+            nowMs = wallNowMs,
+            flat = gravityScratch.isFlat,
+            gz = lastGz,
+            maxAgeMs = activeBatchLatencyMs + DESK_EVIDENCE_EXTRA_AGE_MS
+        )
         val mag = sqrt(magnitudeSquared)
         val unitX = lastGx / mag
         val unitY = lastGy / mag
@@ -893,7 +999,7 @@ class GravityMonitor(
         val passThroughActive = passThroughActiveProvider()
 
         val sleepProfile = sleepProfileProvider()
-        fun preserveGesture(): Boolean = gyroSensor != null &&
+        val hasRawConflictGyro = gyroSensor != null &&
             gravityScratch.proposedOrientation != curOrient &&
             SensorSleepPolicy.needsConflictGyro(
                 proposed = gravityScratch.proposedOrientation,
@@ -902,6 +1008,16 @@ class GravityMonitor(
                 nudgeEnabled = settlementConfigProvider().pitchNudge.enabled && sleepProfile.preserveConflictGyro,
                 lowPowerCadence = activeLowPowerCadence
             )
+        if (!hasRawConflictGyro) {
+            conflictGyroHoldSinceWallMs = 0L
+        } else if (conflictGyroHoldSinceWallMs == 0L) {
+            conflictGyroHoldSinceWallMs = wallNowMs
+        }
+        // Keep 6DoF gyro warm for a bounded window (15s) after a conflict begins or motion settles,
+        // then release cleanly into L1 gyro-off cruise during long stationary side-lying reading!
+        fun preserveGesture(): Boolean = hasRawConflictGyro &&
+            conflictGyroHoldSinceWallMs > 0L &&
+            (wallNowMs - conflictGyroHoldSinceWallMs) < CONFLICT_GYRO_MAX_HOLD_MS
 
         // Secondary L1 wake check on filtered posture & pass-through proximity before feeding FSM.
         if (activePowerTier == SensorPowerTier.L1_ACCEL_CRUISE) {
@@ -983,6 +1099,7 @@ class GravityMonitor(
             peakGyroZRadPerSec = gyroWindow.outPeakZ
         )
         if (motionEvent != null) {
+            if (hasRawConflictGyro) conflictGyroHoldSinceWallMs = wallNowMs
             onMotionEvent(motionEvent)
             return
         }
@@ -1015,6 +1132,9 @@ class GravityMonitor(
         private const val LOW_POWER_ROTATION_SAMPLE_PERIOD_US = 100_000 // 10 Hz power-saver quaternion cadence
         private const val L1_ACCEL_SAMPLE_PERIOD_US = 80_000 // 12.5 Hz accel-only cruise
         private const val L2_STARTUP_WARMUP_MS = 3_500L
+        private const val L1_MICRO_WAKE_CONFIRM_WINDOW_MS = 320L
+        private const val CONFLICT_GYRO_MAX_HOLD_MS = 15_000L
+        private const val DESK_EVIDENCE_EXTRA_AGE_MS = 160L
         private const val MIN_FEED_INTERVAL_MS = 45L
         private const val LOW_POWER_MIN_FEED_INTERVAL_MS = 70L
         private const val QUAT_MIN_INTERVAL_MS = 42L

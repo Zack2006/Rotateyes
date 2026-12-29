@@ -68,6 +68,14 @@ object CoordinateMapper {
      * - YuNet (5-pt detector, excels in dark & half-occluded faces)
      * - BlazeFace Short-Range (6-pt incl. ears, +0.30..0.38 margin on close-up selfies)
      * - FaceMesh 478-pt (forehead, eyebrows, eyes, nose, lips, chin, ears, +15..30 logit gap)
+     *
+     * C0-continuous across the entire meshLogit domain (no cliff at 0.0 or 3.2):
+     * - Allocates 40% weight (42% when BlazeFace is absent) to FaceMesh so confirmed anatomy
+     *   (+14..+18✓) decisively beats unconfirmed close-up YuNet/BlazeFace hallucinations while
+     *   preserving sensitivity on real dark/half-occluded faces.
+     * - Calibrates confirmed FaceMesh logits around +1.0 (scale 3.5) and caps unconfirmed
+     *   (!anatomyOrderValid) mesh credit smoothly at 0.16, decaying gently above 3.2 with a
+     *   continuous contradiction penalty and applying a deep-negative penalty below -4.5.
      */
     fun computeFusedUprightScore(
         yunetScore: Float,
@@ -83,23 +91,37 @@ object CoordinateMapper {
             !meshLogit.isFinite() || !meshProb.isFinite()
         ) return Float.NaN
         if (!hasAnatomyVerifier) return yunetScore
-        // Give 478-pt FaceMesh real discriminative weight alongside YuNet and BlazeFace, while
-        // redistributing BlazeFace's weight cleanly in dim bedrooms where 128x128 BlazeFace is blind.
-        val base = if (blazeActiveAcrossFrame) {
-            0.38f * yunetScore + 0.30f * blazeScore + 0.32f * meshProb
-        } else {
-            0.66f * yunetScore + 0.34f * meshProb
+
+        val meshCredit = when {
+            anatomyOrderValid -> if (meshLogit > -45f) {
+                sigmoid((meshLogit - MESH_CALIBRATION_CENTER_LOGIT) / MESH_CALIBRATION_SCALE)
+            } else {
+                meshProb
+            }
+            meshLogit <= -45f -> 0f
+            meshLogit <= ANATOMY_CONTRADICTION_MIN_LOGIT ->
+                ((meshLogit + 6.0f) / (6.0f + ANATOMY_CONTRADICTION_MIN_LOGIT))
+                    .coerceIn(0f, 1f) * UNCONFIRMED_MESH_MAX_CREDIT
+            else -> {
+                val excess = ((meshLogit - ANATOMY_CONTRADICTION_MIN_LOGIT) / 4.8f).coerceIn(0f, 1f)
+                (1f - excess) * UNCONFIRMED_MESH_MAX_CREDIT
+            }
         }
-        // When FaceMesh actually evaluated this view (meshLogit > -45f), strongly suppress
-        // upside-down/sideways hallucinations with deep negative logits (e.g. -10.8 / -10.2)
-        // without harming ~40° tilted real faces whose un-derotated logit dips mildly to ~-3.0.
-        val negMeshPenalty = if (meshLogit > -45f && meshLogit < -3.5f) {
-            ((-meshLogit - 3.5f) / 5.5f).coerceIn(0f, 1f) * 0.24f
+        val base = if (blazeActiveAcrossFrame) {
+            0.41f * yunetScore + 0.19f * blazeScore + 0.40f * meshCredit
+        } else {
+            0.58f * yunetScore + 0.42f * meshCredit
+        }
+        val negMeshPenalty = if (!anatomyOrderValid && meshLogit > -45f && meshLogit < -4.5f) {
+            ((-meshLogit - 4.5f) / 6.0f).coerceIn(0f, 1f) * 0.22f
         } else {
             0f
         }
         val anatomyPenalty = when {
-            meshLogit > 0f && !anatomyOrderValid -> 0.18f
+            !anatomyOrderValid && meshLogit > ANATOMY_CONTRADICTION_MIN_LOGIT -> {
+                val excess = ((meshLogit - ANATOMY_CONTRADICTION_MIN_LOGIT) / 4.8f).coerceIn(0f, 1f)
+                excess * 0.24f
+            }
             // When primary YuNet found nothing and FaceMesh failed to confirm anatomy (e.g. dark
             // close-up BlazeFace noise on the 180°-opposite view), prevent noise from inflating
             // oppositeFused and shrinking the 0° vs 180° margin into a false Ambiguous180.
@@ -139,8 +161,8 @@ object CoordinateMapper {
      *
      * Key anti-180° guarantees:
      * 1. Evaluates ALL 4 orientations (0°, 90°, 180°, 270°) — never early-stops on a weak 180° false positive.
-     * 2. Includes 180° (REVERSE_PORTRAIT) in the competition even when [allowReversePortrait] is false,
-     *    so a genuine upside-down face beats a false-positive 0° detection and is safely suppressed.
+     * 2. Includes semantic upside-down portrait in the competition even when [allowReversePortrait] is false,
+     *    so a genuine upside-down face beats a false-positive upright detection and is safely suppressed.
      * 3. Requires a clear margin (>= [minOppositeMargin]) over the 180°-opposite orientation;
      *    if 0° vs 180° is ambiguous, returns [ProbeOutcome.Ambiguous180] instead of flipping blindly.
      */
@@ -156,12 +178,15 @@ object CoordinateMapper {
         confirmMaxRollDeg: Float = 35f,
         deadzoneMaxRollDeg: Float = 55f,
         currentOrientationVerified: Boolean = true,
-        isMirroredCanvas: Boolean = false
+        isMirroredCanvas: Boolean = false,
+        proposedGravity: ScreenOrientation? = null,
+        isNaturalLandscape: Boolean = false
     ): Pair<FourWayCandidate?, ProbeOutcome> {
         if (candidates.isEmpty()) {
             return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
         }
 
+        val upsideDownOrient = dev.rotateyes.core.display.DisplayGeometry.upsideDownPortrait(isNaturalLandscape)
         val effectiveMinFused = when {
             partialFaceMode -> minOf(minFusedScore, 0.38f)
             isDarkFrame -> minOf(minFusedScore, 0.44f)
@@ -173,6 +198,21 @@ object CoordinateMapper {
             else -> 0.56f
         }
         val effectiveMinMargin = if (partialFaceMode) maxOf(minOppositeMargin, 0.10f) else minOppositeMargin
+
+        fun isDeepNegMeshNoise(sc: OrientationScoreCard): Boolean =
+            hasAnatomyVerifier &&
+                (isDarkFrame || partialFaceMode) &&
+                sc.meshLogit > -45f &&
+                sc.meshLogit < DARK_DEEP_NEG_MESH_LOGIT &&
+                !sc.anatomyOrderValid &&
+                sc.fusedScore < DARK_DEEP_NEG_MESH_OVERRIDE_FUSED
+
+        fun isMirrorHallucination(sc: OrientationScoreCard): Boolean =
+            isMirroredCanvas &&
+                hasAnatomyVerifier &&
+                sc.meshLogit > -45f &&
+                !sc.anatomyOrderValid &&
+                (sc.meshLogit < DARK_MIRROR_MIN_MESH_LOGIT || sc.fusedScore < DARK_MIRROR_MIN_FUSED)
 
         fun isCandidateEligible(c: FourWayCandidate): Boolean {
             val sc = c.scoreCard
@@ -195,24 +235,12 @@ object CoordinateMapper {
 
             // Reject dark/partial sideways hallucinations where FaceMesh strongly denies an upright
             // face (e.g. Mesh = -5.3..-6.4 ✗, fused = 0.38..0.41) while preserving real dark close-ups
-            // (e.g. YuNet = 0.84, Mesh = -4.3, fused = 0.51).
-            val deepNegMeshNoise = hasAnatomyVerifier &&
-                (isDarkFrame || partialFaceMode) &&
-                sc.meshLogit > -45f &&
-                sc.meshLogit < DARK_DEEP_NEG_MESH_LOGIT &&
-                !sc.anatomyOrderValid &&
-                sc.fusedScore < DARK_DEEP_NEG_MESH_OVERRIDE_FUSED
-            if (deepNegMeshNoise) return false
+            // (e.g. YuNet = 0.84, Mesh = -4.3, fused = 0.46+).
+            if (isDeepNegMeshNoise(sc)) return false
 
-            // On Pass 3B synthetic horizontal-mirror canvases in dark rooms, mirrored shadows easily
-            // form symmetric Rorschach ghosts with high YuNet but deep negative FaceMesh.
-            val darkMirrorHallucination = isDarkFrame &&
-                isMirroredCanvas &&
-                hasAnatomyVerifier &&
-                sc.meshLogit > -45f &&
-                !sc.anatomyOrderValid &&
-                (sc.meshLogit < DARK_MIRROR_MIN_MESH_LOGIT || sc.fusedScore < DARK_MIRROR_MIN_FUSED)
-            if (darkMirrorHallucination) return false
+            // On Pass 3B synthetic horizontal-mirror canvases (dark OR bright!), mirrored shadows/cheeks
+            // easily form symmetric Rorschach ghosts with high YuNet but unconfirmed FaceMesh.
+            if (isMirrorHallucination(sc)) return false
 
             if (sc.fusedScore >= effectiveMinFused) return true
             // At 35°-55° head tilt in bright rooms, un-derotated BlazeFace/FaceMesh scores dip even
@@ -221,7 +249,7 @@ object CoordinateMapper {
             return !partialFaceMode &&
                 c.rollEvaluation?.verdict == RollVerdict.DEADZONE &&
                 sc.yunetScore >= 0.60f &&
-                sc.fusedScore >= 0.40f
+                sc.fusedScore >= 0.35f
         }
 
         // Consider candidates that have either a valid YuNet face or strong BlazeFace + FaceMesh confirmation
@@ -257,13 +285,13 @@ object CoordinateMapper {
             )
         }
 
-        // Only filter disallowed REVERSE_PORTRAIT AFTER it has won the 4-way competition
-        if (winCard.orientation == ScreenOrientation.REVERSE_PORTRAIT &&
+        // Only filter disallowed semantic upside-down portrait AFTER it has won the 4-way competition
+        if (winCard.orientation == upsideDownOrient &&
             !allowReversePortrait &&
-            currentOrientation != ScreenOrientation.REVERSE_PORTRAIT
+            currentOrientation != upsideDownOrient
         ) {
             return winner to ProbeOutcome.DisallowedOrientation(
-                detectedOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+                detectedOrientation = upsideDownOrient,
                 fusedScore = winCard.fusedScore
             )
         }
@@ -287,13 +315,85 @@ object CoordinateMapper {
             )
         }
 
+        // First-principles anti-hallucination guards when 478-pt FaceMesh is active:
+        // Close-up & edge-cropped selfies (common on corner foldable inner cameras) make YuNet
+        // fire >= 0.75 across 3-4 orientations simultaneously while FaceMesh fails (!anatomyOrderValid).
+        // Enforce symmetric anti-ratchet rules so an already-stuck 180° orientation can NEVER re-confirm
+        // itself on unconfirmed noise, and unconfirmed guesses can NEVER flip a stable screen sideways!
+        if (hasAnatomyVerifier && winCard.meshLogit > -45f) {
+            val oppYunet = opposite?.scoreCard?.yunetScore ?: 0f
+            val strongYunetDirs = candidates.count { cand ->
+                val csc = cand.scoreCard
+                csc.yunetScore >= MULTI_DIR_STRONG_YUNET &&
+                    (csc.anatomyOrderValid || csc.meshLogit <= -45f || csc.meshLogit >= DARK_DEEP_NEG_MESH_LOGIT)
+            }
+            val isTargetUpsideDown = winCard.orientation == upsideDownOrient
+            val isTargetOppositeGravity = proposedGravity != null &&
+                winCard.orientation == proposedGravity.opposite()
+
+            // Guard A: Winning semantic upside-down portrait OR 180°-opposite of gravity (even when
+            // already stuck at currentOrientation!) requires confirmed FaceMesh anatomy — unless
+            // gravity itself agrees with the winner AND the opposite orientation has no competing YuNet.
+            // Flipping or staying 180° against upright gravity requires decisive FaceMesh (>= +6.0,
+            // and >= +8.0 when also semantic upside-down portrait).
+            if (isTargetUpsideDown || isTargetOppositeGravity) {
+                val gravityAgreesUncontested = proposedGravity == winCard.orientation &&
+                    oppYunet < OPPOSITE_YUNET_CONTEST_FLOOR
+                val requiredMeshLogit = when {
+                    isTargetUpsideDown && isTargetOppositeGravity -> UPSIDE_DOWN_OPPOSITE_GRAVITY_MIN_MESH_LOGIT
+                    isTargetOppositeGravity -> OPPOSITE_GRAVITY_MIN_MESH_LOGIT
+                    else -> 0f
+                }
+                val meshSufficient = winCard.anatomyOrderValid &&
+                    winCard.meshLogit >= requiredMeshLogit
+                if (!meshSufficient && !gravityAgreesUncontested) {
+                    return if (oppYunet >= OPPOSITE_YUNET_CONTEST_FLOOR) {
+                        winner to ProbeOutcome.Ambiguous180(
+                            bestOrientation = winCard.orientation,
+                            oppositeOrientation = oppositeOrientation,
+                            bestFusedScore = winCard.fusedScore,
+                            oppositeFusedScore = oppositeFused
+                        )
+                    } else {
+                        null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
+                    }
+                }
+            }
+
+            // Guard B: Without FaceMesh confirmation (!anatomyOrderValid):
+            // 1) Both winner AND exact 180° opposite fired strong YuNet (>= 0.55) -> Ambiguous180
+            //    (escalates to Pass 2/3 recovery).
+            // 2) Switching away from currentOrientation toward a gravity-disagreeing direction in
+            //    normal/bright light (even with only 1-2 YuNet hits, e.g. downward-gaze typing) OR
+            //    under multi-direction YuNet confusion (>= 2 strong directions) is blocked so close-up
+            //    canonical priors never twitch an upright screen sideways!
+            if (!winCard.anatomyOrderValid) {
+                if (oppYunet >= OPPOSITE_YUNET_CONTEST_FLOOR) {
+                    return winner to ProbeOutcome.Ambiguous180(
+                        bestOrientation = winCard.orientation,
+                        oppositeOrientation = oppositeOrientation,
+                        bestFusedScore = winCard.fusedScore,
+                        oppositeFusedScore = oppositeFused
+                    )
+                }
+                val switchingAway = winCard.orientation != currentOrientation
+                val agreesWithGravity = proposedGravity != null && winCard.orientation == proposedGravity
+                if (switchingAway && !agreesWithGravity && (!isDarkFrame || strongYunetDirs >= 2)) {
+                    return null to ProbeOutcome.NoFaceFound(isDark = isDarkFrame)
+                }
+            }
+        }
+
         // 90°-adjacent conflict guard (Schmitt-trigger hysteresis around ~30°-50° head tilt):
         // Only protect a face-verified currentOrientation against genuinely ambiguous diagonal
-        // competition — NEVER protect an unverified OS-flashed orientation and NEVER hijack an
-        // unambiguously upright winner whose FaceMesh decisively crushes a sideways hallucination.
+        // competition — NEVER protect an unverified OS-flashed orientation, NEVER protect an
+        // orientation currently stuck 180°-opposite of gravity, and NEVER hijack an unambiguously
+        // upright winner whose FaceMesh decisively crushes a sideways hallucination.
+        val currentStuckOppositeGravity = proposedGravity != null &&
+            currentOrientation == proposedGravity.opposite()
         val isAdjacentSwitch = winCard.orientation != currentOrientation &&
             winCard.orientation != currentOrientation.opposite()
-        if (isAdjacentSwitch && currentOrientationVerified) {
+        if (isAdjacentSwitch && currentOrientationVerified && !currentStuckOppositeGravity) {
             val currentCandidate = candidates.lastOrNull { it.scoreCard.orientation == currentOrientation }
             if (currentCandidate != null) {
                 val curSc = currentCandidate.scoreCard
@@ -301,6 +401,8 @@ object CoordinateMapper {
                 val curRollOk = currentCandidate.rollEvaluation?.verdict != RollVerdict.REJECTED_GEOMETRY &&
                     curRoll != null && curRoll.isFinite() && abs(curRoll) <= deadzoneMaxRollDeg
                 val curCredible = curRollOk &&
+                    !isDeepNegMeshNoise(curSc) &&
+                    !isMirrorHallucination(curSc) &&
                     (isCandidateEligible(currentCandidate) ||
                         (currentCandidate.detection != null &&
                             currentCandidate.rollEvaluation != null &&
@@ -342,8 +444,11 @@ object CoordinateMapper {
         }
 
         // In dark or partial-face recovery frames, switching away from currentOrientation without
-        // positive FaceMesh confirmation requires stronger fused confidence (never flip on 0.38-0.47 noise).
+        // positive FaceMesh confirmation requires stronger fused confidence — EXCEPT when escaping
+        // a stuck 180°-opposite-of-gravity orientation back to proposedGravity!
+        val escapingOppositeToGravity = currentStuckOppositeGravity && winCard.orientation == proposedGravity
         if (winCard.orientation != currentOrientation &&
+            !escapingOppositeToGravity &&
             (isDarkFrame || partialFaceMode) &&
             hasAnatomyVerifier &&
             winCard.meshLogit > -45f &&
@@ -401,6 +506,8 @@ object CoordinateMapper {
 
     /**
      * Allocation-free gravity orientation solver writing directly into [out].
+     * Supports flat-boundary hysteresis ([wasFlat]), semantic [disallowedOrientation] across both
+     * portrait-natural and landscape-natural screens, and high-pitch 1/sqrt(1-uZ^2) noise damping.
      */
     internal fun computeGravityOrientationInto(
         gx: Float,
@@ -410,10 +517,14 @@ object CoordinateMapper {
         allowReversePortrait: Boolean,
         out: MutableGravityReading,
         switchThresholdDeg: Float = 55f,
-        flatZRatio: Float = 0.88f
+        flatZRatio: Float = 0.88f,
+        wasFlat: Boolean = false,
+        disallowedOrientation: ScreenOrientation? = if (!allowReversePortrait) ScreenOrientation.REVERSE_PORTRAIT else null
     ) {
         val mag = sqrt(gx * gx + gy * gy + gz * gz)
-        if (!mag.isFinite() || mag < 1e-3f || abs(gz) / mag > flatZRatio) {
+        val effectiveFlatZ = if (wasFlat) (flatZRatio - FLAT_EXIT_HYSTERESIS_Z).coerceAtLeast(0.75f) else flatZRatio
+        val absUnitZ = if (mag.isFinite() && mag >= 1e-3f) abs(gz) / mag else 1f
+        if (!mag.isFinite() || mag < 1e-3f || absUnitZ > effectiveFlatZ) {
             out.isFlat = true
             out.continuousCcwDeg = Float.NaN
             out.tiltFromCurrentDeg = 0f
@@ -428,20 +539,30 @@ object CoordinateMapper {
         out.isFlat = false
         out.continuousCcwDeg = alphaCcw
 
+        // Smoothly widen switch hysteresis at high pitch (|uZ| in 0.65..0.88) to damp 1/cos(theta)
+        // in-plane heading amplification without slowing down upright rotations.
+        val effectiveSwitchThreshold = if (absUnitZ > HIGH_PITCH_SWITCH_DAMP_START_Z) {
+            val t = ((absUnitZ - HIGH_PITCH_SWITCH_DAMP_START_Z) /
+                (flatZRatio - HIGH_PITCH_SWITCH_DAMP_START_Z).coerceAtLeast(0.05f)).coerceIn(0f, 1f)
+            (switchThresholdDeg + t * HIGH_PITCH_SWITCH_DAMP_MAX_EXTRA_DEG).coerceAtMost(65f)
+        } else {
+            switchThresholdDeg
+        }
+
         val distFromCurrent = ScreenOrientation.angularDistance(alphaCcw, currentOrientation.degrees.toFloat())
         out.tiltFromCurrentDeg = distFromCurrent
-        if (distFromCurrent < switchThresholdDeg) {
+        if (distFromCurrent < effectiveSwitchThreshold) {
             out.proposedOrientation = currentOrientation
             return
         }
 
-        val maxSnapDist = (90f - switchThresholdDeg).coerceIn(15f, 45f)
+        val maxSnapDist = (90f - effectiveSwitchThreshold).coerceIn(15f, 45f)
         var proposed: ScreenOrientation? = null
         var bestDist = Float.POSITIVE_INFINITY
         var fallbackNearest: ScreenOrientation? = null
         var fallbackDist = Float.POSITIVE_INFINITY
         for (candidate in GRAVITY_CANDIDATES) {
-            if (!allowReversePortrait && candidate == ScreenOrientation.REVERSE_PORTRAIT) continue
+            if (candidate == disallowedOrientation) continue
             val distance = if (candidate == currentOrientation) distFromCurrent
                 else ScreenOrientation.angularDistance(alphaCcw, candidate.degrees.toFloat())
             if (distance <= maxSnapDist && distance < bestDist) {
@@ -455,7 +576,7 @@ object CoordinateMapper {
         }
         // Eliminate far-side 20° dead holes (e.g. 215°–235° when currentOrientation=90°) that used
         // to teleport proposedOrientation 135° back to currentOrientation, while still preserving
-        // pure upside-down (~180°, dist=90° from both landscapes) fallback when allowReversePortrait=false.
+        // pure upside-down (~180°, dist=90° from both landscapes) fallback when disallowedOrientation != null.
         out.proposedOrientation = proposed
             ?: fallbackNearest?.takeIf { fallbackDist < GRAVITY_FAR_HOLE_MAX_SNAP_DEG }
             ?: currentOrientation
@@ -472,7 +593,9 @@ object CoordinateMapper {
         currentOrientation: ScreenOrientation,
         allowReversePortrait: Boolean,
         switchThresholdDeg: Float = 55f,
-        flatZRatio: Float = 0.88f
+        flatZRatio: Float = 0.88f,
+        wasFlat: Boolean = false,
+        disallowedOrientation: ScreenOrientation? = if (!allowReversePortrait) ScreenOrientation.REVERSE_PORTRAIT else null
     ): GravityReading {
         val scratch = MutableGravityReading()
         computeGravityOrientationInto(
@@ -483,7 +606,9 @@ object CoordinateMapper {
             allowReversePortrait = allowReversePortrait,
             out = scratch,
             switchThresholdDeg = switchThresholdDeg,
-            flatZRatio = flatZRatio
+            flatZRatio = flatZRatio,
+            wasFlat = wasFlat,
+            disallowedOrientation = disallowedOrientation
         )
         return GravityReading(
             isFlat = scratch.isFlat,
@@ -841,10 +966,21 @@ object CoordinateMapper {
     private const val ADJACENT_SWITCH_ESCAPE_ROLL_ADVANTAGE_DEG = 10f
     private const val ADJACENT_SWITCH_DECISIVE_MESH_LOGIT = 8.0f
     private const val ADJACENT_SWITCH_DECISIVE_MESH_GAP = 5.0f
+    private const val MESH_CALIBRATION_CENTER_LOGIT = 1.0f
+    private const val MESH_CALIBRATION_SCALE = 3.5f
+    private const val ANATOMY_CONTRADICTION_MIN_LOGIT = 3.2f
+    private const val UNCONFIRMED_MESH_MAX_CREDIT = 0.16f
+    private const val OPPOSITE_GRAVITY_MIN_MESH_LOGIT = 6.0f
+    private const val UPSIDE_DOWN_OPPOSITE_GRAVITY_MIN_MESH_LOGIT = 8.0f
+    private const val OPPOSITE_YUNET_CONTEST_FLOOR = 0.55f
+    private const val MULTI_DIR_STRONG_YUNET = 0.60f
     private const val DARK_DEEP_NEG_MESH_LOGIT = -4.8f
     private const val DARK_DEEP_NEG_MESH_OVERRIDE_FUSED = 0.54f
     private const val DARK_MIRROR_MIN_MESH_LOGIT = -3.0f
-    private const val DARK_MIRROR_MIN_FUSED = 0.48f
-    private const val DARK_NEG_MESH_SWITCH_MIN_FUSED = 0.48f
+    private const val DARK_MIRROR_MIN_FUSED = 0.46f
+    private const val DARK_NEG_MESH_SWITCH_MIN_FUSED = 0.46f
+    private const val FLAT_EXIT_HYSTERESIS_Z = 0.06f
+    private const val HIGH_PITCH_SWITCH_DAMP_START_Z = 0.65f
+    private const val HIGH_PITCH_SWITCH_DAMP_MAX_EXTRA_DEG = 8f
     private const val GRAVITY_FAR_HOLE_MAX_SNAP_DEG = 65f
 }

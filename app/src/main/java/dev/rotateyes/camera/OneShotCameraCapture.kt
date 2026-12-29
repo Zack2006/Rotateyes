@@ -252,17 +252,29 @@ internal suspend fun <T : Any> withCameraWatchdog(timeoutMs: Long, block: suspen
 
 /**
  * Picks an optimal Camera2 AE target FPS range from `(lower, upper)` pairs.
- * Prefers fixed high-fps ranges such as `(30, 30)` or otherwise the highest `upper <= 30`
- * with the highest `lower` so the HAL does not throttle down to 15 fps during one-shot capture.
+ * Prefers a responsive variable range with `upper <= 30` and a low-light-capable floor
+ * (`lower in 10..15`, such as `(15, 30)` or `(12, 30)`) over fixed `(30, 30)` so bright rooms
+ * still run at full 30 fps while dim bedrooms automatically extend exposure above 33 ms instead
+ * of underexposing to Y≈40.
  */
 internal fun chooseOptimalAeFpsRange(ranges: List<Pair<Int, Int>>): Pair<Int, Int>? {
     val valid = ranges.filter { (lo, hi) -> lo > 0 && hi >= lo }
     if (valid.isEmpty()) return null
     val capped = valid.filter { (_, hi) -> hi <= 30 }
     if (capped.isNotEmpty()) {
-        return capped.maxWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenBy { it.first })
+        val maxUpper = capped.maxOf { it.second }
+        val topUpper = capped.filter { it.second == maxUpper }
+        val variableIdeal = topUpper.filter { (lo, hi) -> lo < hi && lo in 10..15 }
+        if (variableIdeal.isNotEmpty()) {
+            return variableIdeal.maxByOrNull { it.first }
+        }
+        val variableUsable = topUpper.filter { (lo, hi) -> lo < hi && lo >= 8 }
+        if (variableUsable.isNotEmpty()) {
+            return variableUsable.minByOrNull { abs(it.first - 15) }
+        }
+        return topUpper.maxByOrNull { it.first }
     }
-    return valid.minWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenByDescending { it.first })
+    return valid.minWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenBy { it.first })
 }
 
 /**
@@ -334,8 +346,9 @@ internal fun resolveSingleFrameAeMaxWaitMs(
 
 /**
  * Pure-Kotlin core of [OneShotCameraCapture.chooseOptimalLowResSize]. When
- * [activeArrayAspectRatio] is valid, mildly penalizes output aspect ratios deviating > 8%
- * from the sensor's full active array so full-FOV sizes stay preferred over narrow crops.
+ * [activeArrayAspectRatio] is valid, strongly penalizes output aspect ratios deviating > 8%
+ * from the sensor's full active array so full-FOV sizes (e.g. 640x360 on 16:9 or 480x480 on 1:1)
+ * beat cropped 320x240 streams that clip close-up faces on corner foldable cameras.
  */
 internal fun chooseOptimalLowResPair(
     sizes: List<Pair<Int, Int>>,
@@ -358,7 +371,7 @@ internal fun chooseOptimalLowResPair(
         val fovCropPenalty = if (sensorRatio != null) {
             val sizeRatio = longEdge.toFloat() / shortEdge.toFloat()
             val relDeviation = abs(sizeRatio - sensorRatio) / sensorRatio
-            if (relDeviation > 0.08f) ((relDeviation - 0.08f) * 1600f).toInt() else 0
+            if (relDeviation > 0.08f) ((relDeviation - 0.08f) * 4200f).toInt() else 0
         } else {
             0
         }
@@ -1259,7 +1272,8 @@ class OneShotCameraCapture(context: Context) {
         val highQualityHotPixelMode: Int?,
         val rotateAndCropNoneSupported: Boolean,
         val isLogicalMultiCamera: Boolean,
-        val hasNonNoneRotateAndCropModes: Boolean
+        val hasNonNoneRotateAndCropModes: Boolean,
+        val afMode: Int
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -1479,6 +1493,15 @@ class OneShotCameraCapture(context: Context) {
         val capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
         val isLogicalMultiCamera = capabilities != null &&
             CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in capabilities
+        val minFocusDistance = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        val afMode = if (minFocusDistance > 0f && afModes != null &&
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes
+        ) {
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        } else {
+            CaptureRequest.CONTROL_AF_MODE_OFF
+        }
 
         return CachedCameraConfig(
             sensorOrientation = sensorOrientation,
@@ -1498,7 +1521,8 @@ class OneShotCameraCapture(context: Context) {
             highQualityHotPixelMode = highQualityHotPixelMode,
             rotateAndCropNoneSupported = rotateAndCropNoneSupported,
             isLogicalMultiCamera = isLogicalMultiCamera,
-            hasNonNoneRotateAndCropModes = hasNonNoneRotateAndCropModes
+            hasNonNoneRotateAndCropModes = hasNonNoneRotateAndCropModes,
+            afMode = afMode
         )
     }
 
@@ -1688,7 +1712,7 @@ class OneShotCameraCapture(context: Context) {
                 addTarget(reader.surface)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.CONTROL_AF_MODE, config.afMode)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && config.rotateAndCropNoneSupported) {

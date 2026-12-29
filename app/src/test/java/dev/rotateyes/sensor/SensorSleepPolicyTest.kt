@@ -28,10 +28,10 @@ class SensorSleepPolicyTest {
             lowPowerCadence: Boolean = false
         ) = SensorSleepPolicy.needsConflictGyro(proposed, locked, tilt, enabled, lowPowerCadence)
         assertTrue(needsGyro(ScreenOrientation.PORTRAIT))
-        assertTrue(needsGyro(ScreenOrientation.PORTRAIT, tilt = 18f))
+        assertTrue(needsGyro(ScreenOrientation.PORTRAIT, tilt = 24f))
         assertFalse(needsGyro(ScreenOrientation.PORTRAIT, enabled = false))
         assertFalse(needsGyro(ScreenOrientation.PORTRAIT, lowPowerCadence = true))
-        assertFalse(needsGyro(ScreenOrientation.PORTRAIT, tilt = 17.9f))
+        assertFalse(needsGyro(ScreenOrientation.PORTRAIT, tilt = 23.9f))
         assertFalse(needsGyro(locked))
         assertFalse(needsGyro(null))
     }
@@ -48,6 +48,18 @@ class SensorSleepPolicyTest {
                 unitZ = 0.25f,
                 passThroughActive = false,
                 tiltFromCurrentDeg = 8f
+            )
+        )
+        // Normal reclined holding (uZ = -0.50, tilt = 15°) with pass-through active MUST enter L1 sleep!
+        assertTrue(
+            SensorSleepPolicy.canEnterL1Sleep(
+                allowL1Sleep = true,
+                keepAwake = false,
+                inWarmup = false,
+                trackerReady = true,
+                unitZ = -0.50f,
+                passThroughActive = true,
+                tiltFromCurrentDeg = 15f
             )
         )
         assertFalse(
@@ -102,7 +114,7 @@ class SensorSleepPolicyTest {
                 trackerReady = true,
                 unitZ = 0.20f,
                 passThroughActive = true,
-                tiltFromCurrentDeg = 18.5f // Near AUTO=1 pre-lock threshold
+                tiltFromCurrentDeg = 24.5f // Near AUTO=1 pre-lock threshold (26°)
             )
         )
         assertFalse(
@@ -111,7 +123,7 @@ class SensorSleepPolicyTest {
                 keepAwake = false,
                 inWarmup = false,
                 trackerReady = true,
-                unitZ = -0.32f, // Approaching bed pitch boundary under pass-through
+                unitZ = -0.70f, // Approaching overhead bed pre-lock boundary (-0.72) under pass-through
                 passThroughActive = true,
                 tiltFromCurrentDeg = 5f
             )
@@ -397,5 +409,42 @@ class SensorSleepPolicyTest {
         assertTrue(t5.preserveConflictGyro)
         assertTrue(t1.allowL1SensorSleep && t2.allowL1SensorSleep && t3.allowL1SensorSleep && t4.allowL1SensorSleep)
         assertFalse(t5.allowL1SensorSleep)
+    }
+
+    @Test
+    fun v102_isImmediateRawL1Wake_debouncesSingleSampleTypingShocksButWakesImmediatelyOnRealManeuvers() {
+        // Gentle single-sample keystroke shock (1.35 m/s^2, ~3° tilt) -> requires 2-sample confirmation (false)
+        assertFalse(
+            SensorSleepPolicy.isImmediateRawL1Wake(
+                reason = SensorSleepPolicy.WakeReason.LINEAR_IMPULSE,
+                rawAx = 0f, rawAy = 11.16f, rawAz = 0f,
+                anchorUgX = 0f, anchorUgY = 1f, anchorUgZ = 0f, anchorMag = 9.81f
+            )
+        )
+        val rad3 = 3.0 * PI / 180.0
+        assertFalse(
+            SensorSleepPolicy.isImmediateRawL1Wake(
+                reason = SensorSleepPolicy.WakeReason.RAW_TILT_DRIFT,
+                rawAx = (9.81 * sin(rad3)).toFloat(), rawAy = (9.81 * cos(rad3)).toFloat(), rawAz = 0f,
+                anchorUgX = 0f, anchorUgY = 1f, anchorUgZ = 0f, anchorMag = 9.81f
+            )
+        )
+
+        // Strong deliberate pickup / rotation (>= 2.4 m/s^2 or >= 7°) -> wakes in 1 sample (true)
+        assertTrue(
+            SensorSleepPolicy.isImmediateRawL1Wake(
+                reason = SensorSleepPolicy.WakeReason.LINEAR_IMPULSE,
+                rawAx = 0f, rawAy = 12.50f, rawAz = 0f,
+                anchorUgX = 0f, anchorUgY = 1f, anchorUgZ = 0f, anchorMag = 9.81f
+            )
+        )
+        val rad8 = 8.0 * PI / 180.0
+        assertTrue(
+            SensorSleepPolicy.isImmediateRawL1Wake(
+                reason = SensorSleepPolicy.WakeReason.RAW_TILT_DRIFT,
+                rawAx = (9.81 * sin(rad8)).toFloat(), rawAy = (9.81 * cos(rad8)).toFloat(), rawAz = 0f,
+                anchorUgX = 0f, anchorUgY = 1f, anchorUgZ = 0f, anchorMag = 9.81f
+            )
+        )
     }
 }

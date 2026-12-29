@@ -174,9 +174,11 @@ class RotationStateMachineTest {
                 fsm.onLiveGravitySample(58f, false, ScreenOrientation.PORTRAIT, 32f, 0.25f)
             }
             assertEquals(0, queries)
-            assertEquals(gestures, fsm.shouldKeepHighRateSensorsAwake())
+            // At 32° tilt (outside the 20°+8° rescue convergence window), upright rescue releases
+            // L2 high-rate sampling cleanly even when Pitch-Nudge is enabled so L1 sleep isn't starved.
+            assertFalse(fsm.shouldKeepHighRateSensorsAwake())
             fun sample(ccw: Float) = fsm.onLiveGravitySample(90f - ccw, false, ScreenOrientation.PORTRAIT, ccw, 0.25f)
-            sample(20f)
+            sample(22f) // Inside 20°+8° high-rate wake margin, outside 20° active vote window
             assertTrue(fsm.shouldKeepHighRateSensorsAwake())
             repeat(6) { advanceTimeBy(200); sample(5f) }
             if (restart) fsm.onMotionStreamRestarted()
@@ -2532,7 +2534,8 @@ class RotationStateMachineTest {
                 gravityBucketChanged = false,
                 isFaceUpFlat = false,
                 isFaceDownFlat = false,
-                isBedPosture = true
+                isBedPosture = true,
+                isOverheadBed = true
             )
         )
         advanceTimeBy(600L)
@@ -6976,9 +6979,12 @@ class RotationStateMachineTest {
         runCurrent()
         assertTrue("Upright non-bed PORTRAIT should enable pass-through", fsm.isGravityPassThroughActive.value)
 
-        // Leaning back onto bed (unitZ = -0.42 <= -0.35) immediately pre-locks AUTO=0 even at 2° roll!
+        // Mild reclined holding (unitZ = -0.42, ~91% in-plane gravity) stays smooth in pass-through;
+        // entering overhead bed pitch (unitZ = -0.74 <= -0.72) immediately pre-locks AUTO=0 even at 2° roll!
         fsm.onLiveGravitySample(2f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = -0.42f)
-        assertFalse("Bed pitch unitZ=-0.42 must immediately pre-lock pass-through", fsm.isGravityPassThroughActive.value)
+        assertTrue("Mild reclined posture unitZ=-0.42 keeps pass-through smooth", fsm.isGravityPassThroughActive.value)
+        fsm.onLiveGravitySample(2f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 2f, unitZ = -0.74f)
+        assertFalse("Overhead bed pitch unitZ=-0.74 must immediately pre-lock pass-through", fsm.isGravityPassThroughActive.value)
 
         // Probing at high pitch (unitZ = 0.76 >= 0.68) must stay locked AUTO=0
         advanceTimeBy(600L)
@@ -7164,12 +7170,13 @@ class RotationStateMachineTest {
     @Test
     fun v094_darkRescuedSideLyingLock_outerAndInner_neverYieldsOnStationaryMissAmbiguous180OrSidewaysGravity() = runTest {
         for (profile in listOf(DisplayFoldProfile.OUTER_OR_SLAB, DisplayFoldProfile.INNER_UNFOLDED)) {
-            val targetFaceOri = if (profile == DisplayFoldProfile.OUTER_OR_SLAB) {
+            val isNaturalLandscape = profile == DisplayFoldProfile.INNER_UNFOLDED
+            val targetFaceOri = if (!isNaturalLandscape) {
                 ScreenOrientation.PORTRAIT
             } else {
                 ScreenOrientation.REVERSE_LANDSCAPE
             }
-            val sidewaysGravityOri = if (profile == DisplayFoldProfile.OUTER_OR_SLAB) {
+            val sidewaysGravityOri = if (!isNaturalLandscape) {
                 ScreenOrientation.LANDSCAPE
             } else {
                 ScreenOrientation.PORTRAIT
@@ -7190,6 +7197,8 @@ class RotationStateMachineTest {
                             sensorOrientationDeg = 270, captureMs = 260L, inferMs = 80L,
                             totalPasses = 12, meanLuma = 7f, usedLowLightBoost = true,
                             usedDarkRescue = true, darkRescueFrames = 4,
+                            displayProfile = profile,
+                            isNaturalLandscape = isNaturalLandscape,
                             outcome = ProbeOutcome.FaceMatched(
                                 orientation = targetFaceOri,
                                 detection = sampleFace(),
@@ -7206,11 +7215,15 @@ class RotationStateMachineTest {
                         2 -> ProbeExecutionResult(
                             sensorOrientationDeg = 270, captureMs = 120L, inferMs = 40L,
                             totalPasses = 8, meanLuma = 7f, usedLowLightBoost = true,
+                            displayProfile = profile,
+                            isNaturalLandscape = isNaturalLandscape,
                             outcome = ProbeOutcome.NoFaceFound(isDark = true)
                         )
                         else -> ProbeExecutionResult(
                             sensorOrientationDeg = 270, captureMs = 120L, inferMs = 40L,
                             totalPasses = 8, meanLuma = 8f, usedLowLightBoost = true,
+                            displayProfile = profile,
+                            isNaturalLandscape = isNaturalLandscape,
                             outcome = ProbeOutcome.Ambiguous180(
                                 bestOrientation = targetFaceOri,
                                 oppositeOrientation = targetFaceOri.opposite(),
@@ -7238,7 +7251,7 @@ class RotationStateMachineTest {
                     settleRetryDelayMs = 1200L
                 )
             )
-            fsm.start(targetFaceOri, profile)
+            fsm.start(targetFaceOri, profile, initialIsNaturalLandscape = isNaturalLandscape)
 
             // 1. Dark Rescue succeeds while user lies on side (gravity is 90° orthogonal to face).
             fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = sidewaysGravityOri, continuousCcwDeg = sidewaysCcw, unitZ = 0.08f)
@@ -7366,12 +7379,12 @@ class RotationStateMachineTest {
         }
         assertEquals("32° tilt must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
 
-        // Guard 2: Bed-lying (unitZ = -0.45) even at 4° -> must NOT rescue
+        // Guard 2: Overhead bed-lying (unitZ = -0.75 < -0.68) even at 4° -> must NOT rescue
         repeat(10) {
             advanceTimeBy(200L)
-            fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 4f, unitZ = -0.45f)
+            fsm.onLiveGravitySample(86f, isFlat = false, proposedGravity = ScreenOrientation.PORTRAIT, continuousCcwDeg = 4f, unitZ = -0.75f)
         }
-        assertEquals("Bed-lying posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertEquals("Overhead bed-lying posture must not trigger zero-camera rescue", ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
 
         // Guard 3: Flat on table -> must NOT rescue
         repeat(10) {
@@ -8322,7 +8335,186 @@ class RotationStateMachineTest {
         )
         fsm.stop()
     }
+
+    @Test
+    fun v102_stuckUpsideDown180AgainstUprightGravity_yieldsInsteadOfSideLyingOrAmbiguous180Trap() = runTest {
+        for (secondOutcome in listOf(
+            ProbeOutcome.NoFaceFound(isDark = true),
+            ProbeOutcome.Ambiguous180(ScreenOrientation.REVERSE_PORTRAIT, ScreenOrientation.PORTRAIT, 0.50f, 0.45f)
+        )) {
+            var probeIdx = 0
+            var yieldCount = 0
+            val fsm = RotationStateMachine(
+                scope = this,
+                probeExecutor = {
+                    probeIdx++
+                    if (probeIdx == 1) {
+                        matched(ScreenOrientation.REVERSE_PORTRAIT)
+                    } else {
+                        ProbeExecutionResult(
+                            sensorOrientationDeg = 270, captureMs = 80L, inferMs = 20L,
+                            totalPasses = 4, meanLuma = 42f, usedLowLightBoost = false,
+                            outcome = secondOutcome
+                        )
+                    }
+                },
+                rotationApplier = applier(onYield = { yieldCount++ }),
+                preconditions = FakePreconditions(),
+                clockMs = { testScheduler.currentTime },
+                displayOrientationProvider = { ScreenOrientation.REVERSE_PORTRAIT }
+            )
+            fsm.updateSettings(
+                AppSettings(
+                    sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                    fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                    postSettleRecheckEnabled = false,
+                    cooldownMs = 500L
+                )
+            )
+            fsm.start(
+                initialOrientation = ScreenOrientation.PORTRAIT,
+                initialFoldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+                initialIsLargeScreen = true
+            )
+            fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+            runCurrent()
+            assertEquals(ScreenOrientation.REVERSE_PORTRAIT, fsm.currentOrientation.value)
+
+            // User lies in bed (isBedPosture = true) holding phone upright (proposedGravity = PORTRAIT 0°)
+            // while screen is stuck 180° opposite (REVERSE_PORTRAIT). Moving without changing gravity bucket
+            // MUST yield back to system instead of pretending 180° is a "side-lying lock"!
+            advanceTimeBy(1_000L)
+            fsm.onMotionEvent(
+                MotionEvent.Settled(
+                    proposedGravity = ScreenOrientation.PORTRAIT,
+                    delta3DDeg = 30f,
+                    peakExcursionDeg = 30f,
+                    pitchDeltaDeg = 10f,
+                    gravityBucketChanged = false,
+                    isFaceUpFlat = false,
+                    isFaceDownFlat = false,
+                    isBedPosture = true
+                )
+            )
+            runCurrent()
+            assertEquals("Stuck 180° against upright 0° gravity must yield cleanly on $secondOutcome", 1, yieldCount)
+            assertTrue(fsm.isYieldedToSystem.value)
+            fsm.stop()
+        }
+    }
+
+    @Test
+    fun v102_stuck180AutoArmsUprightRescueInReclinedBedUnderYieldToSystem_andTypingWobbleFiltered() = runTest {
+        var probes = 0
+        var yieldCount = 0
+        val applied = mutableListOf<ScreenOrientation>()
+        var liveDisplay = ScreenOrientation.PORTRAIT
+        var nextFace = ScreenOrientation.REVERSE_PORTRAIT
+
+        val fsm = RotationStateMachine(
+            scope = this,
+            probeExecutor = {
+                probes++
+                matched(nextFace)
+            },
+            rotationApplier = applier(
+                onApply = { applied += it; liveDisplay = it },
+                onYield = { yieldCount++ }
+            ),
+            preconditions = FakePreconditions(),
+            clockMs = { testScheduler.currentTime },
+            displayOrientationProvider = { liveDisplay }
+        )
+        fsm.updateSettings(
+            AppSettings(
+                sensitivityProfile = SensitivityProfile.RESPONSIVE,
+                fallbackPolicy = FallbackPolicy.YIELD_TO_SYSTEM,
+                allowReversePortrait = true,
+                gravityAlignedPassThroughEnabled = true,
+                postSettleRecheckEnabled = false,
+                pitchNudgeEnabled = true,
+                cooldownMs = 400L
+            )
+        )
+        fsm.start(
+            initialOrientation = ScreenOrientation.PORTRAIT,
+            initialFoldProfile = DisplayFoldProfile.INNER_UNFOLDED,
+            initialIsNaturalLandscape = false,
+            initialIsLargeScreen = true
+        )
+
+        // 1. Stuck upside-down 180° lock while user holds phone upright reclined in bed (uZ = -0.50, tilt = 5°):
+        //    even under YIELD_TO_SYSTEM with ZERO camera opens, upright rescue auto-arms and unwinds back to PORTRAIT!
+        fsm.triggerManualProbe(TriggerReason.SERVICE_STARTED, proposedGravity = ScreenOrientation.PORTRAIT, bypassCooldown = true)
+        runCurrent()
+        assertEquals(ScreenOrientation.REVERSE_PORTRAIT, fsm.currentOrientation.value)
+        val probesBeforeRescue = probes
+
+        repeat(10) {
+            advanceTimeBy(200L)
+            fsm.onLiveGravitySample(
+                tiltFromCurrentDeg = 175f,
+                isFlat = false,
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                continuousCcwDeg = 5f,
+                unitZ = -0.50f
+            )
+        }
+        runCurrent()
+        assertEquals("Reclined upright holding must zero-camera auto-rescue stuck 180° to PORTRAIT", ScreenOrientation.PORTRAIT, fsm.currentOrientation.value)
+        assertEquals("Auto-rescue must open camera 0 additional times", probesBeforeRescue, probes)
+        assertTrue("Under YIELD_TO_SYSTEM, rescue writes upright and yields cleanly", yieldCount >= 1 && fsm.isYieldedToSystem.value)
+
+        // 2. Establish aligned face-verified PORTRAIT -> weak perpendicular ±Y two-thumb typing wobble is ignored,
+        //    while deliberate aligned +X pitch-nudge triggers immediately!
+        advanceTimeBy(600L)
+        nextFace = ScreenOrientation.PORTRAIT
+        fsm.onLiveGravitySample(3f, false, ScreenOrientation.PORTRAIT, continuousCcwDeg = 3f, unitZ = -0.45f)
+        fsm.triggerManualProbe(TriggerReason.MANUAL_NOTIFICATION, proposedGravity = ScreenOrientation.PORTRAIT)
+        runCurrent()
+        val probesAligned = probes
+        fsm.onMotionEvent(
+            MotionEvent.PitchNudge(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                detection = dev.rotateyes.core.motion.PitchNudgeDetection(
+                    axis = dev.rotateyes.core.motion.PitchNudgeAxis.Y_POS,
+                    pitchAngleDeg = 11f,
+                    peakSpeedDegPerSec = 72f,
+                    offAxisDeg = 3f,
+                    axisPurity = 0.85f
+                ),
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+        )
+        runCurrent()
+        assertEquals("Weak perpendicular ±Y typing wobble while aligned & verified must be ignored", probesAligned, probes)
+
+        fsm.onMotionEvent(
+            MotionEvent.PitchNudge(
+                proposedGravity = ScreenOrientation.PORTRAIT,
+                detection = dev.rotateyes.core.motion.PitchNudgeDetection(
+                    axis = dev.rotateyes.core.motion.PitchNudgeAxis.X_POS,
+                    pitchAngleDeg = 12f,
+                    peakSpeedDegPerSec = 75f,
+                    offAxisDeg = 2f,
+                    axisPurity = 0.90f
+                ),
+                isFaceUpFlat = false,
+                isFaceDownFlat = false,
+                isBedPosture = true
+            )
+        )
+        runCurrent()
+        assertEquals("Deliberate aligned +X pitch-nudge must still fire immediately", probesAligned + 1, probes)
+
+        // 3. During active pass-through, if OS changes live display rotation, onDisplayChangeHint revokes passThrough!
+        assertTrue(fsm.isGravityPassThroughActive.value)
+        liveDisplay = ScreenOrientation.LANDSCAPE
+        fsm.onDisplayChangeHint()
+        assertEquals(ScreenOrientation.LANDSCAPE, fsm.currentOrientation.value)
+        assertFalse("OS rotation during pass-through must immediately clear passThrough", fsm.isGravityPassThroughActive.value)
+        fsm.stop()
+    }
 }
-
-
-

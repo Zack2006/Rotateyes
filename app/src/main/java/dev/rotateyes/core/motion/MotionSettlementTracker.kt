@@ -61,7 +61,9 @@ sealed class MotionEvent {
         val wasFaceUpFlat: Boolean = false,
         val wasBedPosture: Boolean = false,
         val yawDeltaDeg: Float = 0f,
-        val isHighPitch: Boolean = false
+        val isHighPitch: Boolean = false,
+        val isOverheadBed: Boolean = false,
+        val wasOverheadBed: Boolean = false
     ) : MotionEvent()
 
     /**
@@ -89,6 +91,7 @@ data class SettlementConfig(
     val faceUpFlatZRatio: Float = 0.88f,
     val faceDownFlatZRatio: Float = -0.88f,
     val bedPostureZRatio: Float = -0.35f,
+    val overheadBedZRatio: Float = -0.75f,
     val pitchNudge: PitchNudgeConfig = PitchNudgeConfig()
 )
 
@@ -101,7 +104,8 @@ data class SettlementConfig(
  *    filter and bounded max-hold cap so lifting the phone upright triggers crisply without hanging.
  * 3. Flat-desk & overhead horizontal spins: fuses both 3D quaternion deltas (with automatic upgrade
  *    when the rotation vector finishes warming up) AND direct hardware gyroscope yaw integration
- *    projected onto the gravity axis (with deadband so stationary bias never drifts).
+ *    projected onto the gravity axis (active only at high pitch / flat where gravity loses azimuth,
+ *    eliminating non-flat compass-yaw and typing-vibration ratcheting).
  * 4. Stuck stillness: stays 100% quiet (0 camera wakes) when the user lies or leaves the phone still.
  */
 class MotionSettlementTracker(
@@ -164,8 +168,10 @@ class MotionSettlementTracker(
     private var latchedFaceUpFlat: Boolean = false
     private var latchedFaceDownFlat: Boolean = false
     private var latchedBedPosture: Boolean = false
+    private var latchedOverheadBed: Boolean = false
     private var anchorWasFaceUpFlat: Boolean = false
     private var anchorWasBedPosture: Boolean = false
+    private var anchorWasOverheadBed: Boolean = false
 
     private val pitchNudgeDetector = PitchNudgeDetector()
 
@@ -189,6 +195,7 @@ class MotionSettlementTracker(
     private fun updatePostureLatches(ugz: Float, cfg: SettlementConfig) {
         val flatExitMargin = FLAT_Z_HYSTERESIS_MARGIN
         val bedExitMargin = BED_Z_HYSTERESIS_MARGIN
+        val overheadExitMargin = OVERHEAD_Z_HYSTERESIS_MARGIN
         latchedFaceUpFlat = if (latchedFaceUpFlat) {
             ugz > cfg.faceUpFlatZRatio - flatExitMargin
         } else {
@@ -203,6 +210,11 @@ class MotionSettlementTracker(
             ugz < cfg.bedPostureZRatio + bedExitMargin
         } else {
             ugz <= cfg.bedPostureZRatio
+        }
+        latchedOverheadBed = if (latchedOverheadBed) {
+            ugz < cfg.overheadBedZRatio + overheadExitMargin
+        } else {
+            ugz <= cfg.overheadBedZRatio
         }
     }
 
@@ -223,8 +235,10 @@ class MotionSettlementTracker(
         latchedFaceUpFlat = false
         latchedFaceDownFlat = false
         latchedBedPosture = false
+        latchedOverheadBed = false
         anchorWasFaceUpFlat = false
         anchorWasBedPosture = false
+        anchorWasOverheadBed = false
         pitchNudgeDetector.reset()
         latestGravityBucket = null
         lastObservedDelta3DDeg = 0f
@@ -243,6 +257,7 @@ class MotionSettlementTracker(
         anchorGravityBucket = latestGravityBucket
         anchorWasFaceUpFlat = latchedFaceUpFlat
         anchorWasBedPosture = latchedBedPosture
+        anchorWasOverheadBed = latchedOverheadBed
         peakExcursionDeg = 0f
         integratedYawDeg = 0f
         quietIntegratedYawDeg = 0f
@@ -371,8 +386,10 @@ class MotionSettlementTracker(
             latchedFaceUpFlat = rawPose.ugz >= cfg.faceUpFlatZRatio
             latchedFaceDownFlat = rawPose.ugz <= cfg.faceDownFlatZRatio
             latchedBedPosture = rawPose.ugz <= cfg.bedPostureZRatio
+            latchedOverheadBed = rawPose.ugz <= cfg.overheadBedZRatio
             anchorWasFaceUpFlat = latchedFaceUpFlat
             anchorWasBedPosture = latchedBedPosture
+            anchorWasOverheadBed = latchedOverheadBed
             lastObservedIsFlat = latchedFaceUpFlat || latchedFaceDownFlat
             return null
         }
@@ -394,6 +411,7 @@ class MotionSettlementTracker(
             anchorGravityBucket = currentBucket
             anchorWasFaceUpFlat = latchedFaceUpFlat
             anchorWasBedPosture = latchedBedPosture
+            anchorWasOverheadBed = latchedOverheadBed
         }
         if (!hasQuietStartPose) {
             quietStartPose.copyFrom(currPose)
@@ -410,10 +428,14 @@ class MotionSettlementTracker(
         }
 
         val dtSec = (dtMs.coerceAtLeast(1L)) / 1000f
+        val isHighPitch = abs(currPose.ugz) >= HIGH_PITCH_Z_RATIO
+        val yawTrackingActive = isHighPitch || latchedFaceUpFlat || latchedFaceDownFlat || latchedOverheadBed
 
         // Direct hardware gyroscope:
         // 1) Deliberate "把手机顶一下" pitch-axis nod detection (fires immediately across ALL tiers)
-        // 2) Horizontal-plane yaw integration around Earth's vertical axis (flat-desk & overhead spins)
+        // 2) Horizontal-plane yaw integration around Earth's vertical axis ONLY at flat/high-pitch
+        //    where gravity loses azimuth — never while holding upright/reclined, eliminating
+        //    compass-yaw swivel-chair triggers and asymmetric-deadband typing yaw ratcheting!
         var gyroSpeedDegPerSec = 0f
         if (hasGyroscope && freshGyroWindow && dtSec <= MAX_GYRO_INTEGRATION_DT_SEC) {
             val wx = gyroXRadPerSec
@@ -447,6 +469,7 @@ class MotionSettlementTracker(
                     val isFaceUpFlat = latchedFaceUpFlat
                     val isFaceDownFlat = latchedFaceDownFlat
                     val isBedPosture = latchedBedPosture
+                    val isOverheadBed = latchedOverheadBed
                     inMotionEpisode = false
                     motionEpisodeStartMs = 0L
                     settledEmittedForCurrentRest = true
@@ -455,6 +478,7 @@ class MotionSettlementTracker(
                     anchorGravityBucket = currentBucket
                     anchorWasFaceUpFlat = isFaceUpFlat
                     anchorWasBedPosture = isBedPosture
+                    anchorWasOverheadBed = isOverheadBed
                     quietStartMs = timestampMs
                     quietStartPose.copyFrom(currPose)
                     hasQuietStartPose = true
@@ -482,19 +506,28 @@ class MotionSettlementTracker(
             if (gyroMagDeg.isFinite() && gyroMagDeg >= GYRO_YAW_DEADBAND_DEG_PER_SEC) {
                 gyroSpeedDegPerSec = gyroMagDeg
             }
-            val yawRateDeg = ((wx * currPose.ugx + wy * currPose.ugy + wz * currPose.ugz) * RAD_TO_DEG).toFloat()
-            if (gyroSpeedDegPerSec >= GYRO_YAW_DEADBAND_DEG_PER_SEC &&
-                yawRateDeg.isFinite() &&
-                abs(yawRateDeg) >= GYRO_YAW_DEADBAND_DEG_PER_SEC
-            ) {
-                val stepYawDeg = yawRateDeg * dtSec
-                integratedYawDeg += stepYawDeg
-                quietIntegratedYawDeg += stepYawDeg
+            if (yawTrackingActive) {
+                val yawRateDeg = ((wx * currPose.ugx + wy * currPose.ugy + wz * currPose.ugz) * RAD_TO_DEG).toFloat()
+                if (gyroSpeedDegPerSec >= GYRO_YAW_DEADBAND_DEG_PER_SEC &&
+                    yawRateDeg.isFinite() &&
+                    abs(yawRateDeg) >= GYRO_YAW_DEADBAND_DEG_PER_SEC
+                ) {
+                    val stepYawDeg = yawRateDeg * dtSec
+                    integratedYawDeg += stepYawDeg
+                    quietIntegratedYawDeg += stepYawDeg
+                }
+            } else {
+                integratedYawDeg = 0f
+                quietIntegratedYawDeg = 0f
             }
         } else if (!hasGyroscope || !cfg.pitchNudge.enabled || dtSec > MAX_GYRO_INTEGRATION_DT_SEC) {
             // Preserve a partial impulse only for a fresh stream with no delivery in
             // this gravity window. Never invent a calm sample, or reuse its angle.
             pitchNudgeDetector.resetImpulse()
+            if (!yawTrackingActive) {
+                integratedYawDeg = 0f
+                quietIntegratedYawDeg = 0f
+            }
         }
 
         // Compare the original clamped Float cosines before converting.
@@ -505,7 +538,6 @@ class MotionSettlementTracker(
         val anchorCos = distanceCosine(anchorPose, currPose)
         val anchorAngle = if (anchorCos == stepCos) stepAngle else angleDegrees(anchorCos)
         val deltaFromAnchor = max(anchorAngle, abs(integratedYawDeg))
-        val isHighPitch = abs(currPose.ugz) >= HIGH_PITCH_Z_RATIO
         val minPhysicalForBucket = if (isHighPitch) {
             BUCKET_CHANGE_HIGH_PITCH_MIN_PHYSICAL_DEG
         } else {
@@ -527,14 +559,14 @@ class MotionSettlementTracker(
         lastObservedDelta3DDeg = deltaFromAnchor
         lastObservedYawDeg = integratedYawDeg
 
-        // Track maximum instantaneous speed observed during the current quiet span so only genuine
-        // ultra-slow stationary MEMS gyro bias (<2.5°/s throughout) is absorbed, never a real turn!
+        // Track maximum instantaneous speed observed during the current quiet span so genuine
+        // stationary MEMS gyro bias is absorbed without being disabled by mild screen-tap jitter.
         quietMaxSpeedDegPerSec = max(quietMaxSpeedDegPerSec, speedDegPerSec)
 
         val movingBySpeed = speedDegPerSec >= cfg.movingSpeedThresholdDegPerSec
         // Only the movement and bias checks need drift. Skip it when speed
         // already decides both, even if the hold cap subsequently forces a settle.
-        val driftFromQuietStart = if (movingBySpeed && quietMaxSpeedDegPerSec >= GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC) {
+        val driftFromQuietStart = if (movingBySpeed && quietMaxSpeedDegPerSec >= GYRO_DRIFT_MAX_PEAK_SPEED_DEG_PER_SEC) {
             0f
         } else {
             val quietCos = distanceCosine(quietStartPose, currPose)
@@ -556,7 +588,7 @@ class MotionSettlementTracker(
             !bucketChanged &&
             gravDriftDeg < GYRO_DRIFT_MAX_GRAVITY_DEG &&
             abs(quietIntegratedYawDeg) < 1.0f &&
-            quietMaxSpeedDegPerSec < GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC &&
+            quietMaxSpeedDegPerSec < GYRO_DRIFT_MAX_PEAK_SPEED_DEG_PER_SEC &&
             driftFromQuietStart >= cfg.quietDriftThresholdDeg &&
             quietElapsedSoFarMs >= GYRO_DRIFT_MIN_WINDOW_MS &&
             (driftFromQuietStart / (quietElapsedSoFarMs / 1000f)) < GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC
@@ -573,6 +605,7 @@ class MotionSettlementTracker(
                 anchorGravityBucket = currentBucket
                 anchorWasFaceUpFlat = latchedFaceUpFlat
                 anchorWasBedPosture = latchedBedPosture
+                anchorWasOverheadBed = latchedOverheadBed
                 peakExcursionDeg = 0f
                 integratedYawDeg = 0f
                 lastObservedYawDeg = 0f
@@ -641,8 +674,10 @@ class MotionSettlementTracker(
         val isFaceUpFlat = latchedFaceUpFlat
         val isFaceDownFlat = latchedFaceDownFlat
         val isBedPosture = latchedBedPosture
+        val isOverheadBed = latchedOverheadBed
         val wasFaceUpFlat = anchorWasFaceUpFlat
         val wasBedPosture = anchorWasBedPosture
+        val wasOverheadBed = anchorWasOverheadBed
         val pitchDeltaDeg = abs(currPose.pitchDeg - anchorPose.pitchDeg)
 
         val event = MotionEvent.Settled(
@@ -657,7 +692,9 @@ class MotionSettlementTracker(
             wasFaceUpFlat = wasFaceUpFlat,
             wasBedPosture = wasBedPosture,
             yawDeltaDeg = integratedYawDeg,
-            isHighPitch = isHighPitch
+            isHighPitch = isHighPitch,
+            isOverheadBed = isOverheadBed,
+            wasOverheadBed = wasOverheadBed
         )
 
         inMotionEpisode = false
@@ -758,10 +795,14 @@ class MotionSettlementTracker(
     }
 
     private fun distanceCosine(a: PoseSlot, b: PoseSlot): Float {
-        // Rotation cannot be smaller than the change of gravity direction. A delayed or frozen
-        // virtual rotation vector must not suppress a physical tilt. Compare cosines before acos.
+        // When non-flat and non-overhead (|uZ| < 0.72, in-plane gravity >= 70% of 1g), screen-relative
+        // orientation changes are fully captured by the gravity-vector angle in body frame, while
+        // excluding Earth-vertical compass yaw (swivel chairs, walking corners, torso shifts in bed).
+        // Engage full SO(3) quaternion distance when flat or high-pitch/overhead where gravity loses azimuth.
         var cosAngle = a.ugx * b.ugx + a.ugy * b.ugy + a.ugz * b.ugz
-        if (a.hasQuaternion && b.hasQuaternion) {
+        if (a.hasQuaternion && b.hasQuaternion &&
+            max(abs(a.ugz), abs(b.ugz)) >= HIGH_PITCH_Z_RATIO
+        ) {
             val dot = a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw
             cosAngle = minOf(cosAngle, 2f * dot * dot - 1f)
         }
@@ -780,11 +821,13 @@ class MotionSettlementTracker(
         private const val MAX_GYRO_INTEGRATION_DT_SEC = 0.5f
         private const val GYRO_DRIFT_MIN_WINDOW_MS = 4_000L
         private const val GYRO_DRIFT_MAX_AVG_RATE_DEG_PER_SEC = 2.5f
+        private const val GYRO_DRIFT_MAX_PEAK_SPEED_DEG_PER_SEC = 12.0f
         private const val GYRO_DRIFT_MAX_GRAVITY_DEG = 2.5f
         private const val BUCKET_CHANGE_MIN_PHYSICAL_DEG = 6.0f
         private const val BUCKET_CHANGE_HIGH_PITCH_MIN_PHYSICAL_DEG = 14.0f
         private const val HIGH_PITCH_Z_RATIO = 0.72f
         private const val FLAT_Z_HYSTERESIS_MARGIN = 0.06f
         private const val BED_Z_HYSTERESIS_MARGIN = 0.10f
+        private const val OVERHEAD_Z_HYSTERESIS_MARGIN = 0.08f
     }
 }

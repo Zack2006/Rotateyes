@@ -20,8 +20,11 @@ import dev.rotateyes.core.model.ScreenOrientation
 class DisplayGeometryReader(context: Context) {
 
     private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    @Volatile
+    private var lastValidGeometry: DisplayGeometry? = null
 
-    fun read(): DisplayGeometry = readLive() ?: DisplayGeometry.fromMetrics(1080, 2400, 2.75f, Surface.ROTATION_0)
+    fun read(): DisplayGeometry =
+        readLive() ?: lastValidGeometry ?: DisplayGeometry.fromMetrics(1080, 2400, 2.75f, Surface.ROTATION_0)
 
     /** A synthetic outer display must never authorize camera access during a panel swap. */
     @Suppress("DEPRECATION")
@@ -36,12 +39,17 @@ class DisplayGeometryReader(context: Context) {
             display.getRealMetrics(metrics)
             rotAfter = display.rotation
         }
-        return DisplayGeometry.fromMetrics(
+        val mode = runCatching { display.mode }.getOrNull()
+        val geo = DisplayGeometry.fromMetrics(
             widthPx = metrics.widthPixels,
             heightPx = metrics.heightPixels,
             density = metrics.density,
-            surfaceRotation = rotAfter
+            surfaceRotation = rotAfter,
+            physicalWidthPx = mode?.physicalWidth ?: 0,
+            physicalHeightPx = mode?.physicalHeight ?: 0
         )
+        lastValidGeometry = geo
+        return geo
     }
 
     fun currentOrientation(): ScreenOrientation {

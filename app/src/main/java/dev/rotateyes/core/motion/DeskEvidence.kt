@@ -16,18 +16,22 @@ internal class DeskEvidence {
         lastAtMs = -1L
     }
 
-    fun accept(nowMs: Long, flat: Boolean, gz: Float) {
+    fun accept(nowMs: Long, flat: Boolean, gz: Float, maxAgeMs: Long = MAX_AGE_MS) {
         // Negative Z includes lying on one's back looking up at the screen.
         if (!flat || !gz.isFinite() || gz <= 0f) {
             reset()
             return
         }
-        if (lastAtMs < 0L || nowMs - lastAtMs !in 0L..MAX_AGE_MS) firstAtMs = nowMs
+        val effectiveMaxAge = maxOf(MAX_AGE_MS, maxAgeMs)
+        if (lastAtMs < 0L || nowMs - lastAtMs !in 0L..effectiveMaxAge) firstAtMs = nowMs
         lastAtMs = nowMs
     }
 
-    fun isFresh(nowMs: Long): Boolean = lastAtMs >= 0L &&
-        lastAtMs - firstAtMs >= MIN_SPAN_MS && nowMs - lastAtMs in 0L..MAX_AGE_MS
+    fun isFresh(nowMs: Long, maxAgeMs: Long = MAX_AGE_MS): Boolean {
+        val effectiveMaxAge = maxOf(MAX_AGE_MS, maxAgeMs)
+        return lastAtMs >= 0L &&
+            lastAtMs - firstAtMs >= MIN_SPAN_MS && nowMs - lastAtMs in 0L..effectiveMaxAge
+    }
 
     private companion object {
         const val MIN_SPAN_MS = 45L // One normal sampling interval, excluding batched callbacks.

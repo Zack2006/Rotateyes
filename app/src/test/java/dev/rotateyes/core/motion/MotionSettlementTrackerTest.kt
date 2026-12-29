@@ -995,5 +995,72 @@ class MotionSettlementTrackerTest {
             tracker.isReadyForSensorSleep(nowSampleMs = t, minQuietMs = 3_000L)
         )
     }
-}
 
+    @Test
+    fun v102_nonFlatCompassYawIsIgnoredWhileOverheadBedAndFlatSpinStillTrigger() {
+        val tracker = MotionSettlementTracker { SettlementConfig(stillnessWindowMs = 200L) }
+        var t = 0L
+
+        // 1. Holding phone reclined upright (uZ = -0.50 -> gy = 8.496, gz = -4.905) and turning 45°
+        //    in a swivel chair (pure Earth-vertical yaw in quaternion + gyroZ) MUST produce zero motion!
+        val gyReclined = 9.81f * kotlin.math.sqrt(1f - 0.50f * 0.50f)
+        val gzReclined = -9.81f * 0.50f
+        tracker.onSample(
+            PoseSample(t, 0f, gyReclined, gzReclined, 0f, 0f, 0f, 1f, hasQuaternion = true, hasGyroscope = true),
+            ScreenOrientation.PORTRAIT, false, 55f
+        )
+        tracker.acknowledgeAnchor()
+
+        val swivelEvents = mutableListOf<MotionEvent>()
+        for (step in 1..20) {
+            t += 50L
+            val yawRad = Math.toRadians((step * 2.5).coerceAtMost(45.0))
+            val qz = kotlin.math.sin(yawRad * 0.5).toFloat()
+            val qw = kotlin.math.cos(yawRad * 0.5).toFloat()
+            val ev = tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 0f, gy = gyReclined, gz = gzReclined,
+                    qx = 0f, qy = 0f, qz = qz, qw = qw, hasQuaternion = true,
+                    gyroZRadPerSec = if (step <= 18) 0.45f else 0f, hasGyroscope = true
+                ),
+                ScreenOrientation.PORTRAIT, false, 55f
+            )
+            if (ev != null) swivelEvents += ev
+        }
+        assertTrue(
+            "Pure Earth-vertical compass yaw while upright/reclined (uZ=-0.50) must NOT trigger spurious motion, got $swivelEvents",
+            swivelEvents.isEmpty()
+        )
+
+        // 2. True overhead bed holding (uZ = -0.82 <= -0.75) turning 50° around screen-normal Z DOES emit Settled with isOverheadBed=true!
+        tracker.reset()
+        t = 5_000L
+        val gyOver = 9.81f * kotlin.math.sqrt(1f - 0.82f * 0.82f)
+        val gzOver = -9.81f * 0.82f
+        tracker.onSample(
+            PoseSample(t, 0f, gyOver, gzOver, 0f, 0f, 0f, 1f, hasQuaternion = true, hasGyroscope = true),
+            ScreenOrientation.PORTRAIT, false, 55f
+        )
+        tracker.acknowledgeAnchor()
+        var overheadSettled: MotionEvent.Settled? = null
+        for (step in 1..22) {
+            t += 50L
+            val yawRad = Math.toRadians((step * 5.0).coerceAtMost(50.0))
+            val qz = kotlin.math.sin(yawRad * 0.5).toFloat()
+            val qw = kotlin.math.cos(yawRad * 0.5).toFloat()
+            val ev = tracker.onSample(
+                PoseSample(
+                    timestampMs = t,
+                    gx = 0f, gy = gyOver, gz = gzOver,
+                    qx = 0f, qy = 0f, qz = qz, qw = qw, hasQuaternion = true,
+                    gyroZRadPerSec = if (step <= 10) 1.75f else 0f, hasGyroscope = true
+                ),
+                ScreenOrientation.PORTRAIT, false, 55f
+            )
+            if (ev is MotionEvent.Settled) overheadSettled = ev
+        }
+        assertNotNull("Overhead bed 50° horizontal turn must emit Settled", overheadSettled)
+        assertTrue("Overhead bed uZ=-0.82 must set isOverheadBed=true", overheadSettled!!.isOverheadBed)
+    }
+}

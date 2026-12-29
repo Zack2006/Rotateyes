@@ -77,6 +77,7 @@ class PitchNudgeDetector {
     private var offOtherDeg: Float = 0f
     private var offZDeg: Float = 0f
     private var peakForwardSpeedDegPerSec: Float = 0f
+    private var peakAvgForwardSpeedDegPerSec: Float = 0f
 
     private var settleStartMs: Long = 0L
     private var settleOffAxisDeg: Float = 0f
@@ -97,6 +98,7 @@ class PitchNudgeDetector {
         offOtherDeg = 0f
         offZDeg = 0f
         peakForwardSpeedDegPerSec = 0f
+        peakAvgForwardSpeedDegPerSec = 0f
         settleStartMs = 0L
         settleOffAxisDeg = 0f
         settleReverseAngleDeg = 0f
@@ -174,6 +176,7 @@ class PitchNudgeDetector {
                 offOtherDeg = if (otherAvgAbs >= GYRO_NOISE_FLOOR_DEG_PER_SEC) otherAvgAbs * dtSec else 0f
                 offZDeg = if (absWz >= GYRO_NOISE_FLOOR_DEG_PER_SEC) absWz * dtSec else 0f
                 peakForwardSpeedDegPerSec = primaryPeakAbs
+                peakAvgForwardSpeedDegPerSec = primaryAvgForward
                 return null
             }
 
@@ -182,10 +185,12 @@ class PitchNudgeDetector {
                 val primaryPeakSigned = (if (activeAxisIsX) peakWxDegPerSec else peakWyDegPerSec) * activeSign
                 val otherAbs = if (activeAxisIsX) absWy else absWx
                 val elapsedMs = timestampMs - impulseStartMs
+                val minSustainedAvgSpeed = cfg.minPeakSpeedDegPerSec * MIN_SUSTAINED_AVG_SPEED_RATIO
 
                 if (primarySigned > GYRO_NOISE_FLOOR_DEG_PER_SEC) {
                     forwardAngleDeg += primarySigned * dtSec
                     peakForwardSpeedDegPerSec = max(peakForwardSpeedDegPerSec, primaryPeakSigned)
+                    peakAvgForwardSpeedDegPerSec = max(peakAvgForwardSpeedDegPerSec, primarySigned)
                     if (otherAbs >= GYRO_NOISE_FLOOR_DEG_PER_SEC) offOtherDeg += otherAbs * dtSec
                     if (absWz >= GYRO_NOISE_FLOOR_DEG_PER_SEC) offZDeg += absWz * dtSec
                 } else {
@@ -195,6 +200,7 @@ class PitchNudgeDetector {
                     val qualified = forwardAngleDeg >= cfg.minAngleDeg &&
                         forwardAngleDeg <= cfg.maxAngleDeg &&
                         peakForwardSpeedDegPerSec >= cfg.minPeakSpeedDegPerSec &&
+                        peakAvgForwardSpeedDegPerSec >= minSustainedAvgSpeed &&
                         offZDeg <= cfg.maxRollZDeg &&
                         offAxis <= cfg.maxOffAxisDeg &&
                         purity >= cfg.minAxisPurity
@@ -231,7 +237,8 @@ class PitchNudgeDetector {
                 // Also allow crisp trigger when forward speed drops below end threshold after peaking
                 if ((primarySigned <= END_IMPULSE_SPEED_DEG_PER_SEC || stoppedAtWindowEnd) &&
                     forwardAngleDeg >= cfg.minAngleDeg &&
-                    peakForwardSpeedDegPerSec >= cfg.minPeakSpeedDegPerSec
+                    peakForwardSpeedDegPerSec >= cfg.minPeakSpeedDegPerSec &&
+                    peakAvgForwardSpeedDegPerSec >= minSustainedAvgSpeed
                 ) {
                     val purity = forwardAngleDeg / (forwardAngleDeg + offAxisNow).coerceAtLeast(1e-3f)
                     if (purity < cfg.minAxisPurity) {
@@ -318,6 +325,7 @@ class PitchNudgeDetector {
     companion object {
         private const val MAX_DT_SEC = 0.25f
         private const val START_SPEED_RATIO = 0.45f
+        private const val MIN_SUSTAINED_AVG_SPEED_RATIO = 0.52f
         private const val MIN_START_SPEED_DEG_PER_SEC = 22f
         private const val START_Z_DOMINANCE_RATIO = 1.4f
         private const val START_OTHER_DOMINANCE_RATIO = 1.35f

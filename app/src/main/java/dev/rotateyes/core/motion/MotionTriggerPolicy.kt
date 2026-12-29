@@ -78,6 +78,9 @@ object MotionTriggerPolicy {
     const val MIN_STRUCTURAL_PITCH_DEG = 7f
     const val PURE_PITCH_MAX_3D_DEG = 45f
     const val PURE_PITCH_MAX_NON_PITCH_DEG = 16f
+    const val ALIGNED_SAME_BUCKET_SHIFT_DEG = 30f
+    const val CONTRADICTING_RECOVERY_SHIFT_DEG = 12f
+    const val CONTRADICTING_RECOVERY_PEAK_DEG = 18f
     const val DARK_BACKOFF_FLAT_BREAKOUT_DEG = 60f
     const val BORDERLINE_CONFIRM_ROLL_DEG = 18f
     const val HIGH_RISK_CONFIRM_ROLL_DEG = 15f
@@ -144,7 +147,9 @@ object MotionTriggerPolicy {
         liveDisplayOrientation: ScreenOrientation,
         hasAppliedControl: Boolean,
         isYieldedToSystem: Boolean,
-        inDarkBackoff: Boolean
+        inDarkBackoff: Boolean,
+        hasFaceVerifiedControl: Boolean = hasAppliedControl,
+        isNaturalLandscape: Boolean = false
     ): SettledDecision {
         if (scene == ForegroundScene.SUSPENDED_BY_RULE) {
             return SettledDecision(false, false, false, MotionFilterOutcome.SKIP_BELOW_THRESHOLD)
@@ -171,6 +176,20 @@ object MotionTriggerPolicy {
             }
         }
 
+        // First-principles recovery express lane: when the screen is stuck contradicting clear
+        // upright gravity (180° anti-parallel OR non-upright against upright portrait gravity in
+        // non-flat, non-high-pitch posture), NEVER let bounce-back or dark-backoff silence the
+        // user's recovery gesture!
+        val uprightPortrait = dev.rotateyes.core.display.DisplayGeometry.naturalUprightPortrait(isNaturalLandscape)
+        val isOppositeOfGravity = event.proposedGravity != null &&
+            event.proposedGravity == currentOrientation.opposite()
+        val isContradictingUpright = !event.isFaceUpFlat &&
+            !event.isFaceDownFlat &&
+            !event.isHighPitch &&
+            event.proposedGravity != null &&
+            (isOppositeOfGravity ||
+                (event.proposedGravity == uprightPortrait && currentOrientation != uprightPortrait))
+
         // Crossing a settled gravity bucket (including sitting up from side-lying back to
         // currentOrientation) is actionable, EXCEPT lifting gently off a flat desk directly into
         // the already-active display orientation (where anchorGravityBucket was null while flat).
@@ -196,11 +215,17 @@ object MotionTriggerPolicy {
         val flatTransition = hasStructuralShift &&
             (enteredFlatDesk || leftFlatToDifferentGravity ||
                 (leftFlatDesk && (inDarkBackoff || isYieldedToSystem)))
-        val bedTransition = hasStructuralShift && (event.isBedPosture != event.wasBedPosture)
-        val isMustTriggerChannel = bucketActionable || flatTransition || bedTransition
+        // Only entering/leaving genuinely ambiguous overhead posture (uZ <= -0.75) is a structural
+        // transition — nodding 7° across uZ = -0.35 while sitting/reclining upright is NOT!
+        val isOverheadNow = event.isOverheadBed || event.isHighPitch
+        val overheadTransition = hasStructuralShift && (event.isOverheadBed != event.wasOverheadBed)
+        val substantialBedTransition = (event.isBedPosture != event.wasBedPosture) && effectiveShiftDeg >= 25f
+        val isMustTriggerChannel = bucketActionable || flatTransition || overheadTransition
         val breaksDarkBackoff = (event.gravityBucketChanged && !leftFlatToMatchingLive) ||
             (hasStructuralShift && (event.isFaceUpFlat != event.wasFaceUpFlat)) ||
-            bedTransition
+            overheadTransition ||
+            substantialBedTransition ||
+            isContradictingUpright
 
         // Flat-desk horizontal spin uses dedicated anti-bump yaw threshold.
         if (event.isFaceUpFlat && !enteredFlatDesk) {
@@ -216,16 +241,17 @@ object MotionTriggerPolicy {
         }
 
         // S1 & S3: Outer launcher or portrait-declared app (live 0°): suppress same-bucket
-        // fidgeting (including side-lying scrolling) while keeping cross-bucket/flat/bed instant.
+        // fidgeting (including normal reclined scrolling) while keeping cross-bucket/flat/overhead instant.
         if ((scene == ForegroundScene.PORTRAIT_DECLARED_APP || scene == ForegroundScene.OUTER_LAUNCHER) &&
             profile.portraitSameBucketMaxDeg > 0f &&
             hasAppliedControl &&
             !isYieldedToSystem &&
+            !isContradictingUpright &&
             !event.gravityBucketChanged &&
             !flatTransition &&
-            !bedTransition &&
+            !overheadTransition &&
             !event.isFaceUpFlat &&
-            !event.isBedPosture &&
+            !isOverheadNow &&
             effectiveShiftDeg < profile.portraitSameBucketMaxDeg &&
             event.peakExcursionDeg < profile.portraitSameBucketMaxDeg + 12f
         ) {
@@ -233,32 +259,38 @@ object MotionTriggerPolicy {
         }
 
         // Round-trip bounce filter: phone swung briefly and returned to the same pose.
-        // Also absorbs brief zero-net-displacement hand wobbles (< 8° net, < 34° peak) while lying in bed.
-        val isStandardBounce = !event.isBedPosture &&
+        // Normal reclined upright holding (|uZ| < 0.72) keeps standard 15° bounce rejection;
+        // only true overhead/high-pitch posture uses the tighter 8° micro-wobble bound.
+        // Never swallow recovery motions when the screen contradicts clear upright gravity!
+        val isStandardBounce = !isOverheadNow &&
             effectiveShiftDeg < BOUNCE_MAX_NET_DELTA_DEG &&
             event.peakExcursionDeg < profile.bounceIgnoreMaxPeakDeg
-        val isBedMicroWobble = event.isBedPosture &&
+        val isOverheadMicroWobble = isOverheadNow &&
             hasAppliedControl &&
             effectiveShiftDeg < BED_BOUNCE_MAX_NET_DELTA_DEG &&
             event.peakExcursionDeg < minOf(profile.bounceIgnoreMaxPeakDeg, BED_BOUNCE_MAX_PEAK_DEG)
         if (profile.bounceIgnoreMaxPeakDeg > 0f &&
             !isMustTriggerChannel &&
             !isYieldedToSystem &&
+            !isContradictingUpright &&
             !event.isFaceUpFlat &&
-            (isStandardBounce || isBedMicroWobble)
+            (isStandardBounce || isOverheadMicroWobble)
         ) {
             return SettledDecision(false, false, false, MotionFilterOutcome.SKIP_BOUNCE_BACK)
         }
 
+        // Normal upright & reclined holding (|uZ| < 0.72, in-plane gravity >= 70% of 1g) where
+        // gravity already agrees with the face-verified orientation: filter pure pitch adjustments
+        // (Tier 3) and quiet same-gravity fidgeting (Tiers 1-2) cleanly across both outer & inner screens.
         val uprightSameGravity = hasAppliedControl &&
+            hasFaceVerifiedControl &&
             liveDisplayOrientation == currentOrientation &&
             (!event.gravityBucketChanged || leftFlatToMatchingLive) &&
             !event.isFaceUpFlat &&
             !event.isFaceDownFlat &&
-            !event.isBedPosture &&
-            !event.isHighPitch &&
+            !isOverheadNow &&
             !flatTransition &&
-            !bedTransition &&
+            !overheadTransition &&
             !isYieldedToSystem &&
             event.proposedGravity != null &&
             event.proposedGravity == currentOrientation
@@ -293,14 +325,32 @@ object MotionTriggerPolicy {
             return SettledDecision(false, false, false, MotionFilterOutcome.SKIP_DARK_BACKOFF)
         }
 
-        val shiftThreshold = settings.postureShiftTriggerDeg
-        val peakThreshold = profile.peakExcursionTriggerDeg.coerceAtLeast(shiftThreshold + 6f)
+        // When stuck contradicting upright gravity, lower the recovery threshold so modest
+        // corrective gestures immediately trigger; otherwise use the active tier's crisp threshold.
+        val baseShiftThreshold = settings.postureShiftTriggerDeg
+        val shiftThreshold = if (isContradictingUpright) {
+            minOf(baseShiftThreshold, CONTRADICTING_RECOVERY_SHIFT_DEG)
+        } else {
+            baseShiftThreshold
+        }
+        val peakThreshold = if (isContradictingUpright) {
+            minOf(profile.peakExcursionTriggerDeg, CONTRADICTING_RECOVERY_PEAK_DEG)
+        } else {
+            profile.peakExcursionTriggerDeg
+        }
         val shouldTrigger = isMustTriggerChannel ||
             effectiveShiftDeg >= shiftThreshold ||
             event.peakExcursionDeg >= peakThreshold
 
         if (!shouldTrigger) {
-            return SettledDecision(false, false, false, MotionFilterOutcome.SKIP_BELOW_THRESHOLD)
+            return SettledDecision(
+                shouldTrigger = false,
+                // Quietly track sub-threshold drift when already aligned so minor typing shifts
+                // cannot accumulate over minutes against a stale anchor to breach the trigger.
+                shouldAcknowledgeAnchor = uprightSameGravity && !isMustTriggerChannel && effectiveShiftDeg < baseShiftThreshold * 0.65f,
+                allowConfirmation = false,
+                outcome = MotionFilterOutcome.SKIP_BELOW_THRESHOLD
+            )
         }
 
         return SettledDecision(
@@ -320,7 +370,8 @@ object MotionTriggerPolicy {
         pitchDeltaDeg: Float,
         isBedPosture: Boolean,
         isFaceUpFlat: Boolean,
-        alreadyVerifiedSameOrientation: Boolean = false
+        alreadyVerifiedSameOrientation: Boolean = false,
+        isHighPitchOrOverhead: Boolean = false
     ): Boolean {
         if (outcome !is ProbeOutcome.FaceMatched && outcome !is ProbeOutcome.DisallowedOrientation) {
             return false
@@ -347,8 +398,14 @@ object MotionTriggerPolicy {
                     if (clearSameOrientationKeep) {
                         false
                     } else {
+                        // Major lie-down maneuvers in bed (delta3D >= 35° or pitch >= 15° where hands
+                        // settle before the head hits the pillow), overhead posture, and Face != Gravity
+                        // keep 1.65s confirmation; minor reclined typing adjustments (Face == Gravity,
+                        // crisp |roll| < 15°) skip redundant confirmation.
+                        val highRiskBed = isHighPitchOrOverhead ||
+                            (isBedPosture && (gravityDisagrees || proposedGravity == null || delta3DDeg >= 35f || pitchDeltaDeg >= 15f))
                         isDisallowed ||
-                            isBedPosture ||
+                            highRiskBed ||
                             gravityDisagrees ||
                             absRoll >= HIGH_RISK_CONFIRM_ROLL_DEG
                     }
@@ -360,6 +417,7 @@ object MotionTriggerPolicy {
                 } else {
                     isDisallowed ||
                         isBedPosture ||
+                        isHighPitchOrOverhead ||
                         gravityDisagrees ||
                         absRoll >= HIGH_RISK_CONFIRM_ROLL_DEG ||
                         delta3DDeg >= 45f ||

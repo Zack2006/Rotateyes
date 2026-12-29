@@ -192,9 +192,14 @@ class RotationStateMachine(
     }
 
     private fun isRotation180Allowed(): Boolean =
+        settings.allowReversePortrait || currentIsNaturalLandscape
+
+    private fun isOrientationAllowed(orientation: ScreenOrientation): Boolean =
         settings.allowReversePortrait ||
-            currentIsNaturalLandscape ||
-            currentFoldProfile == DisplayFoldProfile.INNER_UNFOLDED
+            orientation != dev.rotateyes.core.display.DisplayGeometry.upsideDownPortrait(currentIsNaturalLandscape)
+
+    /** True while Rotateyes actively owns screen rotation (not yielded and at least one managed lock applied). */
+    fun hasActiveManagedControl(): Boolean = hasAppliedControl && !_isYieldedToSystem.value
 
     private fun isServiceRunningActive(st: ServiceState = _state.value): Boolean =
         st != ServiceState.STOPPED && st != ServiceState.DEGRADED && st != ServiceState.PAUSED_SCREEN_OFF
@@ -339,13 +344,10 @@ class RotationStateMachine(
         // Changing the engine releases the old controller. Replay the verified state on
         // the new one unless a simultaneous override change already restored it above.
         val replay = engineChanged && hasAppliedControl && previousOverride == currentOverride
-        if (hasAppliedControl &&
-            _currentOrientation.value == ScreenOrientation.REVERSE_PORTRAIT &&
-            !isRotation180Allowed()
-        ) {
+        if (hasAppliedControl && !isOrientationAllowed(_currentOrientation.value)) {
             passThrough.clear()
             hasFaceVerifiedControl = false
-            _currentOrientation.value = ScreenOrientation.PORTRAIT
+            _currentOrientation.value = dev.rotateyes.core.display.DisplayGeometry.naturalUprightPortrait(currentIsNaturalLandscape)
             applyVerifiedLock()
             return
         }
@@ -1426,6 +1428,20 @@ class RotationStateMachine(
             val activeIdle = st == ServiceState.IDLE_MONITORING ||
                 st == ServiceState.COOLDOWN ||
                 st == ServiceState.RECHECKING
+            // Self-heal safety net: if a Rotateyes lock is stuck 180° opposite of clear upright
+            // portrait gravity (e.g. accidentally flipped upside-down in a dark room), auto-arm
+            // zero-camera upright rescue so sustained upright holding always recovers automatically.
+            if (activeIdle &&
+                !isFlat &&
+                !uprightRescue.armed &&
+                hasAppliedControl &&
+                !_isYieldedToSystem.value &&
+                proposedGravity != null &&
+                proposedGravity == dev.rotateyes.core.display.DisplayGeometry.naturalUprightPortrait(currentIsNaturalLandscape) &&
+                _currentOrientation.value == proposedGravity.opposite()
+            ) {
+                uprightRescue.arm()
+            }
             val trigger = uprightRescue.evaluateSample(
                 isActiveIdle = activeIdle,
                 isDeviceMoving = isDeviceMoving,
@@ -1463,7 +1479,7 @@ class RotationStateMachine(
 
     private fun applyUprightRescue(trigger: UprightRescueTrigger) {
         // Sustained steady upright posture confirmed over multiple samples — rescue a stuck
-        // Rotateyes-owned non-portrait lock back to upright PORTRAIT with ZERO camera opens.
+        // Rotateyes-owned non-portrait lock back to upright portrait with ZERO camera opens.
         // Never enable native AUTO=1 pass-through here without a verified face, so System Rotation
         // Lock preferences and subsequent side-lying tilts are never flashed sideways.
         val proposedGravity = trigger.target
@@ -1472,30 +1488,43 @@ class RotationStateMachine(
         val prevOrient = _currentOrientation.value
         val activeOv = _activeForegroundOverride.value
         _currentOrientation.value = proposedGravity
-        hasAppliedControl = true
-        hasFaceVerifiedControl = false
-        _isYieldedToSystem.value = false
         passThrough.clear()
-        when (activeOv) {
-            EffectiveForegroundOverride.LauncherNaturalLock -> {
-                reapplyWatchdog.clear()
-                rotationApplier.suspendForLauncher(lockNatural = true, coherentOrientation = ScreenOrientation.PORTRAIT)
-            }
-            EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
-                reapplyWatchdog.clear()
-                rotationApplier.suspendForLauncher(lockNatural = false, coherentOrientation = proposedGravity)
-            }
-            else -> {
-                val liveDisplay = trigger.liveDisplay
-                if (liveDisplay != null && liveDisplay != proposedGravity && prevOrient == proposedGravity) {
-                    reapplyActiveFaceOrientation(liveDisplay, proposedGravity)
-                } else {
-                    applyActiveFaceOrientation(proposedGravity)
-                }
-                if (displayOrientationProvider != null) {
-                    startPendingReapplyWatchdog(proposedGravity)
-                } else {
+        val yieldAfterRescue = settings.fallbackPolicy == FallbackPolicy.YIELD_TO_SYSTEM &&
+            activeOv == EffectiveForegroundOverride.None
+        if (yieldAfterRescue) {
+            hasAppliedControl = false
+            hasFaceVerifiedControl = false
+            _isYieldedToSystem.value = true
+            reapplyWatchdog.clear()
+            // Write upright orientation before yielding so Settings.System USER_ROTATION never stays
+            // stranded at 180° upside-down if Android has System Rotation Lock or a bed deadzone.
+            applyActiveFaceOrientation(proposedGravity)
+            rotationApplier.yieldToSystem()
+        } else {
+            hasAppliedControl = true
+            hasFaceVerifiedControl = false
+            _isYieldedToSystem.value = false
+            when (activeOv) {
+                EffectiveForegroundOverride.LauncherNaturalLock -> {
                     reapplyWatchdog.clear()
+                    rotationApplier.suspendForLauncher(lockNatural = true, coherentOrientation = ScreenOrientation.PORTRAIT)
+                }
+                EffectiveForegroundOverride.LauncherWithdrawOverlayOnly -> {
+                    reapplyWatchdog.clear()
+                    rotationApplier.suspendForLauncher(lockNatural = false, coherentOrientation = proposedGravity)
+                }
+                else -> {
+                    val liveDisplay = trigger.liveDisplay
+                    if (liveDisplay != null && liveDisplay != proposedGravity && prevOrient == proposedGravity) {
+                        reapplyActiveFaceOrientation(liveDisplay, proposedGravity)
+                    } else {
+                        applyActiveFaceOrientation(proposedGravity)
+                    }
+                    if (displayOrientationProvider != null) {
+                        startPendingReapplyWatchdog(proposedGravity)
+                    } else {
+                        reapplyWatchdog.clear()
+                    }
                 }
             }
         }
@@ -1510,7 +1539,7 @@ class RotationStateMachine(
             previousOrientation = prevOrient,
             appliedOrientation = proposedGravity,
             summary = summary,
-            yieldedToSystem = false,
+            yieldedToSystem = yieldAfterRescue,
             meanLuma = _lastReport.value?.meanLuma ?: 0f
         )
     }
@@ -1536,11 +1565,17 @@ class RotationStateMachine(
         }
         // Keep _currentOrientation synchronized with Android whenever Android is in charge
         // (yielded to system, uncontrolled, or native pass-through) so GravityMonitor hysteresis
-        // and UI status never lag behind reality.
+        // and UI status never lag behind reality. If Android rotated the display while pass-through
+        // was active, clear pass-through and revoke face-verified status so the OS-chosen direction
+        // can NEVER masquerade as a face-verified lock!
         if (_isYieldedToSystem.value || !hasAppliedControl || passThrough.isActive) {
             displayOrientationProvider?.invoke()?.let { live ->
                 if (live != _currentOrientation.value) {
                     _currentOrientation.value = live
+                    if (passThrough.isActive) {
+                        passThrough.clear()
+                        hasFaceVerifiedControl = false
+                    }
                 }
             }
         }
@@ -1768,11 +1803,35 @@ class RotationStateMachine(
 
     private fun handlePitchNudge(event: MotionEvent.PitchNudge, currentState: ServiceState) {
         if (!settings.pitchNudgeEnabled) return
+        val nudgeIsFlat = event.isFaceUpFlat || event.isFaceDownFlat
+        // When already face-verified and aligned with unambiguous non-flat, non-overhead gravity,
+        // ignore weak perpendicular-axis ripples (e.g. two-thumb typing rocking a wide unfolded
+        // tablet around ±Y while holding upright Portrait 0°). Crisp nudges and any misaligned /
+        // side-lying / flat / overhead gestures still fire with zero latency.
+        if (hasAppliedControl &&
+            hasFaceVerifiedControl &&
+            !_isYieldedToSystem.value &&
+            !nudgeIsFlat &&
+            kotlin.math.abs(posture.lastKnownUnitZ) < 0.72f &&
+            event.proposedGravity != null &&
+            _currentOrientation.value == event.proposedGravity
+        ) {
+            val expectedAxis = when (_currentOrientation.value) {
+                ScreenOrientation.PORTRAIT -> dev.rotateyes.core.motion.PitchNudgeAxis.X_POS
+                ScreenOrientation.REVERSE_PORTRAIT -> dev.rotateyes.core.motion.PitchNudgeAxis.X_NEG
+                ScreenOrientation.LANDSCAPE -> dev.rotateyes.core.motion.PitchNudgeAxis.Y_NEG
+                ScreenOrientation.REVERSE_LANDSCAPE -> dev.rotateyes.core.motion.PitchNudgeAxis.Y_POS
+            }
+            if (event.detection.axis != expectedAxis &&
+                (event.detection.pitchAngleDeg < 14f || event.detection.peakSpeedDegPerSec < 85f)
+            ) {
+                return
+            }
+        }
         clearDarkBackoff()
         uprightRescue.disarm()
         followUpScheduler.cancelUnlockDeferral()
         isDeviceMoving = false
-        val nudgeIsFlat = event.isFaceUpFlat || event.isFaceDownFlat
         posture.updateSettledOrNudge(nudgeIsFlat, event.proposedGravity)
         if (currentState == ServiceState.CAPTURING || currentState == ServiceState.INFERRING) {
             // A frame taken before the gesture cannot satisfy a deliberate recalibration.
@@ -1860,7 +1919,9 @@ class RotationStateMachine(
                     pitchDeltaDeg = event.pitchDeltaDeg,
                     isBedPosture = event.isBedPosture,
                     allowConfirmation = false,
-                    isFaceUpFlat = event.isFaceUpFlat
+                    isFaceUpFlat = event.isFaceUpFlat,
+                    isHighPitch = event.isHighPitch,
+                    isOverheadBed = event.isOverheadBed
                 )
             )
             return
@@ -1889,7 +1950,9 @@ class RotationStateMachine(
                     pitchDeltaDeg = event.pitchDeltaDeg,
                     isBedPosture = event.isBedPosture,
                     allowConfirmation = false,
-                    isFaceUpFlat = event.isFaceUpFlat
+                    isFaceUpFlat = event.isFaceUpFlat,
+                    isHighPitch = event.isHighPitch,
+                    isOverheadBed = event.isOverheadBed
                 )
             )
             return
@@ -1907,7 +1970,9 @@ class RotationStateMachine(
             liveDisplayOrientation = liveDisplayOrient,
             hasAppliedControl = hasAppliedControl,
             isYieldedToSystem = _isYieldedToSystem.value,
-            inDarkBackoff = isInDarkBackoff()
+            inDarkBackoff = isInDarkBackoff(),
+            hasFaceVerifiedControl = hasFaceVerifiedControl,
+            isNaturalLandscape = currentIsNaturalLandscape
         )
 
         if (!decision.shouldTrigger) {
@@ -1935,7 +2000,7 @@ class RotationStateMachine(
                     proposedGravity = event.proposedGravity ?: posture.lastKnownGravity,
                     isFlatPosture = settledIsFlat,
                     activeSettings = activeSettings,
-                    isBedOrHighPitch = event.isBedPosture || event.isHighPitch
+                    isBedOrHighPitch = event.isOverheadBed || event.isHighPitch
                 )
             ) {
                 passThrough.setMode(PassThroughMode.ACTIVE)
@@ -1998,6 +2063,7 @@ class RotationStateMachine(
                 allowConfirmation = allowConfirm,
                 isFaceUpFlat = event.isFaceUpFlat,
                 isHighPitch = event.isHighPitch,
+                isOverheadBed = event.isOverheadBed,
                 gravityBucketChanged = event.gravityBucketChanged
             )
         )
@@ -2089,6 +2155,7 @@ class RotationStateMachine(
         val isDebug = reason == TriggerReason.MANUAL_DEBUG
         val curOrientationVerified = !isDebug &&
             hasAppliedControl &&
+            hasFaceVerifiedControl &&
             !_isYieldedToSystem.value &&
             !passThrough.isActive
         val curOrientation = if (!curOrientationVerified) {
@@ -2138,7 +2205,7 @@ class RotationStateMachine(
         val allowDarkRescueBurst = contextAtStart?.rescueConsumed != true &&
             reason != TriggerReason.POST_SETTLE_RETRY &&
             (reason != TriggerReason.POST_SETTLE_CONFIRM || requestSettings.sensitivityProfile.allowDarkBurstOnConfirm)
-        val wasVerifiedBeforeProbe = hasAppliedControl && !_isYieldedToSystem.value
+        val wasVerifiedBeforeProbe = hasAppliedControl && hasFaceVerifiedControl && !_isYieldedToSystem.value
         val startVisit = foregroundVisit
         if (reason == TriggerReason.UNLOCK_RECHECK) followUpScheduler.pendingUnlockRecheck = true
         val startMotionGen = motionGeneration
@@ -2272,7 +2339,8 @@ class RotationStateMachine(
                     hasAppliedControl = hasAppliedControl,
                     isYieldedToSystem = _isYieldedToSystem.value,
                     currentIsNaturalLandscape = execResult.isNaturalLandscape,
-                    isRotation180Allowed = isRotation180Allowed()
+                    isRotation180Allowed = isRotation180Allowed(),
+                    hasFaceVerifiedControl = hasFaceVerifiedControl
                 )
                 val decision = eval.action
                 val (yieldedNow, finalSummary) = applyProbeDecision(
@@ -2663,7 +2731,7 @@ class RotationStateMachine(
                 val effectiveIsFlat = posture.lastKnownIsFlat || (contextAtStart?.isFaceUpFlat == true)
                 val effectiveGravity = if (effectiveIsFlat) null else (proposedGravity ?: posture.lastKnownGravity)
                 val isFaceMatch = execResult.outcome is ProbeOutcome.FaceMatched
-                val isBedOrHighPitch = contextAtStart?.isBedPosture == true || contextAtStart?.isHighPitch == true
+                val isBedOrHighPitch = contextAtStart?.isOverheadBed == true || contextAtStart?.isHighPitch == true
                 val passPolicyPermitted = passThrough.isPolicyPermitted(
                     targetOrientation = decision.targetOrientation,
                     activeSettings = activeSettings,
@@ -2935,9 +3003,7 @@ class RotationStateMachine(
                     eval.willRetryBrightNoFace ||
                     isBrightNoFace ||
                     _isYieldedToSystem.value ||
-                    !hasAppliedControl ||
-                    activeSettings.fallbackPolicy != FallbackPolicy.KEEP_CURRENT ||
-                    currentIsNaturalLandscape
+                    !hasAppliedControl
                 ) {
                     uprightRescue.disarm()
                 } else if (contextAtStart?.isFaceUpFlat != true) {

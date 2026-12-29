@@ -74,6 +74,9 @@ class LiteRtAnatomyVerifier(
     internal class FrameBuffers(private val size: Int) {
         internal val rowBuffer = FloatArray(size * 3)
         private val columns = IntArray(size)
+        private val colOff0 = IntArray(size)
+        private val colOff1 = IntArray(size)
+        private val colWx = FloatArray(size)
         private val bytes = ByteBuffer.allocateDirect(size * size * 3 * 4).order(ByteOrder.nativeOrder())
         private val floats: FloatBuffer = bytes.asFloatBuffer()
         private val inputs = arrayOf<Any>(bytes)
@@ -93,6 +96,11 @@ class LiteRtAnatomyVerifier(
             viewY = { floor((it + 0.5f) * scale - padY).toInt() }
         )
 
+        /**
+         * Stages the 256x256 RGB `[0, 1]` FaceMesh crop using zero-allocation bilinear sampling
+         * with border-clamping (replicating edge pixels instead of solid black 0f slabs) so
+         * close-up and corner-camera edge-cropped faces keep smooth facial structure without cliffs.
+         */
         fun stageMesh(
             bgr: ByteArray,
             width: Int,
@@ -101,16 +109,83 @@ class LiteRtAnatomyVerifier(
             cropX: Float,
             cropY: Float,
             view: BlazeView = BlazeView.DIRECT
-        ): FloatBuffer = stageRotatedView(
-            bgr = bgr,
-            srcWidth = width,
-            srcHeight = height,
-            lut = UNIT_NORM_LUT,
-            padding = 0f,
-            view = view,
-            viewX = { floor(cropX + (it + 0.5f) * step).toInt() },
-            viewY = { floor(cropY + (it + 0.5f) * step).toInt() }
-        )
+        ): FloatBuffer {
+            dirty = true
+            val turned = view == BlazeView.CLOCKWISE || view == BlazeView.COUNTERCLOCKWISE
+            val viewW = if (turned) height else width
+            val viewH = if (turned) width else height
+            val maxAxis1 = viewW - 1
+            val maxAxis2 = viewH - 1
+            val colStride = if (turned) width * 3 else 3
+            val rowStride = if (turned) 3 else width * 3
+            val reverseAxis1 = view == BlazeView.CLOCKWISE || view == BlazeView.UPSIDE_DOWN
+            val reverseAxis2 = view == BlazeView.COUNTERCLOCKWISE || view == BlazeView.UPSIDE_DOWN
+            val maxAxis1F = maxAxis1.toFloat()
+            val maxAxis2F = maxAxis2.toFloat()
+
+            for (dx in 0 until size) {
+                val vx = (cropX + (dx + 0.5f) * step - 0.5f).coerceIn(0f, maxAxis1F)
+                val v0 = floor(vx).toInt().coerceIn(0, maxAxis1)
+                val v1 = min(v0 + 1, maxAxis1)
+                val s0 = if (reverseAxis1) maxAxis1 - v0 else v0
+                val s1 = if (reverseAxis1) maxAxis1 - v1 else v1
+                colOff0[dx] = s0 * colStride
+                colOff1[dx] = s1 * colStride
+                colWx[dx] = vx - v0
+            }
+
+            val dst = rowBuffer
+            floats.clear()
+            for (dy in 0 until size) {
+                val vy = (cropY + (dy + 0.5f) * step - 0.5f).coerceIn(0f, maxAxis2F)
+                val u0 = floor(vy).toInt().coerceIn(0, maxAxis2)
+                val u1 = min(u0 + 1, maxAxis2)
+                val t0 = if (reverseAxis2) maxAxis2 - u0 else u0
+                val t1 = if (reverseAxis2) maxAxis2 - u1 else u1
+                val wy = vy - u0
+                val oneMinusWy = 1f - wy
+                val rowBase0 = t0 * rowStride
+                val rowBase1 = t1 * rowStride
+                var outIdx = 0
+                for (dx in 0 until size) {
+                    val o0 = colOff0[dx]
+                    val o1 = colOff1[dx]
+                    val wx = colWx[dx]
+                    val oneMinusWx = 1f - wx
+                    val w00 = oneMinusWx * oneMinusWy
+                    val w10 = wx * oneMinusWy
+                    val w01 = oneMinusWx * wy
+                    val w11 = wx * wy
+
+                    val p00 = rowBase0 + o0
+                    val p10 = rowBase0 + o1
+                    val p01 = rowBase1 + o0
+                    val p11 = rowBase1 + o1
+
+                    // Native buffers are packed BGR; FaceMesh consumes RGB normalized to [0, 1].
+                    val r = (bgr[p00 + 2].toInt() and 0xFF) * w00 +
+                        (bgr[p10 + 2].toInt() and 0xFF) * w10 +
+                        (bgr[p01 + 2].toInt() and 0xFF) * w01 +
+                        (bgr[p11 + 2].toInt() and 0xFF) * w11
+                    val g = (bgr[p00 + 1].toInt() and 0xFF) * w00 +
+                        (bgr[p10 + 1].toInt() and 0xFF) * w10 +
+                        (bgr[p01 + 1].toInt() and 0xFF) * w01 +
+                        (bgr[p11 + 1].toInt() and 0xFF) * w11
+                    val b = (bgr[p00].toInt() and 0xFF) * w00 +
+                        (bgr[p10].toInt() and 0xFF) * w10 +
+                        (bgr[p01].toInt() and 0xFF) * w01 +
+                        (bgr[p11].toInt() and 0xFF) * w11
+
+                    dst[outIdx] = r * INV_255
+                    dst[outIdx + 1] = g * INV_255
+                    dst[outIdx + 2] = b * INV_255
+                    outIdx += 3
+                }
+                floats.put(dst)
+            }
+            floats.rewind()
+            return floats
+        }
 
         private inline fun stageRotatedView(
             bgr: ByteArray,
@@ -214,6 +289,9 @@ class LiteRtAnatomyVerifier(
             // Skip the entire input and output scrub for models unused since the last frame.
             if (!dirty) return false
             columns.fill(0)
+            colOff0.fill(0)
+            colOff1.fill(0)
+            colWx.fill(0f)
             rowBuffer.fill(0f)
             // Use bulk writes for the direct tensor too, independent of row width.
             zeroFloatBuffer(floats)
@@ -537,7 +615,15 @@ class LiteRtAnatomyVerifier(
             val input = meshInput ?: FrameBuffers(MESH_SIZE).also { meshInput = it }
             val cx = faceBox.centerX
             val cy = faceBox.centerY
-            val cropSide = max(faceBox.width, faceBox.height).coerceAtLeast(16f) * 1.45f
+            val isBlazeSquareBox = faceBox.rightEar != null && faceBox.leftEar != null
+            val cropSide = if (isBlazeSquareBox) {
+                max(faceBox.width, faceBox.height).coerceAtLeast(16f) * 1.48f
+            } else {
+                // YuNet boxes span hairline-to-chin (h ≈ 1.35–1.50 × w), whereas MediaPipe FaceMesh V2
+                // was trained on ~1.5× BlazeFace's compact 1:1 eye-to-mouth box. Avoid inflating tall
+                // YuNet boxes by 1.45× height (which overflows close-up/edge frames by 35–55%).
+                max(faceBox.width * 1.45f, faceBox.height * 1.16f).coerceAtLeast(16f)
+            }
             val cropX1 = cx - cropSide * 0.5f
             val cropY1 = cy - cropSide * 0.5f
             val step = cropSide / MESH_SIZE.toFloat()
@@ -741,13 +827,13 @@ class LiteRtAnatomyVerifier(
                 val eyeErr = kotlin.math.hypot(eyeMidX - detEyeMidX, eyeMidY - detEyeMidY)
                 val noseErr = kotlin.math.hypot(anatomy.noseTip.x - faceBox.nose.x, anatomy.noseTip.y - faceBox.nose.y)
                 val lipErr = kotlin.math.hypot(lipMidX - detMouthMidX, lipMidY - detMouthMidY)
-                if (eyeErr > refSpan * 0.55f || noseErr > refSpan * 0.55f || lipErr > refSpan * 0.68f) {
+                if (eyeErr > refSpan * 0.50f || noseErr > refSpan * 0.50f || lipErr > refSpan * 0.62f) {
                     return false
                 }
                 if (detEyeDist >= 3.5f) {
                     val meshRoll = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
                     val detRoll = Math.toDegrees(atan2(detEyeDy.toDouble(), detEyeDx.toDouble())).toFloat()
-                    if (dev.rotateyes.core.model.ScreenOrientation.angularDistance(meshRoll, detRoll) > 32f) {
+                    if (dev.rotateyes.core.model.ScreenOrientation.angularDistance(meshRoll, detRoll) > 28f) {
                         return false
                     }
                 }
@@ -769,14 +855,14 @@ class LiteRtAnatomyVerifier(
                 isPointFinite(a.leftEar)
 
         private val INVALID_MESH = MeshVerificationResult(Float.NaN, Float.NaN, false, null, null)
-        private const val MIN_ANATOMY_VALID_LOGIT = 1.5f
+        private const val MIN_ANATOMY_VALID_LOGIT = 3.2f
         private const val BLAZE_SIZE = 128
         private const val BLAZE_MIN_CANDIDATE_LOGIT = -0.62f // sigmoid(-0.62) ≈ 0.3498
         private const val BLAZE_NMS_IOU_THRESHOLD = 0.35f
         private const val BLAZE_NMS_MAX_DETECTIONS = 5
         private const val MESH_SIZE = 256
+        private const val INV_255 = 1f / 255.0f
         private val ZERO_CHUNK = FloatArray(1024)
         private val BLAZE_NORM_LUT = FloatArray(256) { (it - 127.5f) / 127.5f }
-        private val UNIT_NORM_LUT = FloatArray(256) { it / 255.0f }
     }
 }

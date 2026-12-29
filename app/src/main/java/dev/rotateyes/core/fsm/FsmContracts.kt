@@ -151,6 +151,7 @@ internal data class SettleContext(
     val rescueConsumed: Boolean = false,
     val confirmingRescuedFace: Boolean = false,
     val isHighPitch: Boolean = false,
+    val isOverheadBed: Boolean = false,
     val gravityBucketChanged: Boolean = false,
     val alreadyVerifiedSameOrientation: Boolean = false
 )

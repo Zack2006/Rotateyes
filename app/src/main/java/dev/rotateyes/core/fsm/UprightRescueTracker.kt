@@ -3,6 +3,7 @@
 
 package dev.rotateyes.core.fsm
 
+import dev.rotateyes.core.display.DisplayGeometry
 import dev.rotateyes.core.model.AppSettings
 import dev.rotateyes.core.model.FallbackPolicy
 import dev.rotateyes.core.model.ScreenOrientation
@@ -15,10 +16,10 @@ internal data class UprightRescueTrigger(
 
 /**
  * Tracks zero-camera dark/low-confidence stuck-orientation self-rescue ("暗光低置信度防烂尾兜底").
- * When a dark or low-confidence probe leaves the screen misaligned and continuous sensors confirm
- * an unmistakable, stationary, non-bed, non-flat upright posture for the active tier's hold window,
- * emits a rescue trigger without opening the front camera — while strictly preserving verified
- * side-lying locks.
+ * When a dark/low-confidence probe or accidental 180° flip leaves a Rotateyes-owned screen
+ * misaligned against unmistakable, stationary upright gravity (including normal reclined reading
+ * down to unitZ = -0.68), emits a rescue trigger without opening the front camera — while strictly
+ * preserving verified side-lying locks and yielded system settings.
  */
 internal class UprightRescueTracker(
     private val clockMs: () -> Long
@@ -72,18 +73,18 @@ internal class UprightRescueTracker(
         if (!hasAppliedControl || isYieldedToSystem) {
             return true
         }
-        // Only rescue stuck Rotateyes locks under KEEP_CURRENT; YIELD_TO_SYSTEM already hands
-        // rotation back to Android and FALLBACK_TO_GRAVITY applies gravity directly.
-        if (fallbackPolicy != FallbackPolicy.KEEP_CURRENT) {
+        // Physically, gravity 90°/270° (portrait-natural) or 0°/180° (landscape-natural) with
+        // unitZ ≈ 0 is indistinguishable between a sitting landscape user and a side-lying portrait
+        // reader. Zero-camera upright rescue may ONLY recover a stuck non-upright Rotateyes lock
+        // back to the display's semantic upright portrait, never push a screen sideways or upside-down.
+        val uprightPortrait = DisplayGeometry.naturalUprightPortrait(currentIsNaturalLandscape)
+        if (proposedGravity != uprightPortrait || curOrient == uprightPortrait) {
             return true
         }
-        // Physically, gravity 90°/270° with unitZ ≈ 0 is indistinguishable between a sitting
-        // landscape user and a side-lying portrait reader. Zero-camera upright rescue may ONLY
-        // recover a stuck non-portrait Rotateyes lock back to strictly upright PORTRAIT (0°) on
-        // portrait-natural screens, never push a screen sideways or upside-down.
-        if (currentIsNaturalLandscape || proposedGravity != ScreenOrientation.PORTRAIT) {
-            return true
-        }
+        // Under KEEP_CURRENT, any armed non-upright stuck lock rescues to upright portrait.
+        // Under YIELD_TO_SYSTEM / FALLBACK_TO_GRAVITY, rescue still operates if Rotateyes holds
+        // active control (e.g., stuck at 180° upside-down or held after an inconclusive probe)
+        // so the user is never stranded upside-down or sideways while holding the phone upright.
         return false
     }
 
@@ -98,12 +99,11 @@ internal class UprightRescueTracker(
         isYieldedToSystem: Boolean,
         settings: AppSettings
     ): Boolean {
+        val uprightPortrait = DisplayGeometry.naturalUprightPortrait(currentIsNaturalLandscape)
         if (!armed ||
             !hasAppliedControl ||
             isYieldedToSystem ||
-            currentIsNaturalLandscape ||
-            settings.fallbackPolicy != FallbackPolicy.KEEP_CURRENT ||
-            curOrient == ScreenOrientation.PORTRAIT
+            curOrient == uprightPortrait
         ) {
             return false
         }
@@ -119,14 +119,11 @@ internal class UprightRescueTracker(
         ) {
             return false
         }
-        // Tiers 3-5 preserve high-rate gyro continuity during armed recovery only when gravity
-        // actually conflicts with curOrient; aligned postures release gyro to L1 sleep cleanly.
-        val hasGravityConflict = gravityTarget != null && gravityTarget != curOrient
-        val preserveNudge = hasGravityConflict && settings.pitchNudgeEnabled && settings.sensitivityProfile.preserveConflictGyro
-        if (preserveNudge || target != null || !posture.lastKnownGravityCcwDeg.isFinite()) return true
-        if (gravityTarget == null) return true
-        return posture.lastKnownUnitZ >= UPRIGHT_RESCUE_MIN_UNIT_Z - 0.10f &&
-            posture.lastKnownUnitZ <= UPRIGHT_RESCUE_MAX_UNIT_Z + 0.10f &&
+        // Only keep L2 high-rate sampling when actively converging toward upright portrait rescue.
+        if (target != null || !posture.lastKnownGravityCcwDeg.isFinite()) return true
+        if (gravityTarget == null) return false
+        return posture.lastKnownUnitZ >= UPRIGHT_RESCUE_MIN_UNIT_Z - 0.08f &&
+            posture.lastKnownUnitZ <= UPRIGHT_RESCUE_MAX_UNIT_Z + 0.08f &&
             ScreenOrientation.angularDistance(posture.lastKnownGravityCcwDeg, gravityTarget.degrees.toFloat()) <=
             UPRIGHT_RESCUE_MAX_TILT_DEG + 8f
     }
@@ -159,12 +156,17 @@ internal class UprightRescueTracker(
             resetProgress()
             return null
         }
+        val disallowed = DisplayGeometry.disallowedOrientation(
+            allowReversePortraitSetting = isRotation180Allowed && !currentIsNaturalLandscape ||
+                (settings.allowReversePortrait),
+            isNaturalLandscape = currentIsNaturalLandscape
+        )
         if (isFlat ||
             proposedGravity == null ||
             !continuousCcwDeg.isFinite() ||
             unitZ < UPRIGHT_RESCUE_MIN_UNIT_Z ||
             unitZ > UPRIGHT_RESCUE_MAX_UNIT_Z ||
-            (proposedGravity == ScreenOrientation.REVERSE_PORTRAIT && !isRotation180Allowed)
+            proposedGravity == disallowed
         ) {
             resetProgress()
             return null
@@ -217,9 +219,11 @@ internal class UprightRescueTracker(
     }
 
     companion object {
-        private const val UPRIGHT_RESCUE_MAX_TILT_DEG = 18f
-        private const val UPRIGHT_RESCUE_MIN_UNIT_Z = -0.22f
-        private const val UPRIGHT_RESCUE_MAX_UNIT_Z = 0.62f
+        private const val UPRIGHT_RESCUE_MAX_TILT_DEG = 20f
+        // Covers normal upright & reclined holding in bed (uZ down to -0.68, ~43° pitch)
+        // while still excluding overhead lying (uZ < -0.75).
+        private const val UPRIGHT_RESCUE_MIN_UNIT_Z = -0.68f
+        private const val UPRIGHT_RESCUE_MAX_UNIT_Z = 0.65f
         // Exceeds two FIFO windows even at the slowest profile, but cannot
         // let a stalled stream count a second of silence as upright evidence.
         private const val UPRIGHT_RESCUE_MAX_GAP_MS = 500L

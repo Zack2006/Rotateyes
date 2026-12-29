@@ -1256,6 +1256,227 @@ class CoordinateMapperTest {
             ).verdict
         )
     }
+
+    @Test
+    fun v102_computeFusedUprightScore_isStrictlyMonotonicAcrossZeroForUnconfirmedMesh() {
+        // Unconfirmed FaceMesh (!anatomyOrderValid) below the contradiction threshold (< 3.2f)
+        // must decrease monotonically with meshLogit — zero upward cliff when crossing 0.0 downward!
+        val logits = listOf(3.1f, 2.5f, 1.7f, 0.5f, 0.0f, -0.6f, -0.8f, -2.1f, -3.6f, -5.5f, -10.8f)
+        var prev = Float.POSITIVE_INFINITY
+        for (logit in logits) {
+            val score = CoordinateMapper.computeFusedUprightScore(
+                yunetScore = 0.86f,
+                blazeScore = 0.50f,
+                meshLogit = logit,
+                meshProb = CoordinateMapper.meshLogitToProb(logit),
+                anatomyOrderValid = false,
+                hasAnatomyVerifier = true
+            )
+            assertTrue(
+                "Expected monotonic non-increasing score at logit=$logit (got $score > prev $prev)",
+                score <= prev + 1e-5f
+            )
+            prev = score
+        }
+        // High-logit canonical-prior contradiction (>= 3.2f yet !anatomyOrderValid) is strongly penalized.
+        val contradiction = CoordinateMapper.computeFusedUprightScore(
+            yunetScore = 0.86f, blazeScore = 0.50f, meshLogit = 6.0f,
+            meshProb = CoordinateMapper.meshLogitToProb(6.0f),
+            anatomyOrderValid = false, hasAnatomyVerifier = true
+        )
+        assertTrue("Canonical contradiction must be crushed < 0.35, got $contradiction", contradiction < 0.35f)
+    }
+
+    @Test
+    fun v102_closeUpMultiDirectionAndInvertedHallucinations_blockedAcrossAllRealFoldableScenarios() {
+        // Scenario S3: Dim side-cropped upright face (Gravity=0°, Current=0°).
+        // All 4 orientations fire YuNet (0.73..0.88), ALL 4 fail FaceMesh (-0.8..-16.4 ✗).
+        // Upside-down 180° (-0.8 ✗) MUST NOT flip an upright phone to REVERSE_PORTRAIT!
+        val s3 = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.85f, 0.30f, -5.5f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.73f, 0.62f, -15.9f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.88f, 0.44f, -0.8f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0.81f, 0.60f, -16.4f, false)
+        )
+        val (_, s3Outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = s3,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = true,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            proposedGravity = ScreenOrientation.PORTRAIT
+        )
+        assertTrue(
+            "S3 unverified 180° hallucination must resolve to Ambiguous180 (triggering Pass 2/3), got $s3Outcome",
+            s3Outcome is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180
+        )
+
+        // Scenario S1: Bottom-cropped landscape face (Gravity=270°). All 4 fire YuNet, all 4 fail Mesh.
+        // Pass 1 must return Ambiguous180 so Pass 3A NeutralBorder runs, and NEVER flip to 180°!
+        val s1 = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.77f, 0.52f, -16.4f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.89f, 0.36f, -9.1f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.84f, 0.46f, +1.6f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0.90f, 0.19f, -2.1f, false)
+        )
+        val (_, s1Outcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = s1,
+            currentOrientation = ScreenOrientation.REVERSE_LANDSCAPE,
+            allowReversePortrait = true,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            proposedGravity = ScreenOrientation.REVERSE_LANDSCAPE
+        )
+        assertFalse(
+            "S1 unverified Pass 1 must never flip to REVERSE_PORTRAIT, got $s1Outcome",
+            s1Outcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched &&
+                s1Outcome.orientation == ScreenOrientation.REVERSE_PORTRAIT
+        )
+        assertTrue(
+            "S1 all-4-unconfirmed Pass 1 should escalate (NoFaceFound or Ambiguous180) to Pass 3A, got $s1Outcome",
+            s1Outcome is dev.rotateyes.core.model.ProbeOutcome.Ambiguous180 ||
+                s1Outcome is dev.rotateyes.core.model.ProbeOutcome.NoFaceFound
+        )
+
+        // Scenario S4 typing dip: Upright 0° temporarily dips while 90°/180°/270° fire unconfirmed YuNet.
+        // MUST NOT twitch upright screen sideways or upside-down!
+        val s4TypingDip = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.62f, 0.25f, -6.0f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.79f, 0.79f, +2.5f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.89f, 0.43f, +1.7f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0.83f, 0.63f, -3.0f, false)
+        )
+        val (_, s4DipOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = s4TypingDip,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = true,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            proposedGravity = ScreenOrientation.PORTRAIT
+        )
+        assertFalse(
+            "Unverified close-up sideways/180° detections must never flip upright typing screen, got $s4DipOutcome",
+            s4DipOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched
+        )
+
+        // Scenario S4 full face & S2 full face: True FaceMesh-confirmed orientation (+17.3/+19.2 ✓) wins cleanly!
+        val s4Full = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.94f, 0.90f, +17.3f, true),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.79f, 0.0f, +2.5f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.89f, 0.43f, +1.7f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0.83f, 0.63f, -3.0f, false)
+        )
+        val (_, s4FullOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = s4Full,
+            currentOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+            allowReversePortrait = true,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            proposedGravity = ScreenOrientation.PORTRAIT
+        )
+        assertTrue(s4FullOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+        assertEquals(ScreenOrientation.PORTRAIT, (s4FullOutcome as dev.rotateyes.core.model.ProbeOutcome.FaceMatched).orientation)
+        assertTrue("Expected huge anti-180 margin > 0.35, got ${s4FullOutcome.marginVsOpposite}", s4FullOutcome.marginVsOpposite > 0.35f)
+    }
+
+    @Test
+    fun v102_symmetricAntiRatchetAndGravityHysteresis_preventStuck180AndFlatChatter() {
+        // 1. Symmetric anti-ratchet Guard A: ALREADY stuck at REVERSE_PORTRAIT (180°) against upright
+        //    PORTRAIT gravity (even with allowReversePortrait=true): unconfirmed 180° noise MUST NOT
+        //    re-confirm REVERSE_PORTRAIT!
+        val stuck180 = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0.80f, 0.40f, -2.0f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.10f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.88f, 0.55f, +2.0f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.10f, -50f, false)
+        )
+        val (_, stuckOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = stuck180,
+            currentOrientation = ScreenOrientation.REVERSE_PORTRAIT,
+            allowReversePortrait = true,
+            isDarkFrame = true,
+            hasAnatomyVerifier = true,
+            proposedGravity = ScreenOrientation.PORTRAIT
+        )
+        assertFalse(
+            "Stuck 180° must NEVER re-confirm itself on unconfirmed FaceMesh against upright 0° gravity, got $stuckOutcome",
+            stuckOutcome is dev.rotateyes.core.model.ProbeOutcome.FaceMatched
+        )
+
+        // 2. Guard B: Bright unconfirmed sideways guess against upright gravity cannot flip screen sideways
+        //    even if only 1 direction fired YuNet!
+        val brightUnconfirmedSide = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0f, 0.20f, -50f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.88f, 0.72f, +1.8f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.10f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.10f, -50f, false)
+        )
+        val (_, brightSideOutcome) = CoordinateMapper.arbitrateFourWay(
+            candidates = brightUnconfirmedSide,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            proposedGravity = ScreenOrientation.PORTRAIT
+        )
+        assertTrue(
+            "Bright unconfirmed sideways guess contradicting gravity must not flip upright screen, got $brightSideOutcome",
+            brightSideOutcome is dev.rotateyes.core.model.ProbeOutcome.NoFaceFound
+        )
+
+        // 3. Semantic landscape-natural upside-down portrait (LANDSCAPE = 90°) is suppressed when allowReversePortrait=false,
+        //    while ROTATION_180 (REVERSE_PORTRAIT = reverse-landscape) stays permitted!
+        val landscapeNatural180 = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0f, 0.05f, -50f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0f, 0.05f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0.92f, 0.88f, +16f, true),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.05f, -50f, false)
+        )
+        val (_, nat180Out) = CoordinateMapper.arbitrateFourWay(
+            candidates = landscapeNatural180,
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            isNaturalLandscape = true
+        )
+        assertTrue("Landscape-natural ROTATION_180 (reverse-landscape) must stay allowed", nat180Out is dev.rotateyes.core.model.ProbeOutcome.FaceMatched)
+
+        val landscapeNaturalUpsideDown = listOf(
+            makeCandidate(ScreenOrientation.PORTRAIT, 0f, 0.05f, -50f, false),
+            makeCandidate(ScreenOrientation.LANDSCAPE, 0.92f, 0.88f, +16f, true),
+            makeCandidate(ScreenOrientation.REVERSE_PORTRAIT, 0f, 0.05f, -50f, false),
+            makeCandidate(ScreenOrientation.REVERSE_LANDSCAPE, 0f, 0.05f, -50f, false)
+        )
+        val (_, natUpsideOut) = CoordinateMapper.arbitrateFourWay(
+            candidates = landscapeNaturalUpsideDown,
+            currentOrientation = ScreenOrientation.REVERSE_LANDSCAPE,
+            allowReversePortrait = false,
+            isDarkFrame = false,
+            hasAnatomyVerifier = true,
+            isNaturalLandscape = true
+        )
+        assertTrue(
+            "Landscape-natural ROTATION_90 (upside-down portrait) must be DisallowedOrientation when allowReversePortrait=false, got $natUpsideOut",
+            natUpsideOut is dev.rotateyes.core.model.ProbeOutcome.DisallowedOrientation
+        )
+
+        // 4. Flat-boundary hysteresis: entering flat at |uZ|=0.90 stays flat at |uZ|=0.85 (wasFlat=true) and exits cleanly at 0.80.
+        val flatStick = CoordinateMapper.computeGravityOrientation(
+            gx = 0f, gy = 5.16f, gz = 8.34f, // |uZ| ≈ 0.85
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            wasFlat = true
+        )
+        assertTrue("wasFlat=true must resist chatter at |uZ|=0.85", flatStick.isFlat)
+        val flatExit = CoordinateMapper.computeGravityOrientation(
+            gx = 0f, gy = 5.88f, gz = 7.85f, // |uZ| ≈ 0.80
+            currentOrientation = ScreenOrientation.PORTRAIT,
+            allowReversePortrait = false,
+            wasFlat = true
+        )
+        assertFalse("wasFlat=true must exit cleanly at |uZ|=0.80", flatExit.isFlat)
+    }
 }
 
 

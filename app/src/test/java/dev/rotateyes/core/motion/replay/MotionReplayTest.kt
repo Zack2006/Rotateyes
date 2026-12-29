@@ -9,18 +9,20 @@ import dev.rotateyes.core.motion.MotionConfigs
 import java.util.zip.CRC32
 
 class MotionReplayTest {
-    // The v0.9.5 baseline covers all four grips and all four gyro/quaternion combinations.
+    // The v1.0.2 baseline covers all four grips and all four gyro/quaternion combinations,
+    // preserving 100% of settlements (120/124) and pitch-nudge gestures (8) across all 5 tiers
+    // while reducing spurious Moving noise via tiered motionEpisodeStartDeg (15°/14°/13°/11°/10°).
     // Check timing and orientation, avoiding dependency on floating point string formatting.
     @org.junit.Test fun allProfilesRetainGestureAndSettlementTiming() {
         val expected = """
-            POWER_SAVER false 4096 1156 120 0 1266770700
-            POWER_SAVER true 4096 1156 112 8 3616679627
-            BALANCED false 4096 1264 124 0 987031773
-            BALANCED true 4096 1256 116 8 784663701
-            RESPONSIVE false 4096 1264 124 0 2423163489
-            RESPONSIVE true 4096 1256 116 8 2609717577
-            ULTRA_RESPONSIVE false 4096 1256 124 0 1755859306
-            ULTRA_RESPONSIVE true 4096 1248 116 8 1665917506
+            POWER_SAVER false 4096 1048 120 0 1355409492
+            POWER_SAVER true 4096 1048 112 8 3436883347
+            BALANCED false 4096 1124 124 0 985980172
+            BALANCED true 4096 1116 116 8 785723716
+            RESPONSIVE false 4096 1204 124 0 1620662031
+            RESPONSIVE true 4096 1196 116 8 1803222055
+            ULTRA_RESPONSIVE false 4096 1232 124 0 2994871481
+            ULTRA_RESPONSIVE true 4096 1224 116 8 3110188945
             EXTREME false 4096 1240 124 0 4077200269
             EXTREME true 4096 1240 116 8 685437924
         """.trimIndent().lines()

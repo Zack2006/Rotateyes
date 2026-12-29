@@ -81,15 +81,52 @@ data class DisplayGeometry(
     }
 
     /**
-     * Whether 180° (Surface.ROTATION_180) should be permitted during 4-way visual arbitration.
-     * On landscape-natural screens (e.g. Xiaomi 18 Fold unfolded 2364x1672), ROTATION_180 is
-     * normal reverse-landscape rather than upside-down portrait; and unfolded inner screens
-     * natively support all 4 orientations.
+     * Semantic upright portrait surface rotation for this display:
+     * - Portrait-natural (slab, cover, portrait-natural inner screen like 1672x2364): `ROTATION_0`.
+     * - Landscape-natural (wide inner screen like 2364x1672, landscape tablet): `ROTATION_270`.
+     */
+    val naturalUprightPortrait: ScreenOrientation
+        get() = naturalUprightPortrait(isNaturalLandscape)
+
+    /**
+     * Semantic upside-down portrait surface rotation (charging port on top, status bar inverted):
+     * - Portrait-natural displays: `ROTATION_180` (`ScreenOrientation.REVERSE_PORTRAIT`).
+     * - Landscape-natural displays: `ROTATION_90` (`ScreenOrientation.LANDSCAPE`).
+     */
+    val upsideDownPortrait: ScreenOrientation
+        get() = upsideDownPortrait(isNaturalLandscape)
+
+    /**
+     * Unified large-screen channel check eliminating split-brain between `isLargeScreen` (600dp)
+     * and `foldProfile == INNER_UNFOLDED` (500–550dp under enlarged display scaling).
+     */
+    val usesLargeScreenRotationChannel: Boolean
+        get() = isLargeScreen || foldProfile == DisplayFoldProfile.INNER_UNFOLDED
+
+    /**
+     * Returns the single orientation disallowed when [allowReversePortraitSetting] is false,
+     * or `null` when all 4 orientations are permitted.
+     * Always permits normal reverse-landscape (`ROTATION_180`) on landscape-natural displays while
+     * consistently governing semantic upside-down portrait on BOTH outer and inner screens.
+     */
+    fun disallowedOrientation(allowReversePortraitSetting: Boolean): ScreenOrientation? =
+        if (allowReversePortraitSetting) null else upsideDownPortrait
+
+    fun isOrientationAllowed(
+        orientation: ScreenOrientation,
+        allowReversePortraitSetting: Boolean
+    ): Boolean = allowReversePortraitSetting || orientation != upsideDownPortrait
+
+    /**
+     * Whether raw `Surface.ROTATION_180` is permitted during arbitration and gravity snapping.
+     * - On landscape-natural screens (`2364×1672`), `ROTATION_180` is normal reverse-landscape
+     *   and is always allowed.
+     * - On portrait-natural screens (slab, cover, AND portrait-natural inner screens like
+     *   `1672×2364`), `ROTATION_180` IS upside-down portrait and must strictly honor
+     *   [allowReversePortraitSetting] instead of being silently forced on.
      */
     fun shouldAllowRotation180(allowReversePortraitSetting: Boolean): Boolean {
-        return allowReversePortraitSetting ||
-            isNaturalLandscape ||
-            foldProfile == DisplayFoldProfile.INNER_UNFOLDED
+        return allowReversePortraitSetting || isNaturalLandscape
     }
 
     val naturalWidthDp: Float get() = naturalWidthPx / density
@@ -117,6 +154,17 @@ data class DisplayGeometry(
         const val ACTIVITY_ORIENTATION_FULL_SENSOR = 10
         const val ACTIVITY_ORIENTATION_FULL_USER = 13
         const val LARGE_SCREEN_SW_DP = 600f
+
+        fun naturalUprightPortrait(isNaturalLandscape: Boolean): ScreenOrientation =
+            if (isNaturalLandscape) ScreenOrientation.REVERSE_LANDSCAPE else ScreenOrientation.PORTRAIT
+
+        fun upsideDownPortrait(isNaturalLandscape: Boolean): ScreenOrientation =
+            if (isNaturalLandscape) ScreenOrientation.LANDSCAPE else ScreenOrientation.REVERSE_PORTRAIT
+
+        fun disallowedOrientation(
+            allowReversePortraitSetting: Boolean,
+            isNaturalLandscape: Boolean
+        ): ScreenOrientation? = if (allowReversePortraitSetting) null else upsideDownPortrait(isNaturalLandscape)
 
         /**
          * Maps a semantic user-configured fixed direction ([AppRotationRule.FORCE_PORTRAIT],
@@ -156,14 +204,34 @@ data class DisplayGeometry(
             widthPx: Int,
             heightPx: Int,
             density: Float,
-            surfaceRotation: Int
+            surfaceRotation: Int,
+            physicalWidthPx: Int = 0,
+            physicalHeightPx: Int = 0
         ): DisplayGeometry {
             val orientation = ScreenOrientation.fromSurfaceRotation(surfaceRotation)
             val safeDensity = if (density > 0f) density else 1f
             val isSidewaysFromNatural = orientation == ScreenOrientation.LANDSCAPE ||
                 orientation == ScreenOrientation.REVERSE_LANDSCAPE
-            val natW = if (isSidewaysFromNatural) heightPx else widthPx
-            val natH = if (isSidewaysFromNatural) widthPx else heightPx
+            // When Display.Mode reports invariant physical natural pixels matching the active
+            // panel's dimensions (same unordered pair), use them directly so torn rotation vs
+            // getRealMetrics IPC reads mid-animation can never fabricate a natural-orientation flip.
+            val physicalMatchesMetrics = physicalWidthPx > 0 && physicalHeightPx > 0 &&
+                ((physicalWidthPx == widthPx && physicalHeightPx == heightPx) ||
+                    (physicalWidthPx == heightPx && physicalHeightPx == widthPx))
+            val natW = if (physicalMatchesMetrics) {
+                physicalWidthPx
+            } else if (isSidewaysFromNatural) {
+                heightPx
+            } else {
+                widthPx
+            }
+            val natH = if (physicalMatchesMetrics) {
+                physicalHeightPx
+            } else if (isSidewaysFromNatural) {
+                widthPx
+            } else {
+                heightPx
+            }
             val minPx = minOf(widthPx, heightPx).coerceAtLeast(0).toFloat()
             val swDp = minPx / safeDensity
             val profile = FoldableCameraSelector.classifyDisplayProfile(widthPx, heightPx, safeDensity)
@@ -264,6 +332,8 @@ object LauncherGuardPolicy {
             lower.endsWith(".ime") || lower.contains(".ime.") ||
             lower.contains("sogou.input") || lower.contains("baidu.input") ||
             lower.contains("iflytek.input") || lower.endsWith(".gboard") ||
+            lower == "com.tencent.wetype" || lower == "com.samsung.android.honeyboard" ||
+            lower == "com.touchtype.swiftkey" ||
             simple.startsWith("toast") && !simple.endsWith("activity") ||
             simple.contains("volumedialog") || simple.contains("volumepanel")
         ) return WindowCategory.IGNORE

@@ -360,9 +360,12 @@ class OrientationProbePipelineSpeedTest {
                 val request = makeRequest(proposed = first, allowReversePortrait = true)
                 val actual = pipeline.execute(request)
                 assertEquals(4, actual.totalPasses)
-                assertEquals(6, verifier.blazeCalls.size)
+                // Semantic upside-down portrait (REVERSE_PORTRAIT on portrait-natural display)
+                // never enters the 2-pass shortcut and always runs exhaustive 4-way FaceMesh directly.
+                val shortcutEligible = first != ScreenOrientation.REVERSE_PORTRAIT
+                assertEquals(if (shortcutEligible) 6 else 4, verifier.blazeCalls.size)
                 for (orientation in ScreenOrientation.entries) {
-                    val expectedCalls = if (orientation == cw || orientation == ccw) 2 else 1
+                    val expectedCalls = if (shortcutEligible && (orientation == cw || orientation == ccw)) 2 else 1
                     assertEquals(expectedCalls, verifier.blazeCalls.count { it == orientation })
                 }
                 val reference = pipeline.execute(request.copy(includeDebugImage = true))
@@ -802,7 +805,8 @@ class OrientationProbePipelineSpeedTest {
                 allowReversePortrait = false
             )
         )
-        assertTrue(
+        // Semantic upside-down portrait NEVER skips 478-pt FaceMesh even when allowReversePortrait=true.
+        assertFalse(
             canShortCircuitOppositePair(
                 orientation = ScreenOrientation.REVERSE_PORTRAIT,
                 primaryFace = goodFace,
@@ -813,6 +817,51 @@ class OrientationProbePipelineSpeedTest {
                 oppositeBlazeScore = 0.10f,
                 isDarkFrame = false,
                 allowReversePortrait = true
+            )
+        )
+        // On a landscape-natural display, ROTATION_180 is normal reverse-landscape (NOT upside-down portrait),
+        // so it still qualifies for the fast-path when matching gravity and not close-up!
+        assertTrue(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.REVERSE_PORTRAIT,
+                primaryFace = goodFace,
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.80f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false,
+                isNaturalLandscape = true,
+                proposedGravity = ScreenOrientation.REVERSE_PORTRAIT
+            )
+        )
+        // Close-up faces (> 44% frame width) or gravity disagreement always require full FaceMesh.
+        assertFalse(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.PORTRAIT,
+                primaryFace = goodFace.copy(width = 120f),
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.85f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false
+            )
+        )
+        assertFalse(
+            canShortCircuitOppositePair(
+                orientation = ScreenOrientation.LANDSCAPE,
+                primaryFace = goodFace,
+                rollEval = goodRoll,
+                imageWidth = 256,
+                blazeScore = 0.85f,
+                oppositeFace = null,
+                oppositeBlazeScore = 0.10f,
+                isDarkFrame = false,
+                allowReversePortrait = false,
+                proposedGravity = ScreenOrientation.PORTRAIT
             )
         )
     }
@@ -1204,11 +1253,12 @@ class OrientationProbePipelineSpeedTest {
             rightEar = Point2D(62f, 95f),
             leftEar = Point2D(158f, 95f)
         )
-        // Near-zero noise logits (+0.1, +1.0) on upside-down dark frames must NOT be marked valid!
+        // Near-zero and borderline noise logits (+0.1, +1.5, +3.19) must NOT be marked valid!
         assertFalse(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 0.1f))
-        assertFalse(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 1.49f))
-        // Genuine positive confirmation (>= 1.5f) passes cleanly.
-        assertTrue(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 1.5f))
+        assertFalse(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 2.5f))
+        assertFalse(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 3.19f))
+        // Genuine positive confirmation (>= 3.2f) passes cleanly.
+        assertTrue(dev.rotateyes.vision.impl.LiteRtAnatomyVerifier.evaluateMeshAnatomyValid(box, upright, faceFlagLogit = 3.2f))
     }
 
     @Test

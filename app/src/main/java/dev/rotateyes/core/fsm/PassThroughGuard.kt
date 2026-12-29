@@ -243,7 +243,7 @@ internal class PassThroughGuard {
         isDeviceMoving: Boolean
     ): Boolean = isFlat ||
         abs(unitZ) >= PASS_THROUGH_PRELOCK_ABS_UNIT_Z ||
-        unitZ <= PASS_THROUGH_BED_UNIT_Z ||
+        unitZ <= PASS_THROUGH_PRELOCK_BED_UNIT_Z ||
         tiltFromCurrentDeg >= PASS_THROUGH_PRELOCK_TILT_DEG ||
         (isDeviceMoving && tiltFromCurrentDeg >= PASS_THROUGH_FAST_PRELOCK_TILT_DEG)
 
@@ -253,6 +253,7 @@ internal class PassThroughGuard {
         internal const val PASS_THROUGH_FAST_PRELOCK_TILT_DEG = 16f
         internal const val PASS_THROUGH_MAX_ABS_UNIT_Z = 0.68f
         internal const val PASS_THROUGH_PRELOCK_ABS_UNIT_Z = 0.72f
-        internal const val PASS_THROUGH_BED_UNIT_Z = -0.35f
+        internal const val PASS_THROUGH_BED_UNIT_Z = -0.65f
+        internal const val PASS_THROUGH_PRELOCK_BED_UNIT_Z = -0.72f
     }
 }

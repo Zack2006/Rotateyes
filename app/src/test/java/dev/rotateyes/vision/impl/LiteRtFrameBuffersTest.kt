@@ -184,13 +184,28 @@ class LiteRtFrameBuffersTest {
                 val left = w * 0.35f - 128f * step
                 val top = h * 0.55f - 128f * step
                 val crop = FloatArray(256 * 256 * 3) { i ->
-                    val x = floor(left + (i / 3 % 256 + 0.5f) * step).toInt()
-                    val y = floor(top + (i / 3 / 256 + 0.5f) * step).toInt()
-                    if (x in 0 until w && y in 0 until h) {
-                        (rgba[(y * w + x) * 4 + i % 3].toInt() and 255) / 255f
-                    } else 0f
+                    val dx = i / 3 % 256
+                    val dy = i / 3 / 256
+                    val ch = i % 3
+                    val vx = (left + (dx + 0.5f) * step - 0.5f).coerceIn(0f, (w - 1).toFloat())
+                    val vy = (top + (dy + 0.5f) * step - 0.5f).coerceIn(0f, (h - 1).toFloat())
+                    val x0 = floor(vx).toInt().coerceIn(0, w - 1)
+                    val x1 = minOf(x0 + 1, w - 1)
+                    val y0 = floor(vy).toInt().coerceIn(0, h - 1)
+                    val y1 = minOf(y0 + 1, h - 1)
+                    val wx = vx - x0
+                    val wy = vy - y0
+                    val c00 = rgba[(y0 * w + x0) * 4 + ch].toInt() and 255
+                    val c10 = rgba[(y0 * w + x1) * 4 + ch].toInt() and 255
+                    val c01 = rgba[(y1 * w + x0) * 4 + ch].toInt() and 255
+                    val c11 = rgba[(y1 * w + x1) * 4 + ch].toInt() and 255
+                    val blended = c00 * ((1f - wx) * (1f - wy)) +
+                        c10 * (wx * (1f - wy)) +
+                        c01 * ((1f - wx) * wy) +
+                        c11 * (wx * wy)
+                    blended / 255f
                 }
-                assertArrayEquals(crop, mesh.stageMesh(bgr, w, h, step, left, top).toFloatArray(), 0f)
+                assertArrayEquals(crop, mesh.stageMesh(bgr, w, h, step, left, top).toFloatArray(), 1e-6f)
             }
         }
     }

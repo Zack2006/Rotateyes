@@ -322,6 +322,9 @@ class SmartRotateService : Service() {
                 )
             },
             onRestart = container.stateMachine::onMotionStreamRestarted,
+            disallowedOrientationProvider = {
+                displayGeometry.disallowedOrientation(container.settings.value.allowReversePortrait)
+            },
             onMotionEvent = { motionEvent -> container.stateMachine.onMotionEvent(motionEvent) }
         )
         gravityMonitor = gMon
@@ -337,8 +340,10 @@ class SmartRotateService : Service() {
                 val eff = container.effectiveSettings.value
                 val profile = eff.sensitivityProfile
                 val ov = container.stateMachine.activeForegroundOverride.value
+                // Only Tiers 4-5 pre-warm L2 on routine app switches; Tiers 1-3 preserve L1 gyro sleep
+                // while the device stays physically stationary.
                 if (shouldMonitorMotion() && eff.pitchNudgeEnabled &&
-                    profile != SensitivityProfile.POWER_SAVER && !ov.isLauncherGuard()
+                    profile.level >= SensitivityProfile.ULTRA_RESPONSIVE.level && !ov.isLauncherGuard()
                 ) {
                     gravityMonitor?.wakeToActive(minOf(APP_SWITCH_L2_WARMUP_MS, profile.l2WakeHoldMs))
                 }
@@ -726,7 +731,11 @@ class SmartRotateService : Service() {
             return true
         }
         lastFoldTriggerAtMs = nowMs
-        gravityMonitor?.clearDeskEvidence()
+        if (panelChanged) {
+            gravityMonitor?.onPanelSwapped()
+        } else {
+            gravityMonitor?.clearDeskEvidence()
+        }
         gravityMonitor?.wakeToActive(FOLD_L2_WARMUP_MS)
 
         if (!panelChanged) {

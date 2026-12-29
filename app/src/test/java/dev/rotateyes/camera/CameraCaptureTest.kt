@@ -560,24 +560,24 @@ class CameraCaptureTest {
     }
 
     @Test
-    fun chooseOptimalAeFpsRangePrefersFixed30AndHighestLowerUnderCap() {
+    fun chooseOptimalAeFpsRangePrefersVariableIndoorRangeOverFixed30() {
         assertNull(chooseOptimalAeFpsRange(emptyList()))
         assertNull(chooseOptimalAeFpsRange(listOf(0 to 30, 30 to 15)))
 
         assertEquals(
-            30 to 30,
+            15 to 30,
             chooseOptimalAeFpsRange(listOf(7 to 30, 15 to 15, 15 to 30, 24 to 24, 30 to 30, 60 to 60))
         )
         assertEquals(
-            24 to 30,
+            15 to 30,
             chooseOptimalAeFpsRange(listOf(7 to 30, 15 to 30, 24 to 30, 30 to 60))
         )
         assertEquals(
-            24 to 24,
+            15 to 24,
             chooseOptimalAeFpsRange(listOf(10 to 24, 15 to 24, 24 to 24, 15 to 15))
         )
         assertEquals(
-            60 to 60,
+            30 to 60,
             chooseOptimalAeFpsRange(listOf(30 to 60, 60 to 60))
         )
     }
@@ -682,7 +682,7 @@ class CameraCaptureTest {
     @Test
     fun singleShotSelectsResponsiveRangeEvenWithSlowerBurstModes() {
         val mixed = listOf(5 to 15, 30 to 30, 15 to 30)
-        assertEquals(30 to 30, chooseOptimalAeFpsRange(mixed))
+        assertEquals(15 to 30, chooseOptimalAeFpsRange(mixed))
         assertEquals(5 to 15, chooseLowLightRescueAeFpsRange(mixed))
         for (ranges in listOf(mixed, mixed.reversed())) {
             assertEquals(15 to 30, chooseLowLightSingleAeFpsRange(ranges))
